@@ -13,6 +13,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/cmd/botgate/render"
 	"github.com/SongZihuan/hbots/botgate/internal/app"
+	"github.com/SongZihuan/hbots/botgate/internal/pluginhost"
 	"github.com/SongZihuan/hbots/botgate/internal/validate"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
@@ -65,10 +66,7 @@ func newInitCmd() *cobra.Command {
 
 func runProdInit(cmd *cobra.Command, dir string, setList []string) error {
 	layout := resolveProdLayout(dir)
-	if err := os.MkdirAll(layout.DataDir, 0o755); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(layout.PipelinesDir, 0o755); err != nil {
+	if err := os.MkdirAll(layout.Dir, 0o755); err != nil {
 		return err
 	}
 
@@ -76,12 +74,24 @@ func runProdInit(cmd *cobra.Command, dir string, setList []string) error {
 	if err != nil {
 		return err
 	}
-	if err := writeProdPipelines(layout.PipelinesDir); err != nil {
-		return err
-	}
 
 	cfg, err := app.LoadConfig(layout.ConfigPath, setList)
 	if err != nil {
+		return err
+	}
+	if created || len(setList) > 0 {
+		if err := persistResolvedConfig(layout.ConfigPath, cfg); err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(cfg.Engine.DBPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.Engine.PipelinesDir, 0o755); err != nil {
+		return err
+	}
+	if err := writeProdPipelines(cfg.Engine.PipelinesDir); err != nil {
 		return err
 	}
 	if _, err := app.Init(cmd.Context(), cfg); err != nil {
@@ -89,10 +99,13 @@ func runProdInit(cmd *cobra.Command, dir string, setList []string) error {
 	}
 
 	authPath := resolveAuthDBPath(cfg, layout.AuthDBPath)
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o755); err != nil {
+		return err
+	}
 	svc := authsvc.New(authPath)
 	defer func() { _ = svc.Close() }()
 
-	existing, err := svc.List(cmd.Context())
+	issued, err := svc.EnsureIdentities(cmd.Context(), defaultProdIdentities())
 	if err != nil {
 		return err
 	}
@@ -104,37 +117,41 @@ func runProdInit(cmd *cobra.Command, dir string, setList []string) error {
 	_, _ = fmt.Fprintf(out, "  流水线: %s\n", cfg.Engine.PipelinesDir)
 	_, _ = fmt.Fprintf(out, "  Auth:   %s\n", authPath)
 
-	if len(existing) > 0 {
-		_, _ = fmt.Fprintln(out, "\n检测到已有身份，未重新签发 Token。如需新凭证请使用 `botgate token issue`。")
+	if len(issued) == 0 {
+		_, _ = fmt.Fprintln(out, "\n默认身份已存在，未重新签发 Token。如需新凭证请使用 `botgate token issue`。")
 		return nil
 	}
 
-	adminToken, err := svc.IssueToken(cmd.Context(), &authsvc.Identity{
-		ID:          "admin",
-		Name:        "Admin",
-		Roles:       []string{"admin", "human"},
-		ChannelType: "cli",
-	})
-	if err != nil {
-		return err
-	}
-	botToken, err := svc.IssueToken(cmd.Context(), &authsvc.Identity{
-		ID:          "bot",
-		Name:        "Default Bot",
-		Roles:       []string{"bot"},
-		ChannelType: "cli",
-	})
-	if err != nil {
-		return err
-	}
-
 	_, _ = fmt.Fprintln(out, "\n初始凭证（仅显示一次，请立即保存；日志不会记录明文）：")
-	_, _ = fmt.Fprintf(out, "  admin  token=%s\n", adminToken)
-	_, _ = fmt.Fprintf(out, "  bot    token=%s\n", botToken)
+	for _, id := range []string{"admin", "bot"} {
+		if token, ok := issued[id]; ok {
+			_, _ = fmt.Fprintf(out, "  %s  token=%s\n", id, token)
+		}
+	}
+	if len(issued) < 2 {
+		_, _ = fmt.Fprintln(out, "部分默认身份此前已存在，其 Token 无法再次显示。")
+	}
 	_, _ = fmt.Fprintln(out, "\n下一步：")
 	_, _ = fmt.Fprintf(out, "  botgate validate -c %s\n", layout.ConfigPath)
 	_, _ = fmt.Fprintf(out, "  botgate serve -c %s\n", layout.ConfigPath)
 	return nil
+}
+
+func defaultProdIdentities() []*authsvc.Identity {
+	return []*authsvc.Identity{
+		{
+			ID:          "admin",
+			Name:        "Admin",
+			Roles:       []string{"admin", "human"},
+			ChannelType: "cli",
+		},
+		{
+			ID:          "bot",
+			Name:        "Default Bot",
+			Roles:       []string{"bot"},
+			ChannelType: "cli",
+		},
+	}
 }
 
 func createdSuffix(created bool) string {
@@ -160,6 +177,55 @@ func writeProdConfig(layout prodLayout) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+func persistResolvedConfig(path string, cfg app.Config) error {
+	tmpl, err := template.New("resolved-config.yaml").Parse(prodResolvedConfigTemplate)
+	if err != nil {
+		return err
+	}
+	plugins := cfg.Plugins
+	if plugins == nil {
+		plugins = map[string]pluginhost.Spec{}
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, resolvedConfigView{
+		DBPath:          filepath.ToSlash(cfg.Engine.DBPath),
+		WorkflowsDBPath: filepath.ToSlash(cfg.Engine.WorkflowsDBPath),
+		PipelinesDir:    filepath.ToSlash(cfg.Engine.PipelinesDir),
+		HTTPAddr:        cfg.Server.HTTP.Addr,
+		AuthDBPath:      filepath.ToSlash(pluginDBPath(plugins, "auth", "./data/auth.db")),
+		KVDBPath:        filepath.ToSlash(pluginDBPath(plugins, "kv", "./data/kv.db")),
+		InboxDBPath:     filepath.ToSlash(pluginDBPath(plugins, "channel", "./data/inbox.db")),
+		WorksDBPath:     filepath.ToSlash(pluginDBPath(plugins, "work", "./data/works.db")),
+		CronDBPath:      filepath.ToSlash(pluginDBPath(plugins, "cron", "./data/cron.db")),
+	}); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
+type resolvedConfigView struct {
+	DBPath          string
+	WorkflowsDBPath string
+	PipelinesDir    string
+	HTTPAddr        string
+	AuthDBPath      string
+	KVDBPath        string
+	InboxDBPath     string
+	WorksDBPath     string
+	CronDBPath      string
+}
+
+func pluginDBPath(plugins map[string]pluginhost.Spec, name, fallback string) string {
+	spec, ok := plugins[name]
+	if !ok || spec.Config == nil {
+		return fallback
+	}
+	if raw, ok := spec.Config["db_path"].(string); ok && strings.TrimSpace(raw) != "" {
+		return raw
+	}
+	return fallback
 }
 
 func writeProdPipelines(dir string) error {
@@ -366,14 +432,9 @@ func newTokenCmd() *cobra.Command {
 				return nil
 			}
 			for _, item := range items {
-				status := "revoked"
-				redacted := ""
-				if item.Token != "" {
-					status = "active"
-					redacted = authsvc.RedactToken(item.Token)
-				}
-				_, _ = fmt.Fprintf(out, "id=%s name=%s roles=%s status=%s token=%s\n",
-					item.ID, item.Name, strings.Join(item.Roles, ","), status, redacted)
+				status, redacted := identityListStatus(item)
+				_, _ = fmt.Fprintf(out, "id=%s name=%s source=%s roles=%s status=%s token=%s\n",
+					item.ID, item.Name, item.Source, strings.Join(item.Roles, ","), status, redacted)
 			}
 			return nil
 		},
@@ -413,6 +474,19 @@ func resolveConfigPath(explicit string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("未找到配置文件：请使用 -c 指定，或先运行 botgate init")
+}
+
+func identityListStatus(item *authsvc.Identity) (status, redacted string) {
+	if item == nil {
+		return "unknown", ""
+	}
+	if item.Token != "" {
+		return "active", authsvc.RedactToken(item.Token)
+	}
+	if item.Source != "" && item.Source != "local" {
+		return "external", ""
+	}
+	return "revoked", ""
 }
 
 func resolveAuthDBPath(cfg app.Config, fallback string) string {
@@ -456,6 +530,39 @@ plugins:
     enabled: true
     config:
       db_path: "{{.Dir}}/data/cron.db"
+`
+
+const prodResolvedConfigTemplate = `# Generated by "botgate init".
+engine:
+  db_path: "{{.DBPath}}"
+  workflows_db_path: "{{.WorkflowsDBPath}}"
+  pipelines_dir: "{{.PipelinesDir}}"
+
+server:
+  http:
+    addr: "{{.HTTPAddr}}"
+
+plugins:
+  auth:
+    enabled: true
+    config:
+      db_path: "{{.AuthDBPath}}"
+  kv:
+    enabled: true
+    config:
+      db_path: "{{.KVDBPath}}"
+  channel:
+    enabled: true
+    config:
+      db_path: "{{.InboxDBPath}}"
+  work:
+    enabled: true
+    config:
+      db_path: "{{.WorksDBPath}}"
+  cron:
+    enabled: true
+    config:
+      db_path: "{{.CronDBPath}}"
 `
 
 var prodPipelines = map[string]string{

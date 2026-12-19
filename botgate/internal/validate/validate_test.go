@@ -70,6 +70,101 @@ def run(ctx, inputs, env):
 	}
 }
 
+func TestCheckExemptionRequiresStandaloneDirective(t *testing.T) {
+	dir := t.TempDir()
+	writeStar(t, dir, "quoted.star", `pipeline(name = "quoted-pipe", kind = "query")
+def guard(ctx, inputs, env):
+    ctx.log("do not use # botgate:allow-unauthenticated here")
+    return True
+def run(ctx, inputs, env):
+    return {}
+`)
+	writeStar(t, dir, "mentioned.star", `# please do not add botgate:allow-unauthenticated unless public
+pipeline(name = "mentioned-pipe", kind = "query")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {}
+`)
+	report := validate.Check(validate.Options{PipelinesDir: dir})
+	if report.OK() {
+		t.Fatal("expected quoted or mentioned exemption text to keep the auth guard")
+	}
+	if !strings.Contains(report.Error().Error(), "quoted-pipe") || !strings.Contains(report.Error().Error(), "mentioned-pipe") {
+		t.Fatalf("expected both pipelines to fail auth guard, got %v", report.Error())
+	}
+}
+
+func TestCheckAcceptsPositionalPipelineMetadata(t *testing.T) {
+	dir := t.TempDir()
+	writeStar(t, dir, "positional.star", `pipeline("auth.me", "query")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return {}
+`)
+	report := validate.Check(validate.Options{PipelinesDir: dir})
+	if !report.OK() {
+		t.Fatalf("expected positional pipeline metadata to pass, got %v", report.Error())
+	}
+}
+
+func TestCheckRejectsInvalidPipelineMetadata(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "unknown keyword",
+			src: `pipeline(name = "bad-meta", kind = "query", owner = "ops")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return {}
+`,
+			want: "未知参数",
+		},
+		{
+			name: "invalid max_depth",
+			src: `pipeline(name = "bad-depth", kind = "query", max_depth = "3")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return {}
+`,
+			want: "max_depth",
+		},
+		{
+			name: "invalid inputs",
+			src: `pipeline(name = "bad-inputs", kind = "query", inputs = {"to": 1})
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return {}
+`,
+			want: "inputs schema",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStar(t, dir, "bad.star", tc.src)
+			report := validate.Check(validate.Options{PipelinesDir: dir})
+			if report.OK() {
+				t.Fatalf("expected invalid metadata to fail")
+			}
+			if !strings.Contains(report.Error().Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, report.Error())
+			}
+		})
+	}
+}
+
 func TestCheckHonorsDisabledAuthPluginForStepExistence(t *testing.T) {
 	dir := t.TempDir()
 	writeStar(t, dir, "secure.star", `pipeline(name = "secure-pipe", kind = "query")

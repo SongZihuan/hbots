@@ -310,6 +310,14 @@ func (s *Service) GetBySourceExternal(ctx context.Context, source, externalID st
 }
 
 func (s *Service) Upsert(ctx context.Context, id *Identity) error {
+	return upsertIdentity(ctx, s.db, id)
+}
+
+type execQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func upsertIdentity(ctx context.Context, db execQuerier, id *Identity) error {
 	src := id.Source
 	if src == "" {
 		src = "local"
@@ -343,7 +351,7 @@ func (s *Service) Upsert(ctx context.Context, id *Identity) error {
 	if chType == "" {
 		chType = "sse"
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO identities (id, source, external_id, name, token, roles, channel_type, channel_config, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -418,6 +426,65 @@ func (s *Service) List(ctx context.Context) ([]*Identity, error) {
 	return out, rows.Err()
 }
 
+// EnsureIdentities inserts any missing local identities in a single transaction and
+// returns the newly issued plaintext tokens keyed by identity ID. Existing IDs are left unchanged.
+func (s *Service) EnsureIdentities(ctx context.Context, identities []*Identity) (map[string]string, error) {
+	if err := s.Open(); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	issued := make(map[string]string)
+	now := time.Now().UTC()
+	for _, src := range identities {
+		if src == nil || strings.TrimSpace(src.ID) == "" {
+			continue
+		}
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM identities WHERE id = ?`, src.ID).Scan(&exists)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		token, err := GenerateToken()
+		if err != nil {
+			return nil, err
+		}
+		created := *src
+		if created.Source == "" {
+			created.Source = "local"
+		}
+		if created.ExternalID == "" {
+			created.ExternalID = created.ID
+		}
+		if created.Name == "" {
+			created.Name = created.ID
+		}
+		if created.ChannelType == "" {
+			created.ChannelType = "cli"
+		}
+		created.Token = token
+		created.Roles = nonNilSlice(created.Roles)
+		created.ChannelConfig = nonNilStringMap(created.ChannelConfig)
+		created.CreatedAt = now
+		created.UpdatedAt = now
+		if err := upsertIdentity(ctx, tx, &created); err != nil {
+			return nil, err
+		}
+		issued[created.ID] = token
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return issued, nil
+}
+
 // IssueToken creates or updates a local identity and assigns a freshly generated token.
 // The returned token is plaintext and must be shown only to the operator, never written to logs.
 func (s *Service) IssueToken(ctx context.Context, in *Identity) (string, error) {
@@ -480,6 +547,28 @@ func (s *Service) IssueToken(ctx context.Context, in *Identity) (string, error) 
 		return "", err
 	}
 	return token, nil
+}
+
+// DeleteIdentity removes a local identity row. Used by tests and recovery tooling.
+func (s *Service) DeleteIdentity(ctx context.Context, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("identity id is required")
+	}
+	if err := s.Open(); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM identities WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return gate.ErrNotFound
+	}
+	return nil
 }
 
 // RevokeToken clears the local token for identity id so it can no longer authenticate.

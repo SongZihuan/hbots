@@ -69,6 +69,48 @@ func TestIssueListRevokeToken(t *testing.T) {
 	}
 }
 
+func TestEnsureIdentitiesIsTransactionalAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	svc := auth.New(filepath.Join(t.TempDir(), "auth.db"))
+	t.Cleanup(func() { _ = svc.Close() })
+
+	issued, err := svc.EnsureIdentities(ctx, []*auth.Identity{
+		{ID: "admin", Name: "Admin", Roles: []string{"admin"}},
+		{ID: "bot", Name: "Bot", Roles: []string{"bot"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureIdentities: %v", err)
+	}
+	if len(issued) != 2 || issued["admin"] == "" || issued["bot"] == "" {
+		t.Fatalf("expected two issued tokens, got %#v", issued)
+	}
+
+	again, err := svc.EnsureIdentities(ctx, []*auth.Identity{
+		{ID: "admin", Name: "Admin"},
+		{ID: "bot", Name: "Bot"},
+	})
+	if err != nil {
+		t.Fatalf("second EnsureIdentities: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("expected no tokens on idempotent ensure, got %#v", again)
+	}
+
+	if err := svc.DeleteIdentity(ctx, "bot"); err != nil {
+		t.Fatalf("DeleteIdentity: %v", err)
+	}
+	recovered, err := svc.EnsureIdentities(ctx, []*auth.Identity{
+		{ID: "admin", Name: "Admin"},
+		{ID: "bot", Name: "Bot"},
+	})
+	if err != nil {
+		t.Fatalf("recovery EnsureIdentities: %v", err)
+	}
+	if len(recovered) != 1 || recovered["bot"] == "" {
+		t.Fatalf("expected only bot to be reissued, got %#v", recovered)
+	}
+}
+
 func TestIdentitySourceStillConsultedBeforeLocalTokens(t *testing.T) {
 	ctx := context.Background()
 	svc := auth.New(filepath.Join(t.TempDir(), "auth.db"), stubSource{})

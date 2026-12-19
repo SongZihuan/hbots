@@ -155,7 +155,7 @@ func checkSource(fileName, source string, steps map[string]struct{}) ([]Issue, s
 		})
 	}
 
-	exempt := strings.Contains(source, AllowUnauthenticatedComment)
+	exempt := hasAllowUnauthenticatedDirective(source)
 	defs := topLevelDefs(file)
 	for _, stage := range stages {
 		def := defs[stage.Name]
@@ -199,10 +199,15 @@ func checkSource(fileName, source string, steps map[string]struct{}) ([]Issue, s
 }
 
 type pipelineMeta struct {
-	Name string
-	Kind string
-	Mode string
+	Name        string
+	Kind        string
+	Mode        string
+	Description string
+	MaxDepth    *int
+	MaxCalls    *int
 }
+
+var pipelineParamOrder = []string{"name", "kind", "mode", "description", "inputs", "max_depth", "max_calls"}
 
 func extractPipelineMeta(file *syntax.File) (pipelineMeta, error) {
 	var found *syntax.CallExpr
@@ -228,11 +233,31 @@ func extractPipelineMeta(file *syntax.File) (pipelineMeta, error) {
 		return pipelineMeta{}, fmt.Errorf("缺少顶层 pipeline(...) 声明")
 	}
 
-	kwargs := callKeywords(found)
+	bound, err := bindPipelineArgs(found)
+	if err != nil {
+		return pipelineMeta{}, err
+	}
+	name, err := requireStringArg(bound["name"], "pipeline.name")
+	if err != nil {
+		return pipelineMeta{}, err
+	}
+	kind, err := requireStringArg(bound["kind"], "pipeline.kind")
+	if err != nil {
+		return pipelineMeta{}, err
+	}
+	mode, err := optionalStringArg(bound["mode"], "pipeline.mode")
+	if err != nil {
+		return pipelineMeta{}, err
+	}
+	description, err := optionalStringArg(bound["description"], "pipeline.description")
+	if err != nil {
+		return pipelineMeta{}, err
+	}
 	meta := pipelineMeta{
-		Name: stringLiteral(kwargs["name"]),
-		Kind: stringLiteral(kwargs["kind"]),
-		Mode: stringLiteral(kwargs["mode"]),
+		Name:        name,
+		Kind:        kind,
+		Mode:        mode,
+		Description: description,
 	}
 	if meta.Name == "" {
 		return pipelineMeta{}, fmt.Errorf("pipeline.name 不能为空")
@@ -240,7 +265,72 @@ func extractPipelineMeta(file *syntax.File) (pipelineMeta, error) {
 	if meta.Kind == "query" && meta.Mode == "" {
 		meta.Mode = "sync"
 	}
+	if expr, ok := bound["inputs"]; ok && !isNone(expr) {
+		if err := validateInputsDict(expr); err != nil {
+			return pipelineMeta{}, err
+		}
+	}
+	if expr, ok := bound["max_depth"]; ok && !isNone(expr) {
+		v, err := intLiteral(expr)
+		if err != nil {
+			return pipelineMeta{}, fmt.Errorf("pipeline.max_depth 必须是整数")
+		}
+		meta.MaxDepth = &v
+	}
+	if expr, ok := bound["max_calls"]; ok && !isNone(expr) {
+		v, err := intLiteral(expr)
+		if err != nil {
+			return pipelineMeta{}, fmt.Errorf("pipeline.max_calls 必须是整数")
+		}
+		meta.MaxCalls = &v
+	}
 	return meta, nil
+}
+
+func bindPipelineArgs(call *syntax.CallExpr) (map[string]syntax.Expr, error) {
+	allowed := map[string]struct{}{}
+	for _, name := range pipelineParamOrder {
+		allowed[name] = struct{}{}
+	}
+	bound := make(map[string]syntax.Expr)
+	pos := 0
+	seenKeyword := false
+	for _, arg := range call.Args {
+		if bin, ok := arg.(*syntax.BinaryExpr); ok && bin.Op == syntax.EQ {
+			seenKeyword = true
+			ident, ok := bin.X.(*syntax.Ident)
+			if !ok {
+				return nil, fmt.Errorf("pipeline(...) 关键字参数名必须是标识符")
+			}
+			if _, ok := allowed[ident.Name]; !ok {
+				return nil, fmt.Errorf("pipeline(...) 包含未知参数 %q", ident.Name)
+			}
+			if _, dup := bound[ident.Name]; dup {
+				return nil, fmt.Errorf("pipeline(...) 参数 %q 重复", ident.Name)
+			}
+			bound[ident.Name] = bin.Y
+			continue
+		}
+		if seenKeyword {
+			return nil, fmt.Errorf("pipeline(...) 位置参数不能出现在关键字参数之后")
+		}
+		if pos >= len(pipelineParamOrder) {
+			return nil, fmt.Errorf("pipeline(...) 位置参数过多")
+		}
+		name := pipelineParamOrder[pos]
+		pos++
+		if _, dup := bound[name]; dup {
+			return nil, fmt.Errorf("pipeline(...) 参数 %q 重复", name)
+		}
+		bound[name] = arg
+	}
+	if _, ok := bound["name"]; !ok {
+		return nil, fmt.Errorf("pipeline.name 不能为空")
+	}
+	if _, ok := bound["kind"]; !ok {
+		return nil, fmt.Errorf("pipeline.kind 必须是 \"query\" 或 \"command\"")
+	}
+	return bound, nil
 }
 
 func validateMeta(meta pipelineMeta) error {
@@ -256,7 +346,94 @@ func validateMeta(meta pipelineMeta) error {
 	default:
 		return fmt.Errorf("pipeline.kind 必须是 \"query\" 或 \"command\"")
 	}
+	if meta.MaxDepth != nil && *meta.MaxDepth < -1 {
+		return fmt.Errorf("pipeline max_depth must be >= -1")
+	}
+	if meta.MaxCalls != nil && *meta.MaxCalls < -1 {
+		return fmt.Errorf("pipeline max_calls must be >= -1")
+	}
 	return nil
+}
+
+func hasAllowUnauthenticatedDirective(source string) bool {
+	for _, line := range strings.Split(source, "\n") {
+		if strings.TrimSpace(line) == AllowUnauthenticatedComment {
+			return true
+		}
+	}
+	return false
+}
+
+func validateInputsDict(expr syntax.Expr) error {
+	dict, ok := expr.(*syntax.DictExpr)
+	if !ok {
+		return fmt.Errorf("inputs schema must map string -> string")
+	}
+	for _, item := range dict.List {
+		entry, ok := item.(*syntax.DictEntry)
+		if !ok || !isStringLiteral(entry.Key) || !isStringLiteral(entry.Value) {
+			return fmt.Errorf("inputs schema must map string -> string")
+		}
+	}
+	return nil
+}
+
+func requireStringArg(expr syntax.Expr, field string) (string, error) {
+	if expr == nil {
+		return "", fmt.Errorf("%s 不能为空", field)
+	}
+	if !isStringLiteral(expr) {
+		return "", fmt.Errorf("%s 必须是字符串", field)
+	}
+	return stringLiteral(expr), nil
+}
+
+func optionalStringArg(expr syntax.Expr, field string) (string, error) {
+	if expr == nil || isNone(expr) {
+		return "", nil
+	}
+	if !isStringLiteral(expr) {
+		return "", fmt.Errorf("%s 必须是字符串", field)
+	}
+	return stringLiteral(expr), nil
+}
+
+func isStringLiteral(expr syntax.Expr) bool {
+	lit, ok := expr.(*syntax.Literal)
+	return ok && lit.Token == syntax.STRING
+}
+
+func isNone(expr syntax.Expr) bool {
+	ident, ok := expr.(*syntax.Ident)
+	return ok && ident.Name == "None"
+}
+
+func intLiteral(expr syntax.Expr) (int, error) {
+	switch v := expr.(type) {
+	case *syntax.Literal:
+		if v.Token != syntax.INT {
+			return 0, fmt.Errorf("not an int")
+		}
+		switch n := v.Value.(type) {
+		case int64:
+			return int(n), nil
+		case int:
+			return n, nil
+		default:
+			return 0, fmt.Errorf("not an int")
+		}
+	case *syntax.UnaryExpr:
+		if v.Op != syntax.MINUS {
+			return 0, fmt.Errorf("not an int")
+		}
+		n, err := intLiteral(v.X)
+		if err != nil {
+			return 0, err
+		}
+		return -n, nil
+	default:
+		return 0, fmt.Errorf("not an int")
+	}
 }
 
 type stageInfo struct {
@@ -357,22 +534,6 @@ func stepFromCall(call *syntax.CallExpr) string {
 		return stringLiteral(call.Args[0])
 	}
 	return ""
-}
-
-func callKeywords(call *syntax.CallExpr) map[string]syntax.Expr {
-	out := make(map[string]syntax.Expr)
-	for _, arg := range call.Args {
-		bin, ok := arg.(*syntax.BinaryExpr)
-		if !ok || bin.Op != syntax.EQ {
-			continue
-		}
-		ident, ok := bin.X.(*syntax.Ident)
-		if !ok {
-			continue
-		}
-		out[ident.Name] = bin.Y
-	}
-	return out
 }
 
 func stringLiteral(expr syntax.Expr) string {
