@@ -35,3 +35,4 @@ plugins:
     enabled: true
     config:
       db_path: "{{.Dir}}/data/githubflow.db"
+      emit_token: "{{.GitHubFlowToken}}"

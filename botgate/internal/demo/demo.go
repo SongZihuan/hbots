@@ -48,6 +48,10 @@ const (
 	DemoWebhookID     = "webhook-gateway"
 	DemoWebhookToken  = "bg_webhook_9c2e1a"
 	DemoWebhookSecret = "whsec_demo_botgate_2026"
+
+	// DemoGitHubFlowID and DemoGitHubFlowToken are the seeded GitHubFlow poller credentials.
+	DemoGitHubFlowID    = "githubflow-gateway"
+	DemoGitHubFlowToken = "bg_githubflow_3a7c1d"
 )
 
 // Layout describes all paths inside a demo sandbox directory.
@@ -118,6 +122,16 @@ func Identities() []*authsvc.Identity {
 			Token:         DemoWebhookToken,
 			Roles:         []string{"system", "webhook"},
 			ChannelType:   "webhook",
+			ChannelConfig: map[string]string{},
+		},
+		{
+			ID:            DemoGitHubFlowID,
+			Source:        "local",
+			ExternalID:    DemoGitHubFlowID,
+			Name:          "GitHubFlow Poller",
+			Token:         DemoGitHubFlowToken,
+			Roles:         []string{"system", "githubflow"},
+			ChannelType:   "cli",
 			ChannelConfig: map[string]string{},
 		},
 	}
@@ -342,10 +356,12 @@ func writeDefaultConfig(layout Layout) (bool, error) {
 		Dir             string
 		HTTPAddr        string
 		ChannelEndpoint string
+		GitHubFlowToken string
 	}{
 		Dir:             filepath.ToSlash(layout.Dir),
 		HTTPAddr:        DefaultHTTPAddr,
 		ChannelEndpoint: DefaultGatewayURL + "/channel",
+		GitHubFlowToken: DemoGitHubFlowToken,
 	})
 	if err != nil {
 		return false, fmt.Errorf("render demo config template: %w", err)

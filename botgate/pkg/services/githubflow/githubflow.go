@@ -167,12 +167,7 @@ func (c *Client) GetPR(ctx context.Context, token, owner, repo string, number in
 
 // GetCI fetches Checks and combined commit status for sha and evaluates them.
 func (c *Client) GetCI(ctx context.Context, token, owner, repo, sha string) (*CIVerdict, error) {
-	checksPath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
-	_, checkBody, _, err := c.do(ctx, http.MethodGet, checksPath, token, "", nil, false)
-	if err != nil {
-		return nil, err
-	}
-	checks, err := decodeCheckRuns(checkBody)
+	checks, _, err := c.fetchCheckRuns(ctx, token, owner, repo, sha, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -206,12 +201,7 @@ func (c *Client) Poll(ctx context.Context, token, owner, repo string, number int
 		return nil, err
 	}
 
-	checksPath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(pr.HeadSHA))
-	checkStatus, checkBody, _, err := c.doCached(ctx, http.MethodGet, checksPath, token, state)
-	if err != nil {
-		return nil, err
-	}
-	checks, err := decodeCheckRuns(checkBody)
+	checks, checksUnchanged, err := c.fetchCheckRuns(ctx, token, owner, repo, pr.HeadSHA, state)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +219,7 @@ func (c *Client) Poll(ctx context.Context, token, owner, repo string, number int
 	verdict := EvaluateCI(checks, combined)
 	verdict.SHA = pr.HeadSHA
 	return &PollResult{
-		NotModified: prStatus == http.StatusNotModified && checkStatus == http.StatusNotModified && combStatus == http.StatusNotModified,
+		NotModified: prStatus == http.StatusNotModified && checksUnchanged && combStatus == http.StatusNotModified,
 		PR:          *pr,
 		CI:          verdict,
 	}, nil
@@ -529,17 +519,58 @@ func decodePR(owner, repo string, body []byte) (*PR, error) {
 	}, nil
 }
 
-func decodeCheckRuns(body []byte) ([]CheckRun, error) {
+func decodeCheckRuns(body []byte) ([]CheckRun, int, error) {
 	var raw struct {
-		CheckRuns []CheckRun `json:"check_runs"`
+		TotalCount int        `json:"total_count"`
+		CheckRuns  []CheckRun `json:"check_runs"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("decode check runs: %w", err)
+		return nil, 0, fmt.Errorf("decode check runs: %w", err)
 	}
 	if raw.CheckRuns == nil {
 		raw.CheckRuns = []CheckRun{}
 	}
-	return raw.CheckRuns, nil
+	return raw.CheckRuns, raw.TotalCount, nil
+}
+
+func (c *Client) fetchCheckRuns(ctx context.Context, token, owner, repo, sha string, state *PollState) ([]CheckRun, bool, error) {
+	var all []CheckRun
+	all304 := true
+	total := 0
+	for page := 1; page <= 20; page++ {
+		path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100&page=%d", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha), page)
+		var (
+			status int
+			body   []byte
+			err    error
+		)
+		if state != nil {
+			status, body, _, err = c.doCached(ctx, http.MethodGet, path, token, state)
+		} else {
+			status, body, _, err = c.do(ctx, http.MethodGet, path, token, "", nil, false)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if status != http.StatusNotModified {
+			all304 = false
+		}
+		runs, pageTotal, err := decodeCheckRuns(body)
+		if err != nil {
+			return nil, false, err
+		}
+		if pageTotal > total {
+			total = pageTotal
+		}
+		all = append(all, runs...)
+		if len(runs) == 0 || (total > 0 && len(all) >= total) || len(runs) < 100 {
+			break
+		}
+	}
+	if all == nil {
+		all = []CheckRun{}
+	}
+	return all, all304 && state != nil, nil
 }
 
 func decodeCombinedStatus(body []byte) (CombinedStatus, error) {

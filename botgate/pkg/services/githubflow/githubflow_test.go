@@ -3,6 +3,7 @@ package githubflow_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -305,6 +306,40 @@ func TestCreateReleaseLocksTargetSHA(t *testing.T) {
 	}
 	if mock.releaseHits.Load() != 1 {
 		t.Fatalf("mismatched release must not call GitHub, hits=%d", mock.releaseHits.Load())
+	}
+}
+
+func TestGetCIPaginatesCheckRuns(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			page := r.URL.Query().Get("page")
+			runs := make([]map[string]any, 0, 100)
+			if page == "" || page == "1" {
+				for i := 0; i < 100; i++ {
+					runs = append(runs, map[string]any{"name": fmt.Sprintf("ok-%d", i), "status": "completed", "conclusion": "success"})
+				}
+			} else {
+				runs = append(runs, map[string]any{"name": "late-fail", "status": "completed", "conclusion": "failure"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 101, "check_runs": runs})
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := githubflow.New(srv.URL, srv.Client())
+	ci, err := c.GetCI(context.Background(), testToken, "acme", "app", "abc")
+	if err != nil {
+		t.Fatalf("GetCI: %v", err)
+	}
+	if ci.Passed || ci.State != githubflow.CIFailure {
+		t.Fatalf("expected paginated failure to fail CI, got %+v", ci)
+	}
+	if ci.CheckCount != 101 {
+		t.Fatalf("expected 101 check runs, got %d", ci.CheckCount)
 	}
 }
 

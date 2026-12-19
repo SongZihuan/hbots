@@ -49,6 +49,8 @@ type Config struct {
 	APIBaseURL   string        `koanf:"api_base_url" json:"api_base_url" yaml:"api_base_url"`
 	PollInterval time.Duration `koanf:"poll_interval" json:"poll_interval" yaml:"poll_interval"`
 	EmitPipeline string        `koanf:"emit_pipeline" json:"emit_pipeline" yaml:"emit_pipeline"`
+	EmitToken    string        `koanf:"emit_token" json:"emit_token" yaml:"emit_token"`
+	EnvPrefix    string        `koanf:"env_prefix" json:"env_prefix" yaml:"env_prefix"`
 }
 
 // DefaultConfig returns default GitHubFlow plugin configuration.
@@ -257,56 +259,52 @@ func (b *Binding) pollWatch(ctx context.Context, w watchRow) error {
 	if err != nil {
 		return err
 	}
-	state := b.pollState(w.Owner, w.Repo, w.Number)
+	state := b.pollState("watch:" + w.ID)
 	result, err := b.client.Poll(ctx, token, w.Owner, w.Repo, w.Number, state)
 	if err != nil {
 		return err
 	}
-	if result.NotModified {
-		return nil
-	}
 
 	changedSHA := w.LastHeadSHA != "" && w.LastHeadSHA != result.PR.HeadSHA
-	ciPassedNow := result.CI.Passed && w.LastCIState != ghsvc.CISuccess
-	if err := b.updateWatchSnapshot(ctx, w.ID, result.CI.State, result.PR.HeadSHA); err != nil {
-		return err
-	}
-	if changedSHA {
-		b.emit(ctx, eventPRChange, w.MatchKey, w.RunnerToken, map[string]any{
+	firstSnapshot := w.LastCIState == "" && w.LastHeadSHA == ""
+	ciPassedNow := result.CI.Passed && (firstSnapshot || w.LastCIState != ghsvc.CISuccess || w.LastHeadSHA != result.PR.HeadSHA)
+	wantPR := w.Event == eventPRChange && changedSHA
+	wantCI := (w.Event == "" || w.Event == eventCIPassed) && ciPassedNow
+
+	if wantPR {
+		if err := b.emit(ctx, eventPRChange, w.MatchKey, w.RunnerToken, map[string]any{
 			"owner":    w.Owner,
 			"repo":     w.Repo,
 			"number":   w.Number,
 			"head_sha": result.PR.HeadSHA,
 			"state":    result.PR.State,
-		})
-	}
-	if ciPassedNow || (w.Event == eventCIPassed && result.CI.Passed && w.LastCIState == "") {
-		event := w.Event
-		if event == "" {
-			event = eventCIPassed
-		}
-		if result.CI.Passed {
-			b.emit(ctx, event, w.MatchKey, w.RunnerToken, map[string]any{
-				"owner":    w.Owner,
-				"repo":     w.Repo,
-				"number":   w.Number,
-				"head_sha": result.PR.HeadSHA,
-				"ci_state": result.CI.State,
-				"passed":   result.CI.Passed,
-			})
+		}); err != nil {
+			return err
 		}
 	}
-	return nil
+	if wantCI {
+		if err := b.emit(ctx, eventCIPassed, w.MatchKey, w.RunnerToken, map[string]any{
+			"owner":    w.Owner,
+			"repo":     w.Repo,
+			"number":   w.Number,
+			"head_sha": result.PR.HeadSHA,
+			"ci_state": result.CI.State,
+			"passed":   result.CI.Passed,
+		}); err != nil {
+			return err
+		}
+	}
+	return b.updateWatchSnapshot(ctx, w.ID, result.CI.State, result.PR.HeadSHA)
 }
 
-func (b *Binding) emit(ctx context.Context, event, matchKey, runnerToken string, payload map[string]any) {
+func (b *Binding) emit(ctx context.Context, event, matchKey, runnerToken string, payload map[string]any) error {
 	b.mu.Lock()
 	g := b.gate
 	pipeline := b.cfg.EmitPipeline
+	emitToken := b.cfg.EmitToken
 	b.mu.Unlock()
 	if g == nil {
-		log.Printf("[githubflow] skip emit %s: gate not ready", event)
-		return
+		return fmt.Errorf("gate not ready for event %s", event)
 	}
 	req := gate.ExecuteRequest{
 		PipelineName: pipeline,
@@ -316,17 +314,20 @@ func (b *Binding) emit(ctx context.Context, event, matchKey, runnerToken string,
 			"payload":   payload,
 		},
 	}
-	if runnerToken != "" {
-		req.Secrets = map[string]string{"token": runnerToken}
+	token := emitToken
+	if token == "" {
+		token = runnerToken
 	}
-	_, err := g.Command(ctx, req)
-	if err != nil {
-		log.Printf("[githubflow] emit pipeline %s failed: %v", pipeline, err)
+	if token != "" {
+		req.Secrets = map[string]string{"token": token}
 	}
+	if _, err := g.Command(ctx, req); err != nil {
+		return fmt.Errorf("emit pipeline %s: %w", pipeline, err)
+	}
+	return nil
 }
 
-func (b *Binding) pollState(owner, repo string, number int) *ghsvc.PollState {
-	key := fmt.Sprintf("%s/%s#%d", owner, repo, number)
+func (b *Binding) pollState(key string) *ghsvc.PollState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.polls[key]
@@ -355,8 +356,13 @@ func (b *Binding) tokenForWatch(ctx context.Context, w watchRow) (string, error)
 		}
 	}
 	if w.SecretNS == "" || w.SecretNS == "env" {
-		if tok, ok := os.LookupEnv(w.SecretKey); ok && tok != "" {
+		if tok, ok := os.LookupEnv(b.cfg.EnvPrefix + w.SecretKey); ok && tok != "" {
 			return tok, nil
+		}
+		if b.cfg.EnvPrefix != "" {
+			if tok, ok := os.LookupEnv(w.SecretKey); ok && tok != "" {
+				return tok, nil
+			}
 		}
 	}
 	return "", fmt.Errorf("github token unavailable for watch %s (%s)", w.ID, plugin.SecretRef{Namespace: w.SecretNS, Key: w.SecretKey}.Redacted())
@@ -454,7 +460,7 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 		if number <= 0 {
 			return nil, fmt.Errorf("githubflow.poll requires number")
 		}
-		result, err := e.binding.client.Poll(ctx, token, owner, repo, number, e.binding.pollState(owner, repo, number))
+		result, err := e.binding.client.Poll(ctx, token, owner, repo, number, e.binding.pollState(fmt.Sprintf("step:%s/%s#%d", owner, repo, number)))
 		if err != nil {
 			return nil, err
 		}

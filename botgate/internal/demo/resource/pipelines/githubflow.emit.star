@@ -7,7 +7,10 @@ pipeline(
 )
 
 def guard(ctx, inputs, env):
-    env.auth.verify(token = ctx.secret("runner", "token"))
+    env.auth.verify(
+        token = ctx.secret("runner", "token"),
+        role = "githubflow",
+    )
     ev = inputs.get("event", "")
     ctx.assert(ev.startswith("githubflow."), "githubflow.emit only permits githubflow.* events")
     return True

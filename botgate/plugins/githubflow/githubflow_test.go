@@ -3,7 +3,9 @@ package githubflowbinding_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
@@ -36,11 +40,16 @@ func (s stubResolver) Get(_ context.Context, namespace, key string) (string, err
 type fakeGate struct {
 	mu       sync.Mutex
 	commands []gate.ExecuteRequest
+	failNext bool
 }
 
 func (g *fakeGate) Command(_ context.Context, req gate.ExecuteRequest) (*gate.ExecuteResult, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.failNext {
+		g.failNext = false
+		return nil, fmt.Errorf("emit unavailable")
+	}
 	g.commands = append(g.commands, req)
 	return &gate.ExecuteResult{Status: gate.RunCompleted, Output: map[string]any{"matched": 1}}, nil
 }
@@ -326,6 +335,166 @@ func TestWatchPollEmitsEventOnCIPassAndHidesToken(t *testing.T) {
 	}
 	if bytes.Contains(dbBytes, []byte(leakToken)) {
 		t.Fatal("token plaintext persisted in githubflow.db")
+	}
+}
+
+func TestTwoWatchesOnSamePRBothWake(t *testing.T) {
+	mock, srv := startMock(t)
+	b := newBinding(t, srv.URL, filepath.Join(t.TempDir(), "githubflow.db"))
+	gateFake := &fakeGate{}
+	b.SetHostGate(gateFake)
+	cfg := map[string]any{"token": secretMarker(), "owner": "acme", "repo": "app", "number": 7}
+	if _, err := execStep(t, b, "githubflow.watch", cfg); err != nil {
+		t.Fatalf("watch1: %v", err)
+	}
+	if _, err := execStep(t, b, "githubflow.watch", cfg); err != nil {
+		t.Fatalf("watch2: %v", err)
+	}
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("poll pending: %v", err)
+	}
+	mock.checkStatus.Store("completed")
+	mock.checkConclusion.Store("success")
+	mock.combined.Store("success")
+	mock.checkETag.Store(`"chk-2"`)
+	mock.statusETag.Store(`"st-2"`)
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("poll success: %v", err)
+	}
+	if got := len(gateFake.snapshot()); got != 2 {
+		t.Fatalf("expected both watches to emit, got %d", got)
+	}
+}
+
+func TestNewHeadAlreadyGreenStillEmitsCIPassed(t *testing.T) {
+	mock, srv := startMock(t)
+	b := newBinding(t, srv.URL, filepath.Join(t.TempDir(), "githubflow.db"))
+	gateFake := &fakeGate{}
+	b.SetHostGate(gateFake)
+	if _, err := execStep(t, b, "githubflow.watch", map[string]any{
+		"token": secretMarker(), "owner": "acme", "repo": "app", "number": 7,
+	}); err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	mock.checkStatus.Store("completed")
+	mock.checkConclusion.Store("success")
+	mock.combined.Store("success")
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("first green poll: %v", err)
+	}
+	mock.sha.Store("sha-next")
+	mock.prETag.Store(`"pr-2"`)
+	mock.checkETag.Store(`"chk-2"`)
+	mock.statusETag.Store(`"st-2"`)
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("new head poll: %v", err)
+	}
+	cmds := gateFake.snapshot()
+	if len(cmds) != 2 {
+		t.Fatalf("expected ci_passed for both heads, got %#v", cmds)
+	}
+	payload, _ := cmds[1].Inputs["payload"].(map[string]any)
+	if payload["head_sha"] != "sha-next" {
+		t.Fatalf("expected wakeup for new head, got %#v", cmds[1].Inputs)
+	}
+}
+
+func TestPRWatchIgnoresCIPassWithoutSHAChange(t *testing.T) {
+	mock, srv := startMock(t)
+	b := newBinding(t, srv.URL, filepath.Join(t.TempDir(), "githubflow.db"))
+	gateFake := &fakeGate{}
+	b.SetHostGate(gateFake)
+	if _, err := execStep(t, b, "githubflow.watch", map[string]any{
+		"token": secretMarker(), "owner": "acme", "repo": "app", "number": 7, "event": "githubflow.pr_changed",
+	}); err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("initial poll: %v", err)
+	}
+	mock.checkStatus.Store("completed")
+	mock.checkConclusion.Store("success")
+	mock.combined.Store("success")
+	mock.checkETag.Store(`"chk-2"`)
+	mock.statusETag.Store(`"st-2"`)
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("ci poll: %v", err)
+	}
+	if len(gateFake.snapshot()) != 0 {
+		t.Fatalf("PR watch must not wake on CI-only change, got %#v", gateFake.snapshot())
+	}
+}
+
+func TestEmitFailureRetriesWithoutAdvancingSnapshot(t *testing.T) {
+	mock, srv := startMock(t)
+	b := newBinding(t, srv.URL, filepath.Join(t.TempDir(), "githubflow.db"))
+	gateFake := &fakeGate{failNext: true}
+	b.SetHostGate(gateFake)
+	if _, err := execStep(t, b, "githubflow.watch", map[string]any{
+		"token": secretMarker(), "owner": "acme", "repo": "app", "number": 7,
+	}); err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	mock.checkStatus.Store("completed")
+	mock.checkConclusion.Store("success")
+	mock.combined.Store("success")
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("pollOnce should swallow per-watch errors, got %v", err)
+	}
+	if len(gateFake.snapshot()) != 0 {
+		t.Fatal("failed emit must not count as delivered")
+	}
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("retry poll: %v", err)
+	}
+	if len(gateFake.snapshot()) != 1 {
+		t.Fatalf("expected retry emit, got %#v", gateFake.snapshot())
+	}
+}
+
+func TestRestartRestoresPrefixedEnvSecret(t *testing.T) {
+	_, srv := startMock(t)
+	dbPath := filepath.Join(t.TempDir(), "githubflow.db")
+	t.Setenv("BOTGATE_GH_TOKEN", leakToken)
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{
+		DBPath: dbPath, APIBaseURL: srv.URL, PollInterval: 0, EmitPipeline: "githubflow.emit", EnvPrefix: "BOTGATE_",
+	}, nil)
+	if err := b.Open(); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	exec := b.Executor("githubflow.watch")
+	_, err := exec.Execute(context.Background(), gate.StepSpec{Type: "githubflow.watch", Config: map[string]any{
+		"token": plugin.SecretRef{Namespace: "env", Key: "GH_TOKEN"}.ToMarker(),
+		"owner": "acme", "repo": "app", "number": 7,
+	}}, &plugin.StepState{Secrets: stubResolver{values: map[string]string{"env.GH_TOKEN": leakToken}}})
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	_ = b.Close()
+
+	restarted := githubflowbinding.NewWithConfig(githubflowbinding.Config{
+		DBPath: dbPath, APIBaseURL: srv.URL, PollInterval: 0, EmitPipeline: "githubflow.emit", EnvPrefix: "BOTGATE_",
+	}, nil)
+	if err := restarted.Open(); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	gateFake := &fakeGate{}
+	restarted.SetHostGate(gateFake)
+	if err := restarted.PollOnce(context.Background()); err != nil {
+		t.Fatalf("restart poll: %v", err)
+	}
+	var ciState string
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.QueryRow(`SELECT last_ci_state FROM watches LIMIT 1`).Scan(&ciState); err != nil {
+		t.Fatalf("read watch snapshot: %v", err)
+	}
+	if ciState != "pending" {
+		t.Fatalf("restart poll did not restore env token and record CI snapshot, got %q", ciState)
 	}
 }
 
