@@ -33,9 +33,9 @@ type StepState struct {
 type StepModeMask uint8
 
 const (
-	StepSync StepModeMask = 1 << iota // allowed in sync pipelines
-	StepAsync                         // allowed in async pipelines
-	StepBoth = StepSync | StepAsync   // allowed in both sync and async pipelines
+	StepSync  StepModeMask           = 1 << iota // allowed in sync pipelines
+	StepAsync                                    // allowed in async pipelines
+	StepBoth  = StepSync | StepAsync             // allowed in both sync and async pipelines
 )
 
 // StepCapabilities declares the two-dimensional constraints of a StepExecutor:
@@ -105,7 +105,7 @@ type Registrar interface {
 	AddBackground(name string, fn func(ctx context.Context, host Host) error)
 }
 
-// Plugin is a pluggable capability module (e.g. auth, env, http, kv, work, cron, channel,
+// Plugin is a pluggable capability module (e.g. auth, env, http, kv, work, cron, channel, notify,
 // or an enterprise's OIDC/SSO, 1Password/Vault provider, scheduler, or IM gateway).
 type Plugin interface {
 	Name() string

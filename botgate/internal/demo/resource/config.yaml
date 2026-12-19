@@ -23,6 +23,12 @@ plugins:
     config:
       db_path: "{{.Dir}}/data/inbox.db"
       endpoint: "{{.ChannelEndpoint}}"
+  notify:
+    enabled: true
+    config:
+      inbox_db_path: "{{.Dir}}/data/inbox.db"
+      auth_db_path: "{{.Dir}}/data/auth.db"
+      action_base_url: "http://127.0.0.1:8080/v1/command"
   work:
     enabled: true
     config:

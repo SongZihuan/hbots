@@ -21,7 +21,7 @@ BotGate 是一个用 Go 编写的单二进制、零外部依赖的轻量级基�
 
 ## 核心设计理念
 
-* **极简微内核 + CF Workers 风格 Bindings**：Core 零用户/零鉴权概念，仅维护 **1 张 `runs` 表**、2 个入方向原语（`Command` / `Query`）和 2 个持久化挂起原语（`ctx.sleep` / `ctx.wait_event`）。身份认证（`plugins/auth`）、工单审批（`plugins/work`）、消息收件箱（`plugins/channel`）、定时调度（`plugins/cron`）、通用键值（`plugins/kv`）、HTTP 连接器（`plugins/http`）均作为独立插件按需挂载。
+* **极简微内核 + CF Workers 风格 Bindings**：Core 零用户/零鉴权概念，仅维护 **1 张 `runs` 表**、2 个入方向原语（`Command` / `Query`）和 2 个持久化挂起原语（`ctx.sleep` / `ctx.wait_event`）。身份认证（`plugins/auth`）、工单审批（`plugins/work`）、消息收件箱（`plugins/channel`）、出站通知（`plugins/notify`）、定时调度（`plugins/cron`）、通用键值（`plugins/kv`）、HTTP 连接器（`plugins/http`）均作为独立插件按需挂载。
 * **Starlark 确定性编排（`def run(ctx, inputs, env)`）**：基于 `go.starlark.net`（类 Python 确定性沙箱，无 `while` / `random` / `time` / 本地 IO），人类与 AI Agent 均极易读写；`ctx`（Core 原语）与 `env`（外部 Bindings）命名空间物理隔离，永不冲突。
 * **显式 `kind` × `mode` 声明与能力裁剪**：`kind` 区分有无副作用（`"query"` / `"command"`），`mode` 区分同步返回（`"sync"`）与异步受理（`"async"`）。`query` 必须同步且仅能调用插件声明为只读的 Steps；`command` 必须显式声明 `sync` 或 `async`，同步流水线不暴露 `ctx.sleep`/`ctx.wait_event` 及仅限异步的插件 Steps，异步流水线交由 `go-workflows` 持久化托管并返回 `202 Accepted` + `run_id`。
 * **多阶段 Fail-Closed 门禁与 Run 级命名空间**：严格按源码顺序编排 `guard* -> run* -> ... -> helper_*`（`guard*` 只读断言且必须显式 `return True` + `ctx.assert`，异步流水线在返回 `202` 前同步跑完前置门禁）；入口 Token/签名直接注入 `secrets.runner`，内置 `vars.sys` / `vars.runner` / `secrets.runner` 随 Run 持久化，同时支持插件注入懒加载、可中途实时吊销的外部 `vars.*` / `secrets.*`。
@@ -36,7 +36,7 @@ BotGate 是一个用 Go 编写的单二进制、零外部依赖的轻量级基�
 | 核心接口 | 用途 |
 | :--- | :--- |
 | `POST /v1/command` | 执行有副作用或异步的 Command 流水线（业务 `*.star`，或 `webhook.emit`、`auth.update`、`work.reply`、`cron.create` 等）。 |
-| `POST /v1/query` | 执行只读、无副作用的 Query 流水线（始终同步返回，如 `pipeline.list`、`auth.me`、`work.list`、`inbox.list`、`cron.list`）。 |
+| `POST /v1/query` | 执行只读、无副作用的 Query 流水线（始终同步返回，如 `pipeline.list`、`auth.me`、`work.list`、`inbox.list`、`notify.inbox`、`cron.list`）。 |
 
 > Demo 外围配套设施（默认监听 `:8081`，按路径前缀隔离，独立于 Core `:8080`）：`GET /channel/sse`（SSE 实时推送）、`POST /webhook/{event}`（外部 Webhook 网关，支持 HMAC-SHA256 验签并携网关 Token 转调 Core 的 `Command("webhook.emit")`）。
 
@@ -72,6 +72,7 @@ def run_request(ctx, inputs, env):
         fields = {"decision": "string", "comment": "string"},
         timeout = "2h",
     )
+    env.notify.approval(to = "ops-lead", work_id = w["work_id"], prompt = prompt, params = {"to": inputs["to"], "subject": inputs["subject"], "body": inputs["body"]})
     env.channel.send(to = "ops-lead", kind = "work_assigned", payload = {"work_id": w["work_id"], "prompt": prompt})
 
     reply = ctx.wait_event(event = "work.replied", match_key = w["work_id"], timeout = "2h")
@@ -200,6 +201,6 @@ make test && make build
 
 ## 演进路线（Roadmap）
 
-* **Phase 1 (v0.1 MVP)**：极简微内核 Core + Starlark 确定性编排 + `go-workflows` 持久化运行时 + 7 个内置基础设施插件（`auth`/`env`/`http`/`kv`/`work`/`cron`/`channel`）+ HTTP API / CLI。
+* **Phase 1 (v0.1 MVP)**：极简微内核 Core + Starlark 确定性编排 + `go-workflows` 持久化运行时 + 8 个内置基础设施插件（`auth`/`env`/`http`/`kv`/`work`/`cron`/`channel`/`notify`）+ HTTP API / CLI。
 * **Phase 2 (生态与控制面)**：MCP Server 封装、Webhook 双向签名与重试、数据库/Git 版 `PipelineStore`、团队 RBAC 与控制面。
 * **Phase 3 (企业级 2B)**：对接企业 OAuth2/OIDC 与 Vault/1Password、企业 IM/工单连接器、异构算力池 Runner（Docker / KVM）。

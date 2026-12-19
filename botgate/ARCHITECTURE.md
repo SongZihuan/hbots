@@ -13,11 +13,11 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 2. **Core 零用户/零鉴权（身份与审批彻底插件化）**
    Core 本身不包含任何 `User`、`Agent`、`Role`、`Authenticator` 或 `Authorizer` 概念。HTTP/RPC/Webhook/Cron 入口壳只做协议解包：普通参数进 `inputs`，签名/Token 等调用证明进 `secrets.runner`。所有身份核验（本地 Bot 库、企业 SSO/OIDC、Webhook 验签）与细粒度授权全部收口到流水线的 `guard_*` 阶段和可插拔的 `plugins/auth`（或企业自有插件）中。
 3. **极简微内核（Core 只保留不可再分的原语）**
-   Core 仅维护 **1 张核心表（`runs`）**、2 个入方向原语（`Command` / `Query`）、2 个 Core 内部编排 Steps（`sys.list_pipelines` / `sys.emit_event`）和 2 个持久化挂起原语（`ctx.sleep`、`ctx.wait_event`）。身份认证（`plugins/auth`）、审批/待办（`plugins/work`）、通知收件箱（`plugins/channel`）、定时调度（`plugins/cron`）、KV 存储（`plugins/kv`）均以平等的 Binding 插件挂载。所有对外可调用流水线统一由 `*.star` 声明门禁。
+   Core 仅维护 **1 张核心表（`runs`）**、2 个入方向原语（`Command` / `Query`）、2 个 Core 内部编排 Steps（`sys.list_pipelines` / `sys.emit_event`）和 2 个持久化挂起原语（`ctx.sleep`、`ctx.wait_event`）。身份认证（`plugins/auth`）、审批/待办（`plugins/work`）、通知收件箱（`plugins/channel`）、出站通知与 Bot 唤醒（`plugins/notify`）、定时调度（`plugins/cron`）、KV 存储（`plugins/kv`）均以平等的 Binding 插件挂载。所有对外可调用流水线统一由 `*.star` 声明门禁。
 4. **Starlark 确定性编排 + `ctx`/`env` 命名空间物理隔离**
    采用 `go.starlark.net`（类 Python 确定性沙箱，无 `while`、无系统时间/随机数/本地 IO）作为唯一编排引擎，与 `go-workflows` 的事件溯源重放天生契合。脚本签名为 `def run(ctx, inputs, env):`：
    * `ctx` 专属于 Core 运行时原语（永不与插件名冲突）；
-   * `env` 专属于动态挂载的外部 Bindings（如 `env.http.*`、`env.kv.*`、`env.work.*`、`env.channel.*`）。
+   * `env` 专属于动态挂载的外部 Bindings（如 `env.http.*`、`env.kv.*`、`env.work.*`、`env.channel.*`、`env.notify.*`）。
 5. **显式二维声明与能力隔离（`kind` × `mode`）**
    * `kind` 声明**有无副作用**（`"query"` 只读 / `"command"` 有副作用），`mode` 声明**执行方式**（`"sync"` 返回即完成 / `"async"` 返回即受理）。
    * `kind="query"` 必须是同步的（默认 `mode="sync"`，显式写 `mode="async"` 在解析期直接报错），原地同步执行并返回 `200 OK` 与 `output`。
@@ -62,6 +62,10 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
                          v                                           v
                    [plugins/env]                               [plugins/channel]
                    (vars/secrets Provider)                     (inbox.db + SSE + Webhook)
+                                                                   |
+                                                                   v
+                                                             [plugins/notify]
+                                                             (signed webhook + inbox pull)
 ```
 
 ### 目录与包职责映射（CF Workers Bindings 风格彻底隔离）
@@ -71,7 +75,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `pkg/gate/` (`gate`) | **调用方与宿主契约** | 定义引擎对外核心模型与入口契约（零用户/鉴权/具体业务插件概念）：`Gate`、`PipelineStore`、`CallLimits`、`Pipeline`、`StepSpec`、`Run`、`ExecuteRequest`、`ExecuteResult` 与标准哨兵错误。 | **零内部依赖**（仅标准库，`depguard` 禁止反向依赖 `pkg/plugin`） |
 | `pkg/plugin/` (`plugin`) | **插件开发 SDK** | 定义插件与扩展能力契约：`Plugin`、`Registrar`、`Host`、`StepExecutor`、`StepState`、二维 `StepCapabilities`、`ValueProvider`/`ValueResolver` 以及不透明密文句柄 `SecretRef`/`SecretTemplate`/`ResolveSecrets`。 | **仅依赖 `pkg/gate`** |
 | `pkg/client/httpapi/` (`httpapi`) | **HTTP 客户端 SDK** | 面向核心协议 `/v1/command`、`/v1/query`、`/healthz` 的标准 HTTP 客户端，供下游项目、Webhook 网关与 CLI 复用。 | **仅依赖标准库** |
-| `pkg/services/{auth,channel,webhook}/` | **独立外围基础设施服务** | 可独立复用或挂载的参考基础设施（`auth` 身份库、`channel` 消息落库+SSE 广播+HTTP/SSE 客户端、`webhook` 外部回调转发网关），零 `pkg/plugin` 依赖；供 `plugins/*` 薄封装接入，也供 `internal/demo` 或外部宿主直接管理。 | **仅依赖标准库与 `pkg/gate`/`pkg/client/httpapi`** |
+| `pkg/services/{auth,channel,webhook,notify}/` | **独立外围基础设施服务** | 可独立复用或挂载的参考基础设施（`auth` 身份库、`channel` 消息落库+SSE 广播+HTTP/SSE 客户端、`webhook` 外部回调转发网关、`notify` 出站签名投递+失败重试+收件箱读写），零 `pkg/plugin` 依赖；供 `plugins/*` 薄封装接入，也供 `internal/demo` 或外部宿主直接管理。`notify` 复用 `channel` 的收件箱与 SSE 能力。 | **仅依赖标准库与 `pkg/gate`/`pkg/client/httpapi`；`notify` 可复用 `pkg/services/channel`** |
 | `internal/server/` (`server`) | **协议服务收口层** | 统一聚合所有对外协议服务配置（`server.Config`）与生命周期（`server.Server`），向下编排 `httpapi`（及未来 `mcp`），向上屏蔽协议细节。 | **仅依赖 `pkg/gate` 与 `internal/server/*`** |
 | `internal/server/httpapi/` (`httpapi`) | **HTTP 协议服务端** | 将 `gate.Gate` 暴露为极简核心 HTTP 服务（仅 `/v1/command`、`/v1/query`、`/healthz`）；零业务插件概念、不做业务鉴权，仅把 Header Token/签名注入 `ExecuteRequest.Secrets`（`secrets.runner`）。 | **仅依赖 `pkg/gate`**（未来与 `internal/server/mcp` 平级解耦） |
 | `internal/app/` | **应用装配宿主** | 组装 `Engine`、`Supervisor`、`pluginhost`、`server` 与四层配置加载，零具体插件子包与协议子包依赖。 | `internal/engine`、`internal/server`、`internal/pluginhost`、`internal/supervisor`、`internal/config` |
@@ -89,6 +93,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `plugins/work/` | **内置 Work/审批插件** | 自带独立 `works.db` 与自有 `Work` 领域模型，注册 `work.create`/`work.list`/`work.reply` 纯工单读写 Steps（由 Starlark 通过 `env.sys.emit_event` 编排唤醒 `ctx.wait_event("work.replied", ...)`）。 | **仅依赖 `pkg/gate`、`pkg/plugin`** |
 | `plugins/cron/` | **内置 Cron 插件** | 自带独立 `cron.db`（记录创建者 `owner`），注册 `cron.create`/`cron.list`/`cron.delete`（删除强制校验归属），进程内直调 `Gate.Command()`。 | **仅依赖 `pkg/gate`、`pkg/plugin`** |
 | `plugins/channel/` | **内置 Channel/通知插件（薄适配层）** | 封装 `pkg/services/channel`：始终先落本地 `inbox.db` 保证不丢消息，配置可选 `endpoint` 时尽力推送实时 SSE 通知；注册 `channel.send` 与 `inbox.list` Steps。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/channel`** |
+| `plugins/notify/` | **内置 Notify 连接器插件（薄适配层）** | 封装 `pkg/services/notify`：人审结构化出站通知、Bot 签名回调与失败重试，以及按身份隔离的 `notify.inbox` 游标拉取；通过 `auth.db` 读取 `ChannelConfig["webhook_url"]`。注册 `notify.send` / `notify.approval` / `notify.inbox` Steps。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/notify`、`pkg/services/auth`** |
 | `cmd/botgate/` | **单二进制 CLI & Demo TUI 入口** | 提供 `botgate demo server {init,run}`、`botgate demo client`（含 `--format auto|pretty|json`）以及 TTY 下直启的 Bubble Tea 交互式 TUI（子包 `cmd/botgate/{tui,render,guide}` 分别负责 6 层固定布局与三层主动提示、Lip Gloss 结构化渲染、可扩展课程引导引擎，经 `ExecHooks` 100% 复用同一棵 Cobra 命令树；**编译器禁止**引用 `internal/internal/*`）。 | `internal/demo` + `pkg/client/httpapi` + `pkg/gate` + `pkg/services/channel` |
 | `tests/` | **端到端集成测试** | 独立于 `internal/` 之外，装配真实插件验证同步/异步流水线、重启恢复、Cron、嵌套配额与动态密文撤销。 | `internal/engine` + `plugins/*` |
 
@@ -124,7 +129,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
   * `Engine` 入口自动在 Go `context.Context` 上初始化或继承 `CallBudget`（系统默认底线 `MaxDepth = 8`、`MaxCalls = -1`，`-1` 表示不限制）；流水线可通过 `max_depth` / `max_calls` 收紧上限，但不能突破系统底线。
   * 所有向下派发（`ctx.query`、`ctx.command`、`env.*` / `env.call` 以及插件内部沿用 `ctx` 回调 `Gate`）统一走 `DeriveCall(ctx)`，`Depth` 按值派生防一切直接或跨插件递归环，`Calls` 共享计数限制总扇出；跨异步边界通过 `CallBudgetSnapshot` 持久化透传。
 * **`env`（动态挂载的外部 Bindings，按插件 `StepCapabilities` 与 `(kind, mode)` 过滤）**：
-  * `env.call(action, **kwargs)` 及自动命名空间 `env.http.*`、`env.kv.*`、`env.work.*`、`env.channel.*`、`env.cron.*` 等。
+  * `env.call(action, **kwargs)` 及自动命名空间 `env.http.*`、`env.kv.*`、`env.work.*`、`env.channel.*`、`env.notify.*`、`env.cron.*` 等。
   * 插件通过实现 `StepCapabilityProvider` 自主声明每个 Step 的 `ReadOnly`（是否允许 `query` 调用）与 `Modes`（`StepSync` / `StepAsync` / `StepBoth`）；`query` 流水线仅能看到和调用只读 Step（如 `env.kv.get`、`env.http.get`、`env.work.list`）。
 
 ### 3.2 Core 内部 Steps 与标准 `.star` 流水线一览
@@ -138,6 +143,7 @@ Core 不再内置可匿名直调的系统流水线，仅暴露内部 Steps `env.
 | `auth.me` / `auth.update` | `env.auth.me` / `env.auth.update` | Query / Command | 查询或更新当前凭证对应的身份信息（`auth.verify` Step 供 `guard_*` 调用） |
 | `work.list` / `work.reply` | `env.work.list` / `env.work.reply` + `env.sys.emit_event` | Query / Command | 查询待办工单、提交回复并通过 `env.sys.emit_event("work.replied", ...)` 唤醒工作流 |
 | `inbox.list` | `env.inbox.list` | Query | 拉取当前 Agent 的收件箱历史消息 |
+| `notify.inbox` | `env.notify.inbox` | Query | 按游标拉取当前身份的 Notify 事件；拒绝跨身份读取 |
 | `cron.create` / `cron.list` / `cron.delete` | `env.cron.*` | Command / Query | 动态管理 Cron 定时调度（`cron.delete` 校验创建者 `owner` 归属） |
 
 ---

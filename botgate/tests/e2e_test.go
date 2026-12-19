@@ -1113,6 +1113,10 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		"  channel:\n" +
 		"    config:\n" +
 		"      db_path: " + filepath.Join(tmp, "inbox.db") + "\n" +
+		"  notify:\n" +
+		"    config:\n" +
+		"      inbox_db_path: " + filepath.Join(tmp, "inbox.db") + "\n" +
+		"      auth_db_path: " + filepath.Join(tmp, "auth.db") + "\n" +
 		"  cron:\n" +
 		"    enabled: true\n" +
 		"    config:\n" +

@@ -23,6 +23,17 @@ def run_request(ctx, inputs, env):
         fields = {"decision": "string", "comment": "string"},
         timeout = "2h",
     )
+    env.notify.approval(
+        to = "ops-lead",
+        work_id = w["work_id"],
+        prompt = prompt,
+        params = {
+            "to": inputs["to"],
+            "subject": inputs["subject"],
+            "body": inputs["body"],
+        },
+        fields = {"decision": "string", "comment": "string"},
+    )
     env.channel.send(
         to = "ops-lead",
         kind = "work_assigned",
@@ -44,6 +55,14 @@ def run_request(ctx, inputs, env):
 
     comment = reply.get("comment", "")
     ctx.log("[DELIVERED] to=%s subject=%s note=%s" % (inputs["to"], inputs["subject"], comment))
+    env.notify.send(
+        to = actor,
+        kind = "run_completed",
+        payload = {
+            "reason": "notice_delivered",
+            "message": "通知已批准并发送给 %s（审批备注：%s）" % (inputs["to"], comment),
+        },
+    )
     env.channel.send(
         to = actor,
         kind = "run_completed",
