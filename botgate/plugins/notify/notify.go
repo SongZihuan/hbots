@@ -162,6 +162,9 @@ func (e *stepExec) execSend(ctx context.Context, step gate.StepSpec, state *plug
 		return nil, fmt.Errorf("notify.send requires 'to' target id")
 	}
 	kind := stringStep(step, "kind")
+	if kind == "" {
+		kind = "message"
+	}
 	payload := mapConfig(step.Config["payload"])
 	if state != nil && state.Run != nil {
 		payload["run_id"] = state.Run.ID
@@ -180,7 +183,7 @@ func (e *stepExec) execSend(ctx context.Context, step gate.StepSpec, state *plug
 	if err != nil && (res == nil || res.MessageID == "") {
 		return nil, err
 	}
-	e.binding.forwardLive(ctx, res, to, kind, payload)
+	e.binding.forwardLive(ctx, res, to)
 	return deliveryOutputAfterPush(res, err), nil
 }
 
@@ -215,7 +218,7 @@ func (e *stepExec) execApproval(ctx context.Context, step gate.StepSpec, state *
 	if err != nil && (res == nil || res.MessageID == "") {
 		return nil, err
 	}
-	e.binding.forwardLive(ctx, res, to, "approval_requested", nil)
+	e.binding.forwardLive(ctx, res, to)
 	return deliveryOutputAfterPush(res, err), nil
 }
 
@@ -264,27 +267,31 @@ func (b *Binding) resolveRecipient(ctx context.Context, id, webhookOverride stri
 	return recipient, nil
 }
 
-func (b *Binding) forwardLive(ctx context.Context, res *notifysvc.DeliveryResult, to, kind string, payload map[string]any) {
+func (b *Binding) forwardLive(ctx context.Context, res *notifysvc.DeliveryResult, to string) {
 	if b.client == nil || res == nil || res.MessageID == "" {
 		return
+	}
+	kind := res.Kind
+	if kind == "" {
+		kind = "message"
 	}
 	msg := &channelsvc.Message{
 		ID:       res.MessageID,
 		TargetID: to,
 		Kind:     kind,
-		Payload:  payload,
+		Payload:  res.Payload,
 	}
 	if err := b.client.Notify(ctx, msg); err != nil {
-		log.Printf("[notify.live -> %s] best-effort SSE forward failed (message persisted locally): %v", to, err)
+		log.Printf("[notify.live -> %s] best-effort SSE forward failed (message persisted locally)", to)
 	}
 }
 
 func deliveryOutputAfterPush(res *notifysvc.DeliveryResult, pushErr error) map[string]any {
 	out := deliveryOutput(res)
 	if pushErr != nil {
-		log.Printf("[notify] outbound push failed after inbox persist: %v", pushErr)
+		log.Printf("[notify] outbound push failed after inbox persist")
 		out["delivered"] = false
-		out["error"] = pushErr.Error()
+		out["error"] = "outbound push failed"
 	}
 	return out
 }

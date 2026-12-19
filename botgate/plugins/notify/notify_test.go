@@ -280,32 +280,78 @@ func TestNotifyPluginPushFailureDoesNotFailStep(t *testing.T) {
 	if out["delivered"] != false || out["message_id"] == "" {
 		t.Fatalf("expected persisted inbox with delivered=false, got %#v", out)
 	}
+	if errText, _ := out["error"].(string); strings.Contains(errText, srv.URL) || strings.Contains(errText, "http") {
+		t.Fatalf("push error leaked webhook URL: %#v", out)
+	}
 }
 
 func TestNotifyPluginForwardsLiveChannelEvents(t *testing.T) {
-	var notified atomic.Bool
+	var (
+		mu      sync.Mutex
+		gotMsgs []map[string]any
+	)
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/notify" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		notified.Store(true)
+		var msg map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&msg)
+		mu.Lock()
+		gotMsgs = append(gotMsgs, msg)
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer gateway.Close()
 
 	_, execs := startPlugin(t, notifybinding.Config{
-		InboxDBPath: filepath.Join(t.TempDir(), "inbox.db"),
-		AuthDBPath:  filepath.Join(t.TempDir(), "auth.db"),
-		Endpoint:    gateway.URL,
+		InboxDBPath:     filepath.Join(t.TempDir(), "inbox.db"),
+		AuthDBPath:      filepath.Join(t.TempDir(), "auth.db"),
+		HumanWebhookURL: "",
+		Endpoint:        gateway.URL,
+		ActionBaseURL:   "https://botgate.example/v1/command",
 	})
+	secretPlain := "live-secret-token-value"
 	if _, err := execs["notify.send"].Execute(context.Background(), gate.StepSpec{
-		Config: map[string]any{"to": "sales-bot", "kind": "wakeup"},
+		Config: map[string]any{
+			"to": "sales-bot",
+			"payload": map[string]any{
+				"token": secretPlain,
+			},
+		},
 	}, &plugin.StepState{}); err != nil {
 		t.Fatalf("notify.send failed: %v", err)
 	}
-	if !notified.Load() {
-		t.Fatal("expected notify plugin to forward persisted event to channel endpoint")
+	if _, err := execs["notify.approval"].Execute(context.Background(), gate.StepSpec{
+		Config: map[string]any{
+			"to":      "ops-lead",
+			"work_id": "wrk_live",
+			"prompt":  "please review",
+			"params":  map[string]any{"env": "prod"},
+		},
+	}, &plugin.StepState{}); err != nil {
+		t.Fatalf("notify.approval failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotMsgs) != 2 {
+		t.Fatalf("expected 2 live forwards, got %#v", gotMsgs)
+	}
+	if gotMsgs[0]["kind"] != "message" {
+		t.Fatalf("omitted kind should default to message, got %#v", gotMsgs[0]["kind"])
+	}
+	sendPayload, _ := gotMsgs[0]["payload"].(map[string]any)
+	rawSend, _ := json.Marshal(sendPayload)
+	if strings.Contains(string(rawSend), secretPlain) {
+		t.Fatalf("live send payload leaked secret plaintext: %s", rawSend)
+	}
+	if gotMsgs[1]["kind"] != "approval_requested" {
+		t.Fatalf("expected approval_requested live event, got %#v", gotMsgs[1]["kind"])
+	}
+	approvalPayload, _ := gotMsgs[1]["payload"].(map[string]any)
+	if approvalPayload["work_id"] != "wrk_live" {
+		t.Fatalf("approval live payload missing work_id: %#v", approvalPayload)
 	}
 }
 

@@ -56,6 +56,8 @@ type ApprovalNotice struct {
 // DeliveryResult reports inbox persistence and outbound push outcome.
 type DeliveryResult struct {
 	MessageID string
+	Kind      string
+	Payload   map[string]any
 	Delivered bool
 	InboxOnly bool
 	Attempts  int
@@ -212,7 +214,7 @@ func (s *Service) deliver(ctx context.Context, to, kind string, payload map[stri
 	if err != nil {
 		return nil, err
 	}
-	result := &DeliveryResult{MessageID: msg.ID, InboxOnly: true}
+	result := &DeliveryResult{MessageID: msg.ID, Kind: kind, Payload: payload, InboxOnly: true}
 
 	webhookURL := strings.TrimSpace(recipient.WebhookURL)
 	if webhookURL == "" {
@@ -289,7 +291,7 @@ func (s *Service) postOnce(ctx context.Context, webhookURL, contentType string, 
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return true, err
+		return true, fmt.Errorf("notify webhook request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))

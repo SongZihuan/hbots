@@ -164,7 +164,7 @@ func (s *Service) insertMessage(ctx context.Context, msg *Message, payloadJSON s
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		}
 	}()
 
