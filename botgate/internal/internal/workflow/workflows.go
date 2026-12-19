@@ -36,7 +36,8 @@ type Runner struct {
 	registry *pipeline.Registry
 	gate     gate.Gate
 
-	workerCancel context.CancelFunc
+	workerCancel  context.CancelFunc
+	workerStarted bool
 }
 
 // NewRunner opens (or creates) workflows.db and prepares the go-workflows client and worker.
@@ -113,15 +114,25 @@ func (r *Runner) SetGate(g gate.Gate) {
 func (r *Runner) Start(ctx context.Context) error {
 	wCtx, cancel := context.WithCancel(ctx)
 	r.workerCancel = cancel
-	return r.worker.Start(wCtx)
+	if err := r.worker.Start(wCtx); err != nil {
+		cancel()
+		return err
+	}
+	r.workerStarted = true
+	return nil
 }
 
 // Close gracefully stops the worker and closes workflows.db.
+// WaitForCompletion is only valid after a successful Start: an unstarted worker
+// never launches its dispatcher, so waiting would block forever.
 func (r *Runner) Close() error {
 	if r.workerCancel != nil {
 		r.workerCancel()
 	}
-	_ = r.worker.WaitForCompletion()
+	if r.workerStarted {
+		_ = r.worker.WaitForCompletion()
+		r.workerStarted = false
+	}
 	return r.backend.Close()
 }
 
@@ -236,17 +247,17 @@ func (r *Runner) HasEventWatch(ctx context.Context, eventName, matchKey string) 
 // --- Durable Starlark Workflow ---
 
 type workflowInput struct {
-	RunID        string                `json:"run_id"`
-	PipelineName string                `json:"pipeline_name"`
-	Kind         gate.PipelineKind  `json:"kind"`
-	Mode         gate.ExecutionMode `json:"mode"`
-	FileName     string                      `json:"file_name"`
-	Script       string                      `json:"script"`
+	RunID        string                   `json:"run_id"`
+	PipelineName string                   `json:"pipeline_name"`
+	Kind         gate.PipelineKind        `json:"kind"`
+	Mode         gate.ExecutionMode       `json:"mode"`
+	FileName     string                   `json:"file_name"`
+	Script       string                   `json:"script"`
 	Stages       []gate.PipelineStage     `json:"stages,omitempty"`
-	StartStage   int                         `json:"start_stage,omitempty"`
-	Inputs       map[string]any              `json:"inputs"`
-	RunVars      map[string]string           `json:"run_vars,omitempty"`
-	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
+	StartStage   int                      `json:"start_stage,omitempty"`
+	Inputs       map[string]any           `json:"inputs"`
+	RunVars      map[string]string        `json:"run_vars,omitempty"`
+	RunSecrets   map[string]string        `json:"run_secrets,omitempty"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
 }
 
@@ -561,9 +572,9 @@ func (r *Runner) actClearEventWatch(ctx context.Context, runID string) (bool, er
 }
 
 type updateRunStatusIn struct {
-	RunID  string            `json:"run_id"`
+	RunID  string         `json:"run_id"`
 	Status gate.RunStatus `json:"status"`
-	ErrMsg string            `json:"err_msg"`
+	ErrMsg string         `json:"err_msg"`
 }
 
 func (r *Runner) actUpdateRunStatus(ctx context.Context, in updateRunStatusIn) (bool, error) {
@@ -571,14 +582,14 @@ func (r *Runner) actUpdateRunStatus(ctx context.Context, in updateRunStatusIn) (
 }
 
 type execStepIn struct {
-	RunID        string                      `json:"run_id"`
-	PipelineName string                      `json:"pipeline_name"`
+	RunID        string                   `json:"run_id"`
+	PipelineName string                   `json:"pipeline_name"`
 	Kind         gate.PipelineKind        `json:"kind"`
 	Mode         gate.ExecutionMode       `json:"mode"`
-	Inputs       map[string]any              `json:"inputs"`
+	Inputs       map[string]any           `json:"inputs"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
-	RunVars      map[string]string           `json:"run_vars,omitempty"`
-	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
+	RunVars      map[string]string        `json:"run_vars,omitempty"`
+	RunSecrets   map[string]string        `json:"run_secrets,omitempty"`
 	Step         gate.StepSpec            `json:"step"`
 }
 
@@ -653,9 +664,9 @@ func copyStringMap(m map[string]string) map[string]string {
 }
 
 type subPipelineIn struct {
-	PipelineName string                      `json:"pipeline_name"`
-	Inputs       map[string]any              `json:"inputs"`
-	Secrets      map[string]string           `json:"secrets,omitempty"`
+	PipelineName string                   `json:"pipeline_name"`
+	Inputs       map[string]any           `json:"inputs"`
+	Secrets      map[string]string        `json:"secrets,omitempty"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
 }
 
