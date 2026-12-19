@@ -79,8 +79,40 @@ func TestProdInitPersistsSetOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	if !strings.Contains(string(raw), `addr: ":9090"`) {
+	if !strings.Contains(string(raw), "addr: :9090") {
 		t.Fatalf("expected persisted listen addr :9090, got:\n%s", raw)
+	}
+}
+
+func TestProdInitPreservesExistingPluginSettingsOnSet(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "prod")
+	cmd := &cobra.Command{}
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetContext(t.Context())
+	if err := runProdInit(cmd, dir, nil); err != nil {
+		t.Fatalf("runProdInit: %v", err)
+	}
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := runProdInit(cmd, dir, []string{"plugins.auth.enabled=false"}); err != nil {
+		t.Fatalf("disable auth plugin: %v", err)
+	}
+	if err := runProdInit(cmd, dir, []string{"server.http.addr=:9090"}); err != nil {
+		t.Fatalf("re-init with --set: %v", err)
+	}
+	got, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read rewritten config: %v", err)
+	}
+	text := string(got)
+	if !strings.Contains(text, "enabled: false") {
+		t.Fatalf("expected disabled auth plugin to be preserved, got:\n%s", text)
+	}
+	if !strings.Contains(text, "addr: :9090") {
+		t.Fatalf("expected persisted listen addr :9090, got:\n%s", text)
+	}
+	if !strings.Contains(text, filepath.ToSlash(filepath.Join(dir, "data", "auth.db"))) {
+		t.Fatalf("expected auth db path to stay under workspace, got:\n%s", text)
 	}
 }
 
@@ -98,7 +130,7 @@ func TestProdInitPersistsEnvOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	if !strings.Contains(string(raw), `addr: ":9191"`) {
+	if !strings.Contains(string(raw), "addr: :9191") {
 		t.Fatalf("expected persisted env listen addr :9191, got:\n%s", raw)
 	}
 }

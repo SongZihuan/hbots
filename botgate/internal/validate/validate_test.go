@@ -95,6 +95,39 @@ def run(ctx, inputs, env):
 	}
 }
 
+func TestCheckDoesNotExemptMarkerInsideString(t *testing.T) {
+	dir := t.TempDir()
+	writeStar(t, dir, "string.star", `pipeline(name = "string-pipe", kind = "query")
+def guard(ctx, inputs, env):
+    msg = """
+# botgate:allow-unauthenticated
+"""
+    ctx.log(msg)
+    return True
+def run(ctx, inputs, env):
+    return {}
+`)
+	report := validate.Check(validate.Options{PipelinesDir: dir})
+	if report.OK() {
+		t.Fatal("expected exemption marker inside a string to keep the auth guard")
+	}
+}
+
+func TestCheckAcceptsSplatPipelineMetadata(t *testing.T) {
+	dir := t.TempDir()
+	writeStar(t, dir, "splat.star", `pipeline(name = "splat-pipe", kind = "query", **{"description": "from splat"})
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return {}
+`)
+	report := validate.Check(validate.Options{PipelinesDir: dir})
+	if !report.OK() {
+		t.Fatalf("expected static splat metadata to pass, got %v", report.Error())
+	}
+}
+
 func TestCheckAcceptsPositionalPipelineMetadata(t *testing.T) {
 	dir := t.TempDir()
 	writeStar(t, dir, "positional.star", `pipeline("auth.me", "query")

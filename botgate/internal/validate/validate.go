@@ -129,7 +129,7 @@ func Check(opts Options) Report {
 
 func checkSource(fileName, source string, steps map[string]struct{}) ([]Issue, string) {
 	var issues []Issue
-	file, err := (&syntax.FileOptions{}).Parse(fileName, source, 0)
+	file, err := (&syntax.FileOptions{}).Parse(fileName, source, syntax.RetainComments)
 	if err != nil {
 		return []Issue{{File: fileName, Message: "Starlark 语法错误: " + err.Error()}}, ""
 	}
@@ -155,7 +155,7 @@ func checkSource(fileName, source string, steps map[string]struct{}) ([]Issue, s
 		})
 	}
 
-	exempt := hasAllowUnauthenticatedDirective(source)
+	exempt := hasAllowUnauthenticatedDirective(file)
 	defs := topLevelDefs(file)
 	for _, stage := range stages {
 		def := defs[stage.Name]
@@ -311,6 +311,13 @@ func bindPipelineArgs(call *syntax.CallExpr) (map[string]syntax.Expr, error) {
 			bound[ident.Name] = bin.Y
 			continue
 		}
+		if unary, ok := arg.(*syntax.UnaryExpr); ok && unary.Op == syntax.STARSTAR {
+			seenKeyword = true
+			if err := bindSplatKeywords(bound, allowed, unary.X); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if seenKeyword {
 			return nil, fmt.Errorf("pipeline(...) 位置参数不能出现在关键字参数之后")
 		}
@@ -355,13 +362,57 @@ func validateMeta(meta pipelineMeta) error {
 	return nil
 }
 
-func hasAllowUnauthenticatedDirective(source string) bool {
-	for _, line := range strings.Split(source, "\n") {
-		if strings.TrimSpace(line) == AllowUnauthenticatedComment {
-			return true
+func hasAllowUnauthenticatedDirective(file *syntax.File) bool {
+	if file == nil {
+		return false
+	}
+	found := false
+	check := func(comments []syntax.Comment) {
+		for _, comment := range comments {
+			if strings.TrimSpace(comment.Text) == AllowUnauthenticatedComment {
+				found = true
+			}
 		}
 	}
-	return false
+	if comments := file.Comments(); comments != nil {
+		check(comments.Before)
+		check(comments.Suffix)
+		check(comments.After)
+	}
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if node == nil || found {
+			return false
+		}
+		if comments := node.Comments(); comments != nil {
+			check(comments.Before)
+			check(comments.Suffix)
+			check(comments.After)
+		}
+		return true
+	})
+	return found
+}
+
+func bindSplatKeywords(bound map[string]syntax.Expr, allowed map[string]struct{}, expr syntax.Expr) error {
+	dict, ok := expr.(*syntax.DictExpr)
+	if !ok {
+		return fmt.Errorf("pipeline(...) 的 ** 展开必须是静态字典")
+	}
+	for _, item := range dict.List {
+		entry, ok := item.(*syntax.DictEntry)
+		if !ok || !isStringLiteral(entry.Key) {
+			return fmt.Errorf("pipeline(...) 的 ** 字典键必须是字符串")
+		}
+		name := stringLiteral(entry.Key)
+		if _, ok := allowed[name]; !ok {
+			return fmt.Errorf("pipeline(...) 包含未知参数 %q", name)
+		}
+		if _, dup := bound[name]; dup {
+			return fmt.Errorf("pipeline(...) 参数 %q 重复", name)
+		}
+		bound[name] = entry.Value
+	}
+	return nil
 }
 
 func validateInputsDict(expr syntax.Expr) error {
