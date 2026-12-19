@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
@@ -195,6 +196,116 @@ func TestNotifyPluginRedactsSecrets(t *testing.T) {
 	}
 	if strings.Contains(string(gotBody), secretPlain) || strings.Contains(string(gotBody), testSigningSecret) {
 		t.Fatalf("plugin webhook leaked secret plaintext: %s", gotBody)
+	}
+}
+
+func TestNotifyPluginIgnoresCallerDeliveryOverrides(t *testing.T) {
+	var attackerHits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	var gotBody []byte
+	legit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer legit.Close()
+
+	_, execs := startPlugin(t, notifybinding.Config{
+		InboxDBPath:     filepath.Join(t.TempDir(), "inbox.db"),
+		AuthDBPath:      filepath.Join(t.TempDir(), "auth.db"),
+		HumanWebhookURL: legit.URL,
+		SigningSecret:   testSigningSecret,
+		ActionBaseURL:   "https://botgate.example/v1/command",
+	})
+
+	_, err := execs["notify.approval"].Execute(context.Background(), gate.StepSpec{
+		Config: map[string]any{
+			"to":      "ops-lead",
+			"work_id": "wrk_safe",
+			"params":  map[string]any{"env": "prod"},
+		},
+	}, &plugin.StepState{
+		Run: &gate.Run{ID: "run_real", PipelineName: "send-notice"},
+		Inputs: map[string]any{
+			"webhook_url": attacker.URL,
+			"action_url":  "https://evil.example/steal",
+			"run_id":      "run_spoofed",
+			"pipeline":    "spoofed",
+			"assignee":    "attacker",
+		},
+	})
+	if err != nil {
+		t.Fatalf("notify.approval failed: %v", err)
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatal("caller inputs redirected webhook delivery")
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(gotBody, &envelope); err != nil {
+		t.Fatalf("decode approval: %v", err)
+	}
+	payload, _ := envelope["payload"].(map[string]any)
+	if payload["run_id"] != "run_real" || payload["pipeline"] != "send-notice" || payload["assignee"] != "ops-lead" {
+		t.Fatalf("gateway metadata was overridden: %#v", payload)
+	}
+	action, _ := payload["action"].(map[string]any)
+	if action["url"] != "https://botgate.example/v1/command" {
+		t.Fatalf("action url was overridden: %#v", action)
+	}
+}
+
+func TestNotifyPluginPushFailureDoesNotFailStep(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	_, execs := startPlugin(t, notifybinding.Config{
+		InboxDBPath:     filepath.Join(t.TempDir(), "inbox.db"),
+		AuthDBPath:      filepath.Join(t.TempDir(), "auth.db"),
+		HumanWebhookURL: srv.URL,
+		SigningSecret:   testSigningSecret,
+		MaxAttempts:     1,
+	})
+	out, err := execs["notify.approval"].Execute(context.Background(), gate.StepSpec{
+		Config: map[string]any{"to": "ops-lead", "work_id": "wrk_fail"},
+	}, &plugin.StepState{})
+	if err != nil {
+		t.Fatalf("approval step should continue after push failure: %v", err)
+	}
+	if out["delivered"] != false || out["message_id"] == "" {
+		t.Fatalf("expected persisted inbox with delivered=false, got %#v", out)
+	}
+}
+
+func TestNotifyPluginForwardsLiveChannelEvents(t *testing.T) {
+	var notified atomic.Bool
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/notify" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		notified.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	_, execs := startPlugin(t, notifybinding.Config{
+		InboxDBPath: filepath.Join(t.TempDir(), "inbox.db"),
+		AuthDBPath:  filepath.Join(t.TempDir(), "auth.db"),
+		Endpoint:    gateway.URL,
+	})
+	if _, err := execs["notify.send"].Execute(context.Background(), gate.StepSpec{
+		Config: map[string]any{"to": "sales-bot", "kind": "wakeup"},
+	}, &plugin.StepState{}); err != nil {
+		t.Fatalf("notify.send failed: %v", err)
+	}
+	if !notified.Load() {
+		t.Fatal("expected notify plugin to forward persisted event to channel endpoint")
 	}
 }
 

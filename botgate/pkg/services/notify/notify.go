@@ -107,7 +107,12 @@ func New(cfg Config) *Service {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+		client = &http.Client{
+			Timeout: defaultHTTPTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &Service{
 		cfg:      cfg,
@@ -291,6 +296,9 @@ func (s *Service) postOnce(ctx context.Context, webhookURL, contentType string, 
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return false, nil
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return false, fmt.Errorf("notify webhook redirected with HTTP %d", resp.StatusCode)
 	}
 	retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 	return retry, fmt.Errorf("notify webhook returned HTTP %d", resp.StatusCode)

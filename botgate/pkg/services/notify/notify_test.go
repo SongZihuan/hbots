@@ -350,6 +350,88 @@ func TestNotificationPayloadNeverContainsSecretPlaintext(t *testing.T) {
 	}
 }
 
+func TestRedirectedWebhookIsNotCountedAsDelivered(t *testing.T) {
+	var hits atomic.Int32
+	var redirected atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hook", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "/dropped", http.StatusFound)
+	})
+	mux.HandleFunc("/dropped", func(w http.ResponseWriter, r *http.Request) {
+		redirected.Store(true)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	svc := newTestService(t, notify.Config{
+		SigningSecret: testSigningSecret,
+		MaxAttempts:   1,
+	})
+	_, err := svc.Send(context.Background(), notify.Notice{
+		To:   "sales-bot",
+		Kind: "wakeup",
+		Recipient: notify.Recipient{
+			ID:         "sales-bot",
+			WebhookURL: srv.URL + "/hook",
+		},
+	})
+	if err == nil {
+		t.Fatal("expected redirect to fail delivery")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected original POST once, got %d", hits.Load())
+	}
+	if redirected.Load() {
+		t.Fatal("redirect target must not be treated as a successful delivery")
+	}
+}
+
+func TestConcurrentInboxWritersKeepCursorOrder(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "inbox.db")
+	a := newTestService(t, notify.Config{InboxDBPath: dbPath})
+	b := newTestService(t, notify.Config{InboxDBPath: dbPath})
+
+	const n = 20
+	errCh := make(chan error, n*2)
+	for i := 0; i < n; i++ {
+		go func() {
+			_, err := a.Send(context.Background(), notify.Notice{To: "agent-a", Kind: "wakeup", Payload: map[string]any{"src": "a"}})
+			errCh <- err
+		}()
+		go func() {
+			_, err := b.Send(context.Background(), notify.Notice{To: "agent-a", Kind: "wakeup", Payload: map[string]any{"src": "b"}})
+			errCh <- err
+		}()
+	}
+	for i := 0; i < n*2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent send failed: %v", err)
+		}
+	}
+
+	msgs, err := a.QueryInbox(context.Background(), "agent-a", "", 100)
+	if err != nil {
+		t.Fatalf("query inbox: %v", err)
+	}
+	if len(msgs) != n*2 {
+		t.Fatalf("expected %d messages, got %d", n*2, len(msgs))
+	}
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].ID <= msgs[i-1].ID {
+			t.Fatalf("cursor order broken at %d: %s then %s", i, msgs[i-1].ID, msgs[i].ID)
+		}
+	}
+	afterFirst, err := a.QueryInbox(context.Background(), "agent-a", msgs[0].ID, 100)
+	if err != nil {
+		t.Fatalf("cursor query: %v", err)
+	}
+	if len(afterFirst) != n*2-1 {
+		t.Fatalf("cursor skipped messages: got %d", len(afterFirst))
+	}
+}
+
 func TestReservedAdaptersAreRegistered(t *testing.T) {
 	svc := newTestService(t, notify.Config{})
 	for _, name := range []string{"webhook", "dingtalk", "feishu", "slack"} {

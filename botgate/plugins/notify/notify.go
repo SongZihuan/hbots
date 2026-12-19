@@ -3,11 +3,13 @@ package notifybinding
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
+	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
 	notifysvc "github.com/SongZihuan/hbots/botgate/pkg/services/notify"
 )
 
@@ -15,9 +17,10 @@ import (
 // It exposes notify.send / notify.approval for outbound push and notify.inbox
 // for identity-scoped pull. Recipient webhook URLs are read from auth ChannelConfig.
 type Binding struct {
-	cfg  Config
-	svc  *notifysvc.Service
-	auth *authsvc.Service
+	cfg    Config
+	svc    *notifysvc.Service
+	auth   *authsvc.Service
+	client *channelsvc.Client
 }
 
 var _ plugin.Plugin = (*Binding)(nil)
@@ -29,6 +32,7 @@ type Config struct {
 	HumanWebhookURL string `koanf:"human_webhook_url" json:"human_webhook_url" yaml:"human_webhook_url"`
 	SigningSecret   string `koanf:"signing_secret" json:"signing_secret" yaml:"signing_secret"`
 	ActionBaseURL   string `koanf:"action_base_url" json:"action_base_url" yaml:"action_base_url"`
+	Endpoint        string `koanf:"endpoint" json:"endpoint" yaml:"endpoint"`
 	MaxAttempts     int    `koanf:"max_attempts" json:"max_attempts" yaml:"max_attempts"`
 }
 
@@ -64,7 +68,7 @@ func NewWithConfig(cfg Config) *Binding {
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = def.MaxAttempts
 	}
-	return &Binding{
+	b := &Binding{
 		cfg: cfg,
 		svc: notifysvc.New(notifysvc.Config{
 			InboxDBPath:     cfg.InboxDBPath,
@@ -75,6 +79,10 @@ func NewWithConfig(cfg Config) *Binding {
 		}),
 		auth: authsvc.New(cfg.AuthDBPath),
 	}
+	if ep := strings.TrimSpace(cfg.Endpoint); ep != "" {
+		b.client = channelsvc.NewClient(ep, nil)
+	}
+	return b
 }
 
 func (b *Binding) Name() string { return "notify" }
@@ -149,21 +157,17 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 }
 
 func (e *stepExec) execSend(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
-	to := stringConfig(step, state, "to")
+	to := stringStep(step, "to")
 	if to == "" {
 		return nil, fmt.Errorf("notify.send requires 'to' target id")
 	}
-	kind := stringConfig(step, state, "kind")
+	kind := stringStep(step, "kind")
 	payload := mapConfig(step.Config["payload"])
 	if state != nil && state.Run != nil {
-		if _, ok := payload["run_id"]; !ok {
-			payload["run_id"] = state.Run.ID
-		}
-		if _, ok := payload["pipeline"]; !ok {
-			payload["pipeline"] = state.Run.PipelineName
-		}
+		payload["run_id"] = state.Run.ID
+		payload["pipeline"] = state.Run.PipelineName
 	}
-	recipient, err := e.binding.resolveRecipient(ctx, to, stringConfig(step, state, "webhook_url"))
+	recipient, err := e.binding.resolveRecipient(ctx, to, stringStep(step, "webhook_url"))
 	if err != nil {
 		return nil, err
 	}
@@ -173,19 +177,20 @@ func (e *stepExec) execSend(ctx context.Context, step gate.StepSpec, state *plug
 		Payload:   payload,
 		Recipient: recipient,
 	})
-	if err != nil {
-		return deliveryOutput(res), err
+	if err != nil && (res == nil || res.MessageID == "") {
+		return nil, err
 	}
-	return deliveryOutput(res), nil
+	e.binding.forwardLive(ctx, res, to, kind, payload)
+	return deliveryOutputAfterPush(res, err), nil
 }
 
 func (e *stepExec) execApproval(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
-	to := stringConfig(step, state, "to")
-	workID := stringConfig(step, state, "work_id")
+	to := stringStep(step, "to")
+	workID := stringStep(step, "work_id")
 	if to == "" || workID == "" {
 		return nil, fmt.Errorf("notify.approval requires 'to' and 'work_id'")
 	}
-	recipient, err := e.binding.resolveRecipient(ctx, to, stringConfig(step, state, "webhook_url"))
+	recipient, err := e.binding.resolveRecipient(ctx, to, stringStep(step, "webhook_url"))
 	if err != nil {
 		return nil, err
 	}
@@ -198,19 +203,20 @@ func (e *stepExec) execApproval(ctx context.Context, step gate.StepSpec, state *
 	res, err := e.binding.svc.NotifyApproval(ctx, notifysvc.ApprovalNotice{
 		To:        to,
 		WorkID:    workID,
-		RunID:     firstNonEmpty(stringConfig(step, state, "run_id"), runID(state)),
-		Pipeline:  firstNonEmpty(stringConfig(step, state, "pipeline"), pipelineName(state)),
-		Assignee:  firstNonEmpty(stringConfig(step, state, "assignee"), to),
-		Prompt:    stringConfig(step, state, "prompt"),
+		RunID:     runID(state),
+		Pipeline:  pipelineName(state),
+		Assignee:  to,
+		Prompt:    stringStep(step, "prompt"),
 		Params:    mapConfig(step.Config["params"]),
 		Fields:    fields,
-		ActionURL: stringConfig(step, state, "action_url"),
+		ActionURL: e.binding.cfg.ActionBaseURL,
 		Recipient: recipient,
 	})
-	if err != nil {
-		return deliveryOutput(res), err
+	if err != nil && (res == nil || res.MessageID == "") {
+		return nil, err
 	}
-	return deliveryOutput(res), nil
+	e.binding.forwardLive(ctx, res, to, "approval_requested", nil)
+	return deliveryOutputAfterPush(res, err), nil
 }
 
 func (e *stepExec) execInbox(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
@@ -223,11 +229,11 @@ func (e *stepExec) execInbox(ctx context.Context, step gate.StepSpec, state *plu
 	if actorID == "" {
 		return nil, gate.ErrUnauthorized
 	}
-	if targetID := stringConfig(step, state, "target_id"); targetID != "" && targetID != actorID {
+	if targetID := firstNonEmpty(stringStep(step, "target_id"), stringInput(state, "target_id")); targetID != "" && targetID != actorID {
 		return nil, fmt.Errorf("%w: inbox query is limited to the authenticated identity", gate.ErrForbidden)
 	}
 
-	afterID := stringConfig(step, state, "after")
+	afterID := firstNonEmpty(stringStep(step, "after"), stringInput(state, "after"))
 	limit := 50
 	if n := intConfig(step, state, "limit"); n > 0 {
 		limit = n
@@ -258,6 +264,31 @@ func (b *Binding) resolveRecipient(ctx context.Context, id, webhookOverride stri
 	return recipient, nil
 }
 
+func (b *Binding) forwardLive(ctx context.Context, res *notifysvc.DeliveryResult, to, kind string, payload map[string]any) {
+	if b.client == nil || res == nil || res.MessageID == "" {
+		return
+	}
+	msg := &channelsvc.Message{
+		ID:       res.MessageID,
+		TargetID: to,
+		Kind:     kind,
+		Payload:  payload,
+	}
+	if err := b.client.Notify(ctx, msg); err != nil {
+		log.Printf("[notify.live -> %s] best-effort SSE forward failed (message persisted locally): %v", to, err)
+	}
+}
+
+func deliveryOutputAfterPush(res *notifysvc.DeliveryResult, pushErr error) map[string]any {
+	out := deliveryOutput(res)
+	if pushErr != nil {
+		log.Printf("[notify] outbound push failed after inbox persist: %v", pushErr)
+		out["delivered"] = false
+		out["error"] = pushErr.Error()
+	}
+	return out
+}
+
 func deliveryOutput(res *notifysvc.DeliveryResult) map[string]any {
 	if res == nil {
 		return map[string]any{}
@@ -270,14 +301,19 @@ func deliveryOutput(res *notifysvc.DeliveryResult) map[string]any {
 	}
 }
 
-func stringConfig(step gate.StepSpec, state *plugin.StepState, key string) string {
+func stringStep(step gate.StepSpec, key string) string {
 	if v, ok := step.Config[key].(string); ok && v != "" {
 		return v
 	}
-	if state != nil {
-		if v, ok := state.Inputs[key].(string); ok && v != "" {
-			return v
-		}
+	return ""
+}
+
+func stringInput(state *plugin.StepState, key string) string {
+	if state == nil {
+		return ""
+	}
+	if v, ok := state.Inputs[key].(string); ok && v != "" {
+		return v
 	}
 	return ""
 }

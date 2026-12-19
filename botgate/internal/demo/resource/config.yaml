@@ -29,6 +29,7 @@ plugins:
       inbox_db_path: "{{.Dir}}/data/inbox.db"
       auth_db_path: "{{.Dir}}/data/auth.db"
       action_base_url: "http://127.0.0.1:8080/v1/command"
+      endpoint: "{{.ChannelEndpoint}}"
   work:
     enabled: true
     config:

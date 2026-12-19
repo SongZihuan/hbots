@@ -123,30 +123,74 @@ func (s *Service) Send(ctx context.Context, to, kind string, payload map[string]
 		payload = map[string]any{}
 	}
 	now := time.Now().UTC()
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
 	msg := &Message{
-		ID:        fmt.Sprintf("%d", now.UnixNano()),
 		TargetID:  to,
 		Kind:      kind,
 		Payload:   payload,
 		CreatedAt: now,
 	}
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
 	if s.db != nil {
-		if _, err := s.db.ExecContext(ctx, `
-			INSERT INTO messages (id, agent_id, kind, payload, read, created_at)
-			VALUES (?, ?, ?, ?, 0, ?)
-		`, msg.ID, msg.TargetID, msg.Kind, string(payloadJSON), msg.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+		id, err := s.insertMessage(ctx, msg, string(payloadJSON))
+		if err != nil {
 			return nil, err
 		}
+		msg.ID = id
+	} else {
+		msg.ID = fmt.Sprintf("%d", now.UnixNano())
 	}
 	if s.sseHub != nil {
 		s.sseHub.Broadcast(to, msg)
 	}
 	log.Printf("[channel.send -> %s] kind=%s id=%s", to, kind, msg.ID)
 	return msg, nil
+}
+
+// insertMessage assigns a monotonically increasing numeric ID under BEGIN IMMEDIATE
+// so concurrent writers sharing inbox.db cannot commit a smaller ID after a larger one.
+func (s *Service) insertMessage(ctx context.Context, msg *Message, payloadJSON string) (string, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+
+	idNum := msg.CreatedAt.UnixNano()
+	var lastID string
+	err = conn.QueryRowContext(ctx, `SELECT id FROM messages ORDER BY id DESC LIMIT 1`).Scan(&lastID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err == nil {
+		if lastNum, parseErr := strconv.ParseInt(lastID, 10, 64); parseErr == nil && lastNum >= idNum {
+			idNum = lastNum + 1
+		}
+	}
+	id := fmt.Sprintf("%d", idNum)
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO messages (id, agent_id, kind, payload, read, created_at)
+		VALUES (?, ?, ?, ?, 0, ?)
+	`, id, msg.TargetID, msg.Kind, payloadJSON, msg.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+		return "", err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return "", err
+	}
+	committed = true
+	return id, nil
 }
 
 // List returns persisted inbox messages for targetID.
