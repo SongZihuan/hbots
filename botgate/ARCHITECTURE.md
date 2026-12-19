@@ -71,7 +71,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `pkg/gate/` (`gate`) | **调用方与宿主契约** | 定义引擎对外核心模型与入口契约（零用户/鉴权/具体业务插件概念）：`Gate`、`PipelineStore`、`CallLimits`、`Pipeline`、`StepSpec`、`Run`、`ExecuteRequest`、`ExecuteResult` 与标准哨兵错误。 | **零内部依赖**（仅标准库，`depguard` 禁止反向依赖 `pkg/plugin`） |
 | `pkg/plugin/` (`plugin`) | **插件开发 SDK** | 定义插件与扩展能力契约：`Plugin`、`Registrar`、`Host`、`StepExecutor`、`StepState`、二维 `StepCapabilities`、`ValueProvider`/`ValueResolver` 以及不透明密文句柄 `SecretRef`/`SecretTemplate`/`ResolveSecrets`。 | **仅依赖 `pkg/gate`** |
 | `pkg/client/httpapi/` (`httpapi`) | **HTTP 客户端 SDK** | 面向核心协议 `/v1/command`、`/v1/query`、`/healthz` 的标准 HTTP 客户端，供下游项目、Webhook 网关与 CLI 复用。 | **仅依赖标准库** |
-| `pkg/services/{auth,channel,webhook}/` | **独立外围基础设施服务** | 可独立复用或挂载的参考基础设施（`auth` 身份库、`channel` 消息落库+SSE 广播+HTTP/SSE 客户端、`webhook` 外部回调转发网关），零 `pkg/plugin` 依赖；供 `plugins/*` 薄封装接入，也供 `internal/demo` 或外部宿主直接管理。 | **仅依赖标准库与 `pkg/gate`/`pkg/client/httpapi`** |
+| `pkg/services/{auth,channel,webhook,githubflow}/` | **独立外围基础设施服务** | 可独立复用或挂载的参考基础设施（`auth` 身份库、`channel` 消息落库+SSE 广播+HTTP/SSE 客户端、`webhook` 外部回调转发网关、`githubflow` GitHub PR/CI/合并/发版客户端），零 `pkg/plugin` 依赖；供 `plugins/*` 薄封装接入，也供 `internal/demo` 或外部宿主直接管理。 | **仅依赖标准库与 `pkg/gate`/`pkg/client/httpapi`** |
 | `internal/server/` (`server`) | **协议服务收口层** | 统一聚合所有对外协议服务配置（`server.Config`）与生命周期（`server.Server`），向下编排 `httpapi`（及未来 `mcp`），向上屏蔽协议细节。 | **仅依赖 `pkg/gate` 与 `internal/server/*`** |
 | `internal/server/httpapi/` (`httpapi`) | **HTTP 协议服务端** | 将 `gate.Gate` 暴露为极简核心 HTTP 服务（仅 `/v1/command`、`/v1/query`、`/healthz`）；零业务插件概念、不做业务鉴权，仅把 Header Token/签名注入 `ExecuteRequest.Secrets`（`secrets.runner`）。 | **仅依赖 `pkg/gate`**（未来与 `internal/server/mcp` 平级解耦） |
 | `internal/app/` | **应用装配宿主** | 组装 `Engine`、`Supervisor`、`pluginhost`、`server` 与四层配置加载，零具体插件子包与协议子包依赖。 | `internal/engine`、`internal/server`、`internal/pluginhost`、`internal/supervisor`、`internal/config` |
@@ -89,6 +89,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `plugins/work/` | **内置 Work/审批插件** | 自带独立 `works.db` 与自有 `Work` 领域模型，注册 `work.create`/`work.list`/`work.reply` 纯工单读写 Steps（由 Starlark 通过 `env.sys.emit_event` 编排唤醒 `ctx.wait_event("work.replied", ...)`）。 | **仅依赖 `pkg/gate`、`pkg/plugin`** |
 | `plugins/cron/` | **内置 Cron 插件** | 自带独立 `cron.db`（记录创建者 `owner`），注册 `cron.create`/`cron.list`/`cron.delete`（删除强制校验归属），进程内直调 `Gate.Command()`。 | **仅依赖 `pkg/gate`、`pkg/plugin`** |
 | `plugins/channel/` | **内置 Channel/通知插件（薄适配层）** | 封装 `pkg/services/channel`：始终先落本地 `inbox.db` 保证不丢消息，配置可选 `endpoint` 时尽力推送实时 SSE 通知；注册 `channel.send` 与 `inbox.list` Steps。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/channel`** |
+| `plugins/githubflow/` | **内置 GitHubFlow 连接器（薄适配层）** | 封装 `pkg/services/githubflow`：以 `SecretRef` 注入 GitHub Token，注册只读 `githubflow.pr`/`ci`/`poll`/`approval_params` 与写操作 `githubflow.watch`/`merge`/`release`；ETag 轮询在状态变化时经 `githubflow.emit` 调用 `env.sys.emit_event` 唤醒 `ctx.wait_event`。合并/发版校验审批锁定的 head SHA。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/githubflow`** |
 | `cmd/botgate/` | **单二进制 CLI & Demo TUI 入口** | 提供 `botgate demo server {init,run}`、`botgate demo client`（含 `--format auto|pretty|json`）以及 TTY 下直启的 Bubble Tea 交互式 TUI（子包 `cmd/botgate/{tui,render,guide}` 分别负责 6 层固定布局与三层主动提示、Lip Gloss 结构化渲染、可扩展课程引导引擎，经 `ExecHooks` 100% 复用同一棵 Cobra 命令树；**编译器禁止**引用 `internal/internal/*`）。 | `internal/demo` + `pkg/client/httpapi` + `pkg/gate` + `pkg/services/channel` |
 | `tests/` | **端到端集成测试** | 独立于 `internal/` 之外，装配真实插件验证同步/异步流水线、重启恢复、Cron、嵌套配额与动态密文撤销。 | `internal/engine` + `plugins/*` |
 
@@ -150,7 +151,7 @@ Core 与各独立 Binding 各自维护独立 SQLite（全部 WAL 模式、`MaxOp
 2. **Core 工作流库 `./data/workflows.db`**（`cschleiden/go-workflows/backend/sqlite`）：
    * 持久化记录每个异步工作流的 Event History、Timer、Signal、启动时的脚本快照、`vars.runner`/`secrets.runner` 以及 `event_watches` 路由索引。
    * **单二进制重启即恢复配置**：`SingleWorkerMode: true` + `WithWorkerName("botgate-main")` + `WithStickyTimeout(0)`，进程重启后毫秒级接管所有挂起中的 `sleep` 与 `wait_event` 工作流。
-3. **插件独立库**（按挂载启用）：`./data/auth.db`、`./data/works.db`、`./data/inbox.db`、`./data/kv.db`、`./data/cron.db`。
+3. **插件独立库**（按挂载启用）：`./data/auth.db`、`./data/works.db`、`./data/inbox.db`、`./data/kv.db`、`./data/cron.db`、`./data/githubflow.db`。
 
 ---
 

@@ -1120,7 +1120,10 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		"      sync_interval: 2s\n" +
 		"  env:\n" +
 		"    config:\n" +
-		"      prefix: \"DEMO_\"\n"
+		"      prefix: \"DEMO_\"\n" +
+		"  githubflow:\n" +
+		"    config:\n" +
+		"      db_path: " + filepath.Join(tmp, "githubflow.db") + "\n"
 	if err := os.WriteFile(cfgFile, []byte(yamlContent), 0o600); err != nil {
 		t.Fatalf("write config yaml: %v", err)
 	}

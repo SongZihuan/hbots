@@ -21,7 +21,7 @@ BotGate 是一个用 Go 编写的单二进制、零外部依赖的轻量级基�
 
 ## 核心设计理念
 
-* **极简微内核 + CF Workers 风格 Bindings**：Core 零用户/零鉴权概念，仅维护 **1 张 `runs` 表**、2 个入方向原语（`Command` / `Query`）和 2 个持久化挂起原语（`ctx.sleep` / `ctx.wait_event`）。身份认证（`plugins/auth`）、工单审批（`plugins/work`）、消息收件箱（`plugins/channel`）、定时调度（`plugins/cron`）、通用键值（`plugins/kv`）、HTTP 连接器（`plugins/http`）均作为独立插件按需挂载。
+* **极简微内核 + CF Workers 风格 Bindings**：Core 零用户/零鉴权概念，仅维护 **1 张 `runs` 表**、2 个入方向原语（`Command` / `Query`）和 2 个持久化挂起原语（`ctx.sleep` / `ctx.wait_event`）。身份认证（`plugins/auth`）、工单审批（`plugins/work`）、消息收件箱（`plugins/channel`）、定时调度（`plugins/cron`）、通用键值（`plugins/kv`）、HTTP 连接器（`plugins/http`）、GitHub 工作流连接器（`plugins/githubflow`）均作为独立插件按需挂载。
 * **Starlark 确定性编排（`def run(ctx, inputs, env)`）**：基于 `go.starlark.net`（类 Python 确定性沙箱，无 `while` / `random` / `time` / 本地 IO），人类与 AI Agent 均极易读写；`ctx`（Core 原语）与 `env`（外部 Bindings）命名空间物理隔离，永不冲突。
 * **显式 `kind` × `mode` 声明与能力裁剪**：`kind` 区分有无副作用（`"query"` / `"command"`），`mode` 区分同步返回（`"sync"`）与异步受理（`"async"`）。`query` 必须同步且仅能调用插件声明为只读的 Steps；`command` 必须显式声明 `sync` 或 `async`，同步流水线不暴露 `ctx.sleep`/`ctx.wait_event` 及仅限异步的插件 Steps，异步流水线交由 `go-workflows` 持久化托管并返回 `202 Accepted` + `run_id`。
 * **多阶段 Fail-Closed 门禁与 Run 级命名空间**：严格按源码顺序编排 `guard* -> run* -> ... -> helper_*`（`guard*` 只读断言且必须显式 `return True` + `ctx.assert`，异步流水线在返回 `202` 前同步跑完前置门禁）；入口 Token/签名直接注入 `secrets.runner`，内置 `vars.sys` / `vars.runner` / `secrets.runner` 随 Run 持久化，同时支持插件注入懒加载、可中途实时吊销的外部 `vars.*` / `secrets.*`。
