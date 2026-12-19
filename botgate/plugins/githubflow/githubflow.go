@@ -269,7 +269,11 @@ func (b *Binding) pollWatch(ctx context.Context, w watchRow) error {
 	firstSnapshot := w.LastCIState == "" && w.LastHeadSHA == ""
 	ciPassedNow := result.CI.Passed && (firstSnapshot || w.LastCIState != ghsvc.CISuccess || w.LastHeadSHA != result.PR.HeadSHA)
 	wantPR := w.Event == eventPRChange && changedSHA
-	wantCI := (w.Event == "" || w.Event == eventCIPassed) && ciPassedNow
+	ciEvent := w.Event
+	if ciEvent == "" {
+		ciEvent = eventCIPassed
+	}
+	wantCI := w.Event != eventPRChange && ciPassedNow
 
 	if wantPR {
 		if err := b.emit(ctx, eventPRChange, w.MatchKey, w.RunnerToken, map[string]any{
@@ -283,7 +287,7 @@ func (b *Binding) pollWatch(ctx context.Context, w watchRow) error {
 		}
 	}
 	if wantCI {
-		if err := b.emit(ctx, eventCIPassed, w.MatchKey, w.RunnerToken, map[string]any{
+		if err := b.emit(ctx, ciEvent, w.MatchKey, w.RunnerToken, map[string]any{
 			"owner":    w.Owner,
 			"repo":     w.Repo,
 			"number":   w.Number,
@@ -358,11 +362,6 @@ func (b *Binding) tokenForWatch(ctx context.Context, w watchRow) (string, error)
 	if w.SecretNS == "" || w.SecretNS == "env" {
 		if tok, ok := os.LookupEnv(b.cfg.EnvPrefix + w.SecretKey); ok && tok != "" {
 			return tok, nil
-		}
-		if b.cfg.EnvPrefix != "" {
-			if tok, ok := os.LookupEnv(w.SecretKey); ok && tok != "" {
-				return tok, nil
-			}
 		}
 	}
 	return "", fmt.Errorf("github token unavailable for watch %s (%s)", w.ID, plugin.SecretRef{Namespace: w.SecretNS, Key: w.SecretKey}.Redacted())
@@ -507,6 +506,9 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 		event, _ := step.Config["event"].(string)
 		if event == "" {
 			event = eventCIPassed
+		}
+		if !strings.HasPrefix(event, "githubflow.") {
+			return nil, fmt.Errorf("githubflow.watch event must start with githubflow")
 		}
 		matchKey := fmt.Sprintf("%s/%s#%d", owner, repo, number)
 		id := fmt.Sprintf("ghw_%d", time.Now().UnixNano())

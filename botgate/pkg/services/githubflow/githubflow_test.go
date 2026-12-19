@@ -343,6 +343,29 @@ func TestGetCIPaginatesCheckRuns(t *testing.T) {
 	}
 }
 
+func TestGetCIRejectsTruncatedCheckRuns(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			runs := make([]map[string]any, 0, 100)
+			for i := 0; i < 100; i++ {
+				runs = append(runs, map[string]any{"name": fmt.Sprintf("ok-%d", i), "status": "completed", "conclusion": "success"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 2001, "check_runs": runs})
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := githubflow.New(srv.URL, srv.Client())
+	_, err := c.GetCI(context.Background(), testToken, "acme", "app", "abc")
+	if err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("expected truncated check-runs error, got %v", err)
+	}
+}
+
 func TestErrorsNeverContainToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

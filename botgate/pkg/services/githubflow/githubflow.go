@@ -567,6 +567,9 @@ func (c *Client) fetchCheckRuns(ctx context.Context, token, owner, repo, sha str
 			break
 		}
 	}
+	if total > 0 && len(all) < total {
+		return nil, false, fmt.Errorf("github check-runs truncated: got %d of %d", len(all), total)
+	}
 	if all == nil {
 		all = []CheckRun{}
 	}

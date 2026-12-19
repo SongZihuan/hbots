@@ -498,6 +498,77 @@ func TestRestartRestoresPrefixedEnvSecret(t *testing.T) {
 	}
 }
 
+func TestCustomWatchEventEmitsOnCIPass(t *testing.T) {
+	mock, srv := startMock(t)
+	b := newBinding(t, srv.URL, filepath.Join(t.TempDir(), "githubflow.db"))
+	gateFake := &fakeGate{}
+	b.SetHostGate(gateFake)
+	if _, err := execStep(t, b, "githubflow.watch", map[string]any{
+		"token": secretMarker(), "owner": "acme", "repo": "app", "number": 7, "event": "githubflow.ready",
+	}); err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("pending poll: %v", err)
+	}
+	mock.checkStatus.Store("completed")
+	mock.checkConclusion.Store("success")
+	mock.combined.Store("success")
+	mock.checkETag.Store(`"chk-2"`)
+	mock.statusETag.Store(`"st-2"`)
+	if err := b.PollOnce(context.Background()); err != nil {
+		t.Fatalf("success poll: %v", err)
+	}
+	cmds := gateFake.snapshot()
+	if len(cmds) != 1 || cmds[0].Inputs["event"] != "githubflow.ready" {
+		t.Fatalf("expected custom event wakeup, got %#v", cmds)
+	}
+}
+
+func TestEnvPrefixDoesNotFallBackToUnprefixedToken(t *testing.T) {
+	_, srv := startMock(t)
+	dbPath := filepath.Join(t.TempDir(), "githubflow.db")
+	t.Setenv("GH_TOKEN", "ghp_wrong_unprefixed_token")
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{
+		DBPath: dbPath, APIBaseURL: srv.URL, PollInterval: 0, EmitPipeline: "githubflow.emit", EnvPrefix: "BOTGATE_",
+	}, nil)
+	if err := b.Open(); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	_, err := b.Executor("githubflow.watch").Execute(context.Background(), gate.StepSpec{Type: "githubflow.watch", Config: map[string]any{
+		"token": plugin.SecretRef{Namespace: "env", Key: "GH_TOKEN"}.ToMarker(),
+		"owner": "acme", "repo": "app", "number": 7,
+	}}, &plugin.StepState{Secrets: stubResolver{values: map[string]string{"env.GH_TOKEN": leakToken}}})
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	_ = b.Close()
+
+	restarted := githubflowbinding.NewWithConfig(githubflowbinding.Config{
+		DBPath: dbPath, APIBaseURL: srv.URL, PollInterval: 0, EmitPipeline: "githubflow.emit", EnvPrefix: "BOTGATE_",
+	}, nil)
+	if err := restarted.Open(); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	restarted.SetHostGate(&fakeGate{})
+	if err := restarted.PollOnce(context.Background()); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	var ciState string
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sqlite: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.QueryRow(`SELECT last_ci_state FROM watches LIMIT 1`).Scan(&ciState); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if ciState != "" {
+		t.Fatalf("unprefixed fallback must not authenticate poller, snapshot=%q", ciState)
+	}
+}
+
 func TestStepCapabilities(t *testing.T) {
 	_, srv := startMock(t)
 	b := newBinding(t, srv.URL, filepath.Join(t.TempDir(), "githubflow.db"))
