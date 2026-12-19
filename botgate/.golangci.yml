@@ -1,0 +1,116 @@
+version: "2"
+
+linters:
+  enable:
+    - depguard
+  settings:
+    depguard:
+      rules:
+        # 规则 1：禁止 cmd 被导入
+        no_cmd_been_import:
+          files:
+            - "!**/cmd/**/*.go"
+            - "!**/tests/**/*.go"
+            - "**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/cmd"
+              desc: "禁止依赖 cmd/"
+
+        # 规则 2：禁止 pkg 反向依赖 internal / plugins
+        no_pkg_import_downstream:
+          files:
+            - "**/pkg/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal"
+              desc: "pkg/ 必须保持独立，禁止依赖 internal/"
+            - pkg: "github.com/SongZihuan/hbots/botgate/plugins"
+              desc: "pkg/ 必须保持独立，禁止依赖 plugins/"
+
+        # 规则 3：禁止 plugins 反向依赖 internal
+        no_plugins_import_downstream:
+          files:
+            - "**/plugins/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal"
+              desc: "plugins/ 必须保持独立，禁止依赖 internal/"
+
+        # 规则 4：禁止除 internal/pluginhost 外的 internal 子系统依赖 plugins
+        no_internal_subsystems_import_plugins:
+          files:
+            - "!**/internal/pluginhost/*.go"
+            - "!**/internal/pluginhost/**/*.go"
+            - "**/internal/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/plugins"
+              desc: "仅允许 internal/pluginhost 装配 plugins/，app/engine/supervisor/server/config/demo 等子系统禁止依赖 plugins/"
+
+        # 规则 5：禁止 internal/pluginhost 直接依赖具体插件子包（只能导入 botgate/plugins 目录包）
+        no_internal_pluginhost_import_subplugins:
+          files:
+            - "**/internal/pluginhost/*.go"
+            - "**/internal/pluginhost/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/plugins/"
+              desc: "internal/pluginhost 只能导入 botgate/plugins 目录包，禁止直接依赖具体插件子包"
+
+        # 规则 6：禁止底层子系统反向依赖 internal/app（internal/demo 位于 app 之上，允许调用 app）
+        no_subsystems_import_app:
+          files:
+            - "!**/internal/app/*.go"
+            - "!**/internal/app/**/*.go"
+            - "!**/internal/demo/*.go"
+            - "!**/internal/demo/**/*.go"
+            - "**/internal/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/app"
+              desc: "底层子系统禁止反向依赖 internal/app"
+
+        # 规则 7：禁止 pkg/gate 反向依赖 pkg/plugin
+        no_gate_import_plugin:
+          files:
+            - "**/pkg/gate/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/pkg/plugin"
+              desc: "pkg/gate 必须保持最小契约，禁止依赖 pkg/plugin"
+
+        # 规则 8：禁止除 cmd / internal/demo / tests 之外的包导入 internal/demo
+        no_non_cmd_import_demo:
+          files:
+            - "!**/cmd/**/*.go"
+            - "!**/internal/demo/*.go"
+            - "!**/internal/demo/**/*.go"
+            - "!**/tests/**/*.go"
+            - "**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/demo"
+              desc: "仅允许 cmd/（及 demo 自身与 tests/）依赖 internal/demo，主干包禁止反向依赖 demo"
+
+        # 规则 9：禁止 internal/demo 绕过 internal/app 直接依赖底层子系统或 CLI 框架
+        no_demo_import_low_level:
+          files:
+            - "**/internal/demo/*.go"
+            - "**/internal/demo/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/engine"
+              desc: "internal/demo 应通过 internal/app 入口工作，禁止直接依赖 internal/engine"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/server"
+              desc: "internal/demo 应通过 internal/app 入口工作，禁止直接依赖 internal/server"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/supervisor"
+              desc: "internal/demo 应通过 internal/app 入口工作，禁止直接依赖 internal/supervisor"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/pluginhost"
+              desc: "internal/demo 禁止直接依赖 internal/pluginhost"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/config"
+              desc: "internal/demo 应通过 internal/app 加载配置，禁止直接依赖 internal/config"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/internal"
+              desc: "internal/demo 禁止直接依赖 internal/internal"
+            - pkg: "github.com/spf13/cobra"
+              desc: "internal/demo 禁止耦合 CLI 框架，cobra 交互应留在 cmd/"
+
+        # 规则 10：禁止 internal/app 绕过 internal/server 直接依赖底层协议子包
+        no_app_import_server_subpackages:
+          files:
+            - "**/internal/app/*.go"
+            - "**/internal/app/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/server/"
+              desc: "internal/app 应通过 internal/server 统一入口装配协议服务，禁止直接依赖 internal/server/* 子包"

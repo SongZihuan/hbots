@@ -1,0 +1,78 @@
+package supervisor
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sync"
+)
+
+// TaskFunc is a managed background loop that runs until ctx is cancelled or a fatal error occurs.
+type TaskFunc func(ctx context.Context) error
+
+type task struct {
+	name string
+	fn   TaskFunc
+}
+
+// Supervisor manages in-process background loops (HTTP server, plugin loops, etc.)
+// with unified cancellation and graceful shutdown. It has zero dependency on Engine or Plugins.
+type Supervisor struct {
+	tasks []task
+}
+
+// New creates an empty Supervisor.
+func New() *Supervisor {
+	return &Supervisor{}
+}
+
+// Add registers a named background loop to be managed by the Supervisor.
+func (s *Supervisor) Add(name string, fn TaskFunc) {
+	if fn == nil {
+		return
+	}
+	s.tasks = append(s.tasks, task{name: name, fn: fn})
+}
+
+// StartAsync launches all tasks in background goroutines without blocking (used by tests/embedders).
+func (s *Supervisor) StartAsync(ctx context.Context) {
+	for _, t := range s.tasks {
+		tk := t
+		go func() {
+			if err := tk.fn(ctx); err != nil {
+				log.Printf("[supervisor:%s] exited with error: %v", tk.name, err)
+			}
+		}()
+	}
+}
+
+// Run launches all tasks and blocks until ctx is cancelled or any task returns a fatal error.
+func (s *Supervisor) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(s.tasks)+1)
+
+	for _, t := range s.tasks {
+		tk := t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := tk.fn(runCtx); err != nil {
+				errCh <- fmt.Errorf("task %s: %w", tk.name, err)
+				cancel()
+			}
+		}()
+	}
+
+	var fatalErr error
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		fatalErr = err
+	}
+	cancel()
+	wg.Wait()
+	return fatalErr
+}

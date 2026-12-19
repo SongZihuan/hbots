@@ -1,0 +1,80 @@
+package pipeline
+
+import (
+	"fmt"
+	"sort"
+	"sync"
+
+	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+)
+
+// Registry holds StepExecutors keyed by step type (core steps + mounted Binding steps).
+type Registry struct {
+	mu        sync.RWMutex
+	executors map[string]plugin.StepExecutor
+}
+
+func NewRegistry(executors ...plugin.StepExecutor) *Registry {
+	r := &Registry{executors: make(map[string]plugin.StepExecutor, len(executors))}
+	for _, exec := range executors {
+		r.Register(exec)
+	}
+	return r
+}
+
+func (r *Registry) Register(exec plugin.StepExecutor) {
+	r.mu.Lock()
+	r.executors[exec.Type()] = exec
+	r.mu.Unlock()
+}
+
+func (r *Registry) Get(stepType string) (plugin.StepExecutor, error) {
+	r.mu.RLock()
+	exec, ok := r.executors[stepType]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown step type %q (binding not mounted?)", stepType)
+	}
+	return exec, nil
+}
+
+// GetAllowed returns the StepExecutor for stepType only if its capabilities permit
+// running inside a pipeline of the given (kind, mode).
+func (r *Registry) GetAllowed(stepType string, kind gate.PipelineKind, mode gate.ExecutionMode) (plugin.StepExecutor, error) {
+	exec, err := r.Get(stepType)
+	if err != nil {
+		return nil, err
+	}
+	if !plugin.CapabilitiesOf(exec).Allows(kind, mode) {
+		return nil, fmt.Errorf("step %q is not allowed in %s/%s pipeline", stepType, kind, mode)
+	}
+	return exec, nil
+}
+
+// Types returns all registered step types in deterministic sorted order.
+func (r *Registry) Types() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.executors))
+	for k := range r.executors {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AllowedTypes returns all registered step types permitted for a pipeline of (kind, mode)
+// in deterministic sorted order.
+func (r *Registry) AllowedTypes(kind gate.PipelineKind, mode gate.ExecutionMode) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.executors))
+	for k, exec := range r.executors {
+		if plugin.CapabilitiesOf(exec).Allows(kind, mode) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

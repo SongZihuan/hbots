@@ -1,0 +1,12 @@
+# Build artifacts
+botgate/bin/
+botgate/.botgate-demo/
+*.db
+*.db-wal
+*.db-shm
+*.exe
+*.test
+*.out
+
+# OS files
+.DS_Store
