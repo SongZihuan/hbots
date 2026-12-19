@@ -2,13 +2,16 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -357,7 +360,163 @@ func (s *Service) Upsert(ctx context.Context, id *Identity) error {
 	return err
 }
 
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func nonNilStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+// GenerateToken returns a cryptographically random local identity token.
+// The plaintext value is intended for one-time operator display and must never be logged.
+func GenerateToken() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate token: %w", err)
+	}
+	return "bg_" + hex.EncodeToString(buf[:]), nil
+}
+
+// RedactToken returns a non-reversible display form of token for logs and listings.
+func RedactToken(token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ""
+	}
+	if len(token) <= 8 {
+		return "********"
+	}
+	return token[:3] + "…" + token[len(token)-2:]
+}
+
+// List returns all identities ordered by ID. Callers must not print Identity.Token.
+func (s *Service) List(ctx context.Context) ([]*Identity, error) {
+	if err := s.Open(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+selectCols+` FROM identities ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []*Identity
+	for rows.Next() {
+		id, err := scanIdentityRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// IssueToken creates or updates a local identity and assigns a freshly generated token.
+// The returned token is plaintext and must be shown only to the operator, never written to logs.
+func (s *Service) IssueToken(ctx context.Context, in *Identity) (string, error) {
+	if in == nil || strings.TrimSpace(in.ID) == "" {
+		return "", fmt.Errorf("identity id is required")
+	}
+	if err := s.Open(); err != nil {
+		return "", err
+	}
+	token, err := GenerateToken()
+	if err != nil {
+		return "", err
+	}
+
+	now := time.Now().UTC()
+	existing, err := s.GetByID(ctx, in.ID)
+	if err != nil && !errors.Is(err, gate.ErrNotFound) {
+		return "", err
+	}
+	if existing != nil {
+		if in.Name != "" {
+			existing.Name = in.Name
+		}
+		if in.Roles != nil {
+			existing.Roles = in.Roles
+		}
+		if in.ChannelType != "" {
+			existing.ChannelType = in.ChannelType
+		}
+		if in.ChannelConfig != nil {
+			existing.ChannelConfig = in.ChannelConfig
+		}
+		existing.Token = token
+		existing.UpdatedAt = now
+		if err := s.Upsert(ctx, existing); err != nil {
+			return "", err
+		}
+		return token, nil
+	}
+
+	created := *in
+	if created.Source == "" {
+		created.Source = "local"
+	}
+	if created.ExternalID == "" {
+		created.ExternalID = created.ID
+	}
+	if created.Name == "" {
+		created.Name = created.ID
+	}
+	if created.ChannelType == "" {
+		created.ChannelType = "cli"
+	}
+	created.Token = token
+	created.Roles = nonNilSlice(created.Roles)
+	created.ChannelConfig = nonNilStringMap(created.ChannelConfig)
+	created.CreatedAt = now
+	created.UpdatedAt = now
+	if err := s.Upsert(ctx, &created); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// RevokeToken clears the local token for identity id so it can no longer authenticate.
+func (s *Service) RevokeToken(ctx context.Context, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("identity id is required")
+	}
+	if err := s.Open(); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE identities SET token = NULL, updated_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return gate.ErrNotFound
+	}
+	return nil
+}
+
+type identityScanner interface {
+	Scan(dest ...any) error
+}
+
 func scanIdentity(row *sql.Row) (*Identity, error) {
+	return scanIdentityRow(row)
+}
+
+func scanIdentityRows(rows *sql.Rows) (*Identity, error) {
+	return scanIdentityRow(rows)
+}
+
+func scanIdentityRow(row identityScanner) (*Identity, error) {
 	var (
 		id         Identity
 		tokenVal   sql.NullString
@@ -383,18 +542,4 @@ func scanIdentity(row *sql.Row) (*Identity, error) {
 	id.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 	id.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
 	return &id, nil
-}
-
-func nonNilSlice(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
-}
-
-func nonNilStringMap(m map[string]string) map[string]string {
-	if m == nil {
-		return map[string]string{}
-	}
-	return m
 }

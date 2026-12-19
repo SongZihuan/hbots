@@ -20,6 +20,7 @@ type DecodeFunc func(raw map[string]any, target any) error
 type BuiltinEntry struct {
 	Name           string
 	DefaultEnabled bool
+	Steps          []string
 	Build          func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error)
 }
 
@@ -30,6 +31,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "auth",
 			DefaultEnabled: true,
+			Steps:          []string{"auth.verify", "auth.me", "auth.update"},
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, authbinding.DefaultConfig(), func(c authbinding.Config) error { return c.Validate() })
 				if err != nil {
@@ -41,6 +43,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "env",
 			DefaultEnabled: true,
+			Steps:          nil,
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, envbinding.DefaultConfig(), func(c envbinding.Config) error { return c.Validate() })
 				if err != nil {
@@ -52,6 +55,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "http",
 			DefaultEnabled: true,
+			Steps:          []string{"http.request", "http.get", "http.post", "http.put", "http.delete"},
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, httpbinding.DefaultConfig(), func(c httpbinding.Config) error { return c.Validate() })
 				if err != nil {
@@ -63,6 +67,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "kv",
 			DefaultEnabled: true,
+			Steps:          []string{"kv.get", "kv.set", "kv.delete"},
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, kvbinding.DefaultConfig(), func(c kvbinding.Config) error { return c.Validate() })
 				if err != nil {
@@ -74,6 +79,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "work",
 			DefaultEnabled: true,
+			Steps:          []string{"work.create", "work.list", "work.reply"},
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, workbinding.DefaultConfig(), func(c workbinding.Config) error { return c.Validate() })
 				if err != nil {
@@ -85,6 +91,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "cron",
 			DefaultEnabled: true,
+			Steps:          []string{"cron.create", "cron.list", "cron.delete"},
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, cronbinding.DefaultConfig(), func(c cronbinding.Config) error { return c.Validate() })
 				if err != nil {
@@ -96,6 +103,7 @@ func Builtins() []BuiltinEntry {
 		{
 			Name:           "channel",
 			DefaultEnabled: true,
+			Steps:          []string{"channel.send", "inbox.list"},
 			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
 				c, err := decodeAndValidate(raw, decode, channelbinding.DefaultConfig(), func(c channelbinding.Config) error { return c.Validate() })
 				if err != nil {
