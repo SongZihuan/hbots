@@ -118,7 +118,7 @@ func newServeCmd() *cobra.Command {
 			for _, env := range os.Environ() {
 				name, _, _ := strings.Cut(env, "=")
 				key := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(name, "BOTGATE_")), "__", ".")
-				if strings.HasPrefix(key, "engine.") || strings.HasPrefix(key, "server.") || strings.HasPrefix(key, "plugins.") || key == "engine" || key == "server" || key == "plugins" {
+				if strings.HasPrefix(name, "BOTGATE_") && (strings.HasPrefix(key, "engine.") || strings.HasPrefix(key, "server.") || strings.HasPrefix(key, "plugins.") || key == "engine" || key == "server" || key == "plugins") {
 					return fmt.Errorf("serve --validate 只校验配置文件，请先取消 BOTGATE_* 覆盖或把生效值写回 config.yaml")
 				}
 			}
