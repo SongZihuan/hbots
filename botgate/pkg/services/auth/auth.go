@@ -50,6 +50,7 @@ type Service struct {
 	dbPath  string
 	db      *sql.DB
 	sources []IdentitySource
+	tokens  *TokenStore
 }
 
 // New creates a standalone Auth Service backed by dbPath (default ./data/auth.db)
@@ -105,6 +106,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_identities_source_external ON identities(s
 		return err
 	}
 	s.db = db
+	if s.dbPath != ":memory:" {
+		store, err := OpenTokenStore(filepath.Join(filepath.Dir(s.dbPath), "tokens.json"))
+		if err != nil {
+			_ = db.Close()
+			s.db = nil
+			return err
+		}
+		s.tokens = store
+	}
 	return nil
 }
 
@@ -205,6 +215,15 @@ func (s *Service) ResolveToken(ctx context.Context, token string) (*Identity, er
 				id.ExternalID = id.ID
 			}
 			return s.Ensure(ctx, id)
+		}
+	}
+	if s.tokens != nil {
+		id, err := s.tokens.Verify(ctx, token)
+		if err == nil {
+			return s.Ensure(ctx, id)
+		}
+		if !errors.Is(err, gate.ErrUnauthorized) {
+			return nil, err
 		}
 	}
 	id, err := s.GetByToken(ctx, token)
