@@ -378,14 +378,37 @@ func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
 	if repo, _ := mock.lastRepo.Load().(string); repo != "app" {
 		t.Fatalf("slash repo name mismatch: %q", repo)
 	}
-	keptOwner, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+	matched, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
 		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "pr_number": 12},
-	}, &plugin.StepState{Inputs: map[string]any{"repo": "evil/other", "name": "app"}, Secrets: testState().Secrets})
-	if err != nil || keptOwner["head_sha"] != testSHA {
-		t.Fatalf("configured owner must not be replaced by input repo: %#v %v", keptOwner, err)
+	}, &plugin.StepState{Inputs: map[string]any{"repo": "acme/app"}, Secrets: testState().Secrets})
+	if err != nil || matched["head_sha"] != testSHA {
+		t.Fatalf("partial owner config should accept matching input repo: %#v %v", matched, err)
 	}
-	if owner, _ := mock.lastOwner.Load().(string); owner != "acme" {
-		t.Fatalf("configured owner overridden by input repo: %q", owner)
+	if _, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "pr_number": 12},
+	}, &plugin.StepState{Inputs: map[string]any{"repo": "evil/other", "name": "app"}, Secrets: testState().Secrets}); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("conflicting input repo must be rejected, got %v", err)
+	}
+	if _, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "name": "app", "repo": "evil/other", "pr_number": 12},
+	}, testState()); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("conflicting config repo must be rejected, got %v", err)
+	}
+	if _, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "name": "app", "repo": "https://github.com/acme/app", "pr_number": 12},
+	}, testState()); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("invalid slash repo must be rejected, got %v", err)
+	}
+	agree, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "name": "app", "repo": "acme/app", "pr_number": 12},
+	}, testState())
+	if err != nil || agree["head_sha"] != testSHA {
+		t.Fatalf("consistent repo and owner/name should parse: %#v %v", agree, err)
+	}
+	if _, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"pr_number": 12},
+	}, &plugin.StepState{Inputs: map[string]any{"owner": "acme", "name": "app", "repo": "evil/other"}, Secrets: testState().Secrets}); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("conflicting input identity must be rejected, got %v", err)
 	}
 }
 
