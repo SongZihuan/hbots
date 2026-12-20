@@ -10,6 +10,7 @@ import (
 	envbinding "github.com/SongZihuan/hbots/botgate/plugins/env"
 	httpbinding "github.com/SongZihuan/hbots/botgate/plugins/http"
 	kvbinding "github.com/SongZihuan/hbots/botgate/plugins/kv"
+	notifybinding "github.com/SongZihuan/hbots/botgate/plugins/notify"
 	workbinding "github.com/SongZihuan/hbots/botgate/plugins/work"
 )
 
@@ -102,6 +103,17 @@ func Builtins() []BuiltinEntry {
 					return nil, err
 				}
 				return channelbinding.NewWithConfig(c), nil
+			},
+		},
+		{
+			Name:           "notify",
+			DefaultEnabled: true,
+			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
+				c, err := decodeAndValidate(raw, decode, notifybinding.DefaultConfig(), func(c notifybinding.Config) error { return c.Validate() })
+				if err != nil {
+					return nil, err
+				}
+				return notifybinding.NewWithConfig(c), nil
 			},
 		},
 	}

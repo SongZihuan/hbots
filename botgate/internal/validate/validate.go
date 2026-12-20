@@ -120,6 +120,7 @@ var builtinSteps = map[string][]string{
 	"env":     {},
 	"http":    {"http.request", "http.get", "http.post", "http.put", "http.delete"},
 	"kv":      {"kv.get", "kv.set", "kv.delete"},
+	"notify":  {"notify.send", "notify.verify", "notify.pull"},
 	"work":    {"work.create", "work.list", "work.reply"},
 }
 

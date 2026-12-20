@@ -22,7 +22,7 @@ const defaultWorkspace = "./.botgate"
 //go:embed workspace
 var workspaceFS embed.FS
 
-var pluginDefaultDB = map[string]string{"auth": "./data/auth.db", "kv": "./data/kv.db", "channel": "./data/inbox.db", "work": "./data/works.db", "cron": "./data/cron.db"}
+var pluginDefaultDB = map[string]string{"auth": "./data/auth.db", "kv": "./data/kv.db", "channel": "./data/inbox.db", "work": "./data/works.db", "cron": "./data/cron.db", "notify": "./data/notify.db"}
 
 func newInitCmd() *cobra.Command {
 	var dir string

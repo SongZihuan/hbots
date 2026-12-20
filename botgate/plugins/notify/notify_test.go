@@ -1,0 +1,174 @@
+package notifybinding_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+	"github.com/SongZihuan/hbots/botgate/pkg/services/notify"
+	notifybinding "github.com/SongZihuan/hbots/botgate/plugins/notify"
+)
+
+const testNotifySecret = "test-notify-hmac-key"
+
+type stubRegistrar struct {
+	steps map[string]plugin.StepExecutor
+}
+
+func (s *stubRegistrar) Host() plugin.Host { return nil }
+func (s *stubRegistrar) RegisterStep(exec plugin.StepExecutor) {
+	s.steps[exec.Type()] = exec
+}
+func (s *stubRegistrar) RegisterVarProvider(string, plugin.ValueProvider)    {}
+func (s *stubRegistrar) RegisterSecretProvider(string, plugin.ValueProvider) {}
+func (s *stubRegistrar) AddBackground(string, func(context.Context, plugin.Host) error) {
+}
+
+type stubVars struct{ actor string }
+
+func (s stubVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" && key == "actor_id" {
+		return s.actor, nil
+	}
+	return "", nil
+}
+
+func mount(t *testing.T, cfg notifybinding.Config) (*notifybinding.Binding, map[string]plugin.StepExecutor) {
+	t.Helper()
+	if cfg.DBPath == "" {
+		cfg.DBPath = filepath.Join(t.TempDir(), "notify.db")
+	}
+	if cfg.SigningSecret == "" {
+		cfg.SigningSecret = testNotifySecret
+	}
+	b := notifybinding.NewWithConfig(cfg)
+	reg := &stubRegistrar{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	return b, reg.steps
+}
+
+func TestNotifySendSignsRedactsAndPersistsInbox(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		gotBody []byte
+		gotHdr  http.Header
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = append([]byte(nil), body...)
+		gotHdr = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL, ActionURL: "https://botgate.example/approve"})
+	out, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "ops-lead", "kind": "approval",
+		"payload": map[string]any{"work_id": "w-1", "token": "should-not-leak", "decision_fields": []any{"approve", "reject"}},
+	}}, &plugin.StepState{})
+	if err != nil {
+		t.Fatalf("notify.send: %v", err)
+	}
+	if out["delivered"] != true || out["signed"] != true || out["to"] != "ops-lead" {
+		t.Fatalf("unexpected send result: %#v", out)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !notify.VerifyRequest(testNotifySecret, gotBody, gotHdr.Get(notify.TimestampHeader), gotHdr.Get(notify.SignatureHeader), time.Now(), notify.DefaultMaxSkew) {
+		t.Fatalf("outbound signature rejected: headers=%v body=%s", gotHdr, gotBody)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(gotBody, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := envelope["payload"].(map[string]any)
+	if payload["work_id"] != "w-1" || payload["token"] != notify.RedactedPlaceholder || payload["action_url"] != "https://botgate.example/approve" {
+		t.Fatalf("payload not structured/redacted: %#v", payload)
+	}
+	if strings.Contains(string(gotBody), "should-not-leak") || strings.Contains(string(gotBody), testNotifySecret) {
+		t.Fatalf("secret leaked in body: %s", gotBody)
+	}
+}
+
+func TestNotifyVerifyAndPullAreActorScoped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "sales-bot", "kind": "wakeup", "payload": map[string]any{"event": "work.replied"},
+	}}, &plugin.StepState{}); err != nil {
+		t.Fatalf("send to sales-bot: %v", err)
+	}
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "ops-lead", "kind": "approval", "payload": map[string]any{"work_id": "w-2"},
+	}}, &plugin.StepState{}); err != nil {
+		t.Fatalf("send to ops-lead: %v", err)
+	}
+
+	body := []byte(`{"to":"sales-bot","kind":"wakeup","payload":{"token":"abc","ok":true}}`)
+	ts, sig := notify.SignRequest(testNotifySecret, body, time.Now())
+	verified, err := steps["notify.verify"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"body": string(body), "timestamp": ts, "signature": sig,
+	}}, &plugin.StepState{})
+	if err != nil {
+		t.Fatalf("notify.verify: %v", err)
+	}
+	payload, _ := verified["payload"].(map[string]any)
+	if verified["to"] != "sales-bot" || payload["token"] != notify.RedactedPlaceholder || payload["ok"] != true {
+		t.Fatalf("verify result: %#v", verified)
+	}
+	if _, err := steps["notify.verify"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"body": string(body), "timestamp": ts, "signature": "sha256=00",
+	}}, &plugin.StepState{}); err == nil {
+		t.Fatal("expected verify to reject bad signature")
+	}
+
+	pulled, err := steps["notify.pull"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{}}, &plugin.StepState{Vars: stubVars{actor: "sales-bot"}})
+	if err != nil {
+		t.Fatalf("notify.pull: %v", err)
+	}
+	raw, _ := json.Marshal(pulled["messages"])
+	if !strings.Contains(string(raw), `"target_id":"sales-bot"`) || strings.Contains(string(raw), `"target_id":"ops-lead"`) {
+		t.Fatalf("pull leaked other inbox: %s", raw)
+	}
+	if _, err := steps["notify.pull"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{"target_id": "ops-lead"}}, &plugin.StepState{Vars: stubVars{actor: "sales-bot"}}); err == nil {
+		t.Fatal("expected pull of another actor inbox to fail")
+	}
+	if _, err := steps["notify.pull"].Execute(context.Background(), gate.StepSpec{}, &plugin.StepState{}); err == nil {
+		t.Fatal("expected pull without actor to fail")
+	}
+}
+
+func TestNotifySendRequiresDestination(t *testing.T) {
+	_, steps := mount(t, notifybinding.Config{})
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{"to": "ops-lead"}}, &plugin.StepState{}); err == nil {
+		t.Fatal("expected missing url to fail")
+	}
+}
+
+func TestNotifyConfigValidate(t *testing.T) {
+	if err := notifybinding.DefaultConfig().Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (notifybinding.Config{DBPath: "x", Adapter: "unknown-im"}).Validate(); err == nil {
+		t.Fatal("expected unknown adapter to fail")
+	}
+}
