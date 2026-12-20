@@ -46,6 +46,7 @@ type mockGitHub struct {
 	hugeChecks      bool
 	mergeCommitSHA  string
 	lastTagRef      atomic.Value
+	lastReleasePath atomic.Value
 }
 
 func (m *mockGitHub) handler() http.Handler {
@@ -127,6 +128,7 @@ func (m *mockGitHub) handler() http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/releases/tags/{tag...}", func(w http.ResponseWriter, r *http.Request) {
+		m.lastReleasePath.Store(r.URL.EscapedPath())
 		if !m.releaseExists {
 			http.NotFound(w, r)
 			return
@@ -441,6 +443,18 @@ func TestExecuteApprovedReconcilesCompletedMergeAndRelease(t *testing.T) {
 	}
 	if rel.Status != githubflow.StatusExecuted || mock.releaseHits.Load() != 0 {
 		t.Fatalf("existing release should reconcile: %+v hits=%d", rel, mock.releaseHits.Load())
+	}
+
+	seedApprovedFlow(t, st, "flow-slash-rel", githubflow.ActionRelease, testSHA, "release/v1")
+	slash, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "flow-slash-rel", "")
+	if err != nil {
+		t.Fatalf("reconcile slash tag release: %v", err)
+	}
+	if slash.Status != githubflow.StatusExecuted || mock.releaseHits.Load() != 0 {
+		t.Fatalf("slash tag release should reconcile: %+v hits=%d", slash, mock.releaseHits.Load())
+	}
+	if got, _ := mock.lastReleasePath.Load().(string); !strings.Contains(got, "/releases/tags/release%2Fv1") {
+		t.Fatalf("release tag lookup must encode slash as %%2F, got %q", got)
 	}
 }
 

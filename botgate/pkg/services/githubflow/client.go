@@ -255,7 +255,7 @@ func (c *Client) tagCommit(ctx context.Context, token, owner, repo, tag string) 
 	return sha, true, nil
 }
 func (c *Client) releaseByTag(ctx context.Context, token, owner, repo, tag string) (*Release, error) {
-	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/releases/tags/"+escapeRef(tag)), token, nil)
+	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/releases/tags/"+url.PathEscape(tag)), token, nil)
 	if err != nil {
 		return nil, err
 	}
