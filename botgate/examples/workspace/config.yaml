@@ -1,0 +1,31 @@
+# 仓库内默认示例工作区，供 botgate validate 与 CI 静态检查使用。不含任何凭证。
+engine:
+  db_path: ./data/botgate.db
+  workflows_db_path: ./data/workflows.db
+  pipelines_dir: ./pipelines
+
+server:
+  http:
+    addr: ":8080"
+
+plugins:
+  auth:
+    enabled: true
+    config:
+      db_path: ./data/auth.db
+  kv:
+    enabled: true
+    config:
+      db_path: ./data/kv.db
+  channel:
+    enabled: true
+    config:
+      db_path: ./data/inbox.db
+  work:
+    enabled: true
+    config:
+      db_path: ./data/works.db
+  cron:
+    enabled: true
+    config:
+      db_path: ./data/cron.db

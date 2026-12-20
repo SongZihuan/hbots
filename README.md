@@ -90,7 +90,7 @@
 
 ### 1. 核心中枢
 
-- [Botgate](./botgate/README.md): 作为 Bot 与人类协作的工作流中枢，保持极简微内核，提供确定性流水线编排、持久化挂起与唤醒、零密钥带外执行与可扩展的身份/审批/审计边界。
+- [Botgate](./botgate/README.md): 作为 Bot 与人类协作的工作流中枢，保持极简微内核，提供确定性流水线编排、持久化挂起与唤醒、零密钥带外执行与可扩展的身份/审批/审计边界。生产入口为 `botgate init` / `serve` / `validate` / `token`；默认鉴权守卫由外置 `botgate validate` 静态检查承担，Core 继续零鉴权。
 
 ### 2. 外部系统连接器插件（Connector Plugins）
 
