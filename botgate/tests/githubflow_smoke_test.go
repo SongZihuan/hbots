@@ -3,6 +3,7 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,6 +144,21 @@ func TestGitHubFlowPluginSmokeQueryLockAndMerge(t *testing.T) {
 
 	if _, err := inst.Gate.Command(ctx, gate.ExecuteRequest{
 		PipelineName: "githubflow.approve",
+		Inputs:       map[string]any{"flow_id": "flow-smoke", "reason": "self-approve"},
+		Secrets:      botSecrets,
+	}); !errors.Is(err, gate.ErrGuardDenied) {
+		t.Fatalf("bot githubflow.approve should be denied, got %v", err)
+	}
+	if _, err := inst.Gate.Command(ctx, gate.ExecuteRequest{
+		PipelineName: "githubflow.reject",
+		Inputs:       map[string]any{"flow_id": "flow-smoke", "reason": "self-reject"},
+		Secrets:      botSecrets,
+	}); !errors.Is(err, gate.ErrGuardDenied) {
+		t.Fatalf("bot githubflow.reject should be denied, got %v", err)
+	}
+
+	if _, err := inst.Gate.Command(ctx, gate.ExecuteRequest{
+		PipelineName: "githubflow.approve",
 		Inputs:       map[string]any{"flow_id": "flow-smoke", "reason": "lgtm"},
 		Secrets:      humanSecrets,
 	}); err != nil {
@@ -192,6 +208,28 @@ func TestGitHubFlowPluginSmokeQueryLockAndMerge(t *testing.T) {
 	if mergeHits.Load() != 1 {
 		t.Fatalf("SHA mismatch must not merge again, got %d", mergeHits.Load())
 	}
+
+	if _, err := inst.Gate.Command(ctx, gate.ExecuteRequest{
+		PipelineName: "githubflow.lock",
+		Inputs: map[string]any{
+			"action": "merge", "pr_number": 12, "head_sha": smokeHeadSHA,
+			"environment": "staging", "flow_id": "flow-reject",
+		},
+		Secrets: botSecrets,
+	}); err != nil {
+		t.Fatalf("reject lock: %v", err)
+	}
+	rejectRes, err := inst.Gate.Command(ctx, gate.ExecuteRequest{
+		PipelineName: "githubflow.reject",
+		Inputs:       map[string]any{"flow_id": "flow-reject", "reason": "no"},
+		Secrets:      humanSecrets,
+	})
+	if err != nil {
+		t.Fatalf("approver githubflow.reject: %v", err)
+	}
+	if rejectRes.Output["status"] != "rejected" {
+		t.Fatalf("reject output: %#v", rejectRes.Output)
+	}
 }
 
 func writeGitHubFlowSmokePipelines(t *testing.T, dir string) {
@@ -227,10 +265,17 @@ def run(ctx, inputs, env):
 `,
 		"githubflow.approve.star": `pipeline(name = "githubflow.approve", kind = "command", mode = "sync", inputs = {"flow_id": "string", "reason": "string"})
 def guard(ctx, inputs, env):
-    env.auth.verify(token = ctx.secret("runner", "token"))
+    env.auth.verify(token = ctx.secret("runner", "token"), allowed = ["role:ops-approver", "role:admin"])
     return True
 def run(ctx, inputs, env):
     return env.githubflow.approve(flow_id = inputs["flow_id"], reason = inputs.get("reason", ""))
+`,
+		"githubflow.reject.star": `pipeline(name = "githubflow.reject", kind = "command", mode = "sync", inputs = {"flow_id": "string", "reason": "string"})
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), allowed = ["role:ops-approver", "role:admin"])
+    return True
+def run(ctx, inputs, env):
+    return env.githubflow.reject(flow_id = inputs["flow_id"], reason = inputs.get("reason", ""))
 `,
 		"githubflow.execute.star": `pipeline(name = "githubflow.execute", kind = "command", mode = "sync", inputs = {"flow_id": "string", "merge_method": "string"})
 def guard(ctx, inputs, env):

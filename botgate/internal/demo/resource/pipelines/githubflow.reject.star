@@ -7,7 +7,10 @@ pipeline(
 )
 
 def guard(ctx, inputs, env):
-    env.auth.verify(token = ctx.secret("runner", "token"))
+    env.auth.verify(
+        token = ctx.secret("runner", "token"),
+        allowed = ["role:ops-approver", "role:admin"],
+    )
     ctx.assert(inputs.get("flow_id") != "", "missing flow_id")
     return True
 
