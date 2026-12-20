@@ -167,6 +167,9 @@ func TestServeValidateIgnoresCLIEnvAndRejectsConfigEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("BOTGATE_CLI_TOKEN", "cli-token-should-not-block-precheck")
+	t.Setenv("SERVER", ":8080")
+	t.Setenv("ENGINE", "ignored")
+	t.Setenv("engine.pipelines_dir", "./ignored")
 	t.Setenv("BOTGATE_ENGINE__PIPELINES_DIR", filepath.Join(dir, "other-pipelines"))
 	out, err := runCLI(t, "serve", "-c", dir, "--validate")
 	if err == nil {
