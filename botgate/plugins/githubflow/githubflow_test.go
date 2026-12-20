@@ -1,0 +1,416 @@
+package githubflowbinding_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+	ghsvc "github.com/SongZihuan/hbots/botgate/pkg/services/githubflow"
+	githubflowbinding "github.com/SongZihuan/hbots/botgate/plugins/githubflow"
+)
+
+const (
+	testSecret = "whsec_githubflow_plugin_unit_test"
+	testToken  = "ghp_plugin_unit_test_token_do_not_leak"
+	testSHA    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	otherSHA   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+type fakeSecrets map[string]string
+
+func (f fakeSecrets) Get(_ context.Context, ns, key string) (string, error) {
+	if v, ok := f[ns+"."+key]; ok {
+		return v, nil
+	}
+	if v, ok := f[key]; ok {
+		return v, nil
+	}
+	return "", errors.New("missing secret")
+}
+
+type captureReg struct {
+	steps map[string]plugin.StepExecutor
+	bg    []func(context.Context, plugin.Host) error
+}
+
+func (r *captureReg) Host() plugin.Host { return nil }
+func (r *captureReg) RegisterStep(exec plugin.StepExecutor) {
+	r.steps[exec.Type()] = exec
+}
+func (r *captureReg) RegisterVarProvider(string, plugin.ValueProvider)    {}
+func (r *captureReg) RegisterSecretProvider(string, plugin.ValueProvider) {}
+func (r *captureReg) AddBackground(_ string, fn func(context.Context, plugin.Host) error) {
+	r.bg = append(r.bg, fn)
+}
+
+type mockGitHub struct {
+	prSHA       atomic.Value
+	mergeHits   atomic.Int32
+	releaseHits atomic.Int32
+	lastAuth    atomic.Value
+}
+
+func (m *mockGitHub) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, r *http.Request) {
+		m.lastAuth.Store(r.Header.Get("Authorization"))
+		sha, _ := m.prSHA.Load().(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"number": 12, "state": "open", "merged": false, "title": "ship it",
+			"html_url": "https://github.com/acme/app/pull/12",
+			"head":     map[string]any{"sha": sha, "ref": "feat"},
+			"base":     map[string]any{"ref": "main"},
+		})
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"total_count": 1,
+			"check_runs":  []map[string]any{{"name": "ci", "status": "completed", "conclusion": "success"}},
+		})
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"state": "success", "sha": r.PathValue("sha"), "total_count": 1})
+	})
+	mux.HandleFunc("PUT /repos/{owner}/{repo}/pulls/{number}/merge", func(w http.ResponseWriter, r *http.Request) {
+		m.mergeHits.Add(1)
+		m.lastAuth.Store(r.Header.Get("Authorization"))
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"merged": true, "sha": body["sha"], "message": "ok"})
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/releases/tags/{tag}", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/tags/{tag}", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	mux.HandleFunc("POST /repos/{owner}/{repo}/releases", func(w http.ResponseWriter, r *http.Request) {
+		m.releaseHits.Add(1)
+		m.lastAuth.Store(r.Header.Get("Authorization"))
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 1, "tag_name": body["tag_name"], "name": body["name"],
+			"target_commitish": body["target_commitish"], "html_url": "https://github.com/acme/app/releases/1",
+		})
+	})
+	return mux
+}
+
+func secretRef(key string) map[string]any {
+	return plugin.SecretRef{Key: key}.ToMarker()
+}
+
+func testState() *plugin.StepState {
+	return &plugin.StepState{Secrets: fakeSecrets{"webhook": testSecret, "gh": testToken}}
+}
+
+func mount(t *testing.T, apiURL string) (*githubflowbinding.Binding, *captureReg) {
+	t.Helper()
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{
+		DBPath: filepath.Join(t.TempDir(), "githubflow.db"), APIBaseURL: apiURL,
+	}, nil)
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, fn := range reg.bg {
+			_ = fn(ctx, nil)
+		}
+	})
+	return b, reg
+}
+
+func execStep(t *testing.T, reg *captureReg, stepType string, cfg map[string]any) (map[string]any, error) {
+	t.Helper()
+	exec := reg.steps[stepType]
+	if exec == nil {
+		t.Fatalf("missing step %s", stepType)
+	}
+	return exec.Execute(context.Background(), gate.StepSpec{Type: stepType, Config: cfg}, testState())
+}
+
+func TestConfigValidateAndDefaults(t *testing.T) {
+	cfg := githubflowbinding.DefaultConfig()
+	if cfg.DBPath != "./data/githubflow.db" {
+		t.Fatalf("unexpected default db path: %q", cfg.DBPath)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+	if err := (githubflowbinding.Config{}).Validate(); err == nil {
+		t.Fatal("expected empty db_path to fail")
+	}
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{}, nil)
+	if b.Name() != "githubflow" {
+		t.Fatalf("unexpected name %q", b.Name())
+	}
+}
+
+func TestRegisterStepsAndCapabilities(t *testing.T) {
+	_, reg := mount(t, "")
+	want := []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.execute"}
+	if len(reg.steps) != len(want) {
+		t.Fatalf("registered %d steps, want %d", len(reg.steps), len(want))
+	}
+	for _, name := range want {
+		exec := reg.steps[name]
+		if exec == nil {
+			t.Fatalf("missing %s", name)
+		}
+		caps := plugin.CapabilitiesOf(exec)
+		readOnly := name == "githubflow.get" || name == "githubflow.pr" || name == "githubflow.ci"
+		if caps.ReadOnly != readOnly || caps.Modes != plugin.StepBoth {
+			t.Fatalf("%s capabilities: %+v", name, caps)
+		}
+		if !caps.Allows(gate.KindCommand, gate.ModeAsync) {
+			t.Fatalf("%s should allow command/async", name)
+		}
+		if caps.Allows(gate.KindQuery, gate.ModeSync) != readOnly {
+			t.Fatalf("%s query allowance mismatch", name)
+		}
+	}
+}
+
+func TestAcceptWebhookPersistsAndDedups(t *testing.T) {
+	_, reg := mount(t, "")
+	payload := `{"action":"opened","number":12,"pull_request":{"number":12,"head":{"sha":"` + testSHA + `"}},"repository":{"name":"app","owner":{"login":"acme"}}}`
+	cfg := map[string]any{
+		"secret": secretRef("webhook"), "payload": payload,
+		"signature": ghsvc.SignPayload(testSecret, []byte(payload)),
+		"event":     ghsvc.EventPullRequest, "delivery_id": "deliv-1",
+	}
+	out, err := execStep(t, reg, "githubflow.accept", cfg)
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	if out["duplicate"] != false || out["pr_number"] != 12 || out["head_sha"] != testSHA || out["full_name"] != "acme/app" {
+		t.Fatalf("unexpected accept output: %#v", out)
+	}
+	again, err := execStep(t, reg, "githubflow.accept", cfg)
+	if err != nil {
+		t.Fatalf("duplicate accept: %v", err)
+	}
+	if again["duplicate"] != true {
+		t.Fatalf("expected duplicate delivery, got %#v", again)
+	}
+	if _, err := execStep(t, reg, "githubflow.accept", map[string]any{
+		"secret": secretRef("webhook"), "payload": payload, "signature": "sha256=00",
+		"event": ghsvc.EventPullRequest, "delivery_id": "deliv-bad",
+	}); !errors.Is(err, gate.ErrUnauthorized) {
+		t.Fatalf("expected unauthorized webhook, got %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.accept", map[string]any{
+		"secret": testSecret, "payload": payload, "signature": ghsvc.SignPayload(testSecret, []byte(payload)),
+		"event": ghsvc.EventPullRequest, "delivery_id": "deliv-plain",
+	}); !errors.Is(err, gate.ErrUnauthorized) {
+		t.Fatalf("plaintext webhook secret must be rejected, got %v", err)
+	}
+
+	ping := []byte(`{"zen":"Keep it logically awesome."}`)
+	pingOut, err := execStep(t, reg, "githubflow.accept", map[string]any{
+		"secret": secretRef("webhook"), "payload": ping,
+		"signature": ghsvc.SignPayload(testSecret, ping),
+		"event":     ghsvc.EventPing, "delivery_id": "deliv-ping",
+	})
+	if err != nil || pingOut["event"] != ghsvc.EventPing || pingOut["duplicate"] != false {
+		t.Fatalf("ping accept: %#v %v", pingOut, err)
+	}
+}
+
+func TestLockApproveRejectAndGet(t *testing.T) {
+	_, reg := mount(t, "")
+	locked, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-1", "action": "merge", "repo": "acme/app",
+		"pr_number": 12, "head_sha": testSHA, "environment": "prod",
+	})
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	if locked["status"] != "pending" || locked["head_sha"] != testSHA {
+		t.Fatalf("unexpected lock: %#v", locked)
+	}
+	dup, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-other", "action": "merge", "owner": "acme", "name": "app",
+		"pr_number": float64(12), "head_sha": testSHA, "environment": "prod",
+	})
+	if err != nil {
+		t.Fatalf("dedup lock: %v", err)
+	}
+	if dup["flow_id"] != "flow-1" {
+		t.Fatalf("dedup should return original flow, got %#v", dup)
+	}
+	got, err := execStep(t, reg, "githubflow.get", map[string]any{"flow_id": "flow-1"})
+	if err != nil || got["status"] != "pending" {
+		t.Fatalf("get: %#v %v", got, err)
+	}
+	approved, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-1", "reason": "human ok"})
+	if err != nil || approved["status"] != "approved" {
+		t.Fatalf("approve: %#v %v", approved, err)
+	}
+	if _, err := execStep(t, reg, "githubflow.reject", map[string]any{"flow_id": "flow-1"}); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("reject after approve should fail, got %v", err)
+	}
+
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-rel", "action": "release", "repo": "acme/app",
+		"head_sha": testSHA, "release_tag": "v1.0.0",
+	}); err != nil {
+		t.Fatalf("release lock: %v", err)
+	}
+	rejected, err := execStep(t, reg, "githubflow.reject", map[string]any{"flow_id": "flow-rel", "reason": "no"})
+	if err != nil || rejected["status"] != "rejected" {
+		t.Fatalf("reject: %#v %v", rejected, err)
+	}
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{"action": "merge", "repo": "acme/app"}); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("incomplete lock should fail, got %v", err)
+	}
+}
+
+func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+	_, reg := mount(t, srv.URL)
+
+	pr, err := execStep(t, reg, "githubflow.pr", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "token": secretRef("gh"),
+	})
+	if err != nil {
+		t.Fatalf("pr: %v", err)
+	}
+	if pr["head_sha"] != testSHA || pr["title"] != "ship it" {
+		t.Fatalf("unexpected pr: %#v", pr)
+	}
+	ci, err := execStep(t, reg, "githubflow.ci", map[string]any{
+		"owner": "acme", "repo": "app", "pr_number": 12, "token": secretRef("gh"),
+	})
+	if err != nil {
+		t.Fatalf("ci: %v", err)
+	}
+	if ci["passed"] != true || ci["state"] != ghsvc.CISuccess {
+		t.Fatalf("unexpected ci: %#v", ci)
+	}
+	if auth, _ := mock.lastAuth.Load().(string); auth != "Bearer "+testToken {
+		t.Fatalf("expected bearer token injection, got %q", auth)
+	}
+	raw, _ := json.Marshal([]any{pr, ci})
+	if strings.Contains(string(raw), testToken) {
+		t.Fatalf("token leaked in query output: %s", raw)
+	}
+	if _, err := execStep(t, reg, "githubflow.pr", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "token": testToken,
+	}); !errors.Is(err, gate.ErrUnauthorized) {
+		t.Fatalf("plaintext github token must be rejected, got %v", err)
+	}
+	anon, err := execStep(t, reg, "githubflow.pr", map[string]any{"repo": "acme/app", "pr_number": 12})
+	if err != nil || anon["head_sha"] != testSHA {
+		t.Fatalf("0-token pr query: %#v %v", anon, err)
+	}
+	if auth, _ := mock.lastAuth.Load().(string); auth != "" {
+		t.Fatalf("0-token query must not send Authorization, got %q", auth)
+	}
+}
+
+func TestExecuteApprovedMergeAndRelease(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+	_, reg := mount(t, srv.URL)
+
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-merge", "action": "merge", "repo": "acme/app", "pr_number": 12, "head_sha": testSHA,
+	}); err != nil {
+		t.Fatalf("lock merge: %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.execute", map[string]any{
+		"flow_id": "flow-merge", "token": secretRef("gh"),
+	}); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("pending flow must not execute, got %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-merge"}); err != nil {
+		t.Fatalf("approve merge: %v", err)
+	}
+	merged, err := execStep(t, reg, "githubflow.execute", map[string]any{
+		"flow_id": "flow-merge", "token": secretRef("gh"), "merge_method": "squash",
+	})
+	if err != nil {
+		t.Fatalf("execute merge: %v", err)
+	}
+	if merged["status"] != "executed" || mock.mergeHits.Load() != 1 {
+		t.Fatalf("merge result %#v hits=%d", merged, mock.mergeHits.Load())
+	}
+	again, err := execStep(t, reg, "githubflow.execute", map[string]any{
+		"flow_id": "flow-merge", "token": secretRef("gh"),
+	})
+	if err != nil || again["status"] != "executed" || mock.mergeHits.Load() != 1 {
+		t.Fatalf("idempotent merge: %#v %v hits=%d", again, err, mock.mergeHits.Load())
+	}
+
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-stale", "action": "merge", "repo": "acme/app", "pr_number": 12, "head_sha": otherSHA,
+	}); err != nil {
+		t.Fatalf("lock stale: %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-stale"}); err != nil {
+		t.Fatalf("approve stale: %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.execute", map[string]any{
+		"flow_id": "flow-stale", "token": secretRef("gh"),
+	}); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("SHA mismatch should fail, got %v", err)
+	}
+	stale, err := execStep(t, reg, "githubflow.get", map[string]any{"flow_id": "flow-stale"})
+	if err != nil || stale["status"] != "failed" {
+		t.Fatalf("stale flow should be failed: %#v %v", stale, err)
+	}
+
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-rel", "action": "release", "repo": "acme/app", "head_sha": testSHA, "release_tag": "v1.0.0",
+	}); err != nil {
+		t.Fatalf("lock release: %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-rel"}); err != nil {
+		t.Fatalf("approve release: %v", err)
+	}
+	rel, err := execStep(t, reg, "githubflow.execute", map[string]any{
+		"flow_id": "flow-rel", "token": secretRef("gh"),
+	})
+	if err != nil || rel["status"] != "executed" || mock.releaseHits.Load() != 1 {
+		t.Fatalf("release: %#v %v hits=%d", rel, err, mock.releaseHits.Load())
+	}
+	raw, _ := json.Marshal([]any{merged, rel})
+	if strings.Contains(string(raw), testToken) {
+		t.Fatalf("token leaked in execute output: %s", raw)
+	}
+}
+
+func TestExecuteInputsFallbackAndMissingFlow(t *testing.T) {
+	_, reg := mount(t, "")
+	exec := reg.steps["githubflow.get"]
+	_, err := exec.Execute(context.Background(), gate.StepSpec{Type: "githubflow.get"}, &plugin.StepState{
+		Inputs: map[string]any{"flow_id": "missing"},
+	})
+	if !errors.Is(err, gate.ErrNotFound) {
+		t.Fatalf("expected not found, got %v", err)
+	}
+	if _, err := execStep(t, reg, "githubflow.get", nil); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("missing flow_id: %v", err)
+	}
+}

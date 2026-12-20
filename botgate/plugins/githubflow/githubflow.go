@@ -1,0 +1,300 @@
+package githubflowbinding
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+	ghsvc "github.com/SongZihuan/hbots/botgate/pkg/services/githubflow"
+)
+
+// Binding wraps pkg/services/githubflow as a BotGate connector plugin.
+type Binding struct {
+	cfg    Config
+	store  *ghsvc.Store
+	client *ghsvc.Client
+}
+
+var _ plugin.Plugin = (*Binding)(nil)
+
+type Config struct {
+	DBPath     string `koanf:"db_path" json:"db_path" yaml:"db_path"`
+	APIBaseURL string `koanf:"api_base_url" json:"api_base_url" yaml:"api_base_url"`
+}
+
+func DefaultConfig() Config { return Config{DBPath: "./data/githubflow.db"} }
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.DBPath) == "" {
+		return fmt.Errorf("db_path is required")
+	}
+	return nil
+}
+func NewWithConfig(cfg Config, hc *http.Client) *Binding {
+	if strings.TrimSpace(cfg.DBPath) == "" {
+		cfg.DBPath = DefaultConfig().DBPath
+	}
+	return &Binding{cfg: cfg, client: ghsvc.NewClient(cfg.APIBaseURL, hc)}
+}
+func (b *Binding) Name() string { return "githubflow" }
+func (b *Binding) Register(r plugin.Registrar) error {
+	if err := b.open(); err != nil {
+		return err
+	}
+	for _, t := range []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.execute"} {
+		r.RegisterStep(&stepExec{b, t})
+	}
+	r.AddBackground("githubflow-db-lifecycle", func(ctx context.Context, _ plugin.Host) error {
+		<-ctx.Done()
+		return b.close()
+	})
+	return nil
+}
+func (b *Binding) open() error {
+	if b.store != nil {
+		return nil
+	}
+	st, err := ghsvc.OpenStore(b.cfg.DBPath)
+	if err == nil {
+		b.store = st
+	}
+	return err
+}
+func (b *Binding) close() (err error) {
+	if b.store != nil {
+		err, b.store = b.store.Close(), nil
+	}
+	return err
+}
+
+type stepExec struct {
+	b *Binding
+	t string
+}
+
+func (e *stepExec) Type() string { return e.t }
+func (e *stepExec) Capabilities() plugin.StepCapabilities {
+	return plugin.StepCapabilities{ReadOnly: e.t == "githubflow.get" || e.t == "githubflow.pr" || e.t == "githubflow.ci", Modes: plugin.StepBoth}
+}
+func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
+	if err := e.b.open(); err != nil {
+		return nil, err
+	}
+	switch e.t {
+	case "githubflow.accept":
+		return e.accept(ctx, step, state)
+	case "githubflow.lock":
+		return e.lock(ctx, step, state)
+	case "githubflow.approve":
+		return e.transition(ctx, step, state, ghsvc.StatusApproved)
+	case "githubflow.reject":
+		return e.transition(ctx, step, state, ghsvc.StatusRejected)
+	case "githubflow.get":
+		id, err := flowID(step, state)
+		if err != nil {
+			return nil, err
+		}
+		rec, err := e.b.store.GetFlow(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return flowOut(rec), nil
+	case "githubflow.pr", "githubflow.ci":
+		return e.query(ctx, step, state)
+	case "githubflow.execute":
+		return e.execute(ctx, step, state)
+	default:
+		return nil, fmt.Errorf("unknown githubflow step %q", e.t)
+	}
+}
+
+func (e *stepExec) accept(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
+	secret, err := resolveSecret(ctx, first(step, state, "secret"), state, true)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := payloadBytes(first(step, state, "payload"))
+	if err != nil {
+		return nil, err
+	}
+	ev, err := ghsvc.AcceptWebhook(secret, str(first(step, state, "signature")), str(first(step, state, "event")), str(first(step, state, "delivery_id")), payload)
+	if err != nil {
+		return nil, err
+	}
+	inserted, err := e.b.store.RecordDelivery(ctx, ev.DeliveryID, ev.Type)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"delivery_id": ev.DeliveryID, "event": ev.Type, "action": ev.Action, "owner": ev.Repo.Owner, "repo": ev.Repo.Name, "full_name": ev.Repo.FullName(), "pr_number": ev.PRNumber, "head_sha": ev.HeadSHA, "release_tag": ev.ReleaseTag, "duplicate": !inserted}, nil
+}
+
+func (e *stepExec) lock(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
+	repo, err := repoOf(step, state)
+	if err != nil {
+		return nil, err
+	}
+	action, sha := str(first(step, state, "action")), str(first(step, state, "head_sha"))
+	lock := ghsvc.ApprovalLock{Action: action, Owner: repo.Owner, Name: repo.Name, HeadSHA: sha, Environment: str(first(step, state, "environment")), ReleaseTag: str(first(step, state, "release_tag")), PRNumber: asInt(first(step, state, "pr_number"))}
+	if (action != ghsvc.ActionMerge && action != ghsvc.ActionRelease) || sha == "" || (action == ghsvc.ActionMerge && lock.PRNumber <= 0) || (action == ghsvc.ActionRelease && lock.ReleaseTag == "") {
+		return nil, fmt.Errorf("%w: lock requires action, head_sha, and merge pr_number or release_tag", gate.ErrInvalidState)
+	}
+	id := str(first(step, state, "flow_id"))
+	if id == "" {
+		id = fmt.Sprintf("ghf_%d", time.Now().UnixNano())
+	}
+	rec, err := e.b.store.PutFlow(ctx, &ghsvc.FlowRecord{ID: id, DeliveryID: str(first(step, state, "delivery_id")), Lock: lock, Status: ghsvc.StatusPending})
+	if err != nil {
+		return nil, err
+	}
+	return flowOut(rec), nil
+}
+
+func (e *stepExec) transition(ctx context.Context, step gate.StepSpec, state *plugin.StepState, to ghsvc.ApprovalStatus) (map[string]any, error) {
+	id, err := flowID(step, state)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := e.b.store.UpdateFlowIf(ctx, id, ghsvc.StatusPending, to, str(first(step, state, "reason")))
+	if err != nil {
+		return nil, err
+	}
+	rec, err := e.b.store.GetFlow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !ok && rec.Status != to {
+		return nil, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, id, rec.Status)
+	}
+	return flowOut(rec), nil
+}
+
+func (e *stepExec) query(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
+	token, err := resolveSecret(ctx, first(step, state, "token"), state, false)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := repoOf(step, state)
+	if err != nil {
+		return nil, err
+	}
+	n := asInt(first(step, state, "pr_number"))
+	if n <= 0 {
+		return nil, fmt.Errorf("%w: pr_number is required", gate.ErrInvalidState)
+	}
+	if e.t == "githubflow.pr" {
+		pr, err := e.b.client.GetPR(ctx, token, repo.Owner, repo.Name, n)
+		if err != nil {
+			return nil, err
+		}
+		return prOut(pr), nil
+	}
+	pr, st, err := e.b.client.GetPRChecks(ctx, token, repo.Owner, repo.Name, n)
+	if err != nil {
+		return nil, err
+	}
+	out := checksOut(st)
+	out["pr"] = prOut(pr)
+	return out, nil
+}
+
+func (e *stepExec) execute(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
+	token, err := resolveSecret(ctx, first(step, state, "token"), state, true)
+	if err != nil {
+		return nil, err
+	}
+	id, err := flowID(step, state)
+	if err != nil {
+		return nil, err
+	}
+	rec, err := ghsvc.ExecuteApproved(ctx, e.b.store, e.b.client, token, id, str(first(step, state, "merge_method")))
+	if err != nil {
+		return nil, err
+	}
+	return flowOut(rec), nil
+}
+
+func resolveSecret(ctx context.Context, raw any, state *plugin.StepState, required bool) (string, error) {
+	if raw == nil && !required {
+		return "", nil
+	}
+	if raw == nil {
+		return "", fmt.Errorf("%w: secret ref is required", gate.ErrUnauthorized)
+	}
+	if _, ok := raw.(string); ok {
+		return "", fmt.Errorf("%w: secrets must be SecretRef markers", gate.ErrUnauthorized)
+	}
+	var resolver plugin.ValueResolver
+	if state != nil {
+		resolver = state.Secrets
+	}
+	resolved, err := plugin.ResolveSecrets(ctx, raw, resolver)
+	if err != nil {
+		return "", err
+	}
+	val, _ := resolved.(string)
+	if required && val == "" {
+		return "", fmt.Errorf("%w: empty secret", gate.ErrUnauthorized)
+	}
+	return val, nil
+}
+
+func repoOf(step gate.StepSpec, state *plugin.StepState) (ghsvc.Repo, error) {
+	if full := str(first(step, state, "repo")); strings.Contains(full, "/") {
+		return ghsvc.ParseRepo(full)
+	}
+	name := str(first(step, state, "name"))
+	if name == "" {
+		name = str(first(step, state, "repo"))
+	}
+	return ghsvc.ParseRepo(str(first(step, state, "owner")) + "/" + name)
+}
+func flowID(step gate.StepSpec, state *plugin.StepState) (string, error) {
+	if id := str(first(step, state, "flow_id")); id != "" {
+		return id, nil
+	}
+	return "", fmt.Errorf("%w: flow_id is required", gate.ErrInvalidState)
+}
+func first(step gate.StepSpec, state *plugin.StepState, key string) any {
+	if step.Config != nil && step.Config[key] != nil {
+		return step.Config[key]
+	}
+	if state != nil {
+		return state.Inputs[key]
+	}
+	return nil
+}
+func payloadBytes(v any) ([]byte, error) {
+	if b, ok := v.([]byte); ok {
+		return b, nil
+	}
+	if s, ok := v.(string); ok {
+		return []byte(s), nil
+	}
+	return nil, fmt.Errorf("%w: payload must be the raw webhook body", gate.ErrInvalidState)
+}
+func flowOut(rec *ghsvc.FlowRecord) map[string]any {
+	return map[string]any{"flow_id": rec.ID, "status": string(rec.Status), "reason": rec.Reason, "dedup_key": rec.DedupKey, "action": rec.Lock.Action, "owner": rec.Lock.Owner, "repo": rec.Lock.Name, "pr_number": rec.Lock.PRNumber, "head_sha": rec.Lock.HeadSHA, "environment": rec.Lock.Environment, "release_tag": rec.Lock.ReleaseTag}
+}
+func prOut(pr *ghsvc.PR) map[string]any {
+	return map[string]any{"number": pr.Number, "state": pr.State, "merged": pr.Merged, "title": pr.Title, "head_sha": pr.HeadSHA, "head_ref": pr.HeadRef, "base_ref": pr.BaseRef, "html_url": pr.HTMLURL, "merge_sha": pr.MergeSHA}
+}
+func checksOut(st *ghsvc.ChecksStatus) map[string]any {
+	checks := make([]map[string]any, 0, len(st.Checks))
+	for _, c := range st.Checks {
+		checks = append(checks, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion})
+	}
+	return map[string]any{"sha": st.SHA, "state": st.State, "passed": st.Passed, "combined": st.CombinedState, "checks": checks, "check_count": st.CheckCount, "status_count": st.StatusCount}
+}
+func str(v any) string { s, _ := v.(string); return strings.TrimSpace(s) }
+func asInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case float64:
+		return int(n)
+	}
+	return 0
+}
