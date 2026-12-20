@@ -1,4 +1,3 @@
-// Package githubflow holds GitHubFlow domain types, webhook verification, and idempotent SQLite storage.
 package githubflow
 
 import (
@@ -26,7 +25,6 @@ const (
 	EventPing, SignatureHeader     = "ping", "X-Hub-Signature-256"
 )
 
-// ApprovalStatus is the lifecycle of a PR or Release approval flow.
 type ApprovalStatus string
 
 const (
@@ -39,7 +37,6 @@ func (s ApprovalStatus) Valid() bool {
 	return s == StatusPending || s == StatusApproved || s == StatusRejected || s == StatusExecuted || s == StatusFailed
 }
 
-// Repo identifies a GitHub repository.
 type Repo struct{ Owner, Name string }
 
 func (r Repo) FullName() string {
@@ -48,7 +45,6 @@ func (r Repo) FullName() string {
 	}
 	return r.Owner + "/" + r.Name
 }
-
 func ParseRepo(full string) (Repo, error) {
 	owner, name, ok := strings.Cut(strings.TrimSpace(full), "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
@@ -57,16 +53,15 @@ func ParseRepo(full string) (Repo, error) {
 	return Repo{Owner: owner, Name: name}, nil
 }
 
-// ApprovalLock is the gateway-generated structured approval payload.
 type ApprovalLock struct {
-	Action, Owner, Name, HeadSHA, Environment string
-	PRNumber                                  int
+	Action, Owner, Name, HeadSHA, Environment, ReleaseTag string
+	PRNumber                                              int
 }
 
 func (l ApprovalLock) Repo() Repo { return Repo{Owner: l.Owner, Name: l.Name} }
-
+func norm(s string) string        { return strings.ToLower(strings.TrimSpace(s)) }
 func (l ApprovalLock) DedupKey() string {
-	return fmt.Sprintf("%s:%s:%d:%s:%s", strings.TrimSpace(l.Action), l.Repo().FullName(), l.PRNumber, strings.ToLower(strings.TrimSpace(l.HeadSHA)), strings.TrimSpace(l.Environment))
+	return fmt.Sprintf("%s:%s/%s:%d:%s:%s:%s", strings.TrimSpace(l.Action), norm(l.Owner), norm(l.Name), l.PRNumber, norm(l.HeadSHA), strings.TrimSpace(l.Environment), strings.TrimSpace(l.ReleaseTag))
 }
 
 type Event struct {
@@ -74,7 +69,6 @@ type Event struct {
 	Repo                                          Repo
 	PRNumber                                      int
 }
-
 type FlowRecord struct {
 	ID, DedupKey, DeliveryID, Reason string
 	Lock                             ApprovalLock
@@ -82,6 +76,10 @@ type FlowRecord struct {
 	CreatedAt, UpdatedAt             time.Time
 }
 
+func isCommitSHA(s string) bool {
+	_, err := hex.DecodeString(strings.TrimSpace(s))
+	return len(strings.TrimSpace(s)) == 40 && err == nil
+}
 func MatchSHA(current, expected string) error {
 	cur, exp := strings.TrimSpace(current), strings.TrimSpace(expected)
 	if exp == "" {
@@ -92,14 +90,11 @@ func MatchSHA(current, expected string) error {
 	}
 	return nil
 }
-
 func SignPayload(secret string, payload []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(payload)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
-
-// VerifySignature checks X-Hub-Signature-256 with a constant-time HMAC compare.
 func VerifySignature(secret string, payload []byte, signature string) error {
 	if strings.TrimSpace(secret) == "" {
 		return fmt.Errorf("%w: missing webhook secret", gate.ErrUnauthorized)
@@ -119,12 +114,9 @@ func VerifySignature(secret string, payload []byte, signature string) error {
 	}
 	return nil
 }
-
 func asMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
 func asStr(v any) string         { s, _ := v.(string); return s }
 func asInt(v any) int            { n, _ := v.(float64); return int(n) }
-
-// ParseEvent decodes a GitHub webhook payload into a domain Event.
 func ParseEvent(eventType, deliveryID string, payload []byte) (*Event, error) {
 	eventType, deliveryID = strings.TrimSpace(eventType), strings.TrimSpace(deliveryID)
 	if eventType == "" || deliveryID == "" {
@@ -148,11 +140,12 @@ func ParseEvent(eventType, deliveryID string, payload []byte) (*Event, error) {
 		ev.PRNumber = asInt(raw["number"])
 	}
 	if ev.HeadSHA == "" {
-		ev.HeadSHA = asStr(rel["target_commitish"])
+		if sha := strings.TrimSpace(asStr(rel["target_commitish"])); isCommitSHA(sha) {
+			ev.HeadSHA = sha
+		}
 	}
 	return ev, nil
 }
-
 func AcceptWebhook(secret, signature, eventType, deliveryID string, payload []byte) (*Event, error) {
 	if err := VerifySignature(secret, payload, signature); err != nil {
 		return nil, err
@@ -160,10 +153,8 @@ func AcceptWebhook(secret, signature, eventType, deliveryID string, payload []by
 	return ParseEvent(eventType, deliveryID, payload)
 }
 
-// Store persists webhook deliveries and approval/release flow records in SQLite.
 type Store struct{ db *sql.DB }
 
-// OpenStore opens (or creates) githubflow.db at path. Use ":memory:" for tests.
 func OpenStore(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("githubflow store path is required")
@@ -175,7 +166,7 @@ func OpenStore(path string) (*Store, error) {
 	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
-		return nil, fmt.Errorf("open githubflow sqlite: %w", err)
+		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	schema := `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
@@ -183,11 +174,10 @@ CREATE TABLE IF NOT EXISTS deliveries (delivery_id TEXT PRIMARY KEY, event_type 
 CREATE TABLE IF NOT EXISTS flows (id TEXT PRIMARY KEY, dedup_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL);`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("migrate githubflow schema: %w", err)
+		return nil, err
 	}
 	return &Store{db: db}, nil
 }
-
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
@@ -202,7 +192,6 @@ func (s *Store) conn() (*sql.DB, error) {
 	}
 	return s.db, nil
 }
-
 func (s *Store) RecordDelivery(ctx context.Context, deliveryID, eventType string) (bool, error) {
 	db, err := s.conn()
 	if err != nil {
@@ -218,7 +207,6 @@ func (s *Store) RecordDelivery(ctx context.Context, deliveryID, eventType string
 	n, err := res.RowsAffected()
 	return n == 1, err
 }
-
 func (s *Store) PutFlow(ctx context.Context, rec *FlowRecord) (*FlowRecord, error) {
 	db, err := s.conn()
 	if err != nil {
@@ -250,11 +238,9 @@ func (s *Store) PutFlow(ctx context.Context, rec *FlowRecord) (*FlowRecord, erro
 	}
 	return s.GetFlowByDedupKey(ctx, rec.DedupKey)
 }
-
 func (s *Store) GetFlow(ctx context.Context, id string) (*FlowRecord, error) {
 	return s.lookup(ctx, `SELECT payload FROM flows WHERE id = ?`, id)
 }
-
 func (s *Store) GetFlowByDedupKey(ctx context.Context, key string) (*FlowRecord, error) {
 	return s.lookup(ctx, `SELECT payload FROM flows WHERE dedup_key = ?`, key)
 }
@@ -264,37 +250,47 @@ func (s *Store) lookup(ctx context.Context, query, arg string) (*FlowRecord, err
 		return nil, err
 	}
 	var payload string
-	err = db.QueryRowContext(ctx, query, arg).Scan(&payload)
-	if errors.Is(err, sql.ErrNoRows) {
+	if err = db.QueryRowContext(ctx, query, arg).Scan(&payload); errors.Is(err, sql.ErrNoRows) {
 		return nil, gate.ErrNotFound
-	}
-	if err != nil {
+	} else if err != nil {
 		return nil, err
 	}
 	var rec FlowRecord
-	if err := json.Unmarshal([]byte(payload), &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
+	return &rec, json.Unmarshal([]byte(payload), &rec)
 }
-
 func (s *Store) UpdateFlowStatus(ctx context.Context, id string, status ApprovalStatus, reason string) error {
 	if !status.Valid() {
 		return fmt.Errorf("%w: invalid flow status %q", gate.ErrInvalidState, status)
-	}
-	rec, err := s.GetFlow(ctx, id)
-	if err != nil {
-		return err
-	}
-	rec.Status, rec.Reason, rec.UpdatedAt = status, reason, time.Now().UTC()
-	payload, err := json.Marshal(rec)
-	if err != nil {
-		return err
 	}
 	db, err := s.conn()
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(payload), id)
-	return err
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var payload string
+	if err = tx.QueryRowContext(ctx, `SELECT payload FROM flows WHERE id = ?`, id).Scan(&payload); errors.Is(err, sql.ErrNoRows) {
+		return gate.ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	var rec FlowRecord
+	if err := json.Unmarshal([]byte(payload), &rec); err != nil {
+		return err
+	}
+	if !rec.Status.Valid() {
+		return fmt.Errorf("%w: invalid stored flow status %q", gate.ErrInvalidState, rec.Status)
+	}
+	rec.Status, rec.Reason, rec.UpdatedAt = status, reason, time.Now().UTC()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(raw), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
