@@ -117,7 +117,7 @@ func newServeCmd() *cobra.Command {
 				return fmt.Errorf("serve --validate 只校验配置文件，不能与 --set 同时使用")
 			}
 			for _, env := range os.Environ() {
-				if strings.HasPrefix(env, "BOTGATE_") {
+				if name, _, _ := strings.Cut(env, "="); strings.HasPrefix(name, "BOTGATE_") && strings.Contains(name, "__") {
 					return fmt.Errorf("serve --validate 只校验配置文件，请先取消 BOTGATE_* 覆盖或把生效值写回 config.yaml")
 				}
 			}
