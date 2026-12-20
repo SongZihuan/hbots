@@ -77,8 +77,9 @@ type FlowRecord struct {
 }
 
 func isCommitSHA(s string) bool {
-	_, err := hex.DecodeString(strings.TrimSpace(s))
-	return len(strings.TrimSpace(s)) == 40 && err == nil
+	s = strings.TrimSpace(s)
+	_, err := hex.DecodeString(s)
+	return (len(s) == 40 || len(s) == 64) && err == nil
 }
 func MatchSHA(current, expected string) error {
 	cur, exp := strings.TrimSpace(current), strings.TrimSpace(expected)
