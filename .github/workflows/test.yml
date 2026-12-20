@@ -27,6 +27,20 @@ jobs:
         with:
           go-version-file: botgate/go.mod
           cache-dependency-path: botgate/go.sum
+      - name: 检查 Go 工作区同步
+        run: |
+          go work sync
+          dirty="$(git status --porcelain -- go.work go.work.sum ':(glob)**/go.mod' ':(glob)**/go.sum')"
+          if [ -n "${dirty}" ]; then
+            echo "检测到 Go 工作区文件有未提交变更。请先在本地运行 go work sync，确认 go.work、go.work.sum 与各模块 go.mod / go.sum 无 diff 后再提交。"
+            echo "git status --porcelain:"
+            printf '%s\n' "${dirty}"
+            echo "git diff:"
+            git diff -- go.work go.work.sum ':(glob)**/go.mod' ':(glob)**/go.sum'
+            echo "未跟踪文件:"
+            git ls-files --others --exclude-standard -- go.work go.work.sum ':(glob)**/go.mod' ':(glob)**/go.sum'
+            exit 1
+          fi
       - name: 运行代码检查
         uses: golangci/golangci-lint-action@v10.0.0
         with:
