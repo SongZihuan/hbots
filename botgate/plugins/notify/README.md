@@ -6,11 +6,11 @@
 
 | Step | 只读 | 作用 |
 | :--- | :--- | :--- |
-| `env.notify.send` | 否 | 按适配器 POST 出站通知；配置了签名密钥时写入 `X-BotGate-Timestamp` / `X-BotGate-Signature`；成功后写入目标收件箱 |
+| `env.notify.send` | 否 | 先写入目标收件箱，再按适配器 POST 出站通知；配置了签名密钥时写入 `X-BotGate-Timestamp` / `X-BotGate-Signature`。`idempotency_key` 同时约束外发与收件箱，避免重复写入 |
 | `env.notify.verify` | 是 | 校验回调时间窗签名，解析 JSON，并对敏感字段脱敏 |
 | `env.notify.pull` | 是 | 仅返回 `vars.runner.actor_id` 自己的事件；请求他人 `target_id` 会得到未授权 |
 
-出站 payload 会走 notify 脱敏：`token`、`secret` 等敏感键变为 `[REDACTED]`，`SecretRef` 只保留 `<secret:...>` 引用。插件不会在投递前解包密文。
+出站 payload 会走 notify 脱敏：`token`、`secret` 等敏感键变为 `[REDACTED]`，`SecretRef` 只保留 `<secret:...>` 引用。插件不会在投递前解包密文。`url` 若出现则必须是字符串；非字符串（含 Secret marker）会直接报错，不会回落到 `webhook_url`。
 
 ## 配置
 
@@ -21,7 +21,7 @@ plugins:
     config:
       db_path: ./data/notify.db
       adapter: webhook          # webhook / dingtalk / feishu / slack
-      webhook_url: ""           # 步骤未传 url 时的默认出站地址
+      webhook_url: ""           # 默认出站地址；工作区/Demo 流水线只使用该配置，不接受调用方任意 url
       action_url: ""            # 写入 payload.action_url，作为审批操作入口
       signing_secret_env: NOTIFY_SIGNING_SECRET
       timeout: 10s
