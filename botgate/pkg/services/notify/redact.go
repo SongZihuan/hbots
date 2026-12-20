@@ -3,7 +3,7 @@ package notify
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -21,34 +21,7 @@ var sensitiveKeys = map[string]struct{}{
 	"x_api_key": {},
 }
 
-func RedactValue(v any) any {
-	if decoded, ok := decodeUseNumber(v); ok {
-		v = decoded
-	}
-	switch val := v.(type) {
-	case map[string]any:
-		if redacted, ok := redactSecretMarker(val); ok {
-			return redacted
-		}
-		out := make(map[string]any, len(val))
-		for k, item := range val {
-			if isSensitiveKey(k) {
-				out[k] = redactSensitiveValue(item)
-				continue
-			}
-			out[k] = RedactValue(item)
-		}
-		return out
-	case []any:
-		out := make([]any, len(val))
-		for i, item := range val {
-			out[i] = RedactValue(item)
-		}
-		return out
-	default:
-		return v
-	}
-}
+func RedactValue(v any) any { return redactSeen(v, map[uintptr]any{}) }
 func RedactMap(in map[string]any) map[string]any {
 	if in == nil {
 		return map[string]any{}
@@ -66,8 +39,7 @@ func RedactHeaders(headers map[string]string) map[string]string {
 	out := make(map[string]string, len(headers))
 	for k, v := range headers {
 		if isSensitiveKey(k) {
-			out[k] = RedactedPlaceholder
-			continue
+			v = RedactedPlaceholder
 		}
 		out[k] = v
 	}
@@ -79,13 +51,47 @@ func isSensitiveKey(key string) bool {
 }
 func decodeUseNumber(v any) (any, bool) {
 	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, false
-	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var decoded any
-	return decoded, dec.Decode(&decoded) == nil
+	return decoded, err == nil && dec.Decode(&decoded) == nil
+}
+func redactSeen(v any, seen map[uintptr]any) any {
+	if decoded, ok := decodeUseNumber(v); ok {
+		v = decoded
+	}
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || rv.Kind() != reflect.Map && rv.Kind() != reflect.Slice {
+		return v
+	}
+	ptr := rv.Pointer()
+	if prev, dup := seen[ptr]; dup {
+		return prev
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		if redacted, ok := redactSecretMarker(val); ok {
+			return redacted
+		}
+		out := make(map[string]any, len(val))
+		seen[ptr] = out
+		for k, item := range val {
+			if isSensitiveKey(k) {
+				out[k] = redactSensitiveValue(item)
+				continue
+			}
+			out[k] = redactSeen(item, seen)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		seen[ptr] = out
+		for i, item := range val {
+			out[i] = redactSeen(item, seen)
+		}
+		return out
+	}
+	return v
 }
 func redactSecretMarker(val map[string]any) (string, bool) {
 	if len(val) != 1 {
@@ -118,16 +124,12 @@ func asMap(v any) (map[string]any, bool) {
 	m, isMap := decoded.(map[string]any)
 	return m, ok && isMap
 }
-
 func formatSecretRef(raw any) string {
 	m, ok := asMap(raw)
 	if !ok {
 		return "<secret:redacted>"
 	}
 	ns, _ := m["ns"].(string)
-	if ns == "" {
-		ns, _ = m["namespace"].(string)
-	}
 	key, _ := m["key"].(string)
 	if key == "" {
 		return "<secret:redacted>"
@@ -135,7 +137,7 @@ func formatSecretRef(raw any) string {
 	if ns != "" {
 		key = ns + "." + key
 	}
-	return fmt.Sprintf("<secret:%s>", key)
+	return "<secret:" + key + ">"
 }
 func formatSecretTemplate(raw any) string {
 	m, ok := asMap(raw)
@@ -143,12 +145,10 @@ func formatSecretTemplate(raw any) string {
 		return "<secret:template>"
 	}
 	out, _ := m["template"].(string)
-	refs, _ := m["refs"].([]any)
+	decoded, _ := decodeUseNumber(m["refs"])
+	refs, _ := decoded.([]any)
 	for _, rr := range refs {
 		out = strings.Replace(out, "{}", formatSecretRef(rr), 1)
-	}
-	if out == "" {
-		return "<secret:template>"
 	}
 	return out
 }

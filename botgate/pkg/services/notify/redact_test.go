@@ -302,3 +302,34 @@ func TestBuildBodyRejectsUnserializablePayloadWithoutPlaceholder(t *testing.T) {
 		t.Fatalf("error path leaked token: %s", body)
 	}
 }
+
+func TestRedactMapStopsOnCyclicPayload(t *testing.T) {
+	payload := map[string]any{"token": "tok_live_example", "ok": true}
+	payload["self"] = payload
+	got := notify.RedactMap(payload)
+	if got["token"] != notify.RedactedPlaceholder || got["ok"] != true {
+		t.Fatalf("cyclic payload not redacted safely: %#v", got)
+	}
+	ad, err := notify.LookupAdapter("webhook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := ad.BuildBody(notify.Envelope(notify.Message{
+		To: "bot-1", Kind: "bot.callback", Payload: payload,
+	}))
+	if err == nil {
+		t.Fatalf("BuildBody succeeded on cyclic payload: %s", body)
+	}
+}
+
+func TestFormatSecretTemplateAcceptsTypedRefSlice(t *testing.T) {
+	got := notify.RedactMap(map[string]any{
+		"$botgate_secret_tpl": map[string]any{
+			"template": "Bearer {}",
+			"refs":     []map[string]any{{"ns": "prod", "key": "api"}},
+		},
+	})
+	if got[notify.RedactedPayloadKey] != "Bearer <secret:prod.api>" {
+		t.Fatalf("typed template refs ignored: %#v", got)
+	}
+}
