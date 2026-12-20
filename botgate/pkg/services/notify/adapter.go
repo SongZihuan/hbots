@@ -19,16 +19,19 @@ type Message struct {
 	Payload map[string]any `json:"payload,omitempty"`
 }
 type DeliveryRequest struct {
-	URL     string
-	Adapter string
-	Message Message
-	Headers map[string]string
+	URL            string
+	Adapter        string
+	Message        Message
+	Headers        map[string]string
+	IdempotencyKey string
 }
 type DeliveryResult struct {
 	StatusCode int
 	Body       []byte
 	Adapter    string
 	Signed     bool
+	Attempts   int
+	Delivered  bool
 }
 type Adapter interface {
 	Name() string
