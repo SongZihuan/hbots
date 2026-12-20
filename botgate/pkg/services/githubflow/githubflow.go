@@ -260,38 +260,51 @@ func (s *Store) lookup(ctx context.Context, query, arg string) (*FlowRecord, err
 	return &rec, json.Unmarshal([]byte(payload), &rec)
 }
 func (s *Store) UpdateFlowStatus(ctx context.Context, id string, status ApprovalStatus, reason string) error {
-	if !status.Valid() {
-		return fmt.Errorf("%w: invalid flow status %q", gate.ErrInvalidState, status)
+	_, err := s.casFlow(ctx, id, "", status, reason)
+	return err
+}
+func (s *Store) UpdateFlowIf(ctx context.Context, id string, from, to ApprovalStatus, reason string) (bool, error) {
+	if !from.Valid() {
+		return false, fmt.Errorf("%w: invalid flow status %q", gate.ErrInvalidState, from)
+	}
+	return s.casFlow(ctx, id, from, to, reason)
+}
+func (s *Store) casFlow(ctx context.Context, id string, from, to ApprovalStatus, reason string) (bool, error) {
+	if !to.Valid() {
+		return false, fmt.Errorf("%w: invalid flow status %q", gate.ErrInvalidState, to)
 	}
 	db, err := s.conn()
 	if err != nil {
-		return err
+		return false, err
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var payload string
 	if err = tx.QueryRowContext(ctx, `SELECT payload FROM flows WHERE id = ?`, id).Scan(&payload); errors.Is(err, sql.ErrNoRows) {
-		return gate.ErrNotFound
+		return false, gate.ErrNotFound
 	} else if err != nil {
-		return err
+		return false, err
 	}
 	var rec FlowRecord
 	if err := json.Unmarshal([]byte(payload), &rec); err != nil {
-		return err
+		return false, err
 	}
 	if !rec.Status.Valid() {
-		return fmt.Errorf("%w: invalid stored flow status %q", gate.ErrInvalidState, rec.Status)
+		return false, fmt.Errorf("%w: invalid stored flow status %q", gate.ErrInvalidState, rec.Status)
 	}
-	rec.Status, rec.Reason, rec.UpdatedAt = status, reason, time.Now().UTC()
+	if from != "" && rec.Status != from {
+		return false, nil
+	}
+	rec.Status, rec.Reason, rec.UpdatedAt = to, reason, time.Now().UTC()
 	raw, err := json.Marshal(rec)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(raw), id); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit()
+	return true, tx.Commit()
 }

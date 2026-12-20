@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
@@ -17,7 +18,7 @@ import (
 
 const (
 	defaultGitHubAPI, githubAPIVersion = "https://api.github.com", "2022-11-28"
-	githubAccept, maxGitHubBody        = "application/vnd.github+json", 1 << 20
+	githubAccept, maxGitHubBody        = "application/vnd.github+json", 10 << 20
 	CIPending, CISuccess, CIFailure    = "pending", "success", "failure"
 )
 
@@ -25,7 +26,6 @@ type Client struct {
 	baseURL string
 	http    *http.Client
 }
-
 type PR struct {
 	Number                                           int
 	State, Title, HeadSHA, HeadRef, BaseRef, HTMLURL string
@@ -56,6 +56,8 @@ type Release struct {
 	HTMLURL         string `json:"html_url"`
 }
 
+var flowLocks sync.Map
+
 func NewClient(baseURL string, hc *http.Client) *Client {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultGitHubAPI
@@ -65,9 +67,14 @@ func NewClient(baseURL string, hc *http.Client) *Client {
 	}
 	return &Client{baseURL: strings.TrimRight(baseURL, "/"), http: hc}
 }
-
 func repoPath(owner, repo, suffix string) string {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + suffix
+}
+func decodeJSON(body []byte, dest any) error {
+	if err := json.Unmarshal(body, dest); err != nil {
+		return fmt.Errorf("decode github response: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) GetPR(ctx context.Context, token, owner, repo string, number int) (*PR, error) {
@@ -84,8 +91,8 @@ func (c *Client) GetPR(ctx context.Context, token, owner, repo string, number in
 		Head    struct{ SHA, Ref string } `json:"head"`
 		Base    struct{ Ref string }      `json:"base"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("decode pull request: %w", err)
+	if err := decodeJSON(body, &raw); err != nil {
+		return nil, err
 	}
 	return &PR{Number: raw.Number, State: raw.State, Merged: raw.Merged, Title: raw.Title, HeadSHA: raw.Head.SHA, HeadRef: raw.Head.Ref, BaseRef: raw.Base.Ref, HTMLURL: raw.HTMLURL}, nil
 }
@@ -94,22 +101,27 @@ func (c *Client) GetChecks(ctx context.Context, token, owner, repo, sha string) 
 	if sha = strings.TrimSpace(sha); sha == "" {
 		return nil, fmt.Errorf("%w: missing commit SHA", gate.ErrInvalidState)
 	}
-	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/commits/"+url.PathEscape(sha)+"/check-runs?per_page=100"), token, nil)
-	if err != nil {
-		return nil, err
+	var checks []CheckRun
+	for page := 1; page <= 20; page++ {
+		body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, fmt.Sprintf("/commits/%s/check-runs?per_page=100&page=%d", url.PathEscape(sha), page)), token, nil)
+		if err != nil {
+			return nil, err
+		}
+		var raw struct {
+			TotalCount int                                         `json:"total_count"`
+			CheckRuns  []struct{ Name, Status, Conclusion string } `json:"check_runs"`
+		}
+		if err := decodeJSON(body, &raw); err != nil {
+			return nil, err
+		}
+		for _, run := range raw.CheckRuns {
+			checks = append(checks, CheckRun{Name: run.Name, Status: run.Status, Conclusion: run.Conclusion})
+		}
+		if len(raw.CheckRuns) == 0 || len(checks) >= raw.TotalCount || len(raw.CheckRuns) < 100 {
+			break
+		}
 	}
-	var raw struct {
-		TotalCount int                                         `json:"total_count"`
-		CheckRuns  []struct{ Name, Status, Conclusion string } `json:"check_runs"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("decode check runs: %w", err)
-	}
-	checks := make([]CheckRun, 0, len(raw.CheckRuns))
-	for _, run := range raw.CheckRuns {
-		checks = append(checks, CheckRun{Name: run.Name, Status: run.Status, Conclusion: run.Conclusion})
-	}
-	body, err = c.do(ctx, http.MethodGet, repoPath(owner, repo, "/commits/"+url.PathEscape(sha)+"/status?per_page=100"), token, nil)
+	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/commits/"+url.PathEscape(sha)+"/status?per_page=100"), token, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -117,12 +129,11 @@ func (c *Client) GetChecks(ctx context.Context, token, owner, repo, sha string) 
 		State      string `json:"state"`
 		TotalCount int    `json:"total_count"`
 	}
-	if err := json.Unmarshal(body, &combined); err != nil {
-		return nil, fmt.Errorf("decode combined status: %w", err)
+	if err := decodeJSON(body, &combined); err != nil {
+		return nil, err
 	}
 	return evaluateChecks(sha, checks, combined.State, combined.TotalCount), nil
 }
-
 func (c *Client) GetPRChecks(ctx context.Context, token, owner, repo string, number int) (*PR, *ChecksStatus, error) {
 	pr, err := c.GetPR(ctx, token, owner, repo, number)
 	if err != nil {
@@ -180,14 +191,16 @@ func (c *Client) MergePR(ctx context.Context, token, owner, repo string, number 
 	if err := MatchSHA(pr.HeadSHA, expectedSHA); err != nil {
 		return nil, err
 	}
+	if pr.Merged {
+		return &MergeResult{Merged: true, SHA: pr.HeadSHA, Message: "already merged"}, nil
+	}
 	body, err := c.do(ctx, http.MethodPut, repoPath(owner, repo, fmt.Sprintf("/pulls/%d/merge", number)), token, map[string]any{"sha": expectedSHA, "merge_method": method})
 	if err != nil {
 		return nil, err
 	}
 	var raw MergeResult
-	return &raw, json.Unmarshal(body, &raw)
+	return &raw, decodeJSON(body, &raw)
 }
-
 func (c *Client) CommentPR(ctx context.Context, token, owner, repo string, number int, body string) (*Comment, error) {
 	if strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("%w: comment body is required", gate.ErrInvalidState)
@@ -197,19 +210,63 @@ func (c *Client) CommentPR(ctx context.Context, token, owner, repo string, numbe
 		return nil, err
 	}
 	var cmt Comment
-	return &cmt, json.Unmarshal(raw, &cmt)
+	return &cmt, decodeJSON(raw, &cmt)
 }
 
+func (c *Client) tagCommit(ctx context.Context, token, owner, repo, tag string) (string, bool, error) {
+	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/git/ref/tags/"+url.PathEscape(tag)), token, nil)
+	if errors.Is(err, gate.ErrNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var ref struct {
+		Object struct {
+			SHA  string `json:"sha"`
+			Type string `json:"type"`
+		} `json:"object"`
+	}
+	if err := decodeJSON(body, &ref); err != nil {
+		return "", false, err
+	}
+	sha, typ := ref.Object.SHA, ref.Object.Type
+	for i := 0; typ == "tag" && i < 5; i++ {
+		if body, err = c.do(ctx, http.MethodGet, repoPath(owner, repo, "/git/tags/"+url.PathEscape(sha)), token, nil); err != nil {
+			return "", false, err
+		}
+		if err := decodeJSON(body, &ref); err != nil {
+			return "", false, err
+		}
+		sha, typ = ref.Object.SHA, ref.Object.Type
+	}
+	return sha, true, nil
+}
+func (c *Client) releaseByTag(ctx context.Context, token, owner, repo, tag string) (*Release, error) {
+	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/releases/tags/"+url.PathEscape(tag)), token, nil)
+	if err != nil {
+		return nil, err
+	}
+	var rel Release
+	return &rel, decodeJSON(body, &rel)
+}
 func (c *Client) CreateRelease(ctx context.Context, token, owner, repo, tag, name, notes, expectedSHA string) (*Release, error) {
 	if strings.TrimSpace(tag) == "" || !isCommitSHA(expectedSHA) {
 		return nil, fmt.Errorf("%w: release requires tag_name and locked commit SHA", gate.ErrInvalidState)
+	}
+	if sha, ok, err := c.tagCommit(ctx, token, owner, repo, tag); err != nil {
+		return nil, err
+	} else if ok {
+		if err := MatchSHA(sha, expectedSHA); err != nil {
+			return nil, err
+		}
 	}
 	raw, err := c.do(ctx, http.MethodPost, repoPath(owner, repo, "/releases"), token, map[string]any{"tag_name": tag, "name": name, "body": notes, "target_commitish": strings.TrimSpace(expectedSHA)})
 	if err != nil {
 		return nil, err
 	}
 	var rel Release
-	return &rel, json.Unmarshal(raw, &rel)
+	return &rel, decodeJSON(raw, &rel)
 }
 
 func (c *Client) do(ctx context.Context, method, path, token string, payload any) ([]byte, error) {
@@ -239,9 +296,12 @@ func (c *Client) do(ctx context.Context, method, path, token string, payload any
 		return nil, fmt.Errorf("github api %s %s: %w", method, strings.Split(path, "?")[0], err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubBody+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > maxGitHubBody {
+		return nil, fmt.Errorf("github api %s %s: response truncated", method, strings.Split(path, "?")[0])
 	}
 	if resp.StatusCode < 400 {
 		return body, nil
@@ -251,13 +311,37 @@ func (c *Client) do(ctx context.Context, method, path, token string, payload any
 		msg = strings.ReplaceAll(msg, token, "<redacted>")
 	}
 	err = fmt.Errorf("github api %s %s returned %d: %s", method, strings.Split(path, "?")[0], resp.StatusCode, msg)
-	if sentinel := map[int]error{401: gate.ErrUnauthorized, 403: gate.ErrForbidden, 404: gate.ErrNotFound, 405: gate.ErrInvalidState, 409: gate.ErrInvalidState}[resp.StatusCode]; sentinel != nil {
+	if sentinel := map[int]error{401: gate.ErrUnauthorized, 403: gate.ErrForbidden, 404: gate.ErrNotFound, 409: gate.ErrInvalidState}[resp.StatusCode]; sentinel != nil {
 		return nil, fmt.Errorf("%w: %v", sentinel, err)
 	}
 	return nil, err
 }
 
+func lockFlow(id string) func() {
+	v, _ := flowLocks.LoadOrStore(id, new(sync.Mutex))
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+func lockBroken(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "does not match approved SHA") || strings.Contains(err.Error(), "returned 409"))
+}
+func finishFlow(ctx context.Context, st *Store, id string, status ApprovalStatus, reason string) (*FlowRecord, error) {
+	if _, err := st.UpdateFlowIf(ctx, id, StatusApproved, status, reason); err != nil {
+		return nil, err
+	}
+	got, err := st.GetFlow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if got.Status == StatusExecuted || got.Status == status {
+		return got, nil
+	}
+	return got, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, id, got.Status)
+}
+
 func ExecuteApproved(ctx context.Context, st *Store, cli *Client, token, flowID, mergeMethod string) (*FlowRecord, error) {
+	defer lockFlow(flowID)()
 	rec, err := st.GetFlow(ctx, flowID)
 	if err != nil {
 		return nil, err
@@ -280,19 +364,31 @@ func ExecuteApproved(ctx context.Context, st *Store, cli *Client, token, flowID,
 			}
 		}
 		if err == nil {
-			_, err = cli.CreateRelease(ctx, token, lock.Owner, lock.Name, lock.ReleaseTag, lock.ReleaseTag, "", lock.HeadSHA)
+			if _, relErr := cli.releaseByTag(ctx, token, lock.Owner, lock.Name, lock.ReleaseTag); relErr == nil {
+				sha, ok, tagErr := cli.tagCommit(ctx, token, lock.Owner, lock.Name, lock.ReleaseTag)
+				if tagErr != nil {
+					err = tagErr
+				} else if !ok {
+					err = fmt.Errorf("%w: release exists without tag ref", gate.ErrInvalidState)
+				} else {
+					err = MatchSHA(sha, lock.HeadSHA)
+				}
+			} else if !errors.Is(relErr, gate.ErrNotFound) {
+				err = relErr
+			} else {
+				_, err = cli.CreateRelease(ctx, token, lock.Owner, lock.Name, lock.ReleaseTag, lock.ReleaseTag, "", lock.HeadSHA)
+			}
 		}
 	default:
 		err = fmt.Errorf("%w: unsupported action %q", gate.ErrInvalidState, lock.Action)
 	}
 	if err != nil {
-		if errors.Is(err, gate.ErrInvalidState) {
-			_ = st.UpdateFlowStatus(ctx, rec.ID, StatusFailed, err.Error())
+		if lockBroken(err) {
+			if got, failErr := finishFlow(ctx, st, rec.ID, StatusFailed, err.Error()); failErr == nil && got.Status == StatusExecuted {
+				return got, nil
+			}
 		}
 		return nil, err
 	}
-	if err := st.UpdateFlowStatus(ctx, rec.ID, StatusExecuted, "executed"); err != nil {
-		return nil, err
-	}
-	return st.GetFlow(ctx, rec.ID)
+	return finishFlow(ctx, st, rec.ID, StatusExecuted, "executed")
 }

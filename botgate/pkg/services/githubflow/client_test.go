@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -34,6 +35,15 @@ type mockGitHub struct {
 	lastComment     atomic.Value
 	lastAuth        atomic.Value
 	failMerge       atomic.Bool
+	mergeStatus     atomic.Int32
+	prMerged        atomic.Bool
+	checkPages      bool
+	tagSHA          string
+	tagType         string
+	annotatedSHA    string
+	releaseExists   bool
+	releaseTagSHA   string
+	hugeChecks      bool
 }
 
 func (m *mockGitHub) handler() http.Handler {
@@ -42,13 +52,33 @@ func (m *mockGitHub) handler() http.Handler {
 		m.lastAuth.Store(r.Header.Get("Authorization"))
 		sha, _ := m.prSHA.Load().(string)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"number": 12, "state": "open", "merged": false, "title": "ship it",
+			"number": 12, "state": "open", "merged": m.prMerged.Load(), "title": "ship it",
 			"html_url": "https://github.com/acme/app/pull/12",
 			"head":     map[string]any{"sha": sha, "ref": "feat"},
 			"base":     map[string]any{"ref": "main"},
 		})
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		if m.hugeChecks {
+			_, _ = w.Write([]byte(`{"total_count":1,"check_runs":[{"name":"` + strings.Repeat("x", 10<<20) + `","status":"completed","conclusion":"success"}]}`))
+			return
+		}
+		if m.checkPages {
+			page := r.URL.Query().Get("page")
+			if page == "" || page == "1" {
+				runs := make([]map[string]any, 100)
+				for i := range runs {
+					runs[i] = map[string]any{"name": "ok", "status": "completed", "conclusion": "success"}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 101, "check_runs": runs})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_count": 101,
+				"check_runs":  []map[string]any{{"name": "late", "status": "completed", "conclusion": "failure"}},
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"total_count": 1,
 			"check_runs": []map[string]any{{
@@ -72,7 +102,36 @@ func (m *mockGitHub) handler() http.Handler {
 			http.Error(w, "merge failed for "+testToken, http.StatusConflict)
 			return
 		}
+		if code := int(m.mergeStatus.Load()); code != 0 {
+			http.Error(w, "not mergeable", code)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"sha": "mergedsha", "merged": true, "message": "ok"})
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/tags/{tag}", func(w http.ResponseWriter, r *http.Request) {
+		if m.tagSHA == "" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ref":    "refs/tags/" + r.PathValue("tag"),
+			"object": map[string]any{"sha": m.tagSHA, "type": m.tagType},
+		})
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/git/tags/{sha}", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha": r.PathValue("sha"), "object": map[string]any{"sha": m.annotatedSHA, "type": "commit"},
+		})
+	})
+	mux.HandleFunc("GET /repos/{owner}/{repo}/releases/tags/{tag}", func(w http.ResponseWriter, r *http.Request) {
+		if !m.releaseExists {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 3, "tag_name": r.PathValue("tag"), "target_commitish": m.releaseTagSHA,
+			"html_url": "https://github.com/acme/app/releases/tag/" + r.PathValue("tag"),
+		})
 	})
 	mux.HandleFunc("POST /repos/{owner}/{repo}/issues/{number}/comments", func(w http.ResponseWriter, r *http.Request) {
 		m.commentHits.Add(1)
@@ -324,5 +383,129 @@ func TestExecuteApprovedReleaseAndGuards(t *testing.T) {
 	}
 	if _, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "missing", "merge"); !errors.Is(err, gate.ErrNotFound) {
 		t.Fatalf("missing flow: %v", err)
+	}
+}
+
+func TestExecuteApprovedKeepsApprovedOnTransientAndValidationErrors(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	cli := startGitHub(t, mock)
+	st := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	seedApprovedFlow(t, st, "flow-method", githubflow.ActionMerge, testSHA, "")
+
+	if _, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "flow-method", "fast-forward"); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("expected invalid merge method, got %v", err)
+	}
+	got, err := st.GetFlow(ctx, "flow-method")
+	if err != nil || got.Status != githubflow.StatusApproved {
+		t.Fatalf("validation error must keep approved: %+v err=%v", got, err)
+	}
+
+	mock.mergeStatus.Store(http.StatusMethodNotAllowed)
+	if _, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "flow-method", "merge"); err == nil {
+		t.Fatal("expected temporary 405 merge error")
+	}
+	got, err = st.GetFlow(ctx, "flow-method")
+	if err != nil || got.Status != githubflow.StatusApproved {
+		t.Fatalf("temporary 405 must keep approved: %+v err=%v", got, err)
+	}
+}
+
+func TestExecuteApprovedReconcilesCompletedMergeAndRelease(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	mock.prMerged.Store(true)
+	cli := startGitHub(t, mock)
+	st := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	seedApprovedFlow(t, st, "flow-merged", githubflow.ActionMerge, testSHA, "")
+
+	got, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "flow-merged", "squash")
+	if err != nil {
+		t.Fatalf("reconcile merged PR: %v", err)
+	}
+	if got.Status != githubflow.StatusExecuted || mock.mergeHits.Load() != 0 {
+		t.Fatalf("already merged PR should reconcile without merge: %+v hits=%d", got, mock.mergeHits.Load())
+	}
+
+	mock.releaseExists = true
+	mock.tagSHA, mock.tagType, mock.releaseTagSHA = testSHA, "commit", testSHA
+	seedApprovedFlow(t, st, "flow-released", githubflow.ActionRelease, testSHA, "v1.0.0")
+	rel, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "flow-released", "")
+	if err != nil {
+		t.Fatalf("reconcile existing release: %v", err)
+	}
+	if rel.Status != githubflow.StatusExecuted || mock.releaseHits.Load() != 0 {
+		t.Fatalf("existing release should reconcile: %+v hits=%d", rel, mock.releaseHits.Load())
+	}
+}
+
+func TestCreateReleaseRejectsExistingTagSHAMismatch(t *testing.T) {
+	mock := &mockGitHub{tagSHA: otherSHA, tagType: "commit"}
+	mock.prSHA.Store(testSHA)
+	cli := startGitHub(t, mock)
+	if _, err := cli.CreateRelease(context.Background(), testToken, "acme", "app", "v1.0.0", "", "", testSHA); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("expected existing tag SHA rejection, got %v", err)
+	}
+	if mock.releaseHits.Load() != 0 {
+		t.Fatalf("mismatched tag must not create release, hits=%d", mock.releaseHits.Load())
+	}
+
+	mock.tagSHA, mock.tagType, mock.annotatedSHA = "cccccccccccccccccccccccccccccccccccccccc", "tag", otherSHA
+	if _, err := cli.CreateRelease(context.Background(), testToken, "acme", "app", "v1.0.0", "", "", testSHA); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("expected annotated tag SHA rejection, got %v", err)
+	}
+}
+
+func TestExecuteApprovedConcurrentDoesNotOverwriteExecuted(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	cli := startGitHub(t, mock)
+	st := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	seedApprovedFlow(t, st, "flow-race", githubflow.ActionMerge, testSHA, "")
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := githubflow.ExecuteApproved(ctx, st, cli, testToken, "flow-race", "merge")
+			errCh <- err
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent ExecuteApproved: %v", err)
+		}
+	}
+	got, err := st.GetFlow(ctx, "flow-race")
+	if err != nil || got.Status != githubflow.StatusExecuted {
+		t.Fatalf("concurrent execute must end executed: %+v err=%v", got, err)
+	}
+	if mock.mergeHits.Load() != 1 {
+		t.Fatalf("concurrent execute must merge once, hits=%d", mock.mergeHits.Load())
+	}
+}
+
+func TestGetChecksPaginatesAndRejectsTruncatedBody(t *testing.T) {
+	mock := &mockGitHub{checkPages: true, combinedState: "success", combinedCount: 1}
+	mock.prSHA.Store(testSHA)
+	cli := startGitHub(t, mock)
+	st, err := cli.GetChecks(context.Background(), testToken, "acme", "app", testSHA)
+	if err != nil {
+		t.Fatalf("paginated GetChecks: %v", err)
+	}
+	if st.Passed || st.State != githubflow.CIFailure || st.CheckCount != 101 {
+		t.Fatalf("later page failure must be visible: %+v", st)
+	}
+
+	mock.checkPages, mock.hugeChecks = false, true
+	if _, err := cli.GetChecks(context.Background(), testToken, "acme", "app", testSHA); err == nil {
+		t.Fatal("expected truncated check-runs body to fail")
 	}
 }
