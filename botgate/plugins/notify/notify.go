@@ -60,7 +60,7 @@ func firstNonEmpty(v, fallback string) string {
 	if strings.TrimSpace(v) == "" {
 		return fallback
 	}
-	return v
+	return strings.TrimSpace(v)
 }
 
 func NewWithConfig(cfg Config) *Binding {
@@ -141,7 +141,7 @@ func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.S
 	adapter := firstNonEmpty(cfgString(step, state, "adapter"), e.b.cfg.Adapter)
 	key := cfgString(step, state, "idempotency_key")
 	if key == "" {
-		key = defaultKey(to, kind, payload)
+		key = defaultKey(to, kind, adapter, payload)
 	}
 	res, err := e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: key, Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
 	if err != nil {
@@ -190,8 +190,8 @@ func (e *stepExec) findInbox(ctx context.Context, to, key string) (string, error
 	}
 }
 
-func defaultKey(to, kind string, payload map[string]any) string {
-	raw, _ := json.Marshal(map[string]any{"to": to, "kind": kind, "payload": payload})
+func defaultKey(to, kind, adapter string, payload map[string]any) string {
+	raw, _ := json.Marshal(map[string]any{"to": to, "kind": kind, "adapter": adapter, "payload": payload})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
