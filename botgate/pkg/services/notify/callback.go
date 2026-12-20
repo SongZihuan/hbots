@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -22,8 +23,5 @@ func ParseCallback(secret string, body []byte, timestamp, signature string, now 
 	if strings.TrimSpace(raw.To) == "" {
 		return Message{}, fmt.Errorf("notify callback requires 'to'")
 	}
-	if raw.Kind == "" {
-		raw.Kind = "message"
-	}
-	return Message{To: raw.To, Kind: raw.Kind, Payload: RedactMap(raw.Payload)}, nil
+	return Message{To: raw.To, Kind: cmp.Or(raw.Kind, "message"), Payload: RedactMap(raw.Payload)}, nil
 }

@@ -19,6 +19,10 @@ type SleepFunc func(ctx context.Context, d time.Duration) error
 type Channel interface {
 	Post(ctx context.Context, rawURL string, header http.Header, body []byte) (int, []byte, error)
 }
+type flight struct {
+	done chan struct{}
+	res  DeliveryResult
+}
 
 type Config struct {
 	HTTPClient                          *http.Client
@@ -37,7 +41,7 @@ type Service struct {
 	mu       sync.Mutex
 	records  map[string]DeliveryResult
 	order    []string
-	pending  map[string]chan struct{}
+	pending  map[string]*flight
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -79,7 +83,7 @@ func New(cfg Config) *Service {
 		}
 		client = &cloned
 	}
-	return &Service{cfg: cfg, client: client, adapters: map[string]Adapter{}, records: map[string]DeliveryResult{}, pending: map[string]chan struct{}{}}
+	return &Service{cfg: cfg, client: client, adapters: map[string]Adapter{}, records: map[string]DeliveryResult{}, pending: map[string]*flight{}}
 }
 
 func (s *Service) RegisterAdapter(adapter Adapter) error {
@@ -128,9 +132,6 @@ func (s *Service) Deliver(ctx context.Context, req DeliveryRequest) (DeliveryRes
 	if err != nil {
 		return DeliveryResult{Adapter: adapter.Name()}, err
 	}
-	if contentType == "" {
-		contentType = "application/json"
-	}
 	res := DeliveryResult{Adapter: adapter.Name(), Signed: s.cfg.SigningSecret != ""}
 	backoff := s.cfg.InitialBackoff
 	var lastErr error
@@ -164,17 +165,12 @@ func (s *Service) Deliver(ctx context.Context, req DeliveryRequest) (DeliveryRes
 			backoff = s.cfg.MaxBackoff
 		}
 	}
-	s.store(key, res)
 	return res, lastErr
 }
 
 func (s *Service) postOnce(ctx context.Context, req DeliveryRequest, contentType string, body []byte) (int, []byte, bool, error) {
-	attemptCtx := ctx
-	if s.cfg.Timeout > 0 {
-		var cancel context.CancelFunc
-		attemptCtx, cancel = context.WithTimeout(ctx, s.cfg.Timeout)
-		defer cancel()
-	}
+	attemptCtx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
 	header := make(http.Header, len(req.Headers)+3)
 	header.Set("Content-Type", contentType)
 	for k, v := range req.Headers {
@@ -226,16 +222,19 @@ func (s *Service) begin(ctx context.Context, key string) (DeliveryResult, bool, 
 			s.mu.Unlock()
 			return res, true, nil
 		}
-		if wait, ok := s.pending[key]; ok {
+		if f, ok := s.pending[key]; ok {
 			s.mu.Unlock()
 			select {
-			case <-wait:
+			case <-f.done:
+				if f.res.Delivered {
+					return f.res, true, nil
+				}
 				continue
 			case <-ctx.Done():
 				return DeliveryResult{}, false, ctx.Err()
 			}
 		}
-		s.pending[key] = make(chan struct{})
+		s.pending[key] = &flight{done: make(chan struct{})}
 		s.mu.Unlock()
 		return DeliveryResult{}, false, nil
 	}
@@ -243,9 +242,9 @@ func (s *Service) begin(ctx context.Context, key string) (DeliveryResult, bool, 
 
 func (s *Service) finish(key string) {
 	s.mu.Lock()
-	if wait, ok := s.pending[key]; ok {
+	if f, ok := s.pending[key]; ok {
 		delete(s.pending, key)
-		close(wait)
+		close(f.done)
 	}
 	s.mu.Unlock()
 }
@@ -260,6 +259,9 @@ func (s *Service) store(key string, res DeliveryResult) {
 		s.order = append(s.order, key)
 	}
 	s.records[key] = res
+	if f := s.pending[key]; f != nil {
+		f.res = res
+	}
 	for len(s.order) > s.cfg.MaxRecords {
 		delete(s.records, s.order[0])
 		s.order = s.order[1:]
