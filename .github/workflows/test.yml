@@ -40,4 +40,4 @@ jobs:
         run: go build ./...
       - name: 运行静态配置校验
         working-directory: botgate
-        run: go run ./cmd/botgate validate -c examples/workspace
+        run: go run ./cmd/botgate validate -c cmd/botgate/workspace
