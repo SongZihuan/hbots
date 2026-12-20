@@ -20,8 +20,8 @@ func TestInitSandboxAndIdempotency(t *testing.T) {
 	if !summary.ConfigCreated {
 		t.Fatalf("expected config.yaml to be newly created")
 	}
-	if summary.PipelinesWritten != 14 {
-		t.Fatalf("expected 14 embedded pipelines written, got %d", summary.PipelinesWritten)
+	if summary.PipelinesWritten != 17 {
+		t.Fatalf("expected 17 embedded pipelines written, got %d", summary.PipelinesWritten)
 	}
 
 	for _, p := range []string{
