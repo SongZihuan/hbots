@@ -379,6 +379,61 @@ func TestCustomHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestCoalescedWaiterKeepsResultAfterCacheEviction(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	svc := notify.New(notify.Config{MaxRecords: 1, Timeout: time.Second})
+	req := notify.DeliveryRequest{URL: srv.URL, IdempotencyKey: "same", Message: notify.Message{To: "bot-1"}}
+	firstDone := make(chan notify.DeliveryResult, 1)
+	go func() {
+		res, err := svc.Deliver(context.Background(), req)
+		if err != nil {
+			t.Errorf("first delivery: %v", err)
+		}
+		firstDone <- res
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first delivery did not start")
+	}
+
+	waiterDone := make(chan notify.DeliveryResult, 1)
+	go func() {
+		res, err := svc.Deliver(context.Background(), req)
+		if err != nil {
+			t.Errorf("waiter delivery: %v", err)
+		}
+		waiterDone <- res
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	first := <-firstDone
+	if _, err := svc.Deliver(context.Background(), notify.DeliveryRequest{
+		URL: srv.URL, IdempotencyKey: "other", Message: notify.Message{To: "bot-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waiter := <-waiterDone
+	if !first.Delivered || !waiter.Delivered || hits.Load() != 2 {
+		t.Fatalf("coalesced waiter redelivered after eviction: hits=%d first=%#v waiter=%#v", hits.Load(), first, waiter)
+	}
+}
+
 func TestDeliveryRecordsEvictOldestWhenCapped(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
