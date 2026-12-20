@@ -90,7 +90,12 @@ func (a *App) Run(ctx context.Context) error {
 }
 
 // Close shuts down the Engine's workflow runner and SQLite store.
+// If Start launched supervisor tasks, the Start context must already be cancelled
+// so plugin lifecycle loops can close their databases before this returns.
 func (a *App) Close() error {
+	if a.Supervisor != nil {
+		a.Supervisor.Wait()
+	}
 	return a.Engine.Close()
 }
 

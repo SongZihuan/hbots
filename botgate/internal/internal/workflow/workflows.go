@@ -36,7 +36,8 @@ type Runner struct {
 	registry *pipeline.Registry
 	gate     gate.Gate
 
-	workerCancel context.CancelFunc
+	workerCancel  context.CancelFunc
+	workerStarted bool
 }
 
 // NewRunner opens (or creates) workflows.db and prepares the go-workflows client and worker.
@@ -113,15 +114,25 @@ func (r *Runner) SetGate(g gate.Gate) {
 func (r *Runner) Start(ctx context.Context) error {
 	wCtx, cancel := context.WithCancel(ctx)
 	r.workerCancel = cancel
-	return r.worker.Start(wCtx)
+	if err := r.worker.Start(wCtx); err != nil {
+		cancel()
+		return err
+	}
+	r.workerStarted = true
+	return nil
 }
 
 // Close gracefully stops the worker and closes workflows.db.
+// WaitForCompletion is only valid after a successful Start: an unstarted worker
+// never launches its dispatcher, so waiting would block forever.
 func (r *Runner) Close() error {
 	if r.workerCancel != nil {
 		r.workerCancel()
 	}
-	_ = r.worker.WaitForCompletion()
+	if r.workerStarted {
+		_ = r.worker.WaitForCompletion()
+		r.workerStarted = false
+	}
 	return r.backend.Close()
 }
 
