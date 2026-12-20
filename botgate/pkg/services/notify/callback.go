@@ -7,7 +7,6 @@ import (
 	"time"
 )
 
-// ParseCallback verifies an inbound notify callback and returns a redacted Message.
 func ParseCallback(secret string, body []byte, timestamp, signature string, now time.Time, maxSkew time.Duration) (Message, error) {
 	if !VerifyRequest(secret, body, timestamp, signature, now, maxSkew) {
 		return Message{}, fmt.Errorf("invalid notify callback signature")
