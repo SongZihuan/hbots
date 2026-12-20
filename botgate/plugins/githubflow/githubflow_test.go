@@ -354,6 +354,18 @@ func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
 	if repo, _ := mock.lastRepo.Load().(string); repo != "app" {
 		t.Fatalf("configured repo overridden: %q", repo)
 	}
+	partial, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "pr_number": 12},
+	}, &plugin.StepState{Inputs: map[string]any{"name": "app"}, Secrets: testState().Secrets})
+	if err != nil || partial["head_sha"] != testSHA {
+		t.Fatalf("partial owner config should accept input name: %#v %v", partial, err)
+	}
+	if owner, _ := mock.lastOwner.Load().(string); owner != "acme" {
+		t.Fatalf("partial owner mismatch: %q", owner)
+	}
+	if repo, _ := mock.lastRepo.Load().(string); repo != "app" {
+		t.Fatalf("partial name mismatch: %q", repo)
+	}
 }
 
 func TestExecuteApprovedMergeAndRelease(t *testing.T) {
@@ -461,5 +473,21 @@ func TestClosedStoreDoesNotReopen(t *testing.T) {
 	}
 	if b == nil {
 		t.Fatal("binding missing")
+	}
+}
+
+func TestRequiredSecretRejectsEmptyResolution(t *testing.T) {
+	_, reg := mount(t, "")
+	_, err := reg.steps["githubflow.execute"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.execute", Config: map[string]any{"flow_id": "flow-1", "token": secretRef("gh")},
+	}, &plugin.StepState{Secrets: fakeSecrets{"gh": ""}})
+	if !errors.Is(err, gate.ErrUnauthorized) {
+		t.Fatalf("empty resolved token must be rejected, got %v", err)
+	}
+	_, err = reg.steps["githubflow.execute"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.execute", Config: map[string]any{"flow_id": "flow-1", "token": map[string]any{"not": "a-marker"}},
+	}, testState())
+	if !errors.Is(err, gate.ErrUnauthorized) {
+		t.Fatalf("non-marker token must be rejected, got %v", err)
 	}
 }
