@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
@@ -33,23 +34,17 @@ type storedToken struct {
 	Hash string `json:"hash"`
 }
 
-// TokenStore persists hashed local static tokens in a 0600 JSON file.
 type TokenStore struct {
 	path string
 	mu   sync.Mutex
 }
 
-// OpenTokenStore loads path. A missing file is treated as an empty store.
 func OpenTokenStore(path string) (*TokenStore, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("token store path is required")
-	}
 	s := &TokenStore{path: path}
-	_, err := s.load()
+	_, err := s.read()
 	return s, err
 }
 
-// GenerateToken returns a high-entropy local token. Callers must not log the plaintext.
 func GenerateToken() (string, error) {
 	var buf [32]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -63,95 +58,102 @@ func hashToken(token string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func (s *TokenStore) load() ([]storedToken, error) {
+func copyScopes(in []string) []string {
+	return append([]string{}, in...)
+}
+
+func (s *TokenStore) read() ([]storedToken, error) {
 	raw, err := os.ReadFile(s.path)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read token store: %w", err)
+		return nil, err
 	}
 	var file struct {
 		Tokens []storedToken `json:"tokens"`
 	}
-	if err := json.Unmarshal(raw, &file); err != nil {
-		return nil, fmt.Errorf("parse token store: %w", err)
-	}
-	return file.Tokens, nil
+	err = json.Unmarshal(raw, &file)
+	return file.Tokens, err
 }
 
-func (s *TokenStore) save(tokens []storedToken) error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return fmt.Errorf("create token store dir: %w", err)
-	}
+func (s *TokenStore) write(tokens []storedToken) error {
 	raw, err := json.MarshalIndent(struct {
 		Tokens []storedToken `json:"tokens"`
 	}{tokens}, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, tokenFileMode); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".tokens-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace token store: %w", err)
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	_ = tmp.Chmod(tokenFileMode)
+	_, werr := tmp.Write(raw)
+	_ = tmp.Close()
+	if werr != nil {
+		return werr
+	}
+	if err := os.Rename(name, s.path); err != nil {
+		return err
 	}
 	return os.Chmod(s.path, tokenFileMode)
 }
 
-func copyScopes(in []string) []string {
-	if len(in) == 0 {
-		return []string{}
+func (s *TokenStore) locked(fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return err
 	}
-	return append([]string{}, in...)
+	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, tokenFileMode)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
 }
 
-func publicInfo(rec storedToken) TokenInfo {
-	return TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked}
-}
-
-// Issue creates a token, persists only its hash, and returns the plaintext once.
 func (s *TokenStore) Issue(_ context.Context, subject string, scopes []string) (string, TokenInfo, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
 		return "", TokenInfo{}, fmt.Errorf("token subject is required")
 	}
 	plain, err := GenerateToken()
+	var idBuf [8]byte
+	if err == nil {
+		_, err = rand.Read(idBuf[:])
+	}
 	if err != nil {
 		return "", TokenInfo{}, err
-	}
-	var idBuf [8]byte
-	if _, err := rand.Read(idBuf[:]); err != nil {
-		return "", TokenInfo{}, fmt.Errorf("generate token id: %w", err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
-	if err != nil {
-		return "", TokenInfo{}, err
-	}
-	rec := storedToken{TokenInfo: TokenInfo{ID: hex.EncodeToString(idBuf[:]), Subject: subject, Scopes: copyScopes(scopes), CreatedAt: time.Now().UTC()}, Hash: hashToken(plain)}
-	if err := s.save(append(tokens, rec)); err != nil {
-		return "", TokenInfo{}, err
-	}
-	return plain, publicInfo(rec), nil
+	var rec storedToken
+	err = s.locked(func() error {
+		tokens, err := s.read()
+		if err != nil {
+			return err
+		}
+		rec = storedToken{TokenInfo: TokenInfo{ID: hex.EncodeToString(idBuf[:]), Subject: subject, Scopes: copyScopes(scopes), CreatedAt: time.Now().UTC()}, Hash: hashToken(plain)}
+		return s.write(append(tokens, rec))
+	})
+	return plain, TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked}, err
 }
 
-// List returns redacted token metadata.
 func (s *TokenStore) List(_ context.Context) ([]TokenInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
-	if err != nil {
-		return nil, err
-	}
+	tokens, err := s.read()
 	out := make([]TokenInfo, 0, len(tokens))
 	for _, rec := range tokens {
-		out = append(out, publicInfo(rec))
+		out = append(out, TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked})
 	}
-	return out, nil
+	return out, err
 }
 
 func (s *TokenStore) mutate(id string, fn func([]storedToken) ([]storedToken, error)) error {
@@ -160,18 +162,19 @@ func (s *TokenStore) mutate(id string, fn func([]storedToken) ([]storedToken, er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
-	if err != nil {
-		return err
-	}
-	next, err := fn(tokens)
-	if err != nil {
-		return err
-	}
-	return s.save(next)
+	return s.locked(func() error {
+		tokens, err := s.read()
+		if err != nil {
+			return err
+		}
+		next, err := fn(tokens)
+		if err != nil {
+			return err
+		}
+		return s.write(next)
+	})
 }
 
-// Revoke marks a token unusable while retaining its metadata.
 func (s *TokenStore) Revoke(_ context.Context, id string) error {
 	return s.mutate(id, func(tokens []storedToken) ([]storedToken, error) {
 		for i := range tokens {
@@ -184,7 +187,6 @@ func (s *TokenStore) Revoke(_ context.Context, id string) error {
 	})
 }
 
-// Delete removes a token record entirely.
 func (s *TokenStore) Delete(_ context.Context, id string) error {
 	return s.mutate(id, func(tokens []storedToken) ([]storedToken, error) {
 		out := make([]storedToken, 0, len(tokens))
@@ -200,18 +202,13 @@ func (s *TokenStore) Delete(_ context.Context, id string) error {
 	})
 }
 
-// Name implements IdentitySource.
 func (s *TokenStore) Name() string { return "local-tokens" }
 
-// Verify implements IdentitySource using constant-time hash comparison.
 func (s *TokenStore) Verify(_ context.Context, token string) (*Identity, error) {
-	if token == "" {
-		return nil, gate.ErrUnauthorized
-	}
 	want := []byte(hashToken(token))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.load()
+	tokens, err := s.read()
 	if err != nil {
 		return nil, err
 	}
@@ -238,38 +235,23 @@ func (s *Service) tokenStore() (*TokenStore, error) {
 	return s.tokens, nil
 }
 
-// IssueToken issues a hashed local static token for subject.
 func (s *Service) IssueToken(ctx context.Context, subject string, scopes []string) (string, TokenInfo, error) {
-	store, err := s.tokenStore()
-	if err != nil {
+	if _, err := s.tokenStore(); err != nil {
 		return "", TokenInfo{}, err
 	}
-	return store.Issue(ctx, subject, scopes)
+	return s.tokens.Issue(ctx, subject, scopes)
 }
 
-// ListTokens returns redacted local static token metadata.
 func (s *Service) ListTokens(ctx context.Context) ([]TokenInfo, error) {
-	store, err := s.tokenStore()
-	if err != nil {
+	if _, err := s.tokenStore(); err != nil {
 		return nil, err
 	}
-	return store.List(ctx)
+	return s.tokens.List(ctx)
 }
 
-// RevokeToken revokes a local static token by ID.
 func (s *Service) RevokeToken(ctx context.Context, id string) error {
-	store, err := s.tokenStore()
-	if err != nil {
+	if _, err := s.tokenStore(); err != nil {
 		return err
 	}
-	return store.Revoke(ctx, id)
-}
-
-// DeleteToken deletes a local static token by ID.
-func (s *Service) DeleteToken(ctx context.Context, id string) error {
-	store, err := s.tokenStore()
-	if err != nil {
-		return err
-	}
-	return store.Delete(ctx, id)
+	return s.tokens.Revoke(ctx, id)
 }
