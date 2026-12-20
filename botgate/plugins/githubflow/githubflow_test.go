@@ -366,6 +366,27 @@ func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
 	if repo, _ := mock.lastRepo.Load().(string); repo != "app" {
 		t.Fatalf("partial name mismatch: %q", repo)
 	}
+	full, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"repo": "acme/app", "owner": "acme", "pr_number": 12},
+	}, testState())
+	if err != nil || full["head_sha"] != testSHA {
+		t.Fatalf("slash repo with owner should still parse: %#v %v", full, err)
+	}
+	if owner, _ := mock.lastOwner.Load().(string); owner != "acme" {
+		t.Fatalf("slash repo owner mismatch: %q", owner)
+	}
+	if repo, _ := mock.lastRepo.Load().(string); repo != "app" {
+		t.Fatalf("slash repo name mismatch: %q", repo)
+	}
+	keptOwner, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "pr_number": 12},
+	}, &plugin.StepState{Inputs: map[string]any{"repo": "evil/other", "name": "app"}, Secrets: testState().Secrets})
+	if err != nil || keptOwner["head_sha"] != testSHA {
+		t.Fatalf("configured owner must not be replaced by input repo: %#v %v", keptOwner, err)
+	}
+	if owner, _ := mock.lastOwner.Load().(string); owner != "acme" {
+		t.Fatalf("configured owner overridden by input repo: %q", owner)
+	}
 }
 
 func TestExecuteApprovedMergeAndRelease(t *testing.T) {
