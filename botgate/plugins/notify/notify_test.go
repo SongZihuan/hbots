@@ -244,6 +244,56 @@ func TestNotifySendFailedDeliveryDoesNotPersistInbox(t *testing.T) {
 	}
 }
 
+func TestNotifySendDerivedKeyIncludesAdapter(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
+	payload := map[string]any{"work_id": "w-adapter"}
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "ops-lead", "kind": "approval", "adapter": "webhook", "payload": payload,
+	}}, &plugin.StepState{}); err != nil {
+		t.Fatalf("webhook send: %v", err)
+	}
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "ops-lead", "kind": "approval", "adapter": "slack", "payload": payload,
+	}}, &plugin.StepState{}); err != nil {
+		t.Fatalf("slack send: %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("different adapters must not share derived idempotency, hits=%d", hits)
+	}
+}
+
+func TestNotifySigningSecretEnvIsTrimmed(t *testing.T) {
+	t.Setenv("NOTIFY_SIGNING_SECRET", testNotifySecret)
+	var signed bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signed = r.Header.Get(notify.SignatureHeader) != ""
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	b := notifybinding.NewWithConfig(notifybinding.Config{
+		DBPath: filepath.Join(t.TempDir(), "notify.db"), WebhookURL: srv.URL, SigningSecretEnv: " NOTIFY_SIGNING_SECRET ",
+	})
+	reg := &stubRegistrar{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if _, err := reg.steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{"to": "ops-lead"}}, &plugin.StepState{}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if !signed {
+		t.Fatal("padded signing_secret_env was not trimmed")
+	}
+}
+
 func TestNotifyConfigValidate(t *testing.T) {
 	if err := notifybinding.DefaultConfig().Validate(); err != nil {
 		t.Fatal(err)
