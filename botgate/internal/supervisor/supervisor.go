@@ -19,6 +19,7 @@ type task struct {
 // with unified cancellation and graceful shutdown. It has zero dependency on Engine or Plugins.
 type Supervisor struct {
 	tasks []task
+	wg    sync.WaitGroup
 }
 
 // New creates an empty Supervisor.
@@ -38,12 +39,20 @@ func (s *Supervisor) Add(name string, fn TaskFunc) {
 func (s *Supervisor) StartAsync(ctx context.Context) {
 	for _, t := range s.tasks {
 		tk := t
+		s.wg.Add(1)
 		go func() {
+			defer s.wg.Done()
 			if err := tk.fn(ctx); err != nil {
 				log.Printf("[supervisor:%s] exited with error: %v", tk.name, err)
 			}
 		}()
 	}
+}
+
+// Wait blocks until all StartAsync tasks have returned.
+// Callers must cancel the StartAsync context first so plugin lifecycle loops can exit.
+func (s *Supervisor) Wait() {
+	s.wg.Wait()
 }
 
 // Run launches all tasks and blocks until ctx is cancelled or any task returns a fatal error.
