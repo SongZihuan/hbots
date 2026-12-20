@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
@@ -31,8 +32,20 @@ func TestParseRepoAndDedupKey(t *testing.T) {
 		Action: githubflow.ActionMerge, Owner: "acme", Name: "app",
 		PRNumber: 12, HeadSHA: "ABC123", Environment: "prod",
 	}
-	if got := lock.DedupKey(); got != "merge:acme/app:12:abc123:prod" {
+	if got := lock.DedupKey(); got != "merge:acme/app:12:abc123:prod:" {
 		t.Fatalf("unexpected dedup key: %q", got)
+	}
+	cased := githubflow.ApprovalLock{
+		Action: githubflow.ActionMerge, Owner: " Acme ", Name: " App ",
+		PRNumber: 12, HeadSHA: "ABC123", Environment: "prod",
+	}
+	if cased.DedupKey() != lock.DedupKey() {
+		t.Fatalf("repo case/space should normalize: %q vs %q", cased.DedupKey(), lock.DedupKey())
+	}
+	relA := githubflow.ApprovalLock{Action: githubflow.ActionRelease, Owner: "acme", Name: "app", HeadSHA: "abc123", Environment: "prod", ReleaseTag: "v1.0.0"}
+	relB := githubflow.ApprovalLock{Action: githubflow.ActionRelease, Owner: "acme", Name: "app", HeadSHA: "abc123", Environment: "prod", ReleaseTag: "v1.0.1"}
+	if relA.DedupKey() == relB.DedupKey() {
+		t.Fatalf("distinct release tags must not share dedup key: %q", relA.DedupKey())
 	}
 	if err := githubflow.MatchSHA("abc123", "ABC123"); err != nil {
 		t.Fatalf("MatchSHA equal fold: %v", err)
@@ -97,17 +110,31 @@ func TestParsePullRequestAndReleaseEvents(t *testing.T) {
 		t.Fatalf("unexpected PR identity: %+v", ev)
 	}
 
+	const releaseSHA = "0123456789abcdef0123456789abcdef01234567"
 	relPayload := []byte(`{
 		"action":"published",
-		"release":{"tag_name":"v1.0.0","target_commitish":"bbb222"},
+		"release":{"tag_name":"v1.0.0","target_commitish":"` + releaseSHA + `"},
 		"repository":{"full_name":"acme/app"}
 	}`)
 	rel, err := githubflow.ParseEvent(githubflow.EventRelease, "deliv-2", relPayload)
 	if err != nil {
 		t.Fatalf("ParseEvent release: %v", err)
 	}
-	if rel.ReleaseTag != "v1.0.0" || rel.HeadSHA != "bbb222" || rel.Repo.FullName() != "acme/app" {
+	if rel.ReleaseTag != "v1.0.0" || rel.HeadSHA != releaseSHA || rel.Repo.FullName() != "acme/app" {
 		t.Fatalf("unexpected release event: %+v", rel)
+	}
+
+	branchPayload := []byte(`{
+		"action":"published",
+		"release":{"tag_name":"v1.0.0","target_commitish":"main"},
+		"repository":{"full_name":"acme/app"}
+	}`)
+	branchRel, err := githubflow.ParseEvent(githubflow.EventRelease, "deliv-2b", branchPayload)
+	if err != nil {
+		t.Fatalf("ParseEvent release branch: %v", err)
+	}
+	if branchRel.HeadSHA != "" || branchRel.ReleaseTag != "v1.0.0" {
+		t.Fatalf("branch target_commitish must not become HeadSHA: %+v", branchRel)
 	}
 
 	ping, err := githubflow.ParseEvent(githubflow.EventPing, "deliv-3", []byte(`{"zen":"Keep it logically awesome."}`))
@@ -266,5 +293,71 @@ func TestStoreMissingAndInvalidBoundaries(t *testing.T) {
 	}
 	if _, err := githubflow.OpenStore(""); err == nil {
 		t.Fatal("expected empty path rejection")
+	}
+}
+
+func TestStoreReleaseTagDedupAndConcurrentStatus(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+	ctx := context.Background()
+
+	first, err := st.PutFlow(ctx, &githubflow.FlowRecord{
+		ID: "rel-1",
+		Lock: githubflow.ApprovalLock{
+			Action: githubflow.ActionRelease, Owner: "Acme", Name: "App",
+			HeadSHA: "aaa111", Environment: "prod", ReleaseTag: "v1.0.0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutFlow v1.0.0: %v", err)
+	}
+	second, err := st.PutFlow(ctx, &githubflow.FlowRecord{
+		ID: "rel-2",
+		Lock: githubflow.ApprovalLock{
+			Action: githubflow.ActionRelease, Owner: "acme", Name: "app",
+			HeadSHA: "aaa111", Environment: "prod", ReleaseTag: "v1.0.1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutFlow v1.0.1: %v", err)
+	}
+	if first.ID != "rel-1" || second.ID != "rel-2" {
+		t.Fatalf("release tags should persist as distinct flows: %+v %+v", first, second)
+	}
+	sameRepo, err := st.PutFlow(ctx, &githubflow.FlowRecord{
+		ID: "rel-3",
+		Lock: githubflow.ApprovalLock{
+			Action: githubflow.ActionRelease, Owner: " ACME ", Name: " APP ",
+			HeadSHA: "aaa111", Environment: "prod", ReleaseTag: "v1.0.0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("PutFlow normalized repo: %v", err)
+	}
+	if sameRepo.ID != "rel-1" {
+		t.Fatalf("normalized repo should hit existing release flow, got %+v", sameRepo)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- st.UpdateFlowStatus(ctx, "rel-1", githubflow.StatusApproved, "concurrent")
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent UpdateFlowStatus: %v", err)
+		}
+	}
+	got, err := st.GetFlow(ctx, "rel-1")
+	if err != nil {
+		t.Fatalf("GetFlow after concurrent updates: %v", err)
+	}
+	if got.Status != githubflow.StatusApproved || got.Reason != "concurrent" || !got.Status.Valid() {
+		t.Fatalf("concurrent updates left inconsistent flow: %+v", got)
 	}
 }
