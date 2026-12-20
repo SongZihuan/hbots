@@ -102,6 +102,55 @@ def run(ctx, inputs, env):
 	}
 }
 
+func TestAuthGuardRejectsVerifyAfterReturn(t *testing.T) {
+	src := `pipeline(name = "dead-auth", kind = "query")
+def guard(ctx, inputs, env):
+    return True
+    env.auth.verify(token = ctx.secret("runner", "token"))
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`
+	dir := writeWorkspace(t, validConfig(), map[string]string{"dead.star": src})
+	report := validate.Check(validate.Options{Path: dir})
+	if !report.Failed() || !hasCode(report, "star.auth_guard") {
+		t.Fatalf("expected verify after return to fail, got %v", report.Error())
+	}
+}
+
+func TestAuthGuardRejectsVerifyOnlyInUnusedLambda(t *testing.T) {
+	src := `pipeline(name = "lambda-auth", kind = "query")
+def guard(ctx, inputs, env):
+    unused = lambda: env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`
+	dir := writeWorkspace(t, validConfig(), map[string]string{"lambda.star": src})
+	report := validate.Check(validate.Options{Path: dir})
+	if !report.Failed() || !hasCode(report, "star.auth_guard") {
+		t.Fatalf("expected unused lambda auth.verify to fail, got %v", report.Error())
+	}
+}
+
+func TestAuthGuardRejectsVerifyOnlyInNestedDef(t *testing.T) {
+	src := `pipeline(name = "nested-auth", kind = "query")
+def guard(ctx, inputs, env):
+    def unused():
+        env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`
+	dir := writeWorkspace(t, validConfig(), map[string]string{"nested.star": src})
+	report := validate.Check(validate.Options{Path: dir})
+	if report.Failed() && hasCode(report, "star.syntax") {
+		t.Skip("nested def is rejected by Starlark parser")
+	}
+	if !report.Failed() || !hasCode(report, "star.auth_guard") {
+		t.Fatalf("expected nested unused def auth.verify to fail, got %v", report.Error())
+	}
+}
+
 func TestAuthGuardRejectsVerifyOnlyInRun(t *testing.T) {
 	src := `pipeline(name = "late-auth", kind = "query")
 def guard(ctx, inputs, env):

@@ -193,19 +193,57 @@ func isTrueIdent(expr syntax.Expr) bool {
 	return ok && ident.Name == "True"
 }
 
-func guardCallsAuthVerify(def *syntax.DefStmt) bool {
+func guardCallsAuthVerify(def *syntax.DefStmt) bool { return reachableAuthVerify(def.Body) }
+
+func reachableAuthVerify(stmts []syntax.Stmt) bool {
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *syntax.DefStmt:
+			continue
+		case *syntax.ReturnStmt:
+			return exprCallsAuthVerify(s.Result)
+		case *syntax.ExprStmt:
+			if exprCallsAuthVerify(s.X) {
+				return true
+			}
+		case *syntax.AssignStmt:
+			if exprCallsAuthVerify(s.LHS) || exprCallsAuthVerify(s.RHS) {
+				return true
+			}
+		case *syntax.IfStmt:
+			if exprCallsAuthVerify(s.Cond) || reachableAuthVerify(s.True) || reachableAuthVerify(s.False) {
+				return true
+			}
+		case *syntax.ForStmt:
+			if exprCallsAuthVerify(s.X) || reachableAuthVerify(s.Body) {
+				return true
+			}
+		case *syntax.WhileStmt:
+			if exprCallsAuthVerify(s.Cond) || reachableAuthVerify(s.Body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprCallsAuthVerify(expr syntax.Expr) bool {
+	if expr == nil {
+		return false
+	}
 	found := false
-	syntax.Walk(def, func(n syntax.Node) bool {
+	syntax.Walk(expr, func(n syntax.Node) bool {
 		if n == nil || found {
 			return false
 		}
-		call, ok := n.(*syntax.CallExpr)
-		if !ok {
-			return true
-		}
-		if name, _ := stepFromCall(call); name == authVerifyStep {
-			found = true
+		if _, ok := n.(*syntax.LambdaExpr); ok {
 			return false
+		}
+		if call, ok := n.(*syntax.CallExpr); ok {
+			if name, _ := stepFromCall(call); name == authVerifyStep {
+				found = true
+				return false
+			}
 		}
 		return true
 	})
