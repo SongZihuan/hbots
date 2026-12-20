@@ -40,7 +40,7 @@ func TestInitCreatesCleanWorkspaceWithoutDemoSecrets(t *testing.T) {
 			t.Fatalf("init leaked demo seed %s", secret)
 		}
 	}
-	if !strings.Contains(out, "token=") {
+	if extractIssuedToken(t, out) == "" {
 		t.Fatalf("init should print a one-time random token, got:\n%s", out)
 	}
 }
@@ -55,7 +55,7 @@ func TestInitIsIdempotentAndDoesNotReprintToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second init: %v\n%s", err, second)
 	}
-	if strings.Contains(second, "token=") {
+	if strings.Contains(second, "bg_") {
 		t.Fatalf("re-init must not reprint tokens:\n%s", second)
 	}
 }
@@ -158,6 +158,44 @@ func TestServeRejectsMissingConfig(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "unknown command") {
 		t.Fatalf("serve command missing: %v", err)
+	}
+}
+
+func TestServeValidateRejectsSetOverrides(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ws")
+	if _, err := runCLI(t, "init", "--dir", dir); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "serve", "-c", dir, "--validate", "--set", "engine.pipelines_dir=./other")
+	if err == nil {
+		t.Fatalf("serve --validate should reject --set, got:\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "--set") {
+		t.Fatalf("expected --set rejection, got %v", err)
+	}
+}
+
+func TestAbsFromConfigKeepsMemorySentinel(t *testing.T) {
+	if got := absFromConfig("config.yaml", ":memory:"); got != ":memory:" {
+		t.Fatalf("expected :memory: to stay unchanged, got %q", got)
+	}
+}
+
+func TestLoadWorkspaceConfigResolvesDefaultPluginDB(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	body := "engine:\n  db_path: ./data/botgate.db\n  workflows_db_path: ./data/workflows.db\n  pipelines_dir: ./pipelines\nplugins:\n  auth:\n    enabled: true\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadWorkspaceConfig(cfgPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := cfg.PluginSpecOf("auth").Config["db_path"].(string)
+	want := filepath.Join(dir, "data", "auth.db")
+	if got != want {
+		t.Fatalf("auth db_path = %q, want %q", got, want)
 	}
 }
 
