@@ -27,9 +27,9 @@ type Client struct {
 	http    *http.Client
 }
 type PR struct {
-	Number                                           int
-	State, Title, HeadSHA, HeadRef, BaseRef, HTMLURL string
-	Merged                                           bool
+	Number                                                     int
+	State, Title, HeadSHA, HeadRef, BaseRef, HTMLURL, MergeSHA string
+	Merged                                                     bool
 }
 type CheckRun struct{ Name, Status, Conclusion string }
 type ChecksStatus struct {
@@ -70,6 +70,13 @@ func NewClient(baseURL string, hc *http.Client) *Client {
 func repoPath(owner, repo, suffix string) string {
 	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + suffix
 }
+func escapeRef(name string) string {
+	parts := strings.Split(name, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "/")
+}
 func decodeJSON(body []byte, dest any) error {
 	if err := json.Unmarshal(body, dest); err != nil {
 		return fmt.Errorf("decode github response: %w", err)
@@ -83,18 +90,19 @@ func (c *Client) GetPR(ctx context.Context, token, owner, repo string, number in
 		return nil, err
 	}
 	var raw struct {
-		Number  int                       `json:"number"`
-		State   string                    `json:"state"`
-		Title   string                    `json:"title"`
-		HTMLURL string                    `json:"html_url"`
-		Merged  bool                      `json:"merged"`
-		Head    struct{ SHA, Ref string } `json:"head"`
-		Base    struct{ Ref string }      `json:"base"`
+		Number         int                       `json:"number"`
+		State          string                    `json:"state"`
+		Title          string                    `json:"title"`
+		HTMLURL        string                    `json:"html_url"`
+		Merged         bool                      `json:"merged"`
+		MergeCommitSHA string                    `json:"merge_commit_sha"`
+		Head           struct{ SHA, Ref string } `json:"head"`
+		Base           struct{ Ref string }      `json:"base"`
 	}
 	if err := decodeJSON(body, &raw); err != nil {
 		return nil, err
 	}
-	return &PR{Number: raw.Number, State: raw.State, Merged: raw.Merged, Title: raw.Title, HeadSHA: raw.Head.SHA, HeadRef: raw.Head.Ref, BaseRef: raw.Base.Ref, HTMLURL: raw.HTMLURL}, nil
+	return &PR{Number: raw.Number, State: raw.State, Merged: raw.Merged, Title: raw.Title, HeadSHA: raw.Head.SHA, HeadRef: raw.Head.Ref, BaseRef: raw.Base.Ref, HTMLURL: raw.HTMLURL, MergeSHA: raw.MergeCommitSHA}, nil
 }
 
 func (c *Client) GetChecks(ctx context.Context, token, owner, repo, sha string) (*ChecksStatus, error) {
@@ -192,7 +200,11 @@ func (c *Client) MergePR(ctx context.Context, token, owner, repo string, number 
 		return nil, err
 	}
 	if pr.Merged {
-		return &MergeResult{Merged: true, SHA: pr.HeadSHA, Message: "already merged"}, nil
+		sha := pr.MergeSHA
+		if sha == "" {
+			sha = pr.HeadSHA
+		}
+		return &MergeResult{Merged: true, SHA: sha, Message: "already merged"}, nil
 	}
 	body, err := c.do(ctx, http.MethodPut, repoPath(owner, repo, fmt.Sprintf("/pulls/%d/merge", number)), token, map[string]any{"sha": expectedSHA, "merge_method": method})
 	if err != nil {
@@ -214,7 +226,7 @@ func (c *Client) CommentPR(ctx context.Context, token, owner, repo string, numbe
 }
 
 func (c *Client) tagCommit(ctx context.Context, token, owner, repo, tag string) (string, bool, error) {
-	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/git/ref/tags/"+url.PathEscape(tag)), token, nil)
+	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/git/ref/tags/"+escapeRef(tag)), token, nil)
 	if errors.Is(err, gate.ErrNotFound) {
 		return "", false, nil
 	}
@@ -243,7 +255,7 @@ func (c *Client) tagCommit(ctx context.Context, token, owner, repo, tag string) 
 	return sha, true, nil
 }
 func (c *Client) releaseByTag(ctx context.Context, token, owner, repo, tag string) (*Release, error) {
-	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/releases/tags/"+url.PathEscape(tag)), token, nil)
+	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/releases/tags/"+escapeRef(tag)), token, nil)
 	if err != nil {
 		return nil, err
 	}

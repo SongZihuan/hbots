@@ -44,6 +44,8 @@ type mockGitHub struct {
 	releaseExists   bool
 	releaseTagSHA   string
 	hugeChecks      bool
+	mergeCommitSHA  string
+	lastTagRef      atomic.Value
 }
 
 func (m *mockGitHub) handler() http.Handler {
@@ -53,9 +55,9 @@ func (m *mockGitHub) handler() http.Handler {
 		sha, _ := m.prSHA.Load().(string)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"number": 12, "state": "open", "merged": m.prMerged.Load(), "title": "ship it",
-			"html_url": "https://github.com/acme/app/pull/12",
-			"head":     map[string]any{"sha": sha, "ref": "feat"},
-			"base":     map[string]any{"ref": "main"},
+			"html_url": "https://github.com/acme/app/pull/12", "merge_commit_sha": m.mergeCommitSHA,
+			"head": map[string]any{"sha": sha, "ref": "feat"},
+			"base": map[string]any{"ref": "main"},
 		})
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +110,8 @@ func (m *mockGitHub) handler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"sha": "mergedsha", "merged": true, "message": "ok"})
 	})
-	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/tags/{tag}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /repos/{owner}/{repo}/git/ref/tags/{tag...}", func(w http.ResponseWriter, r *http.Request) {
+		m.lastTagRef.Store(r.URL.EscapedPath())
 		if m.tagSHA == "" {
 			http.NotFound(w, r)
 			return
@@ -123,7 +126,7 @@ func (m *mockGitHub) handler() http.Handler {
 			"sha": r.PathValue("sha"), "object": map[string]any{"sha": m.annotatedSHA, "type": "commit"},
 		})
 	})
-	mux.HandleFunc("GET /repos/{owner}/{repo}/releases/tags/{tag}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /repos/{owner}/{repo}/releases/tags/{tag...}", func(w http.ResponseWriter, r *http.Request) {
 		if !m.releaseExists {
 			http.NotFound(w, r)
 			return
@@ -455,6 +458,31 @@ func TestCreateReleaseRejectsExistingTagSHAMismatch(t *testing.T) {
 	mock.tagSHA, mock.tagType, mock.annotatedSHA = "cccccccccccccccccccccccccccccccccccccccc", "tag", otherSHA
 	if _, err := cli.CreateRelease(context.Background(), testToken, "acme", "app", "v1.0.0", "", "", testSHA); !errors.Is(err, gate.ErrInvalidState) {
 		t.Fatalf("expected annotated tag SHA rejection, got %v", err)
+	}
+
+	mock.tagSHA, mock.tagType, mock.annotatedSHA = otherSHA, "commit", ""
+	if _, err := cli.CreateRelease(context.Background(), testToken, "acme", "app", "release/v1", "", "", testSHA); !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("expected slash tag SHA rejection, got %v", err)
+	}
+	if mock.releaseHits.Load() != 0 {
+		t.Fatalf("slash tag mismatch must not create release, hits=%d", mock.releaseHits.Load())
+	}
+	if got, _ := mock.lastTagRef.Load().(string); !strings.Contains(got, "/git/ref/tags/release/v1") {
+		t.Fatalf("slash tag ref must keep path separators, got %q", got)
+	}
+}
+
+func TestMergePRReconcileReturnsMergeCommitSHA(t *testing.T) {
+	mock := &mockGitHub{mergeCommitSHA: "cccccccccccccccccccccccccccccccccccccccc"}
+	mock.prSHA.Store(testSHA)
+	mock.prMerged.Store(true)
+	cli := startGitHub(t, mock)
+	res, err := cli.MergePR(context.Background(), testToken, "acme", "app", 12, testSHA, "squash")
+	if err != nil {
+		t.Fatalf("reconcile MergePR: %v", err)
+	}
+	if !res.Merged || res.SHA != mock.mergeCommitSHA || mock.mergeHits.Load() != 0 {
+		t.Fatalf("already merged PR should return merge commit SHA: %+v hits=%d", res, mock.mergeHits.Load())
 	}
 }
 
