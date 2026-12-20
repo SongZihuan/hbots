@@ -8,6 +8,7 @@ import (
 	channelbinding "github.com/SongZihuan/hbots/botgate/plugins/channel"
 	cronbinding "github.com/SongZihuan/hbots/botgate/plugins/cron"
 	envbinding "github.com/SongZihuan/hbots/botgate/plugins/env"
+	githubflowbinding "github.com/SongZihuan/hbots/botgate/plugins/githubflow"
 	httpbinding "github.com/SongZihuan/hbots/botgate/plugins/http"
 	kvbinding "github.com/SongZihuan/hbots/botgate/plugins/kv"
 	notifybinding "github.com/SongZihuan/hbots/botgate/plugins/notify"
@@ -114,6 +115,17 @@ func Builtins() []BuiltinEntry {
 					return nil, err
 				}
 				return notifybinding.NewWithConfig(c), nil
+			},
+		},
+		{
+			Name:           "githubflow",
+			DefaultEnabled: true,
+			Build: func(raw map[string]any, decode DecodeFunc) (plugin.Plugin, error) {
+				c, err := decodeAndValidate(raw, decode, githubflowbinding.DefaultConfig(), func(c githubflowbinding.Config) error { return c.Validate() })
+				if err != nil {
+					return nil, err
+				}
+				return githubflowbinding.NewWithConfig(c, nil), nil
 			},
 		},
 	}

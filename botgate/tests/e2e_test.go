@@ -1116,6 +1116,9 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		"  notify:\n" +
 		"    config:\n" +
 		"      db_path: " + filepath.Join(tmp, "notify.db") + "\n" +
+		"  githubflow:\n" +
+		"    config:\n" +
+		"      db_path: " + filepath.Join(tmp, "githubflow.db") + "\n" +
 		"  cron:\n" +
 		"    enabled: true\n" +
 		"    config:\n" +
