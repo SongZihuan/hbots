@@ -28,10 +28,10 @@ type Config struct {
 
 func DefaultConfig() Config { return Config{DBPath: "./data/githubflow.db"} }
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.DBPath) != "" {
-		return nil
+	if strings.TrimSpace(c.DBPath) == "" {
+		return fmt.Errorf("db_path is required")
 	}
-	return fmt.Errorf("db_path is required")
+	return nil
 }
 func NewWithConfig(cfg Config, hc *http.Client) *Binding {
 	if strings.TrimSpace(cfg.DBPath) == "" {
@@ -218,11 +218,11 @@ func (e *stepExec) execute(ctx context.Context, step gate.StepSpec, state *plugi
 	return flowOut(rec), nil
 }
 func resolveSecret(ctx context.Context, raw any, state *plugin.StepState, required bool) (string, error) {
-	if raw == nil {
-		if required {
-			return "", fmt.Errorf("%w: secret ref is required", gate.ErrUnauthorized)
-		}
+	if raw == nil && !required {
 		return "", nil
+	}
+	if raw == nil {
+		return "", fmt.Errorf("%w: secret ref is required", gate.ErrUnauthorized)
 	}
 	if _, ok := raw.(string); ok {
 		return "", fmt.Errorf("%w: secrets must be SecretRef markers", gate.ErrUnauthorized)
@@ -232,22 +232,28 @@ func resolveSecret(ctx context.Context, raw any, state *plugin.StepState, requir
 		resolver = state.Secrets
 	}
 	resolved, err := plugin.ResolveSecrets(ctx, raw, resolver)
-	val, _ := resolved.(string)
+	val, ok := resolved.(string)
+	if err == nil && required && (!ok || val == "") {
+		err = fmt.Errorf("%w: empty secret", gate.ErrUnauthorized)
+	}
 	return val, err
 }
+func repoField(step gate.StepSpec, state *plugin.StepState, key string, locked bool) string {
+	if s := str(step.Config[key]); s != "" || locked || state == nil {
+		return s
+	}
+	return str(state.Inputs[key])
+}
 func repoOf(step gate.StepSpec, state *plugin.StepState) (ghsvc.Repo, error) {
-	src := step.Config
-	if str(src["repo"]) == "" && str(src["owner"]) == "" && str(src["name"]) == "" && state != nil {
-		src = state.Inputs
+	locked := strings.Contains(str(step.Config["repo"]), "/") || (str(step.Config["owner"]) != "" && (str(step.Config["name"]) != "" || str(step.Config["repo"]) != ""))
+	repo, owner, name := repoField(step, state, "repo", locked), repoField(step, state, "owner", locked), repoField(step, state, "name", locked)
+	if strings.Contains(repo, "/") && owner == "" && name == "" {
+		return ghsvc.ParseRepo(repo)
 	}
-	if full := str(src["repo"]); strings.Contains(full, "/") {
-		return ghsvc.ParseRepo(full)
-	}
-	name := str(src["name"])
 	if name == "" {
-		name = str(src["repo"])
+		name = repo
 	}
-	return ghsvc.ParseRepo(str(src["owner"]) + "/" + name)
+	return ghsvc.ParseRepo(owner + "/" + name)
 }
 func flowID(step gate.StepSpec, state *plugin.StepState) (string, error) {
 	if id := str(first(step, state, "flow_id")); id != "" {
