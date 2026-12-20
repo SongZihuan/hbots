@@ -161,6 +161,42 @@ func TestServeRejectsMissingConfig(t *testing.T) {
 	}
 }
 
+func TestServeValidateIgnoresCLIEnvAndRejectsConfigEnv(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ws")
+	if _, err := runCLI(t, "init", "--dir", dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOTGATE_CLI_TOKEN", "cli-token-should-not-block-precheck")
+	t.Setenv("BOTGATE_ENGINE__PIPELINES_DIR", filepath.Join(dir, "other-pipelines"))
+	out, err := runCLI(t, "serve", "-c", dir, "--validate")
+	if err == nil {
+		t.Fatalf("serve --validate should reject BOTGATE_* config overrides, got:\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "BOTGATE_") {
+		t.Fatalf("expected config env rejection, got %v", err)
+	}
+
+	if err := os.Unsetenv("BOTGATE_ENGINE__PIPELINES_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	bad := `pipeline(name = "open-query", kind = "query")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`
+	if err := os.WriteFile(filepath.Join(dir, "pipelines", "open-query.star"), []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "serve", "-c", dir, "--validate")
+	if err == nil {
+		t.Fatalf("serve --validate should fail the auth guard, got:\n%s", out)
+	}
+	if strings.Contains(err.Error(), "BOTGATE_") {
+		t.Fatalf("BOTGATE_CLI_TOKEN must not block precheck: %v", err)
+	}
+}
+
 func TestServeValidateRejectsSetOverrides(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ws")
 	if _, err := runCLI(t, "init", "--dir", dir); err != nil {
