@@ -238,23 +238,43 @@ func resolveSecret(ctx context.Context, raw any, state *plugin.StepState, requir
 	}
 	return val, err
 }
-func repoField(step gate.StepSpec, state *plugin.StepState, key string, locked bool) string {
-	if s := str(step.Config[key]); s != "" || locked || state == nil {
-		return s
-	}
-	return str(state.Inputs[key])
-}
 func repoOf(step gate.StepSpec, state *plugin.StepState) (ghsvc.Repo, error) {
-	locked := strings.Contains(str(step.Config["repo"]), "/") || (str(step.Config["owner"]) != "" && (str(step.Config["name"]) != "" || str(step.Config["repo"]) != ""))
-	repo, owner, name := repoField(step, state, "repo", locked), repoField(step, state, "owner", locked), repoField(step, state, "name", locked)
-	if strings.Contains(str(step.Config["repo"]), "/") {
-		return ghsvc.ParseRepo(str(step.Config["repo"]))
+	owner, name, repo := str(step.Config["owner"]), str(step.Config["name"]), str(step.Config["repo"])
+	if owner != "" || name != "" || repo != "" {
+		if strings.Contains(repo, "/") || (owner != "" && name != "") {
+			return resolveRepo(owner, name, repo)
+		}
+		if state != nil {
+			if owner == "" {
+				owner = str(state.Inputs["owner"])
+			}
+			if name == "" {
+				name = str(state.Inputs["name"])
+			}
+			if repo == "" {
+				repo = str(state.Inputs["repo"])
+			}
+		}
+		return resolveRepo(owner, name, repo)
 	}
-	if strings.Contains(repo, "/") && str(step.Config["owner"]) == "" && str(step.Config["name"]) == "" && str(step.Config["repo"]) == "" {
-		return ghsvc.ParseRepo(repo)
+	if state != nil {
+		return resolveRepo(str(state.Inputs["owner"]), str(state.Inputs["name"]), str(state.Inputs["repo"]))
 	}
-	if name == "" {
+	return resolveRepo("", "", "")
+}
+func resolveRepo(owner, name, repo string) (ghsvc.Repo, error) {
+	if name == "" && repo != "" && !strings.Contains(repo, "/") {
 		name = repo
+	}
+	if strings.Contains(repo, "/") {
+		parsed, err := ghsvc.ParseRepo(repo)
+		if err != nil {
+			return ghsvc.Repo{}, err
+		}
+		if (owner != "" && !strings.EqualFold(owner, parsed.Owner)) || (name != "" && !strings.EqualFold(name, parsed.Name)) {
+			return ghsvc.Repo{}, fmt.Errorf("%w: repo %q conflicts with owner/name", gate.ErrInvalidState, repo)
+		}
+		return parsed, nil
 	}
 	return ghsvc.ParseRepo(owner + "/" + name)
 }
