@@ -164,6 +164,80 @@ func TestNotifySendRequiresDestination(t *testing.T) {
 	}
 }
 
+func TestNotifySendRejectsNonStringURL(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
+	_, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to":  "ops-lead",
+		"url": map[string]any{"$botgate_secret": map[string]any{"ns": "env", "key": "HOOK_URL"}},
+	}}, &plugin.StepState{})
+	if err == nil || !strings.Contains(err.Error(), "url must be a string") {
+		t.Fatalf("expected non-string url to fail, got %v", err)
+	}
+	if hits != 0 {
+		t.Fatalf("non-string url fell back to webhook_url, hits=%d", hits)
+	}
+}
+
+func TestNotifySendIdempotentDoesNotDuplicateInboxOrPost(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
+	cfg := map[string]any{"to": "ops-lead", "kind": "approval", "idempotency_key": "work-1", "payload": map[string]any{"work_id": "w-1"}}
+	first, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: cfg}, &plugin.StepState{})
+	if err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	second, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: cfg}, &plugin.StepState{})
+	if err != nil {
+		t.Fatalf("retry send: %v", err)
+	}
+	if first["message_id"] == "" || first["message_id"] != second["message_id"] {
+		t.Fatalf("expected same inbox message, first=%#v second=%#v", first, second)
+	}
+	if hits != 1 {
+		t.Fatalf("expected one outbound post, hits=%d", hits)
+	}
+	pulled, err := steps["notify.pull"].Execute(context.Background(), gate.StepSpec{}, &plugin.StepState{Vars: stubVars{actor: "ops-lead"}})
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	raw, _ := json.Marshal(pulled["messages"])
+	if strings.Count(string(raw), `"work_id":"w-1"`) != 1 {
+		t.Fatalf("expected one inbox row, got %s", raw)
+	}
+}
+
+func TestNotifySendInboxFailureDoesNotPost(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "ops-lead", "payload": map[string]any{"bad": make(chan int)},
+	}}, &plugin.StepState{}); err == nil {
+		t.Fatal("expected inbox marshal failure to fail send")
+	}
+	if hits != 0 {
+		t.Fatalf("inbox failure still posted outbound, hits=%d", hits)
+	}
+}
+
 func TestNotifyConfigValidate(t *testing.T) {
 	if err := notifybinding.DefaultConfig().Validate(); err != nil {
 		t.Fatal(err)

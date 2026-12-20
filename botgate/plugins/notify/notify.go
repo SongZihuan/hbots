@@ -119,9 +119,10 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 }
 
 func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
-	to, rawURL := cfgString(step, state, "to"), cfgString(step, state, "url")
-	if rawURL == "" {
-		rawURL = strings.TrimSpace(e.b.cfg.WebhookURL)
+	to := cfgString(step, state, "to")
+	rawURL, err := resolveURL(step, state, e.b.cfg.WebhookURL)
+	if err != nil {
+		return nil, err
 	}
 	if to == "" || rawURL == "" {
 		return nil, fmt.Errorf("notify.send requires 'to' and 'url' or plugin webhook_url")
@@ -131,9 +132,6 @@ func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.S
 		kind = "approval"
 	}
 	payload := maps.Clone(cfgMap(step, state, "payload"))
-	if payload == nil {
-		payload = map[string]any{}
-	}
 	if action := strings.TrimSpace(e.b.cfg.ActionURL); action != "" {
 		if _, ok := payload["action_url"]; !ok {
 			payload["action_url"] = action
@@ -149,15 +147,52 @@ func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.S
 	if adapter == "" {
 		adapter = e.b.cfg.Adapter
 	}
-	res, err := e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: cfgString(step, state, "idempotency_key"), Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
+	key := cfgString(step, state, "idempotency_key")
+	msgID, err := e.persistInbox(ctx, to, kind, key, payload)
 	if err != nil {
 		return nil, err
 	}
-	msg, err := e.b.inbox.Send(ctx, to, kind, payload)
+	res, err := e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: key, Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"delivered": res.Delivered, "status_code": res.StatusCode, "attempts": res.Attempts, "signed": res.Signed, "adapter": res.Adapter, "message_id": msg.ID, "to": to, "kind": kind}, nil
+	return map[string]any{"delivered": res.Delivered, "status_code": res.StatusCode, "attempts": res.Attempts, "signed": res.Signed, "adapter": res.Adapter, "message_id": msgID, "to": to, "kind": kind}, nil
+}
+
+func (e *stepExec) persistInbox(ctx context.Context, to, kind, key string, payload map[string]any) (string, error) {
+	if key != "" {
+		if msgs, err := e.b.inbox.List(ctx, to, "", 1000); err == nil {
+			for _, msg := range msgs {
+				if msg != nil && msg.Payload["idempotency_key"] == key {
+					return msg.ID, nil
+				}
+			}
+		}
+	}
+	stored := maps.Clone(payload)
+	if key != "" {
+		stored["idempotency_key"] = key
+	}
+	msg, err := e.b.inbox.Send(ctx, to, kind, stored)
+	if err != nil {
+		return "", err
+	}
+	return msg.ID, nil
+}
+
+func resolveURL(step gate.StepSpec, state *plugin.StepState, fallback string) (string, error) {
+	v := first(step, state, "url")
+	if v == nil {
+		return strings.TrimSpace(fallback), nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("notify.send url must be a string")
+	}
+	if s = strings.TrimSpace(s); s != "" {
+		return s, nil
+	}
+	return strings.TrimSpace(fallback), nil
 }
 
 func (e *stepExec) verify(step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
@@ -208,7 +243,7 @@ func cfgString(step gate.StepSpec, state *plugin.StepState, key string) string {
 }
 
 func cfgMap(step gate.StepSpec, state *plugin.StepState, key string) map[string]any {
-	if m, ok := first(step, state, key).(map[string]any); ok {
+	if m, ok := first(step, state, key).(map[string]any); ok && m != nil {
 		return m
 	}
 	return map[string]any{}
