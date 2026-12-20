@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
@@ -12,14 +13,13 @@ import (
 	ghsvc "github.com/SongZihuan/hbots/botgate/pkg/services/githubflow"
 )
 
-// Binding wraps pkg/services/githubflow as a BotGate connector plugin.
 type Binding struct {
 	cfg    Config
+	mu     sync.Mutex
 	store  *ghsvc.Store
+	closed bool
 	client *ghsvc.Client
 }
-
-var _ plugin.Plugin = (*Binding)(nil)
 
 type Config struct {
 	DBPath     string `koanf:"db_path" json:"db_path" yaml:"db_path"`
@@ -28,10 +28,10 @@ type Config struct {
 
 func DefaultConfig() Config { return Config{DBPath: "./data/githubflow.db"} }
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.DBPath) == "" {
-		return fmt.Errorf("db_path is required")
+	if strings.TrimSpace(c.DBPath) != "" {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("db_path is required")
 }
 func NewWithConfig(cfg Config, hc *http.Client) *Binding {
 	if strings.TrimSpace(cfg.DBPath) == "" {
@@ -54,6 +54,11 @@ func (b *Binding) Register(r plugin.Registrar) error {
 	return nil
 }
 func (b *Binding) open() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return fmt.Errorf("%w: githubflow store is closed", gate.ErrInvalidState)
+	}
 	if b.store != nil {
 		return nil
 	}
@@ -64,6 +69,9 @@ func (b *Binding) open() error {
 	return err
 }
 func (b *Binding) close() (err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
 	if b.store != nil {
 		err, b.store = b.store.Close(), nil
 	}
@@ -106,11 +114,9 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 		return e.query(ctx, step, state)
 	case "githubflow.execute":
 		return e.execute(ctx, step, state)
-	default:
-		return nil, fmt.Errorf("unknown githubflow step %q", e.t)
 	}
+	return nil, fmt.Errorf("unknown githubflow step %q", e.t)
 }
-
 func (e *stepExec) accept(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	secret, err := resolveSecret(ctx, first(step, state, "secret"), state, true)
 	if err != nil {
@@ -130,7 +136,6 @@ func (e *stepExec) accept(ctx context.Context, step gate.StepSpec, state *plugin
 	}
 	return map[string]any{"delivery_id": ev.DeliveryID, "event": ev.Type, "action": ev.Action, "owner": ev.Repo.Owner, "repo": ev.Repo.Name, "full_name": ev.Repo.FullName(), "pr_number": ev.PRNumber, "head_sha": ev.HeadSHA, "release_tag": ev.ReleaseTag, "duplicate": !inserted}, nil
 }
-
 func (e *stepExec) lock(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	repo, err := repoOf(step, state)
 	if err != nil {
@@ -151,7 +156,6 @@ func (e *stepExec) lock(ctx context.Context, step gate.StepSpec, state *plugin.S
 	}
 	return flowOut(rec), nil
 }
-
 func (e *stepExec) transition(ctx context.Context, step gate.StepSpec, state *plugin.StepState, to ghsvc.ApprovalStatus) (map[string]any, error) {
 	id, err := flowID(step, state)
 	if err != nil {
@@ -170,7 +174,6 @@ func (e *stepExec) transition(ctx context.Context, step gate.StepSpec, state *pl
 	}
 	return flowOut(rec), nil
 }
-
 func (e *stepExec) query(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	token, err := resolveSecret(ctx, first(step, state, "token"), state, false)
 	if err != nil {
@@ -199,7 +202,6 @@ func (e *stepExec) query(ctx context.Context, step gate.StepSpec, state *plugin.
 	out["pr"] = prOut(pr)
 	return out, nil
 }
-
 func (e *stepExec) execute(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	token, err := resolveSecret(ctx, first(step, state, "token"), state, true)
 	if err != nil {
@@ -215,13 +217,12 @@ func (e *stepExec) execute(ctx context.Context, step gate.StepSpec, state *plugi
 	}
 	return flowOut(rec), nil
 }
-
 func resolveSecret(ctx context.Context, raw any, state *plugin.StepState, required bool) (string, error) {
-	if raw == nil && !required {
-		return "", nil
-	}
 	if raw == nil {
-		return "", fmt.Errorf("%w: secret ref is required", gate.ErrUnauthorized)
+		if required {
+			return "", fmt.Errorf("%w: secret ref is required", gate.ErrUnauthorized)
+		}
+		return "", nil
 	}
 	if _, ok := raw.(string); ok {
 		return "", fmt.Errorf("%w: secrets must be SecretRef markers", gate.ErrUnauthorized)
@@ -231,25 +232,22 @@ func resolveSecret(ctx context.Context, raw any, state *plugin.StepState, requir
 		resolver = state.Secrets
 	}
 	resolved, err := plugin.ResolveSecrets(ctx, raw, resolver)
-	if err != nil {
-		return "", err
-	}
 	val, _ := resolved.(string)
-	if required && val == "" {
-		return "", fmt.Errorf("%w: empty secret", gate.ErrUnauthorized)
-	}
-	return val, nil
+	return val, err
 }
-
 func repoOf(step gate.StepSpec, state *plugin.StepState) (ghsvc.Repo, error) {
-	if full := str(first(step, state, "repo")); strings.Contains(full, "/") {
+	src := step.Config
+	if str(src["repo"]) == "" && str(src["owner"]) == "" && str(src["name"]) == "" && state != nil {
+		src = state.Inputs
+	}
+	if full := str(src["repo"]); strings.Contains(full, "/") {
 		return ghsvc.ParseRepo(full)
 	}
-	name := str(first(step, state, "name"))
+	name := str(src["name"])
 	if name == "" {
-		name = str(first(step, state, "repo"))
+		name = str(src["repo"])
 	}
-	return ghsvc.ParseRepo(str(first(step, state, "owner")) + "/" + name)
+	return ghsvc.ParseRepo(str(src["owner"]) + "/" + name)
 }
 func flowID(step gate.StepSpec, state *plugin.StepState) (string, error) {
 	if id := str(first(step, state, "flow_id")); id != "" {
@@ -258,7 +256,7 @@ func flowID(step gate.StepSpec, state *plugin.StepState) (string, error) {
 	return "", fmt.Errorf("%w: flow_id is required", gate.ErrInvalidState)
 }
 func first(step gate.StepSpec, state *plugin.StepState, key string) any {
-	if step.Config != nil && step.Config[key] != nil {
+	if step.Config[key] != nil {
 		return step.Config[key]
 	}
 	if state != nil {
@@ -266,12 +264,13 @@ func first(step gate.StepSpec, state *plugin.StepState, key string) any {
 	}
 	return nil
 }
+
 func payloadBytes(v any) ([]byte, error) {
-	if b, ok := v.([]byte); ok {
-		return b, nil
-	}
-	if s, ok := v.(string); ok {
-		return []byte(s), nil
+	switch p := v.(type) {
+	case []byte:
+		return p, nil
+	case string:
+		return []byte(p), nil
 	}
 	return nil, fmt.Errorf("%w: payload must be the raw webhook body", gate.ErrInvalidState)
 }
@@ -282,17 +281,17 @@ func prOut(pr *ghsvc.PR) map[string]any {
 	return map[string]any{"number": pr.Number, "state": pr.State, "merged": pr.Merged, "title": pr.Title, "head_sha": pr.HeadSHA, "head_ref": pr.HeadRef, "base_ref": pr.BaseRef, "html_url": pr.HTMLURL, "merge_sha": pr.MergeSHA}
 }
 func checksOut(st *ghsvc.ChecksStatus) map[string]any {
-	checks := make([]map[string]any, 0, len(st.Checks))
-	for _, c := range st.Checks {
-		checks = append(checks, map[string]any{"name": c.Name, "status": c.Status, "conclusion": c.Conclusion})
-	}
-	return map[string]any{"sha": st.SHA, "state": st.State, "passed": st.Passed, "combined": st.CombinedState, "checks": checks, "check_count": st.CheckCount, "status_count": st.StatusCount}
+	return map[string]any{"sha": st.SHA, "state": st.State, "passed": st.Passed, "combined": st.CombinedState, "check_count": st.CheckCount, "status_count": st.StatusCount}
 }
 func str(v any) string { s, _ := v.(string); return strings.TrimSpace(s) }
 func asInt(v any) int {
 	switch n := v.(type) {
 	case int:
 		return n
+	case int64:
+		if int64(int(n)) == n {
+			return int(n)
+		}
 	case float64:
 		return int(n)
 	}

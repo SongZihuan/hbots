@@ -57,12 +57,16 @@ type mockGitHub struct {
 	mergeHits   atomic.Int32
 	releaseHits atomic.Int32
 	lastAuth    atomic.Value
+	lastOwner   atomic.Value
+	lastRepo    atomic.Value
 }
 
 func (m *mockGitHub) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, r *http.Request) {
 		m.lastAuth.Store(r.Header.Get("Authorization"))
+		m.lastOwner.Store(r.PathValue("owner"))
+		m.lastRepo.Store(r.PathValue("repo"))
 		sha, _ := m.prSHA.Load().(string)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"number": 12, "state": "open", "merged": false, "title": "ship it",
@@ -279,6 +283,13 @@ func TestLockApproveRejectAndGet(t *testing.T) {
 	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{"action": "merge", "repo": "acme/app"}); !errors.Is(err, gate.ErrInvalidState) {
 		t.Fatalf("incomplete lock should fail, got %v", err)
 	}
+	locked64, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-i64", "action": "merge", "repo": "acme/app",
+		"pr_number": int64(12), "head_sha": testSHA,
+	})
+	if err != nil || locked64["pr_number"] != 12 {
+		t.Fatalf("int64 pr_number lock: %#v %v", locked64, err)
+	}
 }
 
 func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
@@ -324,6 +335,24 @@ func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
 	}
 	if auth, _ := mock.lastAuth.Load().(string); auth != "" {
 		t.Fatalf("0-token query must not send Authorization, got %q", auth)
+	}
+	i64, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"repo": "acme/app", "pr_number": int64(12)},
+	}, testState())
+	if err != nil || i64["number"] != 12 {
+		t.Fatalf("int64 pr_number query: %#v %v", i64, err)
+	}
+	kept, err := reg.steps["githubflow.pr"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.pr", Config: map[string]any{"owner": "acme", "name": "app", "pr_number": 12},
+	}, &plugin.StepState{Inputs: map[string]any{"repo": "evil/other", "name": "other", "owner": "evil"}, Secrets: testState().Secrets})
+	if err != nil || kept["head_sha"] != testSHA {
+		t.Fatalf("configured repo must ignore input aliases: %#v %v", kept, err)
+	}
+	if owner, _ := mock.lastOwner.Load().(string); owner != "acme" {
+		t.Fatalf("configured owner overridden: %q", owner)
+	}
+	if repo, _ := mock.lastRepo.Load().(string); repo != "app" {
+		t.Fatalf("configured repo overridden: %q", repo)
 	}
 }
 
@@ -412,5 +441,25 @@ func TestExecuteInputsFallbackAndMissingFlow(t *testing.T) {
 	}
 	if _, err := execStep(t, reg, "githubflow.get", nil); !errors.Is(err, gate.ErrInvalidState) {
 		t.Fatalf("missing flow_id: %v", err)
+	}
+}
+
+func TestClosedStoreDoesNotReopen(t *testing.T) {
+	b, reg := mount(t, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, fn := range reg.bg {
+		if err := fn(ctx, nil); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+	_, err := reg.steps["githubflow.get"].Execute(context.Background(), gate.StepSpec{
+		Type: "githubflow.get", Config: map[string]any{"flow_id": "flow-1"},
+	}, testState())
+	if !errors.Is(err, gate.ErrInvalidState) {
+		t.Fatalf("closed store must reject later steps, got %v", err)
+	}
+	if b == nil {
+		t.Fatal("binding missing")
 	}
 }
