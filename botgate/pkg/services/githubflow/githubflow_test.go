@@ -137,6 +137,20 @@ func TestParsePullRequestAndReleaseEvents(t *testing.T) {
 		t.Fatalf("branch target_commitish must not become HeadSHA: %+v", branchRel)
 	}
 
+	const releaseSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	sha256Payload := []byte(`{
+		"action":"published",
+		"release":{"tag_name":"v2.0.0","target_commitish":"` + releaseSHA256 + `"},
+		"repository":{"full_name":"acme/app"}
+	}`)
+	sha256Rel, err := githubflow.ParseEvent(githubflow.EventRelease, "deliv-2c", sha256Payload)
+	if err != nil {
+		t.Fatalf("ParseEvent release sha256: %v", err)
+	}
+	if sha256Rel.HeadSHA != releaseSHA256 || sha256Rel.ReleaseTag != "v2.0.0" {
+		t.Fatalf("SHA-256 target_commitish should become HeadSHA: %+v", sha256Rel)
+	}
+
 	ping, err := githubflow.ParseEvent(githubflow.EventPing, "deliv-3", []byte(`{"zen":"Keep it logically awesome."}`))
 	if err != nil {
 		t.Fatalf("ParseEvent ping: %v", err)
