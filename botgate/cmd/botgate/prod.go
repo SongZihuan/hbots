@@ -100,9 +100,8 @@ func copyWorkspacePipelines(dst string) error {
 }
 
 func newServeCmd() *cobra.Command {
-	var configFile string
+	configFile, precheck := "", false
 	var setList []string
-	var precheck bool
 	cmd := &cobra.Command{Use: "serve", Short: "Start BotGate from config; stop on SIGINT/SIGTERM", RunE: func(cmd *cobra.Command, _ []string) error {
 		cfgPath, err := resolveConfigPath(configFile)
 		if err != nil {
@@ -117,7 +116,9 @@ func newServeCmd() *cobra.Command {
 				return fmt.Errorf("serve --validate 只校验配置文件，不能与 --set 同时使用")
 			}
 			for _, env := range os.Environ() {
-				if name, _, _ := strings.Cut(env, "="); strings.HasPrefix(name, "BOTGATE_") && strings.Contains(name, "__") {
+				name, _, _ := strings.Cut(env, "=")
+				key := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(name, "BOTGATE_")), "__", ".")
+				if strings.HasPrefix(key, "engine.") || strings.HasPrefix(key, "server.") || strings.HasPrefix(key, "plugins.") || key == "engine" || key == "server" || key == "plugins" {
 					return fmt.Errorf("serve --validate 只校验配置文件，请先取消 BOTGATE_* 覆盖或把生效值写回 config.yaml")
 				}
 			}
@@ -289,9 +290,8 @@ func absFromConfig(configPath, p string) string {
 	if p = strings.TrimSpace(p); p == "" || p == ":memory:" || filepath.IsAbs(p) {
 		return p
 	}
-	cfgPath, err := configFilePath(configPath)
-	if err != nil {
-		cfgPath = configPath
+	if cfgPath, err := configFilePath(configPath); err == nil {
+		configPath = cfgPath
 	}
-	return filepath.Join(filepath.Dir(cfgPath), p)
+	return filepath.Join(filepath.Dir(configPath), p)
 }
