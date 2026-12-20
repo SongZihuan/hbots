@@ -1,0 +1,86 @@
+# GitHubFlow 插件
+
+`plugins/githubflow` 是 `pkg/services/githubflow` 的薄插件壳，向 Starlark 暴露 PR/CI 只读查询、Webhook 验签、审批锁，以及审批通过后的合并与发版。微内核 `internal/engine` 与 `pkg/gate` 不感知用户、鉴权或 GitHub 实现。
+
+## 注册的 Steps
+
+| Step | 只读 | 作用 |
+| :--- | :--- | :--- |
+| `env.githubflow.pr` | 是 | 读取指定仓库 PR 的状态与当前 head SHA。公开仓库可不传 Token |
+| `env.githubflow.ci` | 是 | 读取 PR 对应 Checks 与 Combined Status，返回是否通过 |
+| `env.githubflow.get` | 是 | 按 `flow_id` 读取审批锁与当前状态 |
+| `env.githubflow.accept` | 否 | 用 `SecretRef` 解包 webhook secret，校验 `X-Hub-Signature-256`，并按 `delivery_id` 幂等落库 |
+| `env.githubflow.lock` | 否 | 写入审批锁，锁定仓库、PR 号、精确 `head_sha` 与目标环境或发版 tag |
+| `env.githubflow.approve` / `env.githubflow.reject` | 否 | 仅允许把 `pending` 流转为 `approved` / `rejected` |
+| `env.githubflow.execute` | 否 | 仅在 flow 为 `approved` 时合并或发版；当前 SHA 与锁定 SHA 不一致则拒绝 |
+
+GitHub Token 与 webhook secret 只接受 `SecretRef` 标记，明文入参直接拒绝。返回值、日志与持久化数据不含 Token 明文。`api_base_url` 只读取插件配置，默认 `https://api.github.com`；流水线与调用方都不能改写出站地址。
+
+## 配置
+
+```yaml
+plugins:
+  githubflow:
+    enabled: true
+    config:
+      db_path: ./data/githubflow.db
+      api_base_url: ""          # 留空则使用 https://api.github.com；仅运维配置，禁止流水线覆盖
+```
+
+不要把 GitHub Token 或 webhook secret 写进仓库或 `config.yaml`。进程启动前导出环境变量即可：
+
+```bash
+export GITHUB_TOKEN='replace-with-local-dev-token'
+export GITHUB_WEBHOOK_SECRET='replace-with-local-dev-secret'
+```
+
+工作区与 Demo 示例流水线把 `owner` / `name` 钉在脚本内（默认 `example/demo`），只从 inputs 读取 `pr_number`、`head_sha`、`flow_id` 等业务参数，避免调用方改仓库或透传外部 URL。接入真实仓库时，请先改这些钉死字段。
+
+## 流水线示例
+
+只读查询（query）：
+
+```python
+return env.githubflow.ci(
+    owner = "example",
+    name = "demo",
+    pr_number = inputs["pr_number"],
+)
+```
+
+写入审批锁（command）：
+
+```python
+return env.githubflow.lock(
+    owner = "example",
+    name = "demo",
+    action = "merge",
+    pr_number = inputs["pr_number"],
+    head_sha = inputs["head_sha"],
+    environment = inputs.get("environment", ""),
+)
+```
+
+审批通过后执行（command）：
+
+```python
+return env.githubflow.execute(
+    flow_id = inputs["flow_id"],
+    token = ctx.secret("env", "GITHUB_TOKEN"),
+    merge_method = inputs.get("merge_method", "squash"),
+)
+```
+
+Webhook 入站（command）：
+
+```python
+return env.githubflow.accept(
+    secret = ctx.secret("env", "GITHUB_WEBHOOK_SECRET"),
+    payload = inputs["payload"],
+    signature = inputs["signature"],
+    event = inputs["event"],
+    delivery_id = inputs["delivery_id"],
+)
+```
+
+工作区模板与 Demo 工作区均提供 `githubflow.pr` / `ci` / `get` / `lock` / `approve` / `reject` / `execute` / `accept`。

@@ -37,3 +37,7 @@ plugins:
       db_path: "{{.Dir}}/data/notify.db"
       adapter: webhook
       signing_secret_env: NOTIFY_SIGNING_SECRET
+  githubflow:
+    enabled: true
+    config:
+      db_path: "{{.Dir}}/data/githubflow.db"

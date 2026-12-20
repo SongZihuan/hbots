@@ -114,14 +114,15 @@ type fileConfig struct {
 }
 
 var builtinSteps = map[string][]string{
-	"auth":    {"auth.verify", "auth.me", "auth.update"},
-	"channel": {"channel.send", "inbox.list"},
-	"cron":    {"cron.create", "cron.list", "cron.delete"},
-	"env":     {},
-	"http":    {"http.request", "http.get", "http.post", "http.put", "http.delete"},
-	"kv":      {"kv.get", "kv.set", "kv.delete"},
-	"notify":  {"notify.send", "notify.verify", "notify.pull"},
-	"work":    {"work.create", "work.list", "work.reply"},
+	"auth":       {"auth.verify", "auth.me", "auth.update"},
+	"channel":    {"channel.send", "inbox.list"},
+	"cron":       {"cron.create", "cron.list", "cron.delete"},
+	"env":        {},
+	"http":       {"http.request", "http.get", "http.post", "http.put", "http.delete"},
+	"kv":         {"kv.get", "kv.set", "kv.delete"},
+	"notify":     {"notify.send", "notify.verify", "notify.pull"},
+	"githubflow": {"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.execute"},
+	"work":       {"work.create", "work.list", "work.reply"},
 }
 
 // Check loads config.yaml and statically validates referenced pipeline scripts.
