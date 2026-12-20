@@ -276,18 +276,49 @@ func TestFileTokenLoginDoesNotRewriteExistingIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveToken: %v", err)
 	}
-	if id.Name != "Sales Bot" || id.ChannelType != "sse" || !id.HasRole("bot") {
+	if id.Name != "Sales Bot" || id.ChannelType != "sse" || !id.HasRole("sales") {
 		t.Fatalf("unexpected resolved identity: %#v", id)
+	}
+	id.Name = "Sales Bot Updated"
+	id.UpdatedAt = id.UpdatedAt.Add(1)
+	if err := svc.Upsert(ctx, id); err != nil {
+		t.Fatalf("Upsert after resolve: %v", err)
 	}
 	stored, err := svc.GetByID(ctx, "sales-bot")
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)
 	}
-	if stored.Name != "Sales Bot" || stored.ChannelType != "sse" || stored.Token != "seed-token" {
+	if stored.ChannelType != "sse" || stored.Token != "seed-token" {
 		t.Fatalf("file token login rewrote stored identity: %#v", stored)
 	}
 	if len(stored.Roles) != 2 || stored.Roles[1] != "sales" {
 		t.Fatalf("stored roles changed: %#v", stored.Roles)
+	}
+}
+
+func TestFileTokenBindsExistingSourceExternalIdentity(t *testing.T) {
+	ctx := context.Background()
+	svc := auth.New(filepath.Join(t.TempDir(), "auth.db"))
+	t.Cleanup(func() { _ = svc.Close() })
+	if err := svc.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := svc.Upsert(ctx, &auth.Identity{
+		ID: "legacy-bot", Source: "local", ExternalID: "prod-bot", Name: "Legacy Bot",
+		Roles: []string{"bot"}, ChannelType: "sse",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	plain, _, err := svc.IssueToken(ctx, "prod-bot", []string{"ops"})
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	id, err := svc.ResolveToken(ctx, plain)
+	if err != nil {
+		t.Fatalf("ResolveToken: %v", err)
+	}
+	if id.ID != "legacy-bot" || id.Name != "Legacy Bot" {
+		t.Fatalf("expected existing source/external identity, got %#v", id)
 	}
 }
 

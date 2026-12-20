@@ -421,9 +421,14 @@ func nonNilStringMap(m map[string]string) map[string]string {
 func (s *Service) bindFileToken(ctx context.Context, in *Identity) (*Identity, error) {
 	existing, err := s.GetByID(ctx, in.ID)
 	if err == nil {
-		out := *existing
-		out.Roles = copyScopes(in.Roles)
-		return &out, nil
+		return existing, nil
+	}
+	if !errors.Is(err, gate.ErrNotFound) {
+		return nil, err
+	}
+	existing, err = s.GetBySourceExternal(ctx, "local", in.ExternalID)
+	if err == nil {
+		return existing, nil
 	}
 	if !errors.Is(err, gate.ErrNotFound) {
 		return nil, err
