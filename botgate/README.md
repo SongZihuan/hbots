@@ -178,7 +178,7 @@ make test && make build
 ./bin/botgate token delete -c ./.botgate --id <token_id>
 ```
 
-仓库内默认示例工作区位于 `botgate/examples/workspace/`，可供本地与 CI 执行 `botgate validate -c examples/workspace`。
+仓库内唯一工作区模板位于 `botgate/cmd/botgate/workspace/`，可供本地与 CI 执行 `botgate validate -c cmd/botgate/workspace`。`botgate init` 会把同一套模板写入生产工作区。
 
 ### 默认鉴权守卫（`botgate validate` / CI）
 
