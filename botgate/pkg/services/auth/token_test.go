@@ -276,11 +276,10 @@ func TestFileTokenLoginDoesNotRewriteExistingIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveToken: %v", err)
 	}
-	if id.Name != "Sales Bot" || id.ChannelType != "sse" || !id.HasRole("sales") {
+	if id.Name != "Sales Bot" || id.ChannelType != "sse" || !id.HasRole("bot") || id.HasRole("sales") {
 		t.Fatalf("unexpected resolved identity: %#v", id)
 	}
 	id.Name = "Sales Bot Updated"
-	id.UpdatedAt = id.UpdatedAt.Add(1)
 	if err := svc.Upsert(ctx, id); err != nil {
 		t.Fatalf("Upsert after resolve: %v", err)
 	}
@@ -288,7 +287,7 @@ func TestFileTokenLoginDoesNotRewriteExistingIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)
 	}
-	if stored.ChannelType != "sse" || stored.Token != "seed-token" {
+	if stored.Name != "Sales Bot Updated" || stored.ChannelType != "sse" || stored.Token != "seed-token" {
 		t.Fatalf("file token login rewrote stored identity: %#v", stored)
 	}
 	if len(stored.Roles) != 2 || stored.Roles[1] != "sales" {
