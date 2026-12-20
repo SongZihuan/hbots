@@ -468,6 +468,35 @@ func (stubAdapter) BuildBody(map[string]any) ([]byte, string, error) {
 	return []byte(`{"stub":true}`), "application/json", nil
 }
 
+func TestDeliverDefaultsEmptyAdapterContentType(t *testing.T) {
+	var gotType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotType = r.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	svc := notify.New(notify.Config{})
+	if err := svc.RegisterAdapter(emptyTypeAdapter{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Deliver(context.Background(), notify.DeliveryRequest{
+		URL: srv.URL, Adapter: "empty-type", Message: notify.Message{To: "ops"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotType != "application/json" {
+		t.Fatalf("empty adapter content type = %q", gotType)
+	}
+}
+
+type emptyTypeAdapter struct{}
+
+func (emptyTypeAdapter) Name() string { return "empty-type" }
+func (emptyTypeAdapter) BuildBody(map[string]any) ([]byte, string, error) {
+	return []byte(`{"ok":true}`), "", nil
+}
+
 type stubChannel struct {
 	status int
 	body   []byte
