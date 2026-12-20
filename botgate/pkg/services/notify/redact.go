@@ -1,12 +1,14 @@
 package notify
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
 
 const (
-	RedactedPlaceholder = "<redacted>"
+	RedactedPlaceholder = "[REDACTED]"
+	RedactedPayloadKey  = "$redacted"
 	secretMarkerKey     = "$botgate_secret"
 	secretTplMarkerKey  = "$botgate_secret_tpl"
 )
@@ -14,48 +16,36 @@ const (
 var sensitiveKeys = map[string]struct{}{
 	"token": {}, "secret": {}, "password": {}, "api_key": {}, "apikey": {},
 	"authorization": {}, "access_token": {}, "refresh_token": {},
-	"signing_secret": {}, "private_key": {}, "cookie": {}, "set-cookie": {},
-	"set_cookie": {}, "x-api-key": {}, "x_api_key": {},
+	"signing_secret": {}, "private_key": {}, "cookie": {}, "set_cookie": {},
+	"x_api_key": {},
 }
 
-// RedactValue walks maps/slices and replaces secret plaintext or opaque markers.
 func RedactValue(v any) any {
-	switch val := v.(type) {
+	raw, err := json.Marshal(v)
+	var decoded any
+	if err != nil || json.Unmarshal(raw, &decoded) != nil {
+		return RedactedPlaceholder
+	}
+	return redactJSON(decoded)
+}
+func RedactMap(in map[string]any) map[string]any {
+	if in == nil {
+		return map[string]any{}
+	}
+	switch redacted := RedactValue(in).(type) {
 	case map[string]any:
-		if redacted, ok := redactSecretMarker(val); ok {
+		if redacted != nil {
 			return redacted
 		}
-		out := make(map[string]any, len(val))
-		for k, item := range val {
-			if _, sensitive := sensitiveKeys[strings.ToLower(strings.TrimSpace(k))]; sensitive {
-				out[k] = redactSensitiveValue(item)
-				continue
-			}
-			out[k] = RedactValue(item)
-		}
-		return out
-	case []any:
-		out := make([]any, len(val))
-		for i, item := range val {
-			out[i] = RedactValue(item)
-		}
-		return out
-	default:
-		return v
-	}
-}
-
-func RedactMap(in map[string]any) map[string]any {
-	if redacted, ok := RedactValue(in).(map[string]any); ok && redacted != nil {
-		return redacted
+	case string:
+		return map[string]any{RedactedPayloadKey: redacted}
 	}
 	return map[string]any{}
 }
-
 func RedactHeaders(headers map[string]string) map[string]string {
 	out := make(map[string]string, len(headers))
 	for k, v := range headers {
-		if _, sensitive := sensitiveKeys[strings.ToLower(strings.TrimSpace(k))]; sensitive {
+		if isSensitiveKey(k) {
 			out[k] = RedactedPlaceholder
 			continue
 		}
@@ -63,7 +53,35 @@ func RedactHeaders(headers map[string]string) map[string]string {
 	}
 	return out
 }
-
+func isSensitiveKey(key string) bool {
+	_, ok := sensitiveKeys[strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_")]
+	return ok
+}
+func redactJSON(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		if redacted, ok := redactSecretMarker(val); ok {
+			return redacted
+		}
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			if isSensitiveKey(k) {
+				out[k] = redactSensitiveValue(item)
+				continue
+			}
+			out[k] = redactJSON(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactJSON(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
 func redactSecretMarker(val map[string]any) (string, bool) {
 	if len(val) != 1 {
 		return "", false
@@ -76,14 +94,10 @@ func redactSecretMarker(val map[string]any) (string, bool) {
 	}
 	return "", false
 }
-
 func redactSensitiveValue(v any) any {
 	if m, ok := v.(map[string]any); ok {
 		if redacted, marker := redactSecretMarker(m); marker {
 			return redacted
-		}
-		if ref := formatSecretRef(m); ref != "<secret:redacted>" {
-			return ref
 		}
 	}
 	if s, ok := v.(string); ok && strings.HasPrefix(s, "<secret:") {
@@ -91,7 +105,6 @@ func redactSensitiveValue(v any) any {
 	}
 	return RedactedPlaceholder
 }
-
 func formatSecretRef(raw any) string {
 	m, ok := raw.(map[string]any)
 	if !ok {
@@ -110,16 +123,14 @@ func formatSecretRef(raw any) string {
 	}
 	return fmt.Sprintf("<secret:%s>", key)
 }
-
 func formatSecretTemplate(raw any) string {
 	m, ok := raw.(map[string]any)
 	if !ok {
 		return "<secret:template>"
 	}
-	tpl, _ := m["template"].(string)
-	out := tpl
-	rawRefs, _ := m["refs"].([]any)
-	for _, rr := range rawRefs {
+	out, _ := m["template"].(string)
+	refs, _ := m["refs"].([]any)
+	for _, rr := range refs {
 		out = strings.Replace(out, "{}", formatSecretRef(rr), 1)
 	}
 	if out == "" {
