@@ -39,6 +39,9 @@ func newRootCmd(hooks *tui.ExecHooks) *cobra.Command {
 	root.AddCommand(
 		newDemoCmd(hooks),
 	)
+	if hooks == nil {
+		root.AddCommand(newInitCmd(), newServeCmd(), newValidateCmd(), newTokenCmd())
+	}
 
 	return root
 }

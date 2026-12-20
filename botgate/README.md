@@ -154,6 +154,55 @@ def run(ctx, inputs, env):
 
 ---
 
+## 生产环境 CLI
+
+生产入口与 Demo 隔离。`botgate init` 会创建独立工作区（默认 `./.botgate/`），写入相对路径的 `config.yaml`、数据目录与带 `env.auth.verify` 的起步流水线，并随机签发一枚初始 Token。配置与示例中不含硬编码明文密钥；明文 Token 只在签发当时打印一次。
+
+```bash
+make test && make build
+
+# 初始化生产工作区（随机凭证，仅显示一次）
+./bin/botgate init --dir ./.botgate
+
+# 离线校验配置与流水线（失败时非 0 退出）
+./bin/botgate validate -c ./.botgate
+
+# 启动核心 HTTP 服务与插件宿主；SIGINT/SIGTERM 触发优雅关闭
+# 可加 --validate 做启动前预检
+./bin/botgate serve -c ./.botgate/config.yaml --validate
+
+# 身份 Token 管理（列表只输出脱敏元信息）
+./bin/botgate token issue  -c ./.botgate --subject ops --scope human
+./bin/botgate token list   -c ./.botgate
+./bin/botgate token revoke -c ./.botgate --id <token_id>
+./bin/botgate token delete -c ./.botgate --id <token_id>
+```
+
+仓库内默认示例工作区位于 `botgate/examples/workspace/`，可供本地与 CI 执行 `botgate validate -c examples/workspace`。
+
+### 默认鉴权守卫（`botgate validate` / CI）
+
+Core 继续保持零用户、零鉴权。身份核验仍由流水线 `guard_*` 调用 `env.auth.verify` 完成。为避免新流水线漏写鉴权后被直接用于生产，**默认鉴权守卫放在外置静态检查层**（`botgate validate` 与 GitHub CI），不进入 `internal/engine` / `pkg/core` 运行时。
+
+规则：
+
+1. 只读校验配置、`*.star` 语法、`pipeline(...)` 元数据，以及脚本引用的 step 是否属于已启用插件（含 Core 内置 `sys.*` / `log`）。
+2. 静态扫描每个 `guard` / `guard_*` 函数：未调用 `env.auth.verify`（含 `env.call("auth.verify", ...)`）时，校验失败。
+3. 公开流水线必须在文件中显式标注豁免注释：
+
+```python
+# botgate:allow-unauthenticated
+pipeline(
+    name = "health-public",
+    kind = "query",
+)
+```
+
+4. `botgate validate` 失败时返回非 0，并用中文指出流水线与缺失项。`botgate serve --validate` 会在启动前执行同一套预检。
+5. 含 `env.auth.verify` 的流水线，以及带豁免注释的公开流水线，均可通过校验。Demo 入口不受影响。
+
+---
+
 ## 快速开始
 
 ### 方式一：交互式 Demo TUI（推荐新手体验）

@@ -9,6 +9,7 @@
 /data/
 /pipelines/
 /.botgate-demo/
+/.botgate/
 *.db
 *.db-wal
 *.db-shm

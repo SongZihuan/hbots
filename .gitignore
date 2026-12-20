@@ -1,6 +1,7 @@
 # Build artifacts
 botgate/bin/
 botgate/.botgate-demo/
+botgate/.botgate/
 *.db
 *.db-wal
 *.db-shm
