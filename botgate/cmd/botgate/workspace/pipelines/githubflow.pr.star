@@ -13,8 +13,10 @@ def guard(ctx, inputs, env):
 
 def run(ctx, inputs, env):
     # owner/name 写在流水线内，禁止从 inputs 透传仓库或 API 地址。
+    # Token 只以 SecretRef 传入；禁止从 inputs 接收明文或 API 地址。
     return env.githubflow.pr(
         owner = "example",
         name = "demo",
         pr_number = inputs["pr_number"],
+        token = ctx.secret("env", "GITHUB_TOKEN"),
     )

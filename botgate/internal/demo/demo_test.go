@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/SongZihuan/hbots/botgate/internal/demo"
@@ -32,9 +33,20 @@ func TestInitSandboxAndIdempotency(t *testing.T) {
 		filepath.Join(summary.PipelinesDir, "pipeline.list.star"),
 		filepath.Join(summary.PipelinesDir, "send-notice.star"),
 		filepath.Join(summary.PipelinesDir, "webhook.emit.star"),
+		filepath.Join(summary.PipelinesDir, "githubflow.pr.star"),
+		filepath.Join(summary.PipelinesDir, "githubflow.ci.star"),
 	} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("expected %s to exist: %v", p, err)
+		}
+	}
+	for _, name := range []string{"githubflow.pr.star", "githubflow.ci.star"} {
+		raw, err := os.ReadFile(filepath.Join(summary.PipelinesDir, name))
+		if err != nil {
+			t.Fatalf("read demo %s: %v", name, err)
+		}
+		if !strings.Contains(string(raw), `token = ctx.secret("env", "GITHUB_TOKEN")`) {
+			t.Fatalf("demo %s must pass GITHUB_TOKEN as SecretRef, got:\n%s", name, raw)
 		}
 	}
 
