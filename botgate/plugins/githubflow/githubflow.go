@@ -247,7 +247,10 @@ func repoField(step gate.StepSpec, state *plugin.StepState, key string, locked b
 func repoOf(step gate.StepSpec, state *plugin.StepState) (ghsvc.Repo, error) {
 	locked := strings.Contains(str(step.Config["repo"]), "/") || (str(step.Config["owner"]) != "" && (str(step.Config["name"]) != "" || str(step.Config["repo"]) != ""))
 	repo, owner, name := repoField(step, state, "repo", locked), repoField(step, state, "owner", locked), repoField(step, state, "name", locked)
-	if strings.Contains(repo, "/") && owner == "" && name == "" {
+	if strings.Contains(str(step.Config["repo"]), "/") {
+		return ghsvc.ParseRepo(str(step.Config["repo"]))
+	}
+	if strings.Contains(repo, "/") && str(step.Config["owner"]) == "" && str(step.Config["name"]) == "" && str(step.Config["repo"]) == "" {
 		return ghsvc.ParseRepo(repo)
 	}
 	if name == "" {
