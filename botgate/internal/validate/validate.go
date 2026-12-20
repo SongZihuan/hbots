@@ -83,10 +83,15 @@ type Script struct {
 	Pipeline *gate.Pipeline
 }
 
-// Rule is a pluggable static check. A later PR can insert an auth-guard AST rule here.
+// Rule is a pluggable static check. AuthGuardRule is enabled by default.
 type Rule interface {
 	Code() string
 	Check(script Script) []Issue
+}
+
+// DefaultRules returns the static checks that Check always runs.
+func DefaultRules() []Rule {
+	return []Rule{AuthGuardRule{}}
 }
 
 // Options configures Check. Path may be a config file or a directory containing config.yaml.
@@ -143,7 +148,8 @@ func Check(opts Options) Report {
 	if !filepath.IsAbs(pipeDir) {
 		pipeDir = filepath.Join(baseDir, pipeDir)
 	}
-	checkPipelines(&report, pipeDir, steps, opts.Rules)
+	rules := append(DefaultRules(), opts.Rules...)
+	checkPipelines(&report, pipeDir, steps, rules)
 	return report
 }
 
@@ -213,7 +219,7 @@ func checkPipelines(report *Report, dir string, steps map[string]struct{}, rules
 			report.errorf("path.unreadable", path, 0, "脚本不可读: %v", err)
 			continue
 		}
-		file, err := (&syntax.FileOptions{}).Parse(path, string(src), 0)
+		file, err := (&syntax.FileOptions{}).Parse(path, string(src), syntax.RetainComments)
 		if err != nil {
 			report.errorf("star.syntax", path, lineOf(err), "%v", err)
 			continue
