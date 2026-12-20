@@ -30,6 +30,7 @@ type Identity struct {
 	ChannelConfig map[string]string `json:"channel_config"`
 	CreatedAt     time.Time         `json:"created_at"`
 	UpdatedAt     time.Time         `json:"updated_at"`
+	keepAuth      bool
 }
 
 // HasRole reports whether the identity carries role.
@@ -326,6 +327,11 @@ func (s *Service) GetBySourceExternal(ctx context.Context, source, externalID st
 }
 
 func (s *Service) Upsert(ctx context.Context, id *Identity) error {
+	if id.keepAuth {
+		if existing, err := s.GetByID(ctx, id.ID); err == nil {
+			id.Roles, id.Token = existing.Roles, existing.Token
+		}
+	}
 	src := id.Source
 	if src == "" {
 		src = "local"
@@ -420,15 +426,13 @@ func nonNilStringMap(m map[string]string) map[string]string {
 
 func (s *Service) bindFileToken(ctx context.Context, in *Identity) (*Identity, error) {
 	existing, err := s.GetByID(ctx, in.ID)
-	if err == nil {
-		return existing, nil
+	if errors.Is(err, gate.ErrNotFound) {
+		existing, err = s.GetBySourceExternal(ctx, "local", in.ExternalID)
 	}
-	if !errors.Is(err, gate.ErrNotFound) {
-		return nil, err
-	}
-	existing, err = s.GetBySourceExternal(ctx, "local", in.ExternalID)
 	if err == nil {
-		return existing, nil
+		out := *existing
+		out.Roles, out.keepAuth = copyScopes(in.Roles), true
+		return &out, nil
 	}
 	if !errors.Is(err, gate.ErrNotFound) {
 		return nil, err

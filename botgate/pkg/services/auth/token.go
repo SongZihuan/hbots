@@ -20,7 +20,6 @@ import (
 
 const tokenFileMode = 0o600
 
-// TokenInfo is redacted token metadata for list operations.
 type TokenInfo struct {
 	ID        string    `json:"id"`
 	Subject   string    `json:"subject"`
@@ -78,9 +77,9 @@ func (s *TokenStore) read() ([]storedToken, error) {
 }
 
 func (s *TokenStore) write(tokens []storedToken) error {
-	raw, err := json.MarshalIndent(struct {
+	raw, err := json.Marshal(struct {
 		Tokens []storedToken `json:"tokens"`
-	}{tokens}, "", "  ")
+	}{tokens})
 	if err != nil {
 		return err
 	}
@@ -118,9 +117,12 @@ func (s *TokenStore) locked(fn func() error) error {
 	return fn()
 }
 
+func infoOf(rec storedToken) TokenInfo {
+	return TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked}
+}
+
 func (s *TokenStore) Issue(_ context.Context, subject string, scopes []string) (string, TokenInfo, error) {
-	subject = strings.TrimSpace(subject)
-	if subject == "" {
+	if subject = strings.TrimSpace(subject); subject == "" {
 		return "", TokenInfo{}, fmt.Errorf("token subject is required")
 	}
 	plain, err := GenerateToken()
@@ -142,16 +144,15 @@ func (s *TokenStore) Issue(_ context.Context, subject string, scopes []string) (
 		rec = storedToken{TokenInfo: TokenInfo{ID: hex.EncodeToString(idBuf[:]), Subject: subject, Scopes: copyScopes(scopes), CreatedAt: time.Now().UTC()}, Hash: hashToken(plain)}
 		return s.write(append(tokens, rec))
 	})
-	return plain, TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked}, err
+	return plain, infoOf(rec), err
 }
-
 func (s *TokenStore) List(_ context.Context) ([]TokenInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tokens, err := s.read()
 	out := make([]TokenInfo, 0, len(tokens))
 	for _, rec := range tokens {
-		out = append(out, TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked})
+		out = append(out, infoOf(rec))
 	}
 	return out, err
 }
@@ -189,7 +190,7 @@ func (s *TokenStore) Revoke(_ context.Context, id string) error {
 
 func (s *TokenStore) Delete(_ context.Context, id string) error {
 	return s.mutate(id, func(tokens []storedToken) ([]storedToken, error) {
-		out := make([]storedToken, 0, len(tokens))
+		out := tokens[:0]
 		for _, rec := range tokens {
 			if rec.ID != id {
 				out = append(out, rec)
@@ -198,7 +199,7 @@ func (s *TokenStore) Delete(_ context.Context, id string) error {
 		if len(out) == len(tokens) {
 			return nil, gate.ErrNotFound
 		}
-		return out, nil
+		return append([]storedToken{}, out...), nil
 	})
 }
 
