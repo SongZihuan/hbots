@@ -220,7 +220,7 @@ func (s *Service) ResolveToken(ctx context.Context, token string) (*Identity, er
 	if s.tokens != nil {
 		id, err := s.tokens.Verify(ctx, token)
 		if err == nil {
-			return s.Ensure(ctx, id)
+			return s.bindFileToken(ctx, id)
 		}
 		if !errors.Is(err, gate.ErrUnauthorized) {
 			return nil, err
@@ -416,4 +416,18 @@ func nonNilStringMap(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return m
+}
+
+func (s *Service) bindFileToken(ctx context.Context, in *Identity) (*Identity, error) {
+	existing, err := s.GetByID(ctx, in.ID)
+	if err == nil {
+		out := *existing
+		out.Roles = copyScopes(in.Roles)
+		return &out, nil
+	}
+	if !errors.Is(err, gate.ErrNotFound) {
+		return nil, err
+	}
+	in.CreatedAt, in.UpdatedAt = time.Now().UTC(), time.Now().UTC()
+	return in, s.Upsert(ctx, in)
 }

@@ -255,6 +255,75 @@ func TestServiceResolveTokenUsesHashedFileStore(t *testing.T) {
 	}
 }
 
+func TestFileTokenLoginDoesNotRewriteExistingIdentity(t *testing.T) {
+	ctx := context.Background()
+	svc := auth.New(filepath.Join(t.TempDir(), "auth.db"))
+	t.Cleanup(func() { _ = svc.Close() })
+	if err := svc.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := svc.Upsert(ctx, &auth.Identity{
+		ID: "sales-bot", Source: "local", ExternalID: "sales-bot", Name: "Sales Bot",
+		Token: "seed-token", Roles: []string{"bot", "sales"}, ChannelType: "sse",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	plain, _, err := svc.IssueToken(ctx, "sales-bot", []string{"bot"})
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	id, err := svc.ResolveToken(ctx, plain)
+	if err != nil {
+		t.Fatalf("ResolveToken: %v", err)
+	}
+	if id.Name != "Sales Bot" || id.ChannelType != "sse" || !id.HasRole("bot") {
+		t.Fatalf("unexpected resolved identity: %#v", id)
+	}
+	stored, err := svc.GetByID(ctx, "sales-bot")
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if stored.Name != "Sales Bot" || stored.ChannelType != "sse" || stored.Token != "seed-token" {
+		t.Fatalf("file token login rewrote stored identity: %#v", stored)
+	}
+	if len(stored.Roles) != 2 || stored.Roles[1] != "sales" {
+		t.Fatalf("stored roles changed: %#v", stored.Roles)
+	}
+}
+
+func TestFileTokenDoesNotOverwriteForeignIdentityID(t *testing.T) {
+	ctx := context.Background()
+	svc := auth.New(filepath.Join(t.TempDir(), "auth.db"))
+	t.Cleanup(func() { _ = svc.Close() })
+	if err := svc.Open(); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := svc.Upsert(ctx, &auth.Identity{
+		ID: "ops", Source: "oidc", ExternalID: "ext-ops", Name: "Federated Ops",
+		Roles: []string{"sso"}, ChannelType: "sse",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	plain, _, err := svc.IssueToken(ctx, "ops", []string{"bot"})
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	id, err := svc.ResolveToken(ctx, plain)
+	if err != nil {
+		t.Fatalf("ResolveToken: %v", err)
+	}
+	if id.ID != "ops" || id.Source != "oidc" || id.Name != "Federated Ops" {
+		t.Fatalf("expected existing identity to be preserved, got %#v", id)
+	}
+	stored, err := svc.GetByID(ctx, "ops")
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if stored.Source != "oidc" || stored.ExternalID != "ext-ops" || stored.Name != "Federated Ops" {
+		t.Fatalf("foreign identity overwritten: %#v", stored)
+	}
+}
+
 func TestIdentitySourceStillConsultedBeforeLocalTokens(t *testing.T) {
 	ctx := context.Background()
 	svc := auth.New(filepath.Join(t.TempDir(), "auth.db"), stubSource{})
