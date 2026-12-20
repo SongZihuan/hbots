@@ -10,6 +10,7 @@ linters:
         no_cmd_been_import:
           files:
             - "!**/cmd/**/*.go"
+            - "!**/tests/*.go"
             - "!**/tests/**/*.go"
             - "**/*.go"
           deny:
@@ -79,6 +80,7 @@ linters:
             - "!**/cmd/**/*.go"
             - "!**/internal/demo/*.go"
             - "!**/internal/demo/**/*.go"
+            - "!**/tests/*.go"
             - "!**/tests/**/*.go"
             - "**/*.go"
           deny:
