@@ -6,8 +6,8 @@
 
 | Step | 只读 | 作用 |
 | :--- | :--- | :--- |
-| `env.githubflow.pr` | 是 | 读取指定仓库 PR 的状态与当前 head SHA。公开仓库可不传 Token |
-| `env.githubflow.ci` | 是 | 读取 PR 对应 Checks 与 Combined Status，返回是否通过 |
+| `env.githubflow.pr` | 是 | 读取指定仓库 PR 的状态与当前 head SHA。插件 Step 对公开仓库可不传 Token；默认工作区与 Demo 模板会传入 `GITHUB_TOKEN` |
+| `env.githubflow.ci` | 是 | 读取 PR 对应 Checks 与 Combined Status，返回是否通过。默认工作区与 Demo 模板会传入 `GITHUB_TOKEN` |
 | `env.githubflow.get` | 是 | 按 `flow_id` 读取审批锁与当前状态 |
 | `env.githubflow.accept` | 否 | 用 `SecretRef` 解包 webhook secret，校验 `X-Hub-Signature-256`，并按 `delivery_id` 幂等落库 |
 | `env.githubflow.lock` | 否 | 写入审批锁，锁定仓库、PR 号、精确 `head_sha` 与目标环境或发版 tag |
@@ -34,7 +34,7 @@ export GITHUB_TOKEN='replace-with-local-dev-token'
 export GITHUB_WEBHOOK_SECRET='replace-with-local-dev-secret'
 ```
 
-工作区与 Demo 示例流水线把 `owner` / `name` 钉在脚本内（默认 `example/demo`），只从 inputs 读取 `pr_number`、`head_sha`、`flow_id` 等业务参数，避免调用方改仓库或透传外部 URL。接入真实仓库时，请先改这些钉死字段。`githubflow.approve` / `githubflow.reject` 仅允许 `ops-approver` 或 `admin` 角色，普通 Bot 与 webhook 身份不能自批。
+工作区与 Demo 示例流水线把 `owner` / `name` 钉在脚本内（默认 `example/demo`），只从 inputs 读取 `pr_number`、`head_sha`、`flow_id` 等业务参数，避免调用方改仓库或透传外部 URL。接入真实仓库时，请先改这些钉死字段。`githubflow.pr` / `githubflow.ci` / `githubflow.execute` 均通过 `ctx.secret("env", "GITHUB_TOKEN")` 传入 Token：私有仓库必须导出 `GITHUB_TOKEN`，公开仓库在模板路径下同样需要该环境变量；插件 Step 本身仍允许公开仓库省略 Token。`githubflow.approve` / `githubflow.reject` 仅允许 `ops-approver` 或 `admin` 角色，普通 Bot 与 webhook 身份不能自批。
 
 ## 流水线示例
 
@@ -45,6 +45,7 @@ return env.githubflow.ci(
     owner = "example",
     name = "demo",
     pr_number = inputs["pr_number"],
+    token = ctx.secret("env", "GITHUB_TOKEN"),
 )
 ```
 

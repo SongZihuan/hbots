@@ -74,6 +74,26 @@ func TestValidatePassesInitializedWorkspace(t *testing.T) {
 	}
 }
 
+func TestInitWorkspaceGitHubFlowQueryPipelinesPassToken(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ws")
+	if _, err := runCLI(t, "init", "--dir", dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"githubflow.pr.star", "githubflow.ci.star"} {
+		raw, err := os.ReadFile(filepath.Join(dir, "pipelines", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		src := string(raw)
+		if !strings.Contains(src, `token = ctx.secret("env", "GITHUB_TOKEN")`) {
+			t.Fatalf("%s must pass GITHUB_TOKEN as SecretRef, got:\n%s", name, src)
+		}
+		if strings.Contains(src, "ghp_") || strings.Contains(src, "github_pat_") {
+			t.Fatalf("%s must not embed a plaintext GitHub token", name)
+		}
+	}
+}
+
 func TestValidateFailsWhenGuardOmitsAuthVerify(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ws")
 	if _, err := runCLI(t, "init", "--dir", dir); err != nil {
