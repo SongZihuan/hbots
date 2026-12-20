@@ -122,3 +122,124 @@ func TestRedactMapNilReturnsEmptyMap(t *testing.T) {
 		t.Fatalf("expected empty map, got %#v", got)
 	}
 }
+
+func TestRedactSensitiveMapDoesNotTreatCredentialKeyAsSecretRef(t *testing.T) {
+	got := notify.RedactMap(map[string]any{
+		"token": map[string]any{
+			"key":   "tok_live_example",
+			"extra": "should-not-leak",
+		},
+		"secret": map[string]any{
+			"$botgate_secret": map[string]any{"ns": "prod", "key": "bot_token"},
+		},
+	})
+	if got["token"] != notify.RedactedPlaceholder {
+		t.Fatalf("credential object leaked as %#v", got["token"])
+	}
+	if got["secret"] != "<secret:prod.bot_token>" {
+		t.Fatalf("strict marker not preserved: %#v", got["secret"])
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "tok_live_example") || strings.Contains(string(raw), "should-not-leak") {
+		t.Fatalf("credential plaintext leaked: %s", raw)
+	}
+}
+
+func TestRedactValueWalksTypedContainersAndStructs(t *testing.T) {
+	type creds struct {
+		AccessToken string `json:"access_token"`
+		Note        string `json:"note"`
+	}
+	in := map[string]any{
+		"headers": map[string]string{
+			"Authorization": "Bearer tok_live_example",
+			"X-Trace":       "t-1",
+		},
+		"items": []map[string]any{
+			{"api_key": "ak_example", "ok": true},
+		},
+		"nested": map[string]map[string]any{
+			"auth": {"password": "hunter2", "user": "alice"},
+		},
+		"creds": creds{AccessToken: "tok_live_example", Note: "visible"},
+	}
+
+	raw, err := json.Marshal(notify.RedactValue(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	for _, leak := range []string{"tok_live_example", "ak_example", "hunter2"} {
+		if strings.Contains(body, leak) {
+			t.Fatalf("typed container leaked %q in %s", leak, body)
+		}
+	}
+	if !strings.Contains(body, "t-1") || !strings.Contains(body, "alice") || !strings.Contains(body, "visible") {
+		t.Fatalf("public fields lost: %s", body)
+	}
+}
+
+func TestRedactTreatsHyphenAndUnderscoreAsEquivalent(t *testing.T) {
+	got := notify.RedactMap(map[string]any{
+		"Access-Token": "tok_live_example",
+		"Api-Key":      "ak_example",
+		"Private-Key":  "pk_example",
+		"work_id":      "w-1",
+	})
+	for _, key := range []string{"Access-Token", "Api-Key", "Private-Key"} {
+		if got[key] != notify.RedactedPlaceholder {
+			t.Fatalf("%s not redacted: %#v", key, got[key])
+		}
+	}
+	if got["work_id"] != "w-1" {
+		t.Fatalf("public field mutated: %#v", got["work_id"])
+	}
+
+	headers := notify.RedactHeaders(map[string]string{
+		"Access-Token": "tok_live_example",
+		"Api-Key":      "ak_example",
+		"Private-Key":  "pk_example",
+		"X-Request-Id": "req-1",
+	})
+	for _, key := range []string{"Access-Token", "Api-Key", "Private-Key"} {
+		if headers[key] != notify.RedactedPlaceholder {
+			t.Fatalf("header %s not redacted: %#v", key, headers[key])
+		}
+	}
+	if headers["X-Request-Id"] != "req-1" {
+		t.Fatalf("safe header mutated: %#v", headers["X-Request-Id"])
+	}
+}
+
+func TestRedactMapKeepsMarkerOnlyPayloadVisible(t *testing.T) {
+	got := notify.RedactMap(map[string]any{
+		"$botgate_secret": map[string]any{"ns": "prod", "key": "github_token"},
+	})
+	if got[notify.RedactedPayloadKey] != "<secret:prod.github_token>" {
+		t.Fatalf("marker-only payload = %#v, want {$redacted: <secret:prod.github_token>}", got)
+	}
+
+	tpl := notify.RedactMap(map[string]any{
+		"$botgate_secret_tpl": map[string]any{
+			"template": "Bearer {}",
+			"refs":     []any{map[string]any{"key": "api"}},
+		},
+	})
+	if tpl[notify.RedactedPayloadKey] != "Bearer <secret:api>" {
+		t.Fatalf("template-only payload = %#v", tpl)
+	}
+
+	env := notify.Envelope(notify.Message{
+		To: "bot-1",
+		Payload: map[string]any{
+			"$botgate_secret": map[string]any{"key": "bot_token"},
+		},
+	})
+	payload := env["payload"].(map[string]any)
+	if payload[notify.RedactedPayloadKey] != "<secret:bot_token>" {
+		t.Fatalf("envelope marker payload = %#v", payload)
+	}
+}

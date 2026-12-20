@@ -33,7 +33,6 @@ type DeliveryResult struct {
 	Signed     bool
 }
 
-// Adapter builds a platform-specific body for human review push or bot callback.
 type Adapter interface {
 	Name() string
 	BuildBody(envelope map[string]any) ([]byte, string, error)
@@ -47,7 +46,6 @@ func Envelope(msg Message) map[string]any {
 	return map[string]any{"to": msg.To, "kind": kind, "payload": RedactMap(msg.Payload)}
 }
 
-// LookupAdapter returns a reserved webhook/IM adapter by name or alias.
 func LookupAdapter(name string) (Adapter, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "sse", "cli", AdapterWebhook, "http":
