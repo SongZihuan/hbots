@@ -2,10 +2,14 @@ package notifybinding
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
@@ -14,20 +18,18 @@ import (
 	notifysvc "github.com/SongZihuan/hbots/botgate/pkg/services/notify"
 )
 
-// Binding wraps pkg/services/notify as Starlark steps for human-review push,
-// callback verification, and per-actor inbox pull. Payloads are redacted and
-// never unwrap SecretRef values.
+// Binding wraps pkg/services/notify for push, callback verify, and inbox pull.
 type Binding struct {
 	cfg    Config
 	secret string
 	svc    *notifysvc.Service
 	inbox  *channelsvc.Service
+	mu     sync.Mutex
 }
 
 var _ plugin.Plugin = (*Binding)(nil)
 
-// Config holds Notify plugin settings. Keep signing_secret empty in committed
-// files and inject it from signing_secret_env.
+// Config holds Notify plugin settings. Keep signing_secret empty in git.
 type Config struct {
 	DBPath           string        `koanf:"db_path" json:"db_path" yaml:"db_path"`
 	WebhookURL       string        `koanf:"webhook_url" json:"webhook_url" yaml:"webhook_url"`
@@ -54,14 +56,17 @@ func (c Config) Validate() error {
 	return err
 }
 
+func firstNonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
+}
+
 func NewWithConfig(cfg Config) *Binding {
 	def := DefaultConfig()
-	if strings.TrimSpace(cfg.DBPath) == "" {
-		cfg.DBPath = def.DBPath
-	}
-	if strings.TrimSpace(cfg.Adapter) == "" {
-		cfg.Adapter = def.Adapter
-	}
+	cfg.DBPath = firstNonEmpty(cfg.DBPath, def.DBPath)
+	cfg.Adapter = firstNonEmpty(cfg.Adapter, def.Adapter)
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = def.Timeout
 	}
@@ -70,11 +75,7 @@ func NewWithConfig(cfg Config) *Binding {
 	}
 	secret := strings.TrimSpace(cfg.SigningSecret)
 	if secret == "" {
-		key := strings.TrimSpace(cfg.SigningSecretEnv)
-		if key == "" {
-			key = def.SigningSecretEnv
-		}
-		secret = os.Getenv(key)
+		secret = os.Getenv(firstNonEmpty(cfg.SigningSecretEnv, def.SigningSecretEnv))
 	}
 	return &Binding{cfg: cfg, secret: secret, svc: notifysvc.New(notifysvc.Config{SigningSecret: secret, Timeout: cfg.Timeout, MaxAttempts: cfg.MaxAttempts}), inbox: channelsvc.New(cfg.DBPath)}
 }
@@ -120,17 +121,11 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 
 func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	to := cfgString(step, state, "to")
-	rawURL, err := resolveURL(step, state, e.b.cfg.WebhookURL)
-	if err != nil {
-		return nil, err
-	}
+	rawURL := strings.TrimSpace(e.b.cfg.WebhookURL)
 	if to == "" || rawURL == "" {
-		return nil, fmt.Errorf("notify.send requires 'to' and 'url' or plugin webhook_url")
+		return nil, fmt.Errorf("notify.send requires 'to' and plugin webhook_url")
 	}
-	kind := cfgString(step, state, "kind")
-	if kind == "" {
-		kind = "approval"
-	}
+	kind := firstNonEmpty(cfgString(step, state, "kind"), "approval")
 	payload := maps.Clone(cfgMap(step, state, "payload"))
 	if action := strings.TrimSpace(e.b.cfg.ActionURL); action != "" {
 		if _, ok := payload["action_url"]; !ok {
@@ -143,16 +138,16 @@ func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.S
 		}
 	}
 	payload = notifysvc.RedactMap(payload)
-	adapter := cfgString(step, state, "adapter")
-	if adapter == "" {
-		adapter = e.b.cfg.Adapter
-	}
+	adapter := firstNonEmpty(cfgString(step, state, "adapter"), e.b.cfg.Adapter)
 	key := cfgString(step, state, "idempotency_key")
-	msgID, err := e.persistInbox(ctx, to, kind, key, payload)
+	if key == "" {
+		key = defaultKey(to, kind, payload)
+	}
+	res, err := e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: key, Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
 	if err != nil {
 		return nil, err
 	}
-	res, err := e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: key, Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
+	msgID, err := e.persistInbox(ctx, to, kind, key, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -160,19 +155,15 @@ func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.S
 }
 
 func (e *stepExec) persistInbox(ctx context.Context, to, kind, key string, payload map[string]any) (string, error) {
-	if key != "" {
-		if msgs, err := e.b.inbox.List(ctx, to, "", 1000); err == nil {
-			for _, msg := range msgs {
-				if msg != nil && msg.Payload["idempotency_key"] == key {
-					return msg.ID, nil
-				}
-			}
-		}
+	e.b.mu.Lock()
+	defer e.b.mu.Unlock()
+	if id, err := e.findInbox(ctx, to, key); err != nil {
+		return "", err
+	} else if id != "" {
+		return id, nil
 	}
 	stored := maps.Clone(payload)
-	if key != "" {
-		stored["idempotency_key"] = key
-	}
+	stored["idempotency_key"] = key
 	msg, err := e.b.inbox.Send(ctx, to, kind, stored)
 	if err != nil {
 		return "", err
@@ -180,19 +171,29 @@ func (e *stepExec) persistInbox(ctx context.Context, to, kind, key string, paylo
 	return msg.ID, nil
 }
 
-func resolveURL(step gate.StepSpec, state *plugin.StepState, fallback string) (string, error) {
-	v := first(step, state, "url")
-	if v == nil {
-		return strings.TrimSpace(fallback), nil
+func (e *stepExec) findInbox(ctx context.Context, to, key string) (string, error) {
+	after := ""
+	for {
+		msgs, err := e.b.inbox.List(ctx, to, after, 200)
+		if err != nil {
+			return "", err
+		}
+		for _, msg := range msgs {
+			if msg != nil && msg.Payload["idempotency_key"] == key {
+				return msg.ID, nil
+			}
+		}
+		if len(msgs) < 200 {
+			return "", nil
+		}
+		after = msgs[len(msgs)-1].ID
 	}
-	s, ok := v.(string)
-	if !ok {
-		return "", fmt.Errorf("notify.send url must be a string")
-	}
-	if s = strings.TrimSpace(s); s != "" {
-		return s, nil
-	}
-	return strings.TrimSpace(fallback), nil
+}
+
+func defaultKey(to, kind string, payload map[string]any) string {
+	raw, _ := json.Marshal(map[string]any{"to": to, "kind": kind, "payload": payload})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func (e *stepExec) verify(step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {

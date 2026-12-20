@@ -160,28 +160,31 @@ func TestNotifyVerifyAndPullAreActorScoped(t *testing.T) {
 func TestNotifySendRequiresDestination(t *testing.T) {
 	_, steps := mount(t, notifybinding.Config{})
 	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{"to": "ops-lead"}}, &plugin.StepState{}); err == nil {
-		t.Fatal("expected missing url to fail")
+		t.Fatal("expected missing webhook_url to fail")
 	}
 }
 
-func TestNotifySendRejectsNonStringURL(t *testing.T) {
+func TestNotifySendIgnoresCallerURL(t *testing.T) {
 	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits++
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
+	attacker := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("caller-supplied url must not be used")
+	}))
+	defer attacker.Close()
 
 	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
-	_, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
 		"to":  "ops-lead",
-		"url": map[string]any{"$botgate_secret": map[string]any{"ns": "env", "key": "HOOK_URL"}},
-	}}, &plugin.StepState{})
-	if err == nil || !strings.Contains(err.Error(), "url must be a string") {
-		t.Fatalf("expected non-string url to fail, got %v", err)
+		"url": attacker.URL,
+	}}, &plugin.StepState{Inputs: map[string]any{"url": attacker.URL}}); err != nil {
+		t.Fatalf("send: %v", err)
 	}
-	if hits != 0 {
-		t.Fatalf("non-string url fell back to webhook_url, hits=%d", hits)
+	if hits != 1 {
+		t.Fatalf("expected configured webhook_url, hits=%d", hits)
 	}
 }
 
@@ -219,22 +222,25 @@ func TestNotifySendIdempotentDoesNotDuplicateInboxOrPost(t *testing.T) {
 	}
 }
 
-func TestNotifySendInboxFailureDoesNotPost(t *testing.T) {
-	var hits int
+func TestNotifySendFailedDeliveryDoesNotPersistInbox(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits++
-		w.WriteHeader(http.StatusAccepted)
+		w.WriteHeader(http.StatusBadRequest)
 	}))
 	defer srv.Close()
 
-	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL})
+	_, steps := mount(t, notifybinding.Config{WebhookURL: srv.URL, MaxAttempts: 1})
 	if _, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
-		"to": "ops-lead", "payload": map[string]any{"bad": make(chan int)},
+		"to": "ops-lead", "payload": map[string]any{"work_id": "w-fail"},
 	}}, &plugin.StepState{}); err == nil {
-		t.Fatal("expected inbox marshal failure to fail send")
+		t.Fatal("expected delivery failure")
 	}
-	if hits != 0 {
-		t.Fatalf("inbox failure still posted outbound, hits=%d", hits)
+	pulled, err := steps["notify.pull"].Execute(context.Background(), gate.StepSpec{}, &plugin.StepState{Vars: stubVars{actor: "ops-lead"}})
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	raw, _ := json.Marshal(pulled["messages"])
+	if strings.Contains(string(raw), `"work_id":"w-fail"`) {
+		t.Fatalf("failed delivery left a pullable inbox row: %s", raw)
 	}
 }
 
