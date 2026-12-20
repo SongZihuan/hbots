@@ -114,3 +114,39 @@ linters:
           deny:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/server/"
               desc: "internal/app 应通过 internal/server 统一入口装配协议服务，禁止直接依赖 internal/server/* 子包"
+
+        # 规则 11：禁止除 cmd / internal/validate / tests 之外的包导入 internal/validate
+        no_non_cmd_import_validate:
+          files:
+            - "!**/cmd/**/*.go"
+            - "!**/internal/validate/*.go"
+            - "!**/internal/validate/**/*.go"
+            - "!**/tests/*.go"
+            - "!**/tests/**/*.go"
+            - "**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/validate"
+              desc: "仅允许 cmd/（及 validate 自身与 tests/）依赖 internal/validate，主干包禁止反向依赖 validate"
+
+        # 规则 12：禁止 internal/validate 依赖运行时子系统或 CLI 框架（保持只读静态校验边界）
+        no_validate_import_runtime:
+          files:
+            - "**/internal/validate/*.go"
+            - "**/internal/validate/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/engine"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/engine"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/server"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/server"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/supervisor"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/supervisor"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/pluginhost"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/pluginhost"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/internal/core"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/internal/core"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/internal/store"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/internal/store"
+            - pkg: "github.com/SongZihuan/hbots/botgate/internal/internal/workflow"
+              desc: "internal/validate 仅做只读静态校验，禁止依赖 internal/internal/workflow"
+            - pkg: "github.com/spf13/cobra"
+              desc: "internal/validate 禁止耦合 CLI 框架，cobra 交互应留在 cmd/"
