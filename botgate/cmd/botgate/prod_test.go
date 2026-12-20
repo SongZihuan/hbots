@@ -175,8 +175,15 @@ func TestServeValidateIgnoresCLIEnvAndRejectsConfigEnv(t *testing.T) {
 	if !strings.Contains(err.Error(), "BOTGATE_") {
 		t.Fatalf("expected config env rejection, got %v", err)
 	}
-
 	if err := os.Unsetenv("BOTGATE_ENGINE__PIPELINES_DIR"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOTGATE_ENGINE.PIPELINES_DIR", filepath.Join(dir, "other-pipelines"))
+	out, err = runCLI(t, "serve", "-c", dir, "--validate")
+	if err == nil || !strings.Contains(err.Error(), "BOTGATE_") {
+		t.Fatalf("dotted BOTGATE_ENGINE.PIPELINES_DIR should be rejected, err=%v out=%s", err, out)
+	}
+	if err := os.Unsetenv("BOTGATE_ENGINE.PIPELINES_DIR"); err != nil {
 		t.Fatal(err)
 	}
 	bad := `pipeline(name = "open-query", kind = "query")
