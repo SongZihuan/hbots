@@ -243,3 +243,62 @@ func TestRedactMapKeepsMarkerOnlyPayloadVisible(t *testing.T) {
 		t.Fatalf("envelope marker payload = %#v", payload)
 	}
 }
+
+func TestRedactValuePreservesLargeIntegers(t *testing.T) {
+	const bigID = int64(9007199254740993) // 2^53 + 1
+	const nanoTS = int64(1700000000000000001)
+	in := map[string]any{
+		"id":     bigID,
+		"ts":     nanoTS,
+		"num":    json.Number("9007199254740993"),
+		"raw":    json.RawMessage(`{"seq":9007199254740993}`),
+		"nested": map[string]any{"run_id": bigID},
+	}
+	raw, err := json.Marshal(notify.RedactValue(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	for _, want := range []string{"9007199254740993", "1700000000000000001"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("large integer lost precision, body=%s", body)
+		}
+	}
+	if strings.Contains(body, "9007199254740992") {
+		t.Fatalf("float64 rounding detected: %s", body)
+	}
+}
+
+func TestBuildBodyRejectsUnserializablePayloadWithoutPlaceholder(t *testing.T) {
+	payload := map[string]any{
+		"token": "tok_live_example",
+		"ch":    make(chan int),
+		"ok":    true,
+	}
+	got := notify.RedactMap(payload)
+	if _, wrapped := got[notify.RedactedPayloadKey]; wrapped {
+		t.Fatalf("unserializable payload wrapped as placeholder: %#v", got)
+	}
+	if got["token"] != notify.RedactedPlaceholder || got["ok"] != true {
+		t.Fatalf("other fields not redacted safely: %#v", got)
+	}
+	if _, err := json.Marshal(got); err == nil {
+		t.Fatal("expected marshal error for unserializable field")
+	}
+
+	ad, err := notify.LookupAdapter("webhook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := ad.BuildBody(notify.Envelope(notify.Message{
+		To:      "bot-1",
+		Kind:    "bot.callback",
+		Payload: payload,
+	}))
+	if err == nil {
+		t.Fatalf("BuildBody succeeded with placeholder body %s", body)
+	}
+	if strings.Contains(string(body), "tok_live_example") {
+		t.Fatalf("error path leaked token: %s", body)
+	}
+}

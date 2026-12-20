@@ -18,21 +18,18 @@ type Message struct {
 	Kind    string         `json:"kind"`
 	Payload map[string]any `json:"payload,omitempty"`
 }
-
 type DeliveryRequest struct {
 	URL     string
 	Adapter string
 	Message Message
 	Headers map[string]string
 }
-
 type DeliveryResult struct {
 	StatusCode int
 	Body       []byte
 	Adapter    string
 	Signed     bool
 }
-
 type Adapter interface {
 	Name() string
 	BuildBody(envelope map[string]any) ([]byte, string, error)
@@ -45,7 +42,6 @@ func Envelope(msg Message) map[string]any {
 	}
 	return map[string]any{"to": msg.To, "kind": kind, "payload": RedactMap(msg.Payload)}
 }
-
 func LookupAdapter(name string) (Adapter, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "sse", "cli", AdapterWebhook, "http":
@@ -64,7 +60,6 @@ func LookupAdapter(name string) (Adapter, error) {
 type webhookAdapter struct{}
 
 func (webhookAdapter) Name() string { return AdapterWebhook }
-
 func (webhookAdapter) BuildBody(envelope map[string]any) ([]byte, string, error) {
 	raw, err := json.Marshal(RedactMap(envelope))
 	return raw, "application/json", err
@@ -76,7 +71,6 @@ type textAdapter struct {
 }
 
 func (a textAdapter) Name() string { return a.name }
-
 func (a textAdapter) BuildBody(envelope map[string]any) ([]byte, string, error) {
 	safe := RedactMap(envelope)
 	raw, err := json.Marshal(safe)
@@ -88,7 +82,6 @@ func (a textAdapter) BuildBody(envelope map[string]any) ([]byte, string, error) 
 	body, err := json.Marshal(a.wrap(fmt.Sprintf("[botgate:%s -> %s] %s", kind, to, raw)))
 	return body, "application/json", err
 }
-
 func dingTalkWrap(text string) any {
 	return map[string]any{"msgtype": "text", "text": map[string]any{"content": text}}
 }
