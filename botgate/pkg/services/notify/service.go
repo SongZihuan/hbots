@@ -132,6 +132,7 @@ func (s *Service) Deliver(ctx context.Context, req DeliveryRequest) (DeliveryRes
 	if err != nil {
 		return DeliveryResult{Adapter: adapter.Name()}, err
 	}
+	contentType = cmp.Or(contentType, "application/json")
 	res := DeliveryResult{Adapter: adapter.Name(), Signed: s.cfg.SigningSecret != ""}
 	backoff := s.cfg.InitialBackoff
 	var lastErr error
