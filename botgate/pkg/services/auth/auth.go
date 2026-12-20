@@ -327,20 +327,22 @@ func (s *Service) GetBySourceExternal(ctx context.Context, source, externalID st
 }
 
 func (s *Service) Upsert(ctx context.Context, id *Identity) error {
+	roles, tok := id.Roles, id.Token
 	if id.keepAuth {
-		if existing, err := s.GetByID(ctx, id.ID); err == nil {
-			id.Roles, id.Token = existing.Roles, existing.Token
+		existing, err := s.GetByID(ctx, id.ID)
+		if err != nil {
+			return err
 		}
+		roles, tok = existing.Roles, existing.Token
 	}
-	src := id.Source
+	src, extID := id.Source, id.ExternalID
 	if src == "" {
 		src = "local"
 	}
-	extID := id.ExternalID
 	if extID == "" {
 		extID = id.ID
 	}
-	rolesJSON, err := json.Marshal(nonNilSlice(id.Roles))
+	rolesJSON, err := json.Marshal(nonNilSlice(roles))
 	if err != nil {
 		return err
 	}
@@ -358,8 +360,8 @@ func (s *Service) Upsert(ctx context.Context, id *Identity) error {
 		updated = now
 	}
 	var tokenVal sql.NullString
-	if id.Token != "" {
-		tokenVal = sql.NullString{String: id.Token, Valid: true}
+	if tok != "" {
+		tokenVal = sql.NullString{String: tok, Valid: true}
 	}
 	chType := id.ChannelType
 	if chType == "" {

@@ -283,6 +283,9 @@ func TestFileTokenLoginDoesNotRewriteExistingIdentity(t *testing.T) {
 	if err := svc.Upsert(ctx, id); err != nil {
 		t.Fatalf("Upsert after resolve: %v", err)
 	}
+	if !id.HasRole("bot") || id.HasRole("sales") {
+		t.Fatalf("Upsert mutated request roles: %#v", id.Roles)
+	}
 	stored, err := svc.GetByID(ctx, "sales-bot")
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)

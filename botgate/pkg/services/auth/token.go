@@ -46,10 +46,8 @@ func OpenTokenStore(path string) (*TokenStore, error) {
 
 func GenerateToken() (string, error) {
 	var buf [32]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "", fmt.Errorf("generate token: %w", err)
-	}
-	return "bg_" + hex.EncodeToString(buf[:]), nil
+	_, err := rand.Read(buf[:])
+	return "bg_" + hex.EncodeToString(buf[:]), err
 }
 
 func hashToken(token string) string {
@@ -57,9 +55,7 @@ func hashToken(token string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func copyScopes(in []string) []string {
-	return append([]string{}, in...)
-}
+func copyScopes(in []string) []string { return append([]string{}, in...) }
 
 func (s *TokenStore) read() ([]storedToken, error) {
 	raw, err := os.ReadFile(s.path)
@@ -102,9 +98,7 @@ func (s *TokenStore) write(tokens []storedToken) error {
 }
 
 func (s *TokenStore) locked(fn func() error) error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
-	}
+	_ = os.MkdirAll(filepath.Dir(s.path), 0o700)
 	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, tokenFileMode)
 	if err != nil {
 		return err
@@ -115,10 +109,6 @@ func (s *TokenStore) locked(fn func() error) error {
 	}
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
 	return fn()
-}
-
-func infoOf(rec storedToken) TokenInfo {
-	return TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked}
 }
 
 func (s *TokenStore) Issue(_ context.Context, subject string, scopes []string) (string, TokenInfo, error) {
@@ -144,7 +134,7 @@ func (s *TokenStore) Issue(_ context.Context, subject string, scopes []string) (
 		rec = storedToken{TokenInfo: TokenInfo{ID: hex.EncodeToString(idBuf[:]), Subject: subject, Scopes: copyScopes(scopes), CreatedAt: time.Now().UTC()}, Hash: hashToken(plain)}
 		return s.write(append(tokens, rec))
 	})
-	return plain, infoOf(rec), err
+	return plain, TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked}, err
 }
 func (s *TokenStore) List(_ context.Context) ([]TokenInfo, error) {
 	s.mu.Lock()
@@ -152,15 +142,12 @@ func (s *TokenStore) List(_ context.Context) ([]TokenInfo, error) {
 	tokens, err := s.read()
 	out := make([]TokenInfo, 0, len(tokens))
 	for _, rec := range tokens {
-		out = append(out, infoOf(rec))
+		out = append(out, TokenInfo{ID: rec.ID, Subject: rec.Subject, Scopes: copyScopes(rec.Scopes), CreatedAt: rec.CreatedAt, Revoked: rec.Revoked})
 	}
 	return out, err
 }
 
 func (s *TokenStore) mutate(id string, fn func([]storedToken) ([]storedToken, error)) error {
-	if strings.TrimSpace(id) == "" {
-		return fmt.Errorf("token id is required")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.locked(func() error {
@@ -190,7 +177,7 @@ func (s *TokenStore) Revoke(_ context.Context, id string) error {
 
 func (s *TokenStore) Delete(_ context.Context, id string) error {
 	return s.mutate(id, func(tokens []storedToken) ([]storedToken, error) {
-		out := tokens[:0]
+		out := make([]storedToken, 0, len(tokens))
 		for _, rec := range tokens {
 			if rec.ID != id {
 				out = append(out, rec)
@@ -199,12 +186,11 @@ func (s *TokenStore) Delete(_ context.Context, id string) error {
 		if len(out) == len(tokens) {
 			return nil, gate.ErrNotFound
 		}
-		return append([]storedToken{}, out...), nil
+		return out, nil
 	})
 }
 
 func (s *TokenStore) Name() string { return "local-tokens" }
-
 func (s *TokenStore) Verify(_ context.Context, token string) (*Identity, error) {
 	want := []byte(hashToken(token))
 	s.mu.Lock()
@@ -216,8 +202,7 @@ func (s *TokenStore) Verify(_ context.Context, token string) (*Identity, error) 
 	var matched *storedToken
 	for i := range tokens {
 		if subtle.ConstantTimeCompare([]byte(tokens[i].Hash), want) == 1 && !tokens[i].Revoked {
-			rec := tokens[i]
-			matched = &rec
+			matched = &tokens[i]
 		}
 	}
 	if matched == nil {
