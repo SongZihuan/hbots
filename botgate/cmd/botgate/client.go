@@ -40,9 +40,9 @@ func newClientHealthCmd(flags *prodClientFlags) *cobra.Command {
 		Short: "Check server liveness (GET /healthz)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c := flags.client()
+			c := flags.client(cmd)
 			resp, err := c.Healthz(cmd.Context())
-			return writeClientResult(cmd, flags.resolvedToken(), resp, err)
+			return writeClientResult(cmd, flags.resolvedToken(cmd), resp, err)
 		},
 	}
 }
@@ -58,7 +58,7 @@ func newClientExecuteCmd(flags *prodClientFlags, isQuery bool) *cobra.Command {
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token := flags.resolvedToken()
+			token := flags.resolvedToken(cmd)
 			if token == "" {
 				return fmt.Errorf("missing token: provide --token or BOTGATE_TOKEN")
 			}
@@ -66,7 +66,7 @@ func newClientExecuteCmd(flags *prodClientFlags, isQuery bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c := flags.client()
+			c := flags.client(cmd)
 			var resp *httpapi.Response
 			if isQuery {
 				resp, err = c.Query(cmd.Context(), args[0], inputs)
@@ -81,21 +81,23 @@ func newClientExecuteCmd(flags *prodClientFlags, isQuery bool) *cobra.Command {
 	return cmd
 }
 
-func (f *prodClientFlags) resolvedToken() string {
-	if token := strings.TrimSpace(f.Token); token != "" {
-		return token
+func (f *prodClientFlags) resolvedToken(cmd *cobra.Command) string {
+	if cmd != nil {
+		if flag := cmd.Flag("token"); flag != nil && flag.Changed {
+			return strings.TrimSpace(f.Token)
+		}
 	}
 	return strings.TrimSpace(os.Getenv("BOTGATE_TOKEN"))
 }
 
-func (f *prodClientFlags) client() *httpapi.Client {
+func (f *prodClientFlags) client(cmd *cobra.Command) *httpapi.Client {
 	timeout := f.Timeout
 	if timeout <= 0 {
 		timeout = httpapi.DefaultTimeout
 	}
 	return httpapi.New(httpapi.Config{
 		BaseURL: strings.TrimSpace(f.URL),
-		Token:   f.resolvedToken(),
+		Token:   f.resolvedToken(cmd),
 		Timeout: timeout,
 	})
 }
