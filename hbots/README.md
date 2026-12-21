@@ -4,7 +4,7 @@
 
 HBots 承接人类侧交互：本地初始化、通知收件与审批入口。它通过 BotGate 的标准 HTTP API 与网关通信，不接管 Bot 的大脑与推理运行时。
 
-当前提供 `hbots init`、`hbots demo` 与交互式 TUI。运维与 Agent 专用能力仍由 [BotGate](../botgate/README.md) 提供。
+当前提供 `hbots init`、`hbots tui`、`hbots demo` 与交互式 TUI。运维与 Agent 专用能力仍由 [BotGate](../botgate/README.md) 提供。
 
 ## 人类客户端配置（`~/.hbots/`）
 
@@ -38,6 +38,15 @@ go run ./cmd/hbots init --repo owner/name --workspace ./.botgate --url http://12
 export GITHUB_TOKEN=...
 botgate serve -c ./.botgate --validate
 ```
+
+## 审批收件箱 TUI
+
+```bash
+go run ./cmd/hbots tui
+go run ./cmd/hbots tui --config ~/.hbots/config.yaml --gateway-url http://127.0.0.1:8080
+```
+
+`hbots tui` 读取人类客户端配置中的 `gateway_url` 与审批人 `access_token`，只通过 BotGate 标准 HTTP API（`/v1/query`、`/v1/command`、`/healthz`）拉取 `notify.pull` 收件箱，并用 `githubflow.get` 刷新工单状态。列表展示仓库、PR 编号、标题与当前状态；详情页展示网关侧防欺骗字段（链接、锁定 SHA、`+additions/-deletions · changed_files files`、检查结论、合并方式）。按 `a` 一键批准，按 `r` 输入驳回原因后回车确认，无需手抄 `flow_id` 或 `head_sha`。`hbots demo` 的旧 TUI 逻辑保持不变。
 
 ## Demo 命令
 

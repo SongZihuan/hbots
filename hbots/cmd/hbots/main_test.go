@@ -22,7 +22,7 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, want := range []string{"hbots", "version", "init", "demo", "help"} {
+	for _, want := range []string{"hbots", "version", "init", "tui", "demo", "help"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--help output missing %q:\n%s", want, out)
 		}
@@ -65,5 +65,17 @@ func TestUnknownCommand(t *testing.T) {
 	_, err := execute(t, "not-a-command")
 	if err == nil {
 		t.Fatal("expected error for unknown command")
+	}
+}
+
+func TestTUIHelp(t *testing.T) {
+	out, err := execute(t, "tui", "--help")
+	if err != nil {
+		t.Fatalf("tui --help: %v", err)
+	}
+	for _, want := range []string{"tui", "--config", "--gateway-url"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("tui --help output missing %q:\n%s", want, out)
+		}
 	}
 }

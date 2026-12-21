@@ -1,0 +1,189 @@
+package tui
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/SongZihuan/hbots/hbots/internal/gateway"
+)
+
+func TestInboxListAndDetailShowAntiSpoofFields(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+
+	view := m.View()
+	for _, want := range []string{"acme/app", "#12", "ship it", "pending"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("list missing %q:\n%s", want, view)
+		}
+	}
+
+	m = sendKey(t, m, tea.KeyEnter)
+	detail := m.View()
+	for _, want := range []string{"acme/app", "ship it", "https://github.com/acme/app/pull/12", "abc123", "+10/-2", "3 files", "passed", "squash"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail missing %q:\n%s", want, detail)
+		}
+	}
+}
+
+func TestApproveRefreshesInbox(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	if api.approved != "flow-1" {
+		t.Fatalf("approved=%q", api.approved)
+	}
+	if !strings.Contains(m.View(), "已批准") {
+		t.Fatalf("missing approve result:\n%s", m.View())
+	}
+	if strings.Contains(m.View(), "ship it") {
+		t.Fatalf("approved ticket should leave pending list:\n%s", m.View())
+	}
+}
+
+func TestRejectAsksReasonThenRefreshes(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m = sendKey(t, m, tea.KeyRunes, 'r')
+	if !strings.Contains(m.View(), "驳回原因") {
+		t.Fatalf("expected reject prompt:\n%s", m.View())
+	}
+	m = typeText(t, m, "needs tests")
+	m = sendKey(t, m, tea.KeyEnter)
+	if api.rejected != "flow-1" || api.reason != "needs tests" {
+		t.Fatalf("reject call: id=%q reason=%q", api.rejected, api.reason)
+	}
+	if !strings.Contains(m.View(), "已驳回") {
+		t.Fatalf("missing reject result:\n%s", m.View())
+	}
+}
+
+func TestActionErrorIsShown(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, approveErr: errString("guard denied")}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	if !strings.Contains(m.View(), "guard denied") {
+		t.Fatalf("missing error:\n%s", m.View())
+	}
+}
+
+func sampleTicket() gateway.Ticket {
+	return gateway.Ticket{
+		FlowID: "flow-1", Repo: "acme/app", PRNumber: 12, Title: "ship it",
+		HTMLURL: "https://github.com/acme/app/pull/12", LockedHeadSHA: "abc123",
+		ChangedFiles: 3, Additions: 10, Deletions: 2, ChecksSummary: "passed",
+		MergeMethod: "squash", Status: "pending",
+	}
+}
+
+type fakeAPI struct {
+	tickets    []gateway.Ticket
+	approved   string
+	rejected   string
+	reason     string
+	approveErr error
+}
+
+func (f *fakeAPI) PullTickets(context.Context) ([]gateway.Ticket, error) {
+	out := make([]gateway.Ticket, 0, len(f.tickets))
+	for _, t := range f.tickets {
+		if t.Status == "" || t.Status == "pending" {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeAPI) GetFlow(_ context.Context, flowID string) (gateway.Flow, error) {
+	return gateway.Flow{FlowID: flowID, Status: "pending"}, nil
+}
+
+func (f *fakeAPI) Approve(_ context.Context, flowID, _ string) (gateway.Flow, error) {
+	if f.approveErr != nil {
+		return gateway.Flow{}, f.approveErr
+	}
+	f.approved = flowID
+	f.drop(flowID)
+	return gateway.Flow{FlowID: flowID, Status: "executed"}, nil
+}
+
+func (f *fakeAPI) Reject(_ context.Context, flowID, reason string) (gateway.Flow, error) {
+	f.rejected = flowID
+	f.reason = reason
+	f.drop(flowID)
+	return gateway.Flow{FlowID: flowID, Status: "rejected", Reason: reason}, nil
+}
+
+func (f *fakeAPI) drop(flowID string) {
+	kept := f.tickets[:0]
+	for _, t := range f.tickets {
+		if t.FlowID != flowID {
+			kept = append(kept, t)
+		}
+	}
+	f.tickets = kept
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
+func applyInit(t *testing.T, m inboxModel) inboxModel {
+	t.Helper()
+	cmd := m.Init()
+	return drain(t, m, cmd)
+}
+
+func sendKey(t *testing.T, m inboxModel, typ tea.KeyType, runes ...rune) inboxModel {
+	t.Helper()
+	msg := tea.KeyMsg{Type: typ}
+	if typ == tea.KeyRunes {
+		msg.Runes = runes
+	}
+	next, cmd := m.Update(msg)
+	return drain(t, next.(inboxModel), cmd)
+}
+
+func typeText(t *testing.T, m inboxModel, text string) inboxModel {
+	t.Helper()
+	for _, r := range text {
+		m = sendKey(t, m, tea.KeyRunes, r)
+	}
+	return m
+}
+
+func drain(t *testing.T, m inboxModel, cmd tea.Cmd) inboxModel {
+	t.Helper()
+	for cmd != nil {
+		done := make(chan tea.Msg, 1)
+		go func(c tea.Cmd) { done <- c() }(cmd)
+		var msg tea.Msg
+		select {
+		case msg = <-done:
+		case <-time.After(80 * time.Millisecond):
+			return m
+		}
+		if msg == nil {
+			return m
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, c := range batch {
+				m = drain(t, m, c)
+			}
+			return m
+		}
+		next, nextCmd := m.Update(msg)
+		m = next.(inboxModel)
+		cmd = nextCmd
+	}
+	return m
+}
