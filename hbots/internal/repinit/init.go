@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -84,7 +86,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err := pinGitHubFlow(pipeDir, owner, name); err != nil {
 		return Result{}, err
 	}
-	if err := ensureLocalNotify(wsCfg, pipeDir); err != nil {
+	if err := ensureLocalNotify(wsCfg, pipeDir, gateway); err != nil {
 		return Result{}, err
 	}
 	if err := host.Validate(workspace); err != nil {
@@ -138,7 +140,7 @@ func pinGitHubFlow(dir, owner, name string) error {
 	return nil
 }
 
-func ensureLocalNotify(cfgPath, pipeDir string) error {
+func ensureLocalNotify(cfgPath, pipeDir, gateway string) error {
 	for _, name := range []string{"notify.send.star", "notify.pull.star"} {
 		if _, err := os.Stat(filepath.Join(pipeDir, name)); err != nil {
 			return fmt.Errorf("notify 本地通知出口未接通：缺少 %s", filepath.Join(pipeDir, name))
@@ -171,11 +173,39 @@ func ensureLocalNotify(cfgPath, pipeDir string) error {
 	if url, _ := cfg["webhook_url"].(string); strings.TrimSpace(url) == "" {
 		cfg["adapter"] = "local"
 	}
+	if addr, ok := localListenAddr(gateway); ok {
+		server, _ := doc["server"].(map[string]any)
+		if server == nil {
+			server = map[string]any{}
+			doc["server"] = server
+		}
+		httpCfg, _ := server["http"].(map[string]any)
+		if httpCfg == nil {
+			httpCfg = map[string]any{}
+			server["http"] = httpCfg
+		}
+		httpCfg["addr"] = addr
+	}
 	out, err := yaml.Marshal(doc)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(cfgPath, out, 0o644)
+}
+
+func localListenAddr(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || u.Port() == "" {
+		return "", false
+	}
+	host := u.Hostname()
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(host)
+		if ip == nil || (!ip.IsLoopback() && !ip.IsUnspecified()) {
+			return "", false
+		}
+	}
+	return net.JoinHostPort(host, u.Port()), true
 }
 
 func refuseExistingWorkspaceIdentities(ctx context.Context, workspace string) error {

@@ -24,7 +24,7 @@ go run ./cmd/hbots init --repo owner/name --workspace ./.botgate --url http://12
 
 `hbots init` 会串联完成：
 
-1. 复用 BotGate 公开工作区模板，生成 `./.botgate`（可用 `--workspace` 覆盖）
+1. 复用 BotGate 公开工作区模板，生成 `./.botgate`（可用 `--workspace` 覆盖）；当 `--url` 指向本地地址且带显式端口时，同步写入工作区 `server.http.addr`
 2. 把 `pipelines/githubflow.*.star` 与 `pipelines/github.release.star` 中的 `owner` / `name` 钉死为指定仓库，并接通本地 `notify` 出口（`adapter: local`，通知写入本地收件箱，可用 `notify.pull` 拉取）
 3. 签发 Bot 身份（`subject=bot`, `scope=bot`）与审批人身份（`subject=human-approver`, `scope=ops-approver`）
 4. 把网关地址与审批人 Token 写入 `~/.hbots/config.yaml`（`0600`）
