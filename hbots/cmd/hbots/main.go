@@ -44,6 +44,7 @@ func newRootCmd(hooks *tui.ExecHooks) *cobra.Command {
 	root.AddCommand(
 		newVersionCmd(),
 		newInitCmd(),
+		newTUICmd(),
 		newDemoCmd(hooks),
 	)
 
