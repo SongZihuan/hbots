@@ -176,7 +176,18 @@ make test && make build
 ./bin/botgate token list   -c ./.botgate
 ./bin/botgate token revoke -c ./.botgate --id <token_id>
 ./bin/botgate token delete -c ./.botgate --id <token_id>
+
+# 生产 HTTP 客户端（面向运维脚本与 Agent；stdout 为 JSON）
+export BOTGATE_URL=http://127.0.0.1:8080
+export BOTGATE_TOKEN=<token>
+./bin/botgate client health
+./bin/botgate client query pipeline.list
+./bin/botgate client query auth.me --input '{}'
+./bin/botgate client command notify.send --input '{"to":"ops","text":"hello"}'
+./bin/botgate client command notify.send --input-file ./inputs.json
 ```
+
+`botgate client` 只读取 `--url` / `--token` / `--timeout` 与环境变量 `BOTGATE_URL` / `BOTGATE_TOKEN`，不读取 `~/.hbots/` 等人类端配置，也不提供交互向导。`query` 与 `command` 必须提供非空 Token；缺失 Token、非 2xx 响应或非法 JSON 输入都会非 0 退出。错误信息不会回显 Token 明文。
 
 仓库内唯一工作区模板位于 `botgate/cmd/botgate/workspace/`，可供本地与 CI 执行 `botgate validate -c cmd/botgate/workspace`。`botgate init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
 
@@ -205,7 +216,7 @@ pipeline(
 
 ## 快速开始
 
-BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `token`。交互式 Demo 与 TUI 已迁至 [HBots](../hbots/README.md) 的 `hbots demo`。
+BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `token` / `client`。交互式 Demo 与 TUI 已迁至 [HBots](../hbots/README.md) 的 `hbots demo`。
 
 ```bash
 make test && make build

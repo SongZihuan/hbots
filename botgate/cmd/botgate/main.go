@@ -29,6 +29,6 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	root.AddCommand(newInitCmd(), newServeCmd(), newValidateCmd(), newTokenCmd())
+	root.AddCommand(newInitCmd(), newServeCmd(), newValidateCmd(), newTokenCmd(), newClientCmd())
 	return root
 }
