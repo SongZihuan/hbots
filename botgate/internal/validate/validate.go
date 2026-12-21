@@ -121,7 +121,7 @@ var builtinSteps = map[string][]string{
 	"http":       {"http.request", "http.get", "http.post", "http.put", "http.delete"},
 	"kv":         {"kv.get", "kv.set", "kv.delete"},
 	"notify":     {"notify.send", "notify.verify", "notify.pull"},
-	"githubflow": {"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.execute"},
+	"githubflow": {"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.snapshot", "githubflow.checks", "githubflow.verify_ready", "githubflow.execute"},
 	"work":       {"work.create", "work.list", "work.reply"},
 }
 

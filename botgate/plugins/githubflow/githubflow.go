@@ -44,7 +44,7 @@ func (b *Binding) Register(r plugin.Registrar) error {
 	if err := b.open(); err != nil {
 		return err
 	}
-	for _, t := range []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.execute"} {
+	for _, t := range []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.snapshot", "githubflow.checks", "githubflow.verify_ready", "githubflow.execute"} {
 		r.RegisterStep(&stepExec{b, t})
 	}
 	r.AddBackground("githubflow-db-lifecycle", func(ctx context.Context, _ plugin.Host) error {
@@ -85,7 +85,7 @@ type stepExec struct {
 
 func (e *stepExec) Type() string { return e.t }
 func (e *stepExec) Capabilities() plugin.StepCapabilities {
-	return plugin.StepCapabilities{ReadOnly: e.t == "githubflow.get" || e.t == "githubflow.pr" || e.t == "githubflow.ci", Modes: plugin.StepBoth}
+	return plugin.StepCapabilities{ReadOnly: e.t == "githubflow.get" || e.t == "githubflow.pr" || e.t == "githubflow.ci" || e.t == "githubflow.snapshot" || e.t == "githubflow.checks" || e.t == "githubflow.verify_ready", Modes: plugin.StepBoth}
 }
 func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	if err := e.b.open(); err != nil {
@@ -110,7 +110,7 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 			return nil, err
 		}
 		return flowOut(rec), nil
-	case "githubflow.pr", "githubflow.ci":
+	case "githubflow.pr", "githubflow.ci", "githubflow.snapshot", "githubflow.checks", "githubflow.verify_ready":
 		return e.query(ctx, step, state)
 	case "githubflow.execute":
 		return e.execute(ctx, step, state)
@@ -184,15 +184,34 @@ func (e *stepExec) query(ctx context.Context, step gate.StepSpec, state *plugin.
 		return nil, err
 	}
 	n := asInt(first(step, state, "pr_number"))
+	sha := str(first(step, state, "head_sha"))
+	if e.t == "githubflow.checks" && sha != "" && n <= 0 {
+		st, err := e.b.client.GetChecks(ctx, token, repo.Owner, repo.Name, sha)
+		if err != nil {
+			return nil, err
+		}
+		return checksOut(st), nil
+	}
 	if n <= 0 {
 		return nil, fmt.Errorf("%w: pr_number is required", gate.ErrInvalidState)
 	}
-	if e.t == "githubflow.pr" {
+	if e.t == "githubflow.pr" || e.t == "githubflow.snapshot" {
 		pr, err := e.b.client.GetPR(ctx, token, repo.Owner, repo.Name, n)
 		if err != nil {
 			return nil, err
 		}
 		return prOut(pr), nil
+	}
+	if e.t == "githubflow.verify_ready" {
+		expected := str(first(step, state, "expected_head_sha"))
+		if expected == "" {
+			expected = sha
+		}
+		got, err := e.b.client.VerifyReady(ctx, token, repo.Owner, repo.Name, n, expected)
+		if err != nil {
+			return nil, err
+		}
+		return readyOut(got), nil
 	}
 	pr, st, err := e.b.client.GetPRChecks(ctx, token, repo.Owner, repo.Name, n)
 	if err != nil {
@@ -307,10 +326,28 @@ func flowOut(rec *ghsvc.FlowRecord) map[string]any {
 	return map[string]any{"flow_id": rec.ID, "status": string(rec.Status), "reason": rec.Reason, "dedup_key": rec.DedupKey, "action": rec.Lock.Action, "owner": rec.Lock.Owner, "repo": rec.Lock.Name, "pr_number": rec.Lock.PRNumber, "head_sha": rec.Lock.HeadSHA, "environment": rec.Lock.Environment, "release_tag": rec.Lock.ReleaseTag}
 }
 func prOut(pr *ghsvc.PR) map[string]any {
-	return map[string]any{"number": pr.Number, "state": pr.State, "merged": pr.Merged, "title": pr.Title, "head_sha": pr.HeadSHA, "head_ref": pr.HeadRef, "base_ref": pr.BaseRef, "html_url": pr.HTMLURL, "merge_sha": pr.MergeSHA}
+	var mergeable any
+	if pr.Mergeable != nil {
+		mergeable = *pr.Mergeable
+	}
+	return map[string]any{"owner": pr.Owner, "repo": pr.Name, "number": pr.Number, "state": pr.State, "draft": pr.Draft, "merged": pr.Merged, "title": pr.Title, "head_sha": pr.HeadSHA, "head_ref": pr.HeadRef, "base_ref": pr.BaseRef, "html_url": pr.HTMLURL, "merge_sha": pr.MergeSHA, "changed_files": pr.ChangedFiles, "additions": pr.Additions, "deletions": pr.Deletions, "mergeable": mergeable, "mergeable_state": pr.MergeableState}
 }
 func checksOut(st *ghsvc.ChecksStatus) map[string]any {
-	return map[string]any{"sha": st.SHA, "state": st.State, "passed": st.Passed, "combined": st.CombinedState, "check_count": st.CheckCount, "status_count": st.StatusCount}
+	fails := make([]map[string]any, 0, len(st.Failures))
+	for _, f := range st.Failures {
+		fails = append(fails, map[string]any{"name": f.Name, "conclusion": f.Conclusion, "summary_url": f.SummaryURL})
+	}
+	return map[string]any{"sha": st.SHA, "state": st.State, "verdict": st.Verdict, "passed": st.Passed, "empty": st.Empty, "combined": st.CombinedState, "check_count": st.CheckCount, "status_count": st.StatusCount, "failures": fails}
+}
+func readyOut(got *ghsvc.ReadyReport) map[string]any {
+	out := map[string]any{"ready": got.Ready, "reason": got.Reason, "expected_head_sha": got.ExpectedSHA, "head_sha": got.HeadSHA}
+	if got.PR != nil {
+		out["pr"] = prOut(got.PR)
+	}
+	if got.Checks != nil {
+		out["checks"] = checksOut(got.Checks)
+	}
+	return out
 }
 func str(v any) string { s, _ := v.(string); return strings.TrimSpace(s) }
 func asInt(v any) int {
