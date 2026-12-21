@@ -21,7 +21,6 @@ type prodClientFlags struct {
 func newClientCmd() *cobra.Command {
 	flags := &prodClientFlags{
 		URL:     envOr("BOTGATE_URL", httpapi.DefaultBaseURL),
-		Token:   strings.TrimSpace(os.Getenv("BOTGATE_TOKEN")),
 		Timeout: httpapi.DefaultTimeout,
 	}
 	cmd := &cobra.Command{
@@ -29,7 +28,7 @@ func newClientCmd() *cobra.Command {
 		Short: "Call a running BotGate HTTP API for ops scripts and agents",
 	}
 	cmd.PersistentFlags().StringVar(&flags.URL, "url", flags.URL, "BotGate server URL (env: BOTGATE_URL)")
-	cmd.PersistentFlags().StringVar(&flags.Token, "token", flags.Token, "Agent token (env: BOTGATE_TOKEN)")
+	cmd.PersistentFlags().StringVar(&flags.Token, "token", "", "Agent token (env: BOTGATE_TOKEN)")
 	cmd.PersistentFlags().DurationVar(&flags.Timeout, "timeout", flags.Timeout, "HTTP client timeout")
 	cmd.AddCommand(newClientHealthCmd(flags), newClientExecuteCmd(flags, true), newClientExecuteCmd(flags, false))
 	return cmd
@@ -43,7 +42,7 @@ func newClientHealthCmd(flags *prodClientFlags) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c := flags.client()
 			resp, err := c.Healthz(cmd.Context())
-			return writeClientResult(cmd, flags.Token, resp, err)
+			return writeClientResult(cmd, flags.resolvedToken(), resp, err)
 		},
 	}
 }
@@ -59,7 +58,8 @@ func newClientExecuteCmd(flags *prodClientFlags, isQuery bool) *cobra.Command {
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(flags.Token) == "" {
+			token := flags.resolvedToken()
+			if token == "" {
 				return fmt.Errorf("missing token: provide --token or BOTGATE_TOKEN")
 			}
 			inputs, err := parseJSONInputs(input, inputFile)
@@ -73,12 +73,19 @@ func newClientExecuteCmd(flags *prodClientFlags, isQuery bool) *cobra.Command {
 			} else {
 				resp, err = c.Command(cmd.Context(), args[0], inputs)
 			}
-			return writeClientResult(cmd, flags.Token, resp, err)
+			return writeClientResult(cmd, token, resp, err)
 		},
 	}
 	cmd.Flags().StringVar(&input, "input", "", "Pipeline inputs as a JSON object")
 	cmd.Flags().StringVar(&inputFile, "input-file", "", "Path to a JSON object file of pipeline inputs")
 	return cmd
+}
+
+func (f *prodClientFlags) resolvedToken() string {
+	if token := strings.TrimSpace(f.Token); token != "" {
+		return token
+	}
+	return strings.TrimSpace(os.Getenv("BOTGATE_TOKEN"))
 }
 
 func (f *prodClientFlags) client() *httpapi.Client {
@@ -88,7 +95,7 @@ func (f *prodClientFlags) client() *httpapi.Client {
 	}
 	return httpapi.New(httpapi.Config{
 		BaseURL: strings.TrimSpace(f.URL),
-		Token:   strings.TrimSpace(f.Token),
+		Token:   f.resolvedToken(),
 		Timeout: timeout,
 	})
 }
@@ -113,16 +120,14 @@ func parseJSONInputs(raw, file string) (map[string]any, error) {
 		return nil, fmt.Errorf("invalid JSON input: expected a JSON object")
 	}
 	if inputs == nil {
-		return map[string]any{}, nil
+		return nil, fmt.Errorf("invalid JSON input: expected a JSON object")
 	}
 	return inputs, nil
 }
 
 func writeClientResult(cmd *cobra.Command, token string, resp *httpapi.Response, err error) error {
 	if resp != nil {
-		if out := clientJSONBody(resp); out != "" {
-			_, _ = fmt.Fprintln(cmd.OutOrStdout(), redactSecret(out, token))
-		}
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), redactSecret(clientJSONBody(resp), token))
 	}
 	if err != nil {
 		return fmt.Errorf("%s", redactSecret(err.Error(), token))
@@ -136,7 +141,7 @@ func writeClientResult(cmd *cobra.Command, token string, resp *httpapi.Response,
 func clientJSONBody(resp *httpapi.Response) string {
 	body := strings.TrimSpace(string(resp.Body))
 	if body == "" {
-		return ""
+		return "{}"
 	}
 	if json.Valid([]byte(body)) {
 		return body
