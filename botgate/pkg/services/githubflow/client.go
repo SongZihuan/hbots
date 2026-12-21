@@ -23,7 +23,8 @@ const (
 	CheckPending, CheckPassed, CheckFailed  = "pending", "passed", "failed"
 	ReasonSHAChanged, ReasonMergeConflict   = "sha_changed", "merge_conflict"
 	ReasonChecksFailed, ReasonChecksPending = "checks_failed", "checks_pending"
-	ReasonPRNotOpen                         = "pr_not_open"
+	ReasonPRNotOpen, ReasonPRDraft          = "pr_not_open", "pr_draft"
+	ReasonMergeabilityUnknown               = "mergeability_unknown"
 )
 
 type Client struct {
@@ -252,10 +253,14 @@ func (c *Client) VerifyReady(ctx context.Context, token, owner, repo string, num
 	switch {
 	case pr.Merged || !strings.EqualFold(pr.State, "open"):
 		out.Reason = ReasonPRNotOpen
+	case pr.Draft || strings.EqualFold(pr.MergeableState, "draft"):
+		out.Reason = ReasonPRDraft
 	case !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), expectedSHA):
 		out.Reason = ReasonSHAChanged
 	case (pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty"):
 		out.Reason = ReasonMergeConflict
+	case pr.Mergeable == nil || strings.EqualFold(pr.MergeableState, "unknown") || strings.TrimSpace(pr.MergeableState) == "":
+		out.Reason = ReasonMergeabilityUnknown
 	default:
 		st, err := c.GetChecks(ctx, token, owner, repo, pr.HeadSHA)
 		if err != nil {

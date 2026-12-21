@@ -259,4 +259,16 @@ func TestVerifyReadyReasonCodes(t *testing.T) {
 	if err != nil || got.Ready || got.Reason != githubflow.ReasonPRNotOpen {
 		t.Fatalf("pr_not_open merged: %+v err=%v", got, err)
 	}
+
+	draft := startReadyGitHub(t, &readyMock{draft: true, mergeState: "draft"})
+	got, err = draft.VerifyReady(ctx, testToken, "acme", "app", 12, testSHA)
+	if err != nil || got.Ready || got.Reason != githubflow.ReasonPRDraft {
+		t.Fatalf("pr_draft: %+v err=%v", got, err)
+	}
+
+	unknown := startReadyGitHub(t, &readyMock{mergeState: "unknown"})
+	got, err = unknown.VerifyReady(ctx, testToken, "acme", "app", 12, testSHA)
+	if err != nil || got.Ready || got.Reason != githubflow.ReasonMergeabilityUnknown {
+		t.Fatalf("mergeability_unknown: %+v err=%v", got, err)
+	}
 }

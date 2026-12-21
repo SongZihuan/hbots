@@ -185,12 +185,20 @@ func (e *stepExec) query(ctx context.Context, step gate.StepSpec, state *plugin.
 	}
 	n := asInt(first(step, state, "pr_number"))
 	sha := str(first(step, state, "head_sha"))
-	if e.t == "githubflow.checks" && sha != "" && n <= 0 {
+	if e.t == "githubflow.checks" && sha != "" {
 		st, err := e.b.client.GetChecks(ctx, token, repo.Owner, repo.Name, sha)
 		if err != nil {
 			return nil, err
 		}
-		return checksOut(st), nil
+		out := checksOut(st)
+		if n > 0 {
+			pr, err := e.b.client.GetPR(ctx, token, repo.Owner, repo.Name, n)
+			if err != nil {
+				return nil, err
+			}
+			out["pr"] = prOut(pr)
+		}
+		return out, nil
 	}
 	if n <= 0 {
 		return nil, fmt.Errorf("%w: pr_number is required", gate.ErrInvalidState)
