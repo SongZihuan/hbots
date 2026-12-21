@@ -10,13 +10,28 @@ import (
 
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newRootCmd(nil)
+	root := newRootCmd()
 	var out bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&out)
 	root.SetArgs(args)
 	err := root.Execute()
 	return out.String(), err
+}
+
+func TestHelpOmitsDemoAndTUI(t *testing.T) {
+	out, err := runCLI(t, "--help")
+	if err != nil {
+		t.Fatalf("--help: %v\n%s", err, out)
+	}
+	for _, gone := range []string{"demo"} {
+		if strings.Contains(out, gone) {
+			t.Fatalf("botgate help should not expose %q:\n%s", gone, out)
+		}
+	}
+	if _, err := runCLI(t, "demo"); err == nil {
+		t.Fatal("botgate demo should be an unknown command")
+	}
 }
 
 func TestInitCreatesCleanWorkspaceWithoutDemoSecrets(t *testing.T) {

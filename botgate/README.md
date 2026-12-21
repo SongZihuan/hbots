@@ -44,7 +44,7 @@ BotGate 是一个用 Go 编写的单二进制、零外部依赖的轻量级基�
 
 ## 内置示范流水线（Starlark `*.star`）
 
-执行 `botgate demo server init` 后会在 `./.botgate-demo/pipelines/` 生成以下示范流水线：
+执行 `hbots demo server init` 后会在 `./.botgate-demo/pipelines/` 生成以下示范流水线：
 
 ### 1. 审批待办 + 持久化挂起（`pipelines/send-notice.star`）
 ```python
@@ -205,44 +205,22 @@ pipeline(
 
 ## 快速开始
 
-### 方式一：交互式 Demo TUI（推荐新手体验）
-
-在交互终端直接运行：
+BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `token`。交互式 Demo 与 TUI 已迁至 [HBots](../hbots/README.md) 的 `hbots demo`。
 
 ```bash
 make test && make build
-./bin/botgate demo
+./bin/botgate --help
+./bin/botgate validate -c cmd/botgate/workspace
 ```
 
-TUI 基于 Charmbracelet Bubble Tea 构建，**100% 复用原生 Cobra CLI 命令树**（提示符为 `botgate demo ❯ `，输入 `server init` / `client me --as bot` 即可，也兼容粘贴完整 `botgate demo ...` 命令）：
-- **进程内托管 Server 与 SSE**：运行 `server run` 后服务在后台运行，可继续敲 `client ...` 及 `client inbox watch --as bot`，退出 TUI 自动优雅关闭；后台日志统一收入 `/logs`（`Ctrl+L`）。
-- **固定高度三层主动提示**：输入完命令即列出未填 Flag（如 `--as`），并在 `cmd`/`query` 下拉动态流水线语义说明与 `-i <key>=` 参数、在 `approve`/`reject`/`reply` 下拉待办 `work_id`。
-- **明确焦点与对话块浏览**：默认焦点在输入框（`↑`/`↓` 翻历史，最新层按 `↓` 进入下方提示区，`↑` 到顶或 `Esc` 返回）；回车即回底，`Shift+↑/↓` 逐行滚动、`Shift+←/→` 按对话块吸顶跳转、`PgUp/PgDn` 翻页、`Ctrl+B` 一键回底。
-- **可扩展课程引导（Guide）与视图切换**：`Ctrl+G` 开关引导面板、`Ctrl+F`（或鼠标点击）填入步骤命令、`Ctrl+P`/`Ctrl+N` 切换步骤、`Ctrl+]` 切换章节、`Ctrl+R`（`/raw`）切换结构化卡片与原始 JSON。
-
-### 方式二：无头 / 多终端 CLI（适合脚本与 AI Agent）
-
-`botgate demo client` 支持 `--format auto|pretty|json`（默认 `auto`：TTY 输出 Lip Gloss 结构化卡片，管道/非 TTY 输出纯 JSON）：
+### 用 HBots 体验 Demo
 
 ```bash
-# 1. 编译单二进制并运行测试
-make test && make build
-
-# 2. 初始化隔离的演示服务端工作区（./.botgate-demo/）
-./bin/botgate demo server init
-
-# 3. 启动演示核心服务（:8080）与外围配套网关（:8081）
-./bin/botgate demo server run
-
-# 4. 另开终端体验核心原语与实时 SSE / Webhook
-./bin/botgate demo client me --as bot
-./bin/botgate demo client inbox watch --as bot
-./bin/botgate demo client cmd quick-echo --as bot -i text="hello"
-./bin/botgate demo client cmd send-notice --as bot -i to=alice@example.com -i subject=Hello -i body=Hi
-./bin/botgate demo client works --as human
-./bin/botgate demo client approve <work_id> --as human -m "LGTM"
-./bin/botgate demo client inbox --as bot
-./bin/botgate demo client event webhook.customer_replied --match-key thread-1 -f msg="ok"
+# 在仓库 hbots/ 目录
+go run ./cmd/hbots demo
+go run ./cmd/hbots demo server init
+go run ./cmd/hbots demo server run
+go run ./cmd/hbots demo client me --as bot
 ```
 
 ---

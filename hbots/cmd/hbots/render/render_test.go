@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/render"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/render"
 )
 
 func TestRenderIdentityAndAsyncAccepted(t *testing.T) {

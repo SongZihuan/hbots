@@ -195,11 +195,13 @@ func (s *State) RecordCommand(rawCmd string, extractedVars map[string]string) {
 		}
 	}
 	cmd := strings.TrimSpace(rawCmd)
+	cmd = strings.TrimSpace(strings.TrimPrefix(cmd, "hbots "))
 	cmd = strings.TrimSpace(strings.TrimPrefix(cmd, "botgate "))
 	cmd = strings.TrimSpace(strings.TrimPrefix(cmd, "demo "))
 	if ch := s.CurrentChapter(); ch != nil {
 		for _, st := range ch.Steps {
 			expected := strings.TrimSpace(st.ExpectPrefix)
+			expected = strings.TrimSpace(strings.TrimPrefix(expected, "hbots "))
 			expected = strings.TrimSpace(strings.TrimPrefix(expected, "botgate "))
 			expected = strings.TrimSpace(strings.TrimPrefix(expected, "demo "))
 			if expected != "" && strings.HasPrefix(cmd, expected) {

@@ -9,11 +9,11 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/render"
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/tui"
-	"github.com/SongZihuan/hbots/botgate/internal/demo"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/render"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/tui"
+	"github.com/SongZihuan/hbots/hbots/internal/demo"
 )
 
 func newDemoCmd(hooks *tui.ExecHooks) *cobra.Command {
@@ -63,9 +63,9 @@ func newDemoServerInitCmd(hooks *tui.ExecHooks) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize an isolated demo server workspace (config, DBs, demo identities, starter pipelines)",
-		Example: `  botgate demo server init
-  botgate demo server init --dir ./.botgate-demo
-  botgate demo server init --set server.http.addr=:9090`,
+		Example: `  hbots demo server init
+  hbots demo server init --dir ./.botgate-demo
+  hbots demo server init --set server.http.addr=:9090`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			summary, err := demo.Init(cmd.Context(), dir, setList)
 			if err != nil {
@@ -89,13 +89,13 @@ func newDemoServerInitCmd(hooks *tui.ExecHooks) *cobra.Command {
 			_, _ = fmt.Fprintf(out, "  Human   : id=%-15s token=%-18s roles=[human,ops-approver] (--as human)\n", demo.DemoHumanID, demo.DemoHumanToken)
 			_, _ = fmt.Fprintf(out, "  Webhook : id=%-15s token=%-18s roles=[system,webhook]    (hmac=%s)\n", demo.DemoWebhookID, demo.DemoWebhookToken, demo.DemoWebhookSecret)
 			_, _ = fmt.Fprintln(out, "\nQuick try:")
-			_, _ = fmt.Fprintln(out, "  1) botgate demo server run")
-			_, _ = fmt.Fprintln(out, "  2) botgate demo client me --as bot")
-			_, _ = fmt.Fprintln(out, "  3) botgate demo client cmd quick-echo --as bot -i text=\"hello botgate\"")
-			_, _ = fmt.Fprintln(out, "  4) botgate demo client cmd send-notice --as bot -i to=alice@example.com -i subject=Hello -i body=Hi")
-			_, _ = fmt.Fprintln(out, "  5) botgate demo client works --as human")
-			_, _ = fmt.Fprintln(out, "  6) botgate demo client approve <work_id> --as human -m LGTM")
-			_, _ = fmt.Fprintln(out, "  7) botgate demo client inbox --as bot")
+			_, _ = fmt.Fprintln(out, "  1) hbots demo server run")
+			_, _ = fmt.Fprintln(out, "  2) hbots demo client me --as bot")
+			_, _ = fmt.Fprintln(out, "  3) hbots demo client cmd quick-echo --as bot -i text=\"hello botgate\"")
+			_, _ = fmt.Fprintln(out, "  4) hbots demo client cmd send-notice --as bot -i to=alice@example.com -i subject=Hello -i body=Hi")
+			_, _ = fmt.Fprintln(out, "  5) hbots demo client works --as human")
+			_, _ = fmt.Fprintln(out, "  6) hbots demo client approve <work_id> --as human -m LGTM")
+			_, _ = fmt.Fprintln(out, "  7) hbots demo client inbox --as bot")
 			return nil
 		},
 	}
@@ -115,11 +115,11 @@ func newDemoServerRunCmd(hooks *tui.ExecHooks) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "Start the BotGate server and demo peripheral gateway using the demo workspace",
-		Example: `  botgate demo server run
-  botgate demo server run --dir ./.botgate-demo
-  botgate demo server run --gateway-addr :8081
-  botgate demo server run --set server.http.addr=:9090
-  botgate demo server run -c custom-demo.yaml`,
+		Example: `  hbots demo server run
+  hbots demo server run --dir ./.botgate-demo
+  hbots demo server run --gateway-addr :8081
+  hbots demo server run --set server.http.addr=:9090
+  hbots demo server run -c custom-demo.yaml`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if hooks != nil && hooks.OnServe != nil {
 				return hooks.OnServe(cmd.Context(), tui.ServeRequest{

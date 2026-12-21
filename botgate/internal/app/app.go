@@ -106,7 +106,7 @@ type InitSummary struct {
 }
 
 // Init initializes the Core runs database using the strongly-typed application Config.
-// It performs zero demo-specific seeding; demo identities and starter pipelines belong to internal/demo.
+// It performs zero demo-specific seeding; demo identities and starter pipelines belong to the hbots demo host.
 func Init(ctx context.Context, cfg Config) (InitSummary, error) {
 	if err := cfg.Engine.Validate(); err != nil {
 		return InitSummary{}, err

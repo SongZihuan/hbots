@@ -14,7 +14,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/internal/app"
+	"github.com/SongZihuan/hbots/botgate/host"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
@@ -27,13 +27,13 @@ var defaultConfigTemplate string
 const (
 	// DefaultDir is the isolated workspace directory for demo config, databases, and pipelines.
 	DefaultDir = "./.botgate-demo"
-	// DefaultHTTPAddr is the default listen address for Core BotGate API (`botgate demo server run`).
+	// DefaultHTTPAddr is the default listen address for Core BotGate API (`hbots demo server run`).
 	DefaultHTTPAddr = ":8080"
-	// DefaultServerURL is the default Core BotGate URL for `botgate demo client`.
+	// DefaultServerURL is the default Core BotGate URL for `hbots demo client`.
 	DefaultServerURL = "http://127.0.0.1:8080"
 	// DefaultGatewayAddr is the default listen address for Demo peripheral services (channel + webhook).
 	DefaultGatewayAddr = ":8081"
-	// DefaultGatewayURL is the default Demo peripheral gateway URL for `botgate demo client`.
+	// DefaultGatewayURL is the default Demo peripheral gateway URL for `hbots demo client`.
 	DefaultGatewayURL = "http://127.0.0.1:8081"
 
 	// DemoBotID and DemoBotToken are the seeded Bot credentials for demo flows.
@@ -168,12 +168,12 @@ func Init(ctx context.Context, dir string, setOverrides []string) (InitSummary, 
 		return InitSummary{}, err
 	}
 
-	cfg, err := app.LoadConfig(layout.ConfigPath, setOverrides)
+	cfg, err := host.LoadConfig(layout.ConfigPath, setOverrides)
 	if err != nil {
 		return InitSummary{}, err
 	}
 
-	appSummary, err := app.Init(ctx, cfg)
+	appSummary, err := host.Init(ctx, cfg)
 	if err != nil {
 		return InitSummary{}, err
 	}
@@ -207,16 +207,16 @@ func Serve(ctx context.Context, dir, configFile, gatewayAddr string, setOverride
 	if cfgPath == "" {
 		cfgPath = layout.ConfigPath
 		if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("demo config %q not found; run `botgate demo server init` first", cfgPath)
+			return fmt.Errorf("demo config %q not found; run `hbots demo server init` first", cfgPath)
 		}
 	}
 
-	cfg, err := app.LoadConfig(cfgPath, setOverrides)
+	cfg, err := host.LoadConfig(cfgPath, setOverrides)
 	if err != nil {
 		return err
 	}
 
-	a, err := app.Build(cfg)
+	a, err := host.Build(cfg)
 	if err != nil {
 		return err
 	}
@@ -289,7 +289,7 @@ func Serve(ctx context.Context, dir, configFile, gatewayAddr string, setOverride
 	return a.Run(ctx)
 }
 
-func resolveAuthDBPath(cfg app.Config, fallback string) string {
+func resolveAuthDBPath(cfg host.Config, fallback string) string {
 	spec := cfg.PluginSpecOf("auth")
 	if spec.Config != nil {
 		if raw, ok := spec.Config["db_path"].(string); ok && strings.TrimSpace(raw) != "" {
@@ -313,7 +313,7 @@ func listenAddrToBaseURL(addr string) string {
 	return "http://" + a
 }
 
-func seedAuth(ctx context.Context, cfg app.Config, fallbackDBPath string) (string, error) {
+func seedAuth(ctx context.Context, cfg host.Config, fallbackDBPath string) (string, error) {
 	spec := cfg.PluginSpecOf("auth")
 	if !spec.IsEnabled() {
 		return "", nil

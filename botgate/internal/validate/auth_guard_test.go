@@ -242,7 +242,7 @@ def run_deploy(ctx, inputs, env):
 }
 
 func TestAuthGuardAcceptsDemoPipelines(t *testing.T) {
-	srcDir := filepath.Join("..", "demo", "resource", "pipelines")
+	srcDir := filepath.Join("..", "..", "..", "hbots", "internal", "demo", "resource", "pipelines")
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		t.Fatal(err)

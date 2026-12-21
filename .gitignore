@@ -3,6 +3,8 @@ botgate/bin/
 hbots/bin/
 botgate/.botgate-demo/
 botgate/.botgate/
+hbots/.botgate-demo/
+.botgate-demo/
 *.db
 *.db-wal
 *.db-shm

@@ -6,7 +6,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/render"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/render"
 )
 
 func (m *model) relayout() {
@@ -209,7 +209,7 @@ func (m model) renderHintsPanel() string {
 		if len(items) > 0 {
 			hintText = "Suggestions ready"
 		} else {
-			hintText = "Type a command under `botgate demo` or '/' for TUI controls"
+			hintText = "Type a command under `hbots demo` or '/' for TUI controls"
 		}
 	}
 

@@ -43,7 +43,7 @@ linters:
             - "**/internal/**/*.go"
           deny:
             - pkg: "github.com/SongZihuan/hbots/botgate/plugins"
-              desc: "仅允许 internal/pluginhost 装配 plugins/，app/engine/supervisor/server/config/demo 等子系统禁止依赖 plugins/"
+              desc: "仅允许 internal/pluginhost 装配 plugins/，app/engine/supervisor/server/config 等子系统禁止依赖 plugins/"
 
         # 规则 5：禁止 internal/pluginhost 直接依赖具体插件子包（只能导入 botgate/plugins 目录包）
         no_internal_pluginhost_import_subplugins:
@@ -54,13 +54,11 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/botgate/plugins/"
               desc: "internal/pluginhost 只能导入 botgate/plugins 目录包，禁止直接依赖具体插件子包"
 
-        # 规则 6：禁止底层子系统反向依赖 internal/app（internal/demo 位于 app 之上，允许调用 app）
+        # 规则 6：禁止底层子系统反向依赖 internal/app
         no_subsystems_import_app:
           files:
             - "!**/internal/app/*.go"
             - "!**/internal/app/**/*.go"
-            - "!**/internal/demo/*.go"
-            - "!**/internal/demo/**/*.go"
             - "**/internal/**/*.go"
           deny:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/app"
@@ -74,41 +72,7 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/botgate/pkg/plugin"
               desc: "pkg/gate 必须保持最小契约，禁止依赖 pkg/plugin"
 
-        # 规则 8：禁止除 cmd / internal/demo / tests 之外的包导入 internal/demo
-        no_non_cmd_import_demo:
-          files:
-            - "!**/cmd/**/*.go"
-            - "!**/internal/demo/*.go"
-            - "!**/internal/demo/**/*.go"
-            - "!**/tests/*.go"
-            - "!**/tests/**/*.go"
-            - "**/*.go"
-          deny:
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/demo"
-              desc: "仅允许 cmd/（及 demo 自身与 tests/）依赖 internal/demo，主干包禁止反向依赖 demo"
-
-        # 规则 9：禁止 internal/demo 绕过 internal/app 直接依赖底层子系统或 CLI 框架
-        no_demo_import_low_level:
-          files:
-            - "**/internal/demo/*.go"
-            - "**/internal/demo/**/*.go"
-          deny:
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/engine"
-              desc: "internal/demo 应通过 internal/app 入口工作，禁止直接依赖 internal/engine"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/server"
-              desc: "internal/demo 应通过 internal/app 入口工作，禁止直接依赖 internal/server"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/supervisor"
-              desc: "internal/demo 应通过 internal/app 入口工作，禁止直接依赖 internal/supervisor"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/pluginhost"
-              desc: "internal/demo 禁止直接依赖 internal/pluginhost"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/config"
-              desc: "internal/demo 应通过 internal/app 加载配置，禁止直接依赖 internal/config"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/internal"
-              desc: "internal/demo 禁止直接依赖 internal/internal"
-            - pkg: "github.com/spf13/cobra"
-              desc: "internal/demo 禁止耦合 CLI 框架，cobra 交互应留在 cmd/"
-
-        # 规则 10：禁止 internal/app 绕过 internal/server 直接依赖底层协议子包
+        # 规则 8：禁止 internal/app 绕过 internal/server 直接依赖底层协议子包
         no_app_import_server_subpackages:
           files:
             - "**/internal/app/*.go"
@@ -117,7 +81,7 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/server/"
               desc: "internal/app 应通过 internal/server 统一入口装配协议服务，禁止直接依赖 internal/server/* 子包"
 
-        # 规则 11：禁止除 cmd / internal/validate / tests 之外的包导入 internal/validate
+        # 规则 9：禁止除 cmd / internal/validate / tests 之外的包导入 internal/validate
         no_non_cmd_import_validate:
           files:
             - "!**/cmd/**/*.go"
@@ -130,7 +94,7 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/validate"
               desc: "仅允许 cmd/（及 validate 自身与 tests/）依赖 internal/validate，主干包禁止反向依赖 validate"
 
-        # 规则 12：禁止 internal/validate 依赖运行时子系统或 CLI 框架（保持只读静态校验边界）
+        # 规则 10：禁止 internal/validate 依赖运行时子系统或 CLI 框架（保持只读静态校验边界）
         no_validate_import_runtime:
           files:
             - "**/internal/validate/*.go"
