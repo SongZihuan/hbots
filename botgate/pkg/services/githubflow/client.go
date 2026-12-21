@@ -433,11 +433,21 @@ func (c *Client) do(ctx context.Context, method, path, token string, payload any
 	return nil, err
 }
 
-func lockFlow(id string) func() {
+type flowLockKey struct{}
+
+func lockFlow(ctx context.Context, id string) (context.Context, func()) {
+	if held, _ := ctx.Value(flowLockKey{}).(string); held == id {
+		return ctx, func() {}
+	}
 	v, _ := flowLocks.LoadOrStore(id, new(sync.Mutex))
 	mu := v.(*sync.Mutex)
 	mu.Lock()
-	return mu.Unlock
+	return context.WithValue(ctx, flowLockKey{}, id), mu.Unlock
+}
+
+// LockFlow serializes settle/execute work for one flow_id inside this process.
+func LockFlow(ctx context.Context, id string) (context.Context, func()) {
+	return lockFlow(ctx, id)
 }
 func lockBroken(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "does not match approved SHA") || strings.Contains(err.Error(), "returned 409"))
@@ -461,7 +471,8 @@ func finishFlow(ctx context.Context, st *Store, id string, status ApprovalStatus
 }
 
 func ExecuteApproved(ctx context.Context, st *Store, cli *Client, token, flowID, mergeMethod string) (*FlowRecord, error) {
-	defer lockFlow(flowID)()
+	ctx, unlock := lockFlow(ctx, flowID)
+	defer unlock()
 	rec, err := st.GetFlow(ctx, flowID)
 	if err != nil {
 		return nil, err

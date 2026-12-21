@@ -10,20 +10,19 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
-	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
 	ghsvc "github.com/SongZihuan/hbots/botgate/pkg/services/githubflow"
 )
 
 type Binding struct {
-	cfg    Config
-	mu     sync.Mutex
-	store  *ghsvc.Store
-	closed bool
-	client *ghsvc.Client
-	gate   gate.Gate
-	inbox  *channelsvc.Service
-	tokens sync.Map
-	wake   chan struct{}
+	cfg      Config
+	mu       sync.Mutex
+	store    *ghsvc.Store
+	closed   bool
+	client   *ghsvc.Client
+	gate     gate.Gate
+	notifier plugin.Notifier
+	tokens   sync.Map
+	wake     chan struct{}
 }
 
 type Config struct {
@@ -32,11 +31,10 @@ type Config struct {
 	PollInterval   time.Duration `koanf:"poll_interval" json:"poll_interval" yaml:"poll_interval"`
 	PollTimeout    time.Duration `koanf:"poll_timeout" json:"poll_timeout" yaml:"poll_timeout"`
 	ApproverTarget string        `koanf:"approver_target" json:"approver_target" yaml:"approver_target"`
-	NotifyDBPath   string        `koanf:"notify_db_path" json:"notify_db_path" yaml:"notify_db_path"`
 }
 
 func DefaultConfig() Config {
-	return Config{DBPath: "./data/githubflow.db", PollInterval: 15 * time.Second, PollTimeout: 30 * time.Minute, ApproverTarget: "human-approver", NotifyDBPath: "./data/notify.db"}
+	return Config{DBPath: "./data/githubflow.db", PollInterval: 15 * time.Second, PollTimeout: 30 * time.Minute, ApproverTarget: "human-approver"}
 }
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
@@ -61,12 +59,14 @@ func NewWithConfig(cfg Config, hc *http.Client) *Binding {
 	if strings.TrimSpace(cfg.ApproverTarget) == "" {
 		cfg.ApproverTarget = def.ApproverTarget
 	}
-	if strings.TrimSpace(cfg.NotifyDBPath) == "" {
-		cfg.NotifyDBPath = def.NotifyDBPath
-	}
-	return &Binding{cfg: cfg, client: ghsvc.NewClient(cfg.APIBaseURL, hc), inbox: channelsvc.New(cfg.NotifyDBPath), wake: make(chan struct{}, 1)}
+	return &Binding{cfg: cfg, client: ghsvc.NewClient(cfg.APIBaseURL, hc), wake: make(chan struct{}, 1)}
 }
 func (b *Binding) Name() string { return "githubflow" }
+func (b *Binding) SetNotifier(n plugin.Notifier) {
+	b.mu.Lock()
+	b.notifier = n
+	b.mu.Unlock()
+}
 func (b *Binding) Register(r plugin.Registrar) error {
 	if err := b.open(); err != nil {
 		return err
@@ -98,11 +98,6 @@ func (b *Binding) close() (err error) {
 	b.closed = true
 	if b.store != nil {
 		err, b.store = b.store.Close(), nil
-	}
-	if b.inbox != nil {
-		if closeErr := b.inbox.Close(); err == nil {
-			err = closeErr
-		}
 	}
 	return err
 }
@@ -206,7 +201,10 @@ func (e *stepExec) transition(ctx context.Context, step gate.StepSpec, state *pl
 		if actor, _ := state.Vars.Get(ctx, "runner", "actor_id"); actor != "" && rec.Approver == "" {
 			rec.Approver = actor
 			_, _ = e.b.store.SaveFlowIf(ctx, rec, ghsvc.StatusApproved)
-			rec, _ = e.b.store.GetFlow(ctx, id)
+			rec, err = e.b.store.GetFlow(ctx, id)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if !ok && rec.Status != to {

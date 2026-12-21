@@ -33,9 +33,9 @@ type StepState struct {
 type StepModeMask uint8
 
 const (
-	StepSync StepModeMask = 1 << iota // allowed in sync pipelines
-	StepAsync                         // allowed in async pipelines
-	StepBoth = StepSync | StepAsync   // allowed in both sync and async pipelines
+	StepSync  StepModeMask           = 1 << iota // allowed in sync pipelines
+	StepAsync                                    // allowed in async pipelines
+	StepBoth  = StepSync | StepAsync             // allowed in both sync and async pipelines
 )
 
 // StepCapabilities declares the two-dimensional constraints of a StepExecutor:
@@ -110,4 +110,19 @@ type Registrar interface {
 type Plugin interface {
 	Name() string
 	Register(r Registrar) error
+}
+
+// Notifier is the in-process notify delivery contract shared across plugins.
+type Notifier interface {
+	Notify(ctx context.Context, to, kind string, payload map[string]any) error
+}
+
+// NotifierProvider is implemented by the notify plugin.
+type NotifierProvider interface {
+	Notifier() Notifier
+}
+
+// NotifierConsumer is implemented by plugins that emit notify events without persisting caller tokens.
+type NotifierConsumer interface {
+	SetNotifier(Notifier)
 }

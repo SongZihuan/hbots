@@ -108,5 +108,24 @@ func (r *Registrar) Mount(plugins ...plugin.Plugin) error {
 		r.mounted[name] = struct{}{}
 		log.Printf("[botgate] mounted plugin %q", name)
 	}
+	wireNotifiers(plugins)
 	return nil
+}
+
+func wireNotifiers(plugins []plugin.Plugin) {
+	var notifier plugin.Notifier
+	for _, p := range plugins {
+		if provider, ok := p.(plugin.NotifierProvider); ok && provider != nil {
+			notifier = provider.Notifier()
+			break
+		}
+	}
+	if notifier == nil {
+		return
+	}
+	for _, p := range plugins {
+		if consumer, ok := p.(plugin.NotifierConsumer); ok && consumer != nil {
+			consumer.SetNotifier(notifier)
+		}
+	}
 }
