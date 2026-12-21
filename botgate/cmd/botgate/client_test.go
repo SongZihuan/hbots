@@ -158,19 +158,21 @@ func TestClientNon2xxExitsWithErrorWithoutLeakingToken(t *testing.T) {
 
 func TestClientRejectsInvalidAndConflictingInput(t *testing.T) {
 	t.Setenv("BOTGATE_TOKEN", testClientToken)
-	out, err := runCLI(t, "client", "query", "auth.me", "--input", `["not-an-object"]`)
-	if err == nil {
-		t.Fatalf("array input should fail, got:\n%s", out)
-	}
-	if strings.Contains(out+err.Error(), testClientToken) {
-		t.Fatalf("invalid input error leaked token: %v %s", err, out)
+	for _, raw := range []string{`["not-an-object"]`, `null`} {
+		out, err := runCLI(t, "client", "query", "auth.me", "--input", raw)
+		if err == nil {
+			t.Fatalf("input %s should fail, got:\n%s", raw, out)
+		}
+		if strings.Contains(out+err.Error(), testClientToken) {
+			t.Fatalf("invalid input error leaked token: %v %s", err, out)
+		}
 	}
 
 	path := filepath.Join(t.TempDir(), "inputs.json")
 	if err := os.WriteFile(path, []byte(`{"a":1}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err = runCLI(t, "client", "command", "notify.send", "--input", `{"a":1}`, "--input-file", path)
+	out, err := runCLI(t, "client", "command", "notify.send", "--input", `{"a":1}`, "--input-file", path)
 	if err == nil || !strings.Contains(err.Error(), "not both") {
 		t.Fatalf("expected conflict error, err=%v out=%s", err, out)
 	}
@@ -186,6 +188,36 @@ func TestClientHelpOmitsHumanConfigAndTUI(t *testing.T) {
 			t.Fatalf("client help should not mention %q:\n%s", banned, out)
 		}
 	}
+}
+
+func TestClientHelpDoesNotLeakEnvToken(t *testing.T) {
+	t.Setenv("BOTGATE_TOKEN", testClientToken)
+	for _, args := range [][]string{
+		{"client", "--help"},
+		{"client", "query", "--help"},
+		{"client", "command", "--help"},
+	} {
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if strings.Contains(out, testClientToken) {
+			t.Fatalf("%v leaked BOTGATE_TOKEN in help:\n%s", args, out)
+		}
+	}
+}
+
+func TestClientEmptyBodyPrintsJSONObject(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	out, err := runCLI(t, "client", "health", "--url", srv.URL)
+	if err != nil {
+		t.Fatalf("health: %v\n%s", err, out)
+	}
+	assertJSONEq(t, out, `{}`)
 }
 
 type recordedCall struct {
