@@ -2,6 +2,7 @@ package githubflowbinding
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -147,6 +148,10 @@ func (e *stepExec) settleFlow(ctx context.Context, token, id, mergeMethod string
 				if execErr == nil {
 					return flowOut(got), nil
 				}
+				if interrupted(ctx, execErr) {
+					e.revertSettling(ctx, rec.ID)
+					return nil, execErr
+				}
 			}
 		}
 		return e.failNotify(ctx, rec, ready.Reason, readyDetail(ready))
@@ -157,6 +162,10 @@ func (e *stepExec) settleFlow(ctx context.Context, token, id, mergeMethod string
 	}
 	got, err := ghsvc.ExecuteApproved(ctx, e.b.store, e.b.client, token, id, method)
 	if err != nil {
+		if interrupted(ctx, err) {
+			e.revertSettling(ctx, rec.ID)
+			return nil, err
+		}
 		reason := ghsvc.ReasonMergeFailed
 		if strings.Contains(err.Error(), "does not match approved SHA") {
 			reason = ghsvc.ReasonSHAChanged
@@ -164,6 +173,10 @@ func (e *stepExec) settleFlow(ctx context.Context, token, id, mergeMethod string
 		return e.failNotify(ctx, rec, reason, err.Error())
 	}
 	return flowOut(got), nil
+}
+
+func interrupted(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (e *stepExec) revertSettling(ctx context.Context, id string) {

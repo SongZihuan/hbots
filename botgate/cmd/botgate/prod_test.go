@@ -58,6 +58,9 @@ func TestInitCreatesCleanWorkspaceWithoutDemoSecrets(t *testing.T) {
 	if extractIssuedToken(t, out) == "" {
 		t.Fatalf("init should print a one-time random token, got:\n%s", out)
 	}
+	if !strings.Contains(string(cfg), "adapter: local") {
+		t.Fatalf("init workspace should default notify adapter to local:\n%s", cfg)
+	}
 }
 
 func TestInitIsIdempotentAndDoesNotReprintToken(t *testing.T) {

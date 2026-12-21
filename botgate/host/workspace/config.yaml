@@ -33,7 +33,7 @@ plugins:
     enabled: true
     config:
       db_path: ./data/notify.db
-      adapter: webhook
+      adapter: local
       signing_secret_env: NOTIFY_SIGNING_SECRET
   githubflow:
     enabled: true
