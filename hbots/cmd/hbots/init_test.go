@@ -33,3 +33,20 @@ func TestInitCommandFullFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInitCommandSyncsLocalURLToWorkspaceListenAddr(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	cfg := filepath.Join(root, "client", "config.yaml")
+	out, err := execute(t, "init", "--repo", "owner/name", "--workspace", workspace, "--config", cfg, "--url", "http://127.0.0.1:18787")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(workspace, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "addr: 127.0.0.1:18787") && !strings.Contains(string(raw), `addr: "127.0.0.1:18787"`) {
+		t.Fatalf("workspace listen addr was not synced from --url:\n%s", raw)
+	}
+}

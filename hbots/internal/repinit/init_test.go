@@ -255,4 +255,39 @@ func TestRunUsesConfiguredPipelinesDir(t *testing.T) {
 	}
 }
 
+func TestRunSyncsLocalGatewayURLToListenAddr(t *testing.T) {
+	cases := []struct {
+		name, gateway, wantAddr string
+	}{
+		{name: "default", gateway: "", wantAddr: "127.0.0.1:8080"},
+		{name: "ipv4-custom-port", gateway: "http://127.0.0.1:18787", wantAddr: "127.0.0.1:18787"},
+		{name: "ipv6-custom-port", gateway: "http://[::1]:18787", wantAddr: "[::1]:18787"},
+		{name: "localhost-custom-port", gateway: "http://localhost:9090", wantAddr: "localhost:9090"},
+		{name: "unspecified-local", gateway: "http://0.0.0.0:18787", wantAddr: "0.0.0.0:18787"},
+		{name: "remote-https", gateway: "https://gate.example.com", wantAddr: ":8080"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			workspace := filepath.Join(root, "ws")
+			cfgPath := filepath.Join(root, ".hbots", "config.yaml")
+			if _, err := Run(context.Background(), Options{
+				Repo: "acme/widgets", Workspace: workspace, GatewayURL: tc.gateway, ConfigPath: cfgPath, Stdout: ioDiscard(),
+			}); err != nil {
+				t.Fatalf("init: %v", err)
+			}
+			if err := host.Validate(workspace); err != nil {
+				t.Fatalf("validate: %v", err)
+			}
+			cfg, err := host.LoadConfig(filepath.Join(workspace, "config.yaml"), nil)
+			if err != nil {
+				t.Fatalf("parse config.yaml: %v", err)
+			}
+			if cfg.Server.HTTP.Addr != tc.wantAddr {
+				t.Fatalf("server.http.addr = %q, want %q", cfg.Server.HTTP.Addr, tc.wantAddr)
+			}
+		})
+	}
+}
+
 func ioDiscard() *bytes.Buffer { return new(bytes.Buffer) }
