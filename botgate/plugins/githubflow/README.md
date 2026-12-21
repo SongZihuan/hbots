@@ -7,8 +7,8 @@
 | Step | 只读 | 作用 |
 | :--- | :--- | :--- |
 | `env.githubflow.pr` / `env.githubflow.snapshot` | 是 | 直接从 GitHub 读取 PR 防欺骗快照：仓库、编号、标题、链接、`state`/`draft`、`head_sha`、分支、改动规模与可合并状态。插件 Step 对公开仓库可不传 Token；默认工作区与 Demo 模板会传入 `GITHUB_TOKEN` |
-| `env.githubflow.ci` / `env.githubflow.checks` | 是 | 汇总指定 `head_sha`（或 PR 当前 head）的 Check Runs 与 Commit Statuses，返回 `pending` / `passed` / `failed`。0 个检查视为 `pending`，不会误判放行。默认工作区与 Demo 模板会传入 `GITHUB_TOKEN` |
-| `env.githubflow.verify_ready` | 是 | 按预期 `expected_head_sha` 重新拉取快照与检查结论，返回 `sha_changed` / `merge_conflict` / `checks_failed` / `checks_pending` / `pr_not_open` 等原因码 |
+| `env.githubflow.ci` / `env.githubflow.checks` | 是 | 汇总 Check Runs 与 Commit Statuses，返回 `pending` / `passed` / `failed`。显式传入 `head_sha` 时始终查询该 SHA；仅在未传 `head_sha` 时回退到 PR 当前 head。0 个检查视为 `pending`，不会误判放行。默认工作区与 Demo 模板会传入 `GITHUB_TOKEN` |
+| `env.githubflow.verify_ready` | 是 | 按预期 `expected_head_sha` 重新拉取快照与检查结论，返回 `sha_changed` / `merge_conflict` / `mergeability_unknown` / `checks_failed` / `checks_pending` / `pr_not_open` / `pr_draft` 等原因码 |
 | `env.githubflow.get` | 是 | 按 `flow_id` 读取审批锁与当前状态 |
 | `env.githubflow.accept` | 否 | 用 `SecretRef` 解包 webhook secret，校验 `X-Hub-Signature-256`，并按 `delivery_id` 幂等落库 |
 | `env.githubflow.lock` | 否 | 写入审批锁，锁定仓库、PR 号、精确 `head_sha` 与目标环境或发版 tag |

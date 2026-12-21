@@ -56,9 +56,11 @@ type mockGitHub struct {
 	prSHA           atomic.Value
 	prState         atomic.Value
 	mergeState      atomic.Value
+	prDraft         atomic.Bool
 	checkStatus     atomic.Value
 	checkConclusion atomic.Value
 	combined        atomic.Value
+	lastCheckSHA    atomic.Value
 	mergeHits       atomic.Int32
 	releaseHits     atomic.Int32
 	lastAuth        atomic.Value
@@ -80,16 +82,20 @@ func (m *mockGitHub) handler() http.Handler {
 		if v, _ := m.mergeState.Load().(string); v != "" {
 			mergeState = v
 		}
-		mergeable := mergeState != "dirty"
+		var mergeable any = mergeState != "dirty"
+		if mergeState == "unknown" {
+			mergeable = nil
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"number": 12, "state": state, "draft": false, "merged": state != "open", "title": "ship it",
+			"number": 12, "state": state, "draft": m.prDraft.Load(), "merged": state != "open", "title": "ship it",
 			"html_url": "https://github.com/acme/app/pull/12", "changed_files": 3, "additions": 10, "deletions": 2,
 			"mergeable": mergeable, "mergeable_state": mergeState,
 			"head": map[string]any{"sha": sha, "ref": "feat"},
 			"base": map[string]any{"ref": "main"},
 		})
 	})
-	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		m.lastCheckSHA.Store(r.PathValue("sha"))
 		status, conclusion := "completed", "success"
 		if v, _ := m.checkStatus.Load().(string); v != "" {
 			status = v
@@ -466,6 +472,20 @@ func TestSnapshotChecksAndVerifyReady(t *testing.T) {
 	if checks["verdict"] != ghsvc.CheckPassed || checks["passed"] != true || checks["empty"] != false {
 		t.Fatalf("unexpected checks: %#v", checks)
 	}
+	mock.prSHA.Store(otherSHA)
+	locked, err := execStep(t, reg, "githubflow.checks", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "head_sha": testSHA, "token": secretRef("gh"),
+	})
+	if err != nil {
+		t.Fatalf("checks with explicit sha: %v", err)
+	}
+	if locked["sha"] != testSHA {
+		t.Fatalf("explicit head_sha must win over current PR head, got %#v", locked)
+	}
+	if got, _ := mock.lastCheckSHA.Load().(string); got != testSHA {
+		t.Fatalf("checks queried %q, want explicit head_sha %q", got, testSHA)
+	}
+	mock.prSHA.Store(testSHA)
 
 	ready, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
 		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA, "token": secretRef("gh"),
@@ -525,7 +545,26 @@ func TestSnapshotChecksAndVerifyReady(t *testing.T) {
 	if err != nil || closed["reason"] != ghsvc.ReasonPRNotOpen {
 		t.Fatalf("verify_ready pr_not_open: %#v %v", closed, err)
 	}
-	raw, _ := json.Marshal([]any{snap, checks, ready, stale, conflict, failed, pending, wait, closed})
+
+	mock.prState.Store("open")
+	mock.prDraft.Store(true)
+	mock.mergeState.Store("draft")
+	draft, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA,
+	})
+	if err != nil || draft["reason"] != ghsvc.ReasonPRDraft {
+		t.Fatalf("verify_ready pr_draft: %#v %v", draft, err)
+	}
+
+	mock.prDraft.Store(false)
+	mock.mergeState.Store("unknown")
+	unknown, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA,
+	})
+	if err != nil || unknown["reason"] != ghsvc.ReasonMergeabilityUnknown {
+		t.Fatalf("verify_ready mergeability_unknown: %#v %v", unknown, err)
+	}
+	raw, _ := json.Marshal([]any{snap, checks, ready, stale, conflict, failed, pending, wait, closed, draft, unknown})
 	if strings.Contains(string(raw), testToken) {
 		t.Fatalf("token leaked in ready output: %s", raw)
 	}
