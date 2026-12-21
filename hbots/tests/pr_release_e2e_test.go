@@ -78,7 +78,7 @@ func TestPRReleaseSilentMergeLoop(t *testing.T) {
 		checkStatus: "in_progress", conclusion: "",
 	})
 
-	out := h.botCommand(t, "github.release", map[string]any{"pr_number": e2ePRNumber, "owner": "evil", "name": "other"})
+	out := h.botgateClientCommand(t, "github.release", map[string]any{"pr_number": e2ePRNumber, "owner": "evil", "name": "other"})
 	flowID, _ := out["flow_id"].(string)
 	if flowID == "" || out["status"] != "polling" {
 		t.Fatalf("release receipt: %#v", out)
@@ -210,6 +210,7 @@ type harness struct {
 	gh         *mockGitHub
 	human      *gateway.Client
 	bot        *httpapi.Client
+	botToken   string
 	gateLog    *syncBuffer
 	cfgPath    string
 	gatewayURL string
@@ -257,7 +258,8 @@ func bootReleaseLoop(t *testing.T, initial *mockGitHub) *harness {
 		t.Fatalf("open human gateway client: %v", err)
 	}
 	h.human = human
-	h.bot = httpapi.New(httpapi.Config{BaseURL: h.gatewayURL, Token: parseBotToken(t, initOut), Timeout: 30 * time.Second})
+	h.botToken = parseBotToken(t, initOut)
+	h.bot = httpapi.New(httpapi.Config{BaseURL: h.gatewayURL, Token: h.botToken, Timeout: 30 * time.Second})
 	if err := h.human.Healthz(context.Background()); err != nil {
 		t.Fatalf("human healthz: %v\n%s", err, h.gateLog.String())
 	}
@@ -449,6 +451,28 @@ func waitHealthz(gatewayURL string, proc *botgateProc, logBuf *syncBuffer) error
 		time.Sleep(25 * time.Millisecond)
 	}
 	return fmt.Errorf("botgate healthz timeout\n%s", logBuf.String())
+}
+
+func (h *harness) botgateClientCommand(t *testing.T, pipeline string, inputs map[string]any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(botgateBin, "client", "command", pipeline, "--url", h.gatewayURL, "--token", h.botToken, "--input", string(raw))
+	cmd.Env = append(os.Environ(), "GOWORK=off", "BOTGATE_TOKEN="+h.botToken)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("botgate client command %s: %v\n%s\n%s", pipeline, err, out, h.gateLog.String())
+	}
+	var res gate.ExecuteResult
+	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {
+		t.Fatalf("decode client command %s: %v\n%s", pipeline, err, out)
+	}
+	if res.Output == nil {
+		return map[string]any{}
+	}
+	return res.Output
 }
 
 func (h *harness) botCommand(t *testing.T, pipeline string, inputs map[string]any) map[string]any {

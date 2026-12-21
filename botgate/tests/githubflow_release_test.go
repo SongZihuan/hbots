@@ -3,6 +3,7 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +41,7 @@ type releaseGitHub struct {
 	checkStatus string
 	conclusion  string
 	mergeHits   atomic.Int32
+	failNextPR  int
 }
 
 func (m *releaseGitHub) snapshot() (sha, state, mergeState, checkStatus, conclusion string, draft, mergeable bool) {
@@ -51,6 +53,10 @@ func (m *releaseGitHub) snapshot() (sha, state, mergeState, checkStatus, conclus
 func (m *releaseGitHub) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/pulls/{number}", func(w http.ResponseWriter, _ *http.Request) {
+		if m.takePRFailure() {
+			http.Error(w, "transient", http.StatusInternalServerError)
+			return
+		}
 		sha, state, mergeState, _, _, draft, mergeable := m.snapshot()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"number": 12, "state": state, "draft": draft, "merged": false, "title": "ship it",
@@ -85,7 +91,22 @@ func (m *releaseGitHub) handler() http.Handler {
 	return mux
 }
 
+func (m *releaseGitHub) takePRFailure() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failNextPR <= 0 {
+		return false
+	}
+	m.failNextPR--
+	return true
+}
+
 func bootReleaseLoop(t *testing.T, gh *releaseGitHub) (*engineGate, func()) {
+	t.Helper()
+	return bootReleaseLoopTimeout(t, gh, 2*time.Second)
+}
+
+func bootReleaseLoopTimeout(t *testing.T, gh *releaseGitHub, pollTimeout time.Duration) (*engineGate, func()) {
 	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -110,7 +131,7 @@ func bootReleaseLoop(t *testing.T, gh *releaseGitHub) (*engineGate, func()) {
 	srv := httptest.NewServer(gh.handler())
 	ghB := githubflowbinding.NewWithConfig(githubflowbinding.Config{
 		DBPath: filepath.Join(tmp, "githubflow.db"), APIBaseURL: srv.URL,
-		PollInterval: 25 * time.Millisecond, PollTimeout: 2 * time.Second, ApproverTarget: "human-approver",
+		PollInterval: 25 * time.Millisecond, PollTimeout: pollTimeout, ApproverTarget: "human-approver",
 	}, srv.Client())
 	notifyB := notifybinding.NewWithConfig(notifybinding.Config{DBPath: filepath.Join(tmp, "custom-notify.db"), Adapter: "local"})
 	inst, cleanup := bootTestInstance(t, engine.Config{DBPath: dbPath, WorkflowsDBPath: filepath.Join(tmp, "workflows.db"), PipelinesDir: pipeDir}, authB, envbinding.New(""), ghB, notifyB)
@@ -128,7 +149,25 @@ type engineGate struct {
 
 func (g *engineGate) command(token, pipeline string, inputs map[string]any) map[string]any {
 	g.t.Helper()
+	out, err := g.commandErr(token, pipeline, inputs)
+	if err != nil {
+		g.t.Fatalf("%s: %v", pipeline, err)
+	}
+	return out
+}
+
+func (g *engineGate) commandErr(token, pipeline string, inputs map[string]any) (map[string]any, error) {
+	g.t.Helper()
 	res, err := g.gate.Command(context.Background(), gate.ExecuteRequest{PipelineName: pipeline, Inputs: inputs, Secrets: map[string]string{"token": token}})
+	if err != nil {
+		return nil, err
+	}
+	return res.Output, nil
+}
+
+func (g *engineGate) query(token, pipeline string, inputs map[string]any) map[string]any {
+	g.t.Helper()
+	res, err := g.gate.Query(context.Background(), gate.ExecuteRequest{PipelineName: pipeline, Inputs: inputs, Secrets: map[string]string{"token": token}})
 	if err != nil {
 		g.t.Fatalf("%s: %v", pipeline, err)
 	}
@@ -373,6 +412,100 @@ func TestConcurrentReleaseApproveSettlesOnce(t *testing.T) {
 	}
 }
 
+func TestReleaseExecuteRefusesApprovedReleaseTicket(t *testing.T) {
+	gh := &releaseGitHub{sha: releaseHeadSHA, state: "open", mergeable: true, mergeState: "clean", checkStatus: "completed", conclusion: "success"}
+	g, cleanup := bootReleaseLoop(t, gh)
+	defer cleanup()
+
+	out := g.command(releaseBotToken, "github.release", map[string]any{"pr_number": 12})
+	flowID, _ := out["flow_id"].(string)
+	_ = waitInbox(t, g, releaseApproverToken, "pr_release_approval")
+
+	gh.mu.Lock()
+	gh.failNextPR = 1
+	gh.mu.Unlock()
+	if _, err := g.commandErr(releaseApproverToken, "githubflow.approve", map[string]any{"flow_id": flowID, "reason": "lgtm"}); err == nil {
+		t.Fatal("transient VerifyReady failure must abort settle")
+	}
+	got := g.query(releaseBotToken, "githubflow.get", map[string]any{"flow_id": flowID})
+	if got["status"] != "approved" {
+		t.Fatalf("settle must roll back to approved, got %#v", got)
+	}
+
+	if _, err := g.commandErr(releaseBotToken, "githubflow.execute", map[string]any{"flow_id": flowID, "merge_method": "squash"}); !errors.Is(err, gate.ErrGuardDenied) {
+		t.Fatalf("bot execute: %v", err)
+	}
+	if _, err := g.commandErr(releaseApproverToken, "githubflow.execute", map[string]any{"flow_id": flowID, "merge_method": "squash"}); !errors.Is(err, gate.ErrForbidden) {
+		t.Fatalf("approver execute: %v", err)
+	}
+	if gh.mergeHits.Load() != 0 {
+		t.Fatalf("direct execute must not merge, hits=%d", gh.mergeHits.Load())
+	}
+	still := g.query(releaseBotToken, "githubflow.get", map[string]any{"flow_id": flowID})
+	if still["status"] != "approved" {
+		t.Fatalf("refused execute must leave the ticket approved, got %#v", still)
+	}
+
+	settled := g.command(releaseApproverToken, "githubflow.approve", map[string]any{"flow_id": flowID, "reason": "lgtm"})
+	if settled["status"] != "executed" || gh.mergeHits.Load() != 1 {
+		t.Fatalf("settle after refused execute: %#v hits=%d", settled, gh.mergeHits.Load())
+	}
+}
+
+func TestReleaseLoopPollTimeoutNotifiesBotOnly(t *testing.T) {
+	gh := &releaseGitHub{sha: releaseHeadSHA, state: "open", mergeable: true, mergeState: "clean", checkStatus: "in_progress", conclusion: ""}
+	g, cleanup := bootReleaseLoopTimeout(t, gh, 150*time.Millisecond)
+	defer cleanup()
+
+	out := g.command(releaseBotToken, "github.release", map[string]any{"pr_number": 12})
+	flowID, _ := out["flow_id"].(string)
+	payload := waitInbox(t, g, releaseBotToken, "pr_release_failed")
+	if payload["reason"] != "poll_timeout" || payload["flow_id"] != flowID || payload["pr_number"] != float64(12) {
+		t.Fatalf("poll timeout payload: %#v", payload)
+	}
+	if len(g.pull(releaseApproverToken)) != 0 {
+		t.Fatal("poll timeout must not bother approver")
+	}
+	if gh.mergeHits.Load() != 0 {
+		t.Fatal("poll timeout must not merge")
+	}
+	got := g.query(releaseBotToken, "githubflow.get", map[string]any{"flow_id": flowID})
+	if got["status"] != "failed" || got["reason"] != "poll_timeout" {
+		t.Fatalf("poll timeout flow: %#v", got)
+	}
+}
+
+func TestReleaseLoopApproveChecksTurnRedNotifiesBot(t *testing.T) {
+	gh := &releaseGitHub{sha: releaseHeadSHA, state: "open", mergeable: true, mergeState: "clean", checkStatus: "completed", conclusion: "success"}
+	g, cleanup := bootReleaseLoop(t, gh)
+	defer cleanup()
+
+	out := g.command(releaseBotToken, "github.release", map[string]any{"pr_number": 12})
+	flowID, _ := out["flow_id"].(string)
+	_ = waitInbox(t, g, releaseApproverToken, "pr_release_approval")
+
+	gh.mu.Lock()
+	gh.checkStatus, gh.conclusion = "completed", "failure"
+	gh.mu.Unlock()
+
+	settled := g.command(releaseApproverToken, "githubflow.approve", map[string]any{"flow_id": flowID, "reason": "lgtm"})
+	if settled["status"] != "failed" || settled["reason"] != "checks_failed" {
+		t.Fatalf("red checks at approve: %#v", settled)
+	}
+	payload := waitInbox(t, g, releaseBotToken, "pr_release_failed")
+	if payload["reason"] != "checks_failed" || payload["flow_id"] != flowID {
+		t.Fatalf("checks_failed notify: %#v", payload)
+	}
+	for _, msg := range g.pull(releaseApproverToken) {
+		if msg["kind"] == "pr_release_failed" {
+			t.Fatalf("checks_failed must not bother approver: %#v", msg)
+		}
+	}
+	if gh.mergeHits.Load() != 0 {
+		t.Fatal("red checks at approve must not merge")
+	}
+}
+
 func assertNoPersistedSecrets(t *testing.T, tmp string) {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(tmp, "githubflow.db"))
@@ -433,7 +566,7 @@ def run(ctx, inputs, env):
 `,
 		"githubflow.execute.star": `pipeline(name = "githubflow.execute", kind = "command", mode = "sync", inputs = {"flow_id": "string", "merge_method": "string"})
 def guard(ctx, inputs, env):
-    env.auth.verify(token = ctx.secret("runner", "token"))
+    env.auth.verify(token = ctx.secret("runner", "token"), allowed = ["role:ops-approver", "role:admin"])
     return True
 def run(ctx, inputs, env):
     return env.githubflow.execute(flow_id = inputs["flow_id"], token = ctx.secret("env", "GITHUB_TOKEN"), merge_method = inputs.get("merge_method", "squash"))

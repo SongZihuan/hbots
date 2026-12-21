@@ -13,7 +13,7 @@
 | `env.githubflow.accept` | 否 | 用 `SecretRef` 解包 webhook secret，校验 `X-Hub-Signature-256`，并按 `delivery_id` 幂等落库 |
 | `env.githubflow.lock` | 否 | 写入审批锁，锁定仓库、PR 号、精确 `head_sha` 与目标环境或发版 tag |
 | `env.githubflow.approve` / `env.githubflow.reject` | 否 | 仅允许把 `pending` 流转为 `approved` / `rejected`。示例流水线要求调用方具备 `ops-approver` 或 `admin` 角色 |
-| `env.githubflow.execute` | 否 | 仅在 flow 为 `approved` 时合并或发版；当前 SHA 与锁定 SHA 不一致则拒绝 |
+| `env.githubflow.execute` | 否 | 传统审批锁在 `approved` 时按锁定 SHA 合并或发版；当前 SHA 不一致则拒绝。`github.release` 自动结算工单禁止走此入口，必须经 `githubflow.settle` 做 `VerifyReady` |
 | `env.githubflow.release` | 否 | 受理 PR 放行：写入 `polling` 工单并立即返回 `flow_id`。后台按 `poll_interval` / `poll_timeout` 轮询当前 `head_sha` 的检查与可合并性 |
 | `env.githubflow.settle` | 否 | 审批通过后用锁定 SHA 执行 `VerifyReady`；通过则合并，失败则标记 `failed` 并通知 Bot |
 
@@ -40,7 +40,7 @@ export GITHUB_TOKEN='replace-with-local-dev-token'
 export GITHUB_WEBHOOK_SECRET='replace-with-local-dev-secret'
 ```
 
-工作区与 Demo 示例流水线把 `owner` / `name` 钉在脚本内（默认 `example/demo`），只从 inputs 读取 `pr_number`、`head_sha`、`flow_id` 等业务参数，避免调用方改仓库或透传外部 URL。接入真实仓库时，请先改这些钉死字段。`githubflow.pr` / `githubflow.ci` / `githubflow.execute` 均通过 `ctx.secret("env", "GITHUB_TOKEN")` 传入 Token：私有仓库必须导出 `GITHUB_TOKEN`，公开仓库在模板路径下同样需要该环境变量；插件 Step 本身仍允许公开仓库省略 Token。`githubflow.approve` / `githubflow.reject` 仅允许 `ops-approver` 或 `admin` 角色，普通 Bot 与 webhook 身份不能自批。
+工作区与 Demo 示例流水线把 `owner` / `name` 钉在脚本内（默认 `example/demo`），只从 inputs 读取 `pr_number`、`head_sha`、`flow_id` 等业务参数，避免调用方改仓库或透传外部 URL。接入真实仓库时，请先改这些钉死字段。`githubflow.pr` / `githubflow.ci` / `githubflow.execute` 均通过 `ctx.secret("env", "GITHUB_TOKEN")` 传入 Token：私有仓库必须导出 `GITHUB_TOKEN`，公开仓库在模板路径下同样需要该环境变量；插件 Step 本身仍允许公开仓库省略 Token。`githubflow.approve` / `githubflow.reject` / `githubflow.execute` 仅允许 `ops-approver` 或 `admin` 角色，普通 Bot 与 webhook 身份不能自批或直接合并。
 
 ## 流水线示例
 

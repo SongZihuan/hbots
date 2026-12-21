@@ -470,6 +470,19 @@ func finishFlow(ctx context.Context, st *Store, id string, status ApprovalStatus
 	return got, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, id, got.Status)
 }
 
+// ExecuteDirect is the legacy githubflow.execute entry. Auto-settle release
+// tickets must go through settle, which re-runs VerifyReady before merge.
+func ExecuteDirect(ctx context.Context, st *Store, cli *Client, token, flowID, mergeMethod string) (*FlowRecord, error) {
+	rec, err := st.GetFlow(ctx, flowID)
+	if err != nil {
+		return nil, err
+	}
+	if rec.ReleaseLoop() {
+		return nil, fmt.Errorf("%w: flow %s is a github.release ticket and must settle through VerifyReady", gate.ErrForbidden, flowID)
+	}
+	return ExecuteApproved(ctx, st, cli, token, flowID, mergeMethod)
+}
+
 func ExecuteApproved(ctx context.Context, st *Store, cli *Client, token, flowID, mergeMethod string) (*FlowRecord, error) {
 	ctx, unlock := lockFlow(ctx, flowID)
 	defer unlock()

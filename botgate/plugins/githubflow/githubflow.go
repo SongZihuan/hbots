@@ -279,7 +279,7 @@ func (e *stepExec) execute(ctx context.Context, step gate.StepSpec, state *plugi
 	if err != nil {
 		return nil, err
 	}
-	rec, err := ghsvc.ExecuteApproved(ctx, e.b.store, e.b.client, token, id, str(first(step, state, "merge_method")))
+	rec, err := ghsvc.ExecuteDirect(ctx, e.b.store, e.b.client, token, id, str(first(step, state, "merge_method")))
 	if err != nil {
 		return nil, err
 	}

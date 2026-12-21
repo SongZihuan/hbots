@@ -307,6 +307,37 @@ func seedApprovedFlow(t *testing.T, st *githubflow.Store, id, action, sha, tag s
 	}
 }
 
+func TestExecuteDirectRefusesReleaseLoopWithoutMerge(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	cli := startGitHub(t, mock)
+	st := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	for _, rec := range []*githubflow.FlowRecord{
+		{ID: "flow-auto", AutoSettle: true, Status: githubflow.StatusApproved, DedupKey: "auto", Lock: githubflow.ApprovalLock{Action: githubflow.ActionMerge, Owner: "acme", Name: "app", PRNumber: 12, HeadSHA: testSHA}},
+		{ID: "flow-mode", Mode: githubflow.ModeRelease, Status: githubflow.StatusApproved, DedupKey: "mode", Lock: githubflow.ApprovalLock{Action: githubflow.ActionMerge, Owner: "acme", Name: "app", PRNumber: 13, HeadSHA: testSHA}},
+	} {
+		if _, err := st.PutFlow(ctx, rec); err != nil {
+			t.Fatalf("PutFlow %s: %v", rec.ID, err)
+		}
+		if _, err := githubflow.ExecuteDirect(ctx, st, cli, testToken, rec.ID, "squash"); !errors.Is(err, gate.ErrForbidden) {
+			t.Fatalf("ExecuteDirect %s: %v", rec.ID, err)
+		}
+		got, err := st.GetFlow(ctx, rec.ID)
+		if err != nil || got.Status != githubflow.StatusApproved {
+			t.Fatalf("status after refuse %s: %+v %v", rec.ID, got, err)
+		}
+	}
+	if mock.mergeHits.Load() != 0 {
+		t.Fatalf("release execute merged %d times", mock.mergeHits.Load())
+	}
+	seedApprovedFlow(t, st, "flow-classic", githubflow.ActionMerge, testSHA, "")
+	got, err := githubflow.ExecuteDirect(ctx, st, cli, testToken, "flow-classic", "squash")
+	if err != nil || got.Status != githubflow.StatusExecuted || mock.mergeHits.Load() != 1 {
+		t.Fatalf("classic ExecuteDirect: %+v %v hits=%d", got, err, mock.mergeHits.Load())
+	}
+}
+
 func TestExecuteApprovedMergeOnceAndRejectSHAChange(t *testing.T) {
 	mock := &mockGitHub{}
 	mock.prSHA.Store(testSHA)
