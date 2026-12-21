@@ -17,9 +17,13 @@ import (
 )
 
 const (
-	defaultGitHubAPI, githubAPIVersion = "https://api.github.com", "2022-11-28"
-	githubAccept, maxGitHubBody        = "application/vnd.github+json", 10 << 20
-	CIPending, CISuccess, CIFailure    = "pending", "success", "failure"
+	defaultGitHubAPI, githubAPIVersion      = "https://api.github.com", "2022-11-28"
+	githubAccept, maxGitHubBody             = "application/vnd.github+json", 10 << 20
+	CIPending, CISuccess, CIFailure         = "pending", "success", "failure"
+	CheckPending, CheckPassed, CheckFailed  = "pending", "passed", "failed"
+	ReasonSHAChanged, ReasonMergeConflict   = "sha_changed", "merge_conflict"
+	ReasonChecksFailed, ReasonChecksPending = "checks_failed", "checks_pending"
+	ReasonPRNotOpen                         = "pr_not_open"
 )
 
 type Client struct {
@@ -28,15 +32,29 @@ type Client struct {
 }
 type PR struct {
 	Number                                                     int
+	Owner, Name                                                string
 	State, Title, HeadSHA, HeadRef, BaseRef, HTMLURL, MergeSHA string
-	Merged                                                     bool
+	MergeableState                                             string
+	Merged, Draft                                              bool
+	ChangedFiles, Additions, Deletions                         int
+	Mergeable                                                  *bool
 }
-type CheckRun struct{ Name, Status, Conclusion string }
+type CheckRun struct{ Name, Status, Conclusion, HTMLURL, DetailsURL string }
+type CommitStatus struct{ Context, State, TargetURL, Description string }
+type FailedCheck struct{ Name, Conclusion, SummaryURL string }
 type ChecksStatus struct {
-	SHA, State, CombinedState string
-	Passed                    bool
-	Checks                    []CheckRun
-	CheckCount, StatusCount   int
+	SHA, State, CombinedState, Verdict string
+	Passed, Empty                      bool
+	Checks                             []CheckRun
+	Statuses                           []CommitStatus
+	Failures                           []FailedCheck
+	CheckCount, StatusCount            int
+}
+type ReadyReport struct {
+	Ready                        bool
+	Reason, ExpectedSHA, HeadSHA string
+	PR                           *PR
+	Checks                       *ChecksStatus
 }
 type MergeResult struct {
 	Merged  bool   `json:"merged"`
@@ -95,6 +113,12 @@ func (c *Client) GetPR(ctx context.Context, token, owner, repo string, number in
 		Title          string                    `json:"title"`
 		HTMLURL        string                    `json:"html_url"`
 		Merged         bool                      `json:"merged"`
+		Draft          bool                      `json:"draft"`
+		ChangedFiles   int                       `json:"changed_files"`
+		Additions      int                       `json:"additions"`
+		Deletions      int                       `json:"deletions"`
+		Mergeable      *bool                     `json:"mergeable"`
+		MergeableState string                    `json:"mergeable_state"`
 		MergeCommitSHA string                    `json:"merge_commit_sha"`
 		Head           struct{ SHA, Ref string } `json:"head"`
 		Base           struct{ Ref string }      `json:"base"`
@@ -102,7 +126,7 @@ func (c *Client) GetPR(ctx context.Context, token, owner, repo string, number in
 	if err := decodeJSON(body, &raw); err != nil {
 		return nil, err
 	}
-	return &PR{Number: raw.Number, State: raw.State, Merged: raw.Merged, Title: raw.Title, HeadSHA: raw.Head.SHA, HeadRef: raw.Head.Ref, BaseRef: raw.Base.Ref, HTMLURL: raw.HTMLURL, MergeSHA: raw.MergeCommitSHA}, nil
+	return &PR{Number: raw.Number, Owner: owner, Name: repo, State: raw.State, Merged: raw.Merged, Draft: raw.Draft, Title: raw.Title, HeadSHA: raw.Head.SHA, HeadRef: raw.Head.Ref, BaseRef: raw.Base.Ref, HTMLURL: raw.HTMLURL, MergeSHA: raw.MergeCommitSHA, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, Mergeable: raw.Mergeable, MergeableState: raw.MergeableState}, nil
 }
 
 func (c *Client) GetChecks(ctx context.Context, token, owner, repo, sha string) (*ChecksStatus, error) {
@@ -116,31 +140,50 @@ func (c *Client) GetChecks(ctx context.Context, token, owner, repo, sha string) 
 			return nil, err
 		}
 		var raw struct {
-			TotalCount int                                         `json:"total_count"`
-			CheckRuns  []struct{ Name, Status, Conclusion string } `json:"check_runs"`
+			TotalCount int `json:"total_count"`
+			CheckRuns  []struct {
+				Name, Status, Conclusion string
+				HTMLURL                  string `json:"html_url"`
+				DetailsURL               string `json:"details_url"`
+			} `json:"check_runs"`
 		}
 		if err := decodeJSON(body, &raw); err != nil {
 			return nil, err
 		}
 		for _, run := range raw.CheckRuns {
-			checks = append(checks, CheckRun{Name: run.Name, Status: run.Status, Conclusion: run.Conclusion})
+			checks = append(checks, CheckRun{Name: run.Name, Status: run.Status, Conclusion: run.Conclusion, HTMLURL: run.HTMLURL, DetailsURL: run.DetailsURL})
 		}
 		if len(raw.CheckRuns) == 0 || len(checks) >= raw.TotalCount || len(raw.CheckRuns) < 100 {
 			break
 		}
 	}
-	body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, "/commits/"+url.PathEscape(sha)+"/status?per_page=100"), token, nil)
-	if err != nil {
-		return nil, err
+	var statuses []CommitStatus
+	combinedState, statusCount := "", 0
+	for page := 1; page <= 20; page++ {
+		body, err := c.do(ctx, http.MethodGet, repoPath(owner, repo, fmt.Sprintf("/commits/%s/status?per_page=100&page=%d", url.PathEscape(sha), page)), token, nil)
+		if err != nil {
+			return nil, err
+		}
+		var combined struct {
+			State      string `json:"state"`
+			TotalCount int    `json:"total_count"`
+			Statuses   []struct {
+				Context, State, Description string
+				TargetURL                   string `json:"target_url"`
+			} `json:"statuses"`
+		}
+		if err := decodeJSON(body, &combined); err != nil {
+			return nil, err
+		}
+		combinedState, statusCount = combined.State, combined.TotalCount
+		for _, item := range combined.Statuses {
+			statuses = append(statuses, CommitStatus{Context: item.Context, State: item.State, TargetURL: item.TargetURL, Description: item.Description})
+		}
+		if len(combined.Statuses) == 0 || len(statuses) >= combined.TotalCount || len(combined.Statuses) < 100 {
+			break
+		}
 	}
-	var combined struct {
-		State      string `json:"state"`
-		TotalCount int    `json:"total_count"`
-	}
-	if err := decodeJSON(body, &combined); err != nil {
-		return nil, err
-	}
-	return evaluateChecks(sha, checks, combined.State, combined.TotalCount), nil
+	return evaluateChecks(sha, checks, statuses, combinedState, statusCount), nil
 }
 func (c *Client) GetPRChecks(ctx context.Context, token, owner, repo string, number int) (*PR, *ChecksStatus, error) {
 	pr, err := c.GetPR(ctx, token, owner, repo, number)
@@ -151,9 +194,9 @@ func (c *Client) GetPRChecks(ctx context.Context, token, owner, repo string, num
 	return pr, st, err
 }
 
-func evaluateChecks(sha string, checks []CheckRun, combined string, statusCount int) *ChecksStatus {
-	st := &ChecksStatus{SHA: sha, CombinedState: combined, Checks: checks, CheckCount: len(checks), StatusCount: statusCount}
-	failed, pending := false, len(checks) == 0 && statusCount == 0
+func evaluateChecks(sha string, checks []CheckRun, statuses []CommitStatus, combined string, statusCount int) *ChecksStatus {
+	st := &ChecksStatus{SHA: sha, CombinedState: combined, Checks: checks, Statuses: statuses, CheckCount: len(checks), StatusCount: statusCount, Empty: len(checks) == 0 && statusCount == 0}
+	failed, pending := false, st.Empty
 	for _, chk := range checks {
 		if strings.ToLower(chk.Status) != "completed" {
 			pending = true
@@ -163,6 +206,21 @@ func evaluateChecks(sha string, checks []CheckRun, combined string, statusCount 
 		case "success", "skipped", "neutral":
 		default:
 			failed = true
+			link := chk.HTMLURL
+			if link == "" {
+				link = chk.DetailsURL
+			}
+			st.Failures = append(st.Failures, FailedCheck{Name: chk.Name, Conclusion: chk.Conclusion, SummaryURL: link})
+		}
+	}
+	for _, item := range statuses {
+		switch strings.ToLower(item.State) {
+		case "success":
+		case "pending":
+			pending = true
+		default:
+			failed = true
+			st.Failures = append(st.Failures, FailedCheck{Name: item.Context, Conclusion: item.State, SummaryURL: item.TargetURL})
 		}
 	}
 	switch strings.ToLower(combined) {
@@ -173,13 +231,47 @@ func evaluateChecks(sha string, checks []CheckRun, combined string, statusCount 
 	}
 	switch {
 	case failed:
-		st.State = CIFailure
+		st.State, st.Verdict = CIFailure, CheckFailed
 	case pending:
-		st.State = CIPending
+		st.State, st.Verdict = CIPending, CheckPending
 	default:
-		st.State, st.Passed = CISuccess, true
+		st.State, st.Verdict, st.Passed = CISuccess, CheckPassed, true
 	}
 	return st
+}
+
+func (c *Client) VerifyReady(ctx context.Context, token, owner, repo string, number int, expectedSHA string) (*ReadyReport, error) {
+	if expectedSHA = strings.TrimSpace(expectedSHA); expectedSHA == "" {
+		return nil, fmt.Errorf("%w: missing expected head SHA", gate.ErrInvalidState)
+	}
+	pr, err := c.GetPR(ctx, token, owner, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	out := &ReadyReport{ExpectedSHA: expectedSHA, HeadSHA: pr.HeadSHA, PR: pr}
+	switch {
+	case pr.Merged || !strings.EqualFold(pr.State, "open"):
+		out.Reason = ReasonPRNotOpen
+	case !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), expectedSHA):
+		out.Reason = ReasonSHAChanged
+	case (pr.Mergeable != nil && !*pr.Mergeable) || strings.EqualFold(pr.MergeableState, "dirty"):
+		out.Reason = ReasonMergeConflict
+	default:
+		st, err := c.GetChecks(ctx, token, owner, repo, pr.HeadSHA)
+		if err != nil {
+			return nil, err
+		}
+		out.Checks = st
+		switch st.Verdict {
+		case CheckFailed:
+			out.Reason = ReasonChecksFailed
+		case CheckPending:
+			out.Reason = ReasonChecksPending
+		default:
+			out.Ready = true
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) MergePR(ctx context.Context, token, owner, repo string, number int, expectedSHA, method string) (*MergeResult, error) {

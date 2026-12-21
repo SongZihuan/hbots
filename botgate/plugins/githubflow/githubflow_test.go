@@ -53,12 +53,17 @@ func (r *captureReg) AddBackground(_ string, fn func(context.Context, plugin.Hos
 }
 
 type mockGitHub struct {
-	prSHA       atomic.Value
-	mergeHits   atomic.Int32
-	releaseHits atomic.Int32
-	lastAuth    atomic.Value
-	lastOwner   atomic.Value
-	lastRepo    atomic.Value
+	prSHA           atomic.Value
+	prState         atomic.Value
+	mergeState      atomic.Value
+	checkStatus     atomic.Value
+	checkConclusion atomic.Value
+	combined        atomic.Value
+	mergeHits       atomic.Int32
+	releaseHits     atomic.Int32
+	lastAuth        atomic.Value
+	lastOwner       atomic.Value
+	lastRepo        atomic.Value
 }
 
 func (m *mockGitHub) handler() http.Handler {
@@ -68,21 +73,41 @@ func (m *mockGitHub) handler() http.Handler {
 		m.lastOwner.Store(r.PathValue("owner"))
 		m.lastRepo.Store(r.PathValue("repo"))
 		sha, _ := m.prSHA.Load().(string)
+		state, mergeState := "open", "clean"
+		if v, _ := m.prState.Load().(string); v != "" {
+			state = v
+		}
+		if v, _ := m.mergeState.Load().(string); v != "" {
+			mergeState = v
+		}
+		mergeable := mergeState != "dirty"
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"number": 12, "state": "open", "merged": false, "title": "ship it",
-			"html_url": "https://github.com/acme/app/pull/12",
-			"head":     map[string]any{"sha": sha, "ref": "feat"},
-			"base":     map[string]any{"ref": "main"},
+			"number": 12, "state": state, "draft": false, "merged": state != "open", "title": "ship it",
+			"html_url": "https://github.com/acme/app/pull/12", "changed_files": 3, "additions": 10, "deletions": 2,
+			"mergeable": mergeable, "mergeable_state": mergeState,
+			"head": map[string]any{"sha": sha, "ref": "feat"},
+			"base": map[string]any{"ref": "main"},
 		})
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/check-runs", func(w http.ResponseWriter, _ *http.Request) {
+		status, conclusion := "completed", "success"
+		if v, _ := m.checkStatus.Load().(string); v != "" {
+			status = v
+		}
+		if v, _ := m.checkConclusion.Load().(string); v != "" {
+			conclusion = v
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"total_count": 1,
-			"check_runs":  []map[string]any{{"name": "ci", "status": "completed", "conclusion": "success"}},
+			"check_runs":  []map[string]any{{"name": "ci", "status": status, "conclusion": conclusion, "html_url": "https://github.com/acme/app/runs/1"}},
 		})
 	})
 	mux.HandleFunc("GET /repos/{owner}/{repo}/commits/{sha}/status", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"state": "success", "sha": r.PathValue("sha"), "total_count": 1})
+		combined := "success"
+		if v, _ := m.combined.Load().(string); v != "" {
+			combined = v
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"state": combined, "sha": r.PathValue("sha"), "total_count": 1, "statuses": []map[string]any{{"context": "legacy", "state": combined, "target_url": "https://ci.example/legacy"}}})
 	})
 	mux.HandleFunc("PUT /repos/{owner}/{repo}/pulls/{number}/merge", func(w http.ResponseWriter, r *http.Request) {
 		m.mergeHits.Add(1)
@@ -167,7 +192,7 @@ func TestConfigValidateAndDefaults(t *testing.T) {
 
 func TestRegisterStepsAndCapabilities(t *testing.T) {
 	_, reg := mount(t, "")
-	want := []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.execute"}
+	want := []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.snapshot", "githubflow.checks", "githubflow.verify_ready", "githubflow.execute"}
 	if len(reg.steps) != len(want) {
 		t.Fatalf("registered %d steps, want %d", len(reg.steps), len(want))
 	}
@@ -177,7 +202,7 @@ func TestRegisterStepsAndCapabilities(t *testing.T) {
 			t.Fatalf("missing %s", name)
 		}
 		caps := plugin.CapabilitiesOf(exec)
-		readOnly := name == "githubflow.get" || name == "githubflow.pr" || name == "githubflow.ci"
+		readOnly := name == "githubflow.get" || name == "githubflow.pr" || name == "githubflow.ci" || name == "githubflow.snapshot" || name == "githubflow.checks" || name == "githubflow.verify_ready"
 		if caps.ReadOnly != readOnly || caps.Modes != plugin.StepBoth {
 			t.Fatalf("%s capabilities: %+v", name, caps)
 		}
@@ -308,6 +333,9 @@ func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
 	if pr["head_sha"] != testSHA || pr["title"] != "ship it" {
 		t.Fatalf("unexpected pr: %#v", pr)
 	}
+	if pr["owner"] != "acme" || pr["repo"] != "app" || pr["changed_files"] != 3 || pr["mergeable_state"] != "clean" {
+		t.Fatalf("pr snapshot fields missing: %#v", pr)
+	}
 	ci, err := execStep(t, reg, "githubflow.ci", map[string]any{
 		"owner": "acme", "repo": "app", "pr_number": 12, "token": secretRef("gh"),
 	})
@@ -409,6 +437,97 @@ func TestQueryPRAndCIWithoutLeakingToken(t *testing.T) {
 		Type: "githubflow.pr", Config: map[string]any{"pr_number": 12},
 	}, &plugin.StepState{Inputs: map[string]any{"owner": "acme", "name": "app", "repo": "evil/other"}, Secrets: testState().Secrets}); !errors.Is(err, gate.ErrInvalidState) {
 		t.Fatalf("conflicting input identity must be rejected, got %v", err)
+	}
+}
+
+func TestSnapshotChecksAndVerifyReady(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+	_, reg := mount(t, srv.URL)
+
+	snap, err := execStep(t, reg, "githubflow.snapshot", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "token": secretRef("gh"),
+	})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap["head_sha"] != testSHA || snap["draft"] != false || snap["additions"] != 10 || snap["html_url"] == "" {
+		t.Fatalf("unexpected snapshot: %#v", snap)
+	}
+
+	checks, err := execStep(t, reg, "githubflow.checks", map[string]any{
+		"repo": "acme/app", "head_sha": testSHA, "token": secretRef("gh"),
+	})
+	if err != nil {
+		t.Fatalf("checks: %v", err)
+	}
+	if checks["verdict"] != ghsvc.CheckPassed || checks["passed"] != true || checks["empty"] != false {
+		t.Fatalf("unexpected checks: %#v", checks)
+	}
+
+	ready, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA, "token": secretRef("gh"),
+	})
+	if err != nil || ready["ready"] != true || ready["reason"] != "" {
+		t.Fatalf("verify_ready green: %#v %v", ready, err)
+	}
+
+	mock.prSHA.Store(otherSHA)
+	stale, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "head_sha": testSHA, "token": secretRef("gh"),
+	})
+	if err != nil || stale["ready"] != false || stale["reason"] != ghsvc.ReasonSHAChanged {
+		t.Fatalf("verify_ready sha_changed: %#v %v", stale, err)
+	}
+
+	mock.prSHA.Store(testSHA)
+	mock.mergeState.Store("dirty")
+	conflict, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA,
+	})
+	if err != nil || conflict["reason"] != ghsvc.ReasonMergeConflict {
+		t.Fatalf("verify_ready merge_conflict: %#v %v", conflict, err)
+	}
+
+	mock.mergeState.Store("clean")
+	mock.checkConclusion.Store("failure")
+	failed, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA,
+	})
+	if err != nil || failed["reason"] != ghsvc.ReasonChecksFailed {
+		t.Fatalf("verify_ready checks_failed: %#v %v", failed, err)
+	}
+
+	mock.checkConclusion.Store("success")
+	mock.checkStatus.Store("in_progress")
+	mock.combined.Store("pending")
+	pending, err := execStep(t, reg, "githubflow.checks", map[string]any{
+		"repo": "acme/app", "pr_number": 12,
+	})
+	if err != nil || pending["verdict"] != ghsvc.CheckPending {
+		t.Fatalf("checks pending: %#v %v", pending, err)
+	}
+	wait, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA,
+	})
+	if err != nil || wait["reason"] != ghsvc.ReasonChecksPending {
+		t.Fatalf("verify_ready checks_pending: %#v %v", wait, err)
+	}
+
+	mock.checkStatus.Store("completed")
+	mock.combined.Store("success")
+	mock.prState.Store("closed")
+	closed, err := execStep(t, reg, "githubflow.verify_ready", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "expected_head_sha": testSHA,
+	})
+	if err != nil || closed["reason"] != ghsvc.ReasonPRNotOpen {
+		t.Fatalf("verify_ready pr_not_open: %#v %v", closed, err)
+	}
+	raw, _ := json.Marshal([]any{snap, checks, ready, stale, conflict, failed, pending, wait, closed})
+	if strings.Contains(string(raw), testToken) {
+		t.Fatalf("token leaked in ready output: %s", raw)
 	}
 }
 
