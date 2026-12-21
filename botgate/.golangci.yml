@@ -81,10 +81,12 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/server/"
               desc: "internal/app 应通过 internal/server 统一入口装配协议服务，禁止直接依赖 internal/server/* 子包"
 
-        # 规则 9：禁止除 cmd / internal/validate / tests 之外的包导入 internal/validate
+        # 规则 9：禁止除 cmd / host / internal/validate / tests 之外的包导入 internal/validate
         no_non_cmd_import_validate:
           files:
             - "!**/cmd/**/*.go"
+            - "!**/host/*.go"
+            - "!**/host/**/*.go"
             - "!**/internal/validate/*.go"
             - "!**/internal/validate/**/*.go"
             - "!**/tests/*.go"

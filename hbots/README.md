@@ -4,9 +4,42 @@
 
 HBots 承接人类侧交互：本地初始化、通知收件与审批入口。它通过 BotGate 的标准 HTTP API 与网关通信，不接管 Bot 的大脑与推理运行时。
 
-当前已迁入原 `botgate demo` 与交互式 TUI，提供 `hbots demo`。运维与 Agent 专用能力仍由 [BotGate](../botgate/README.md) 提供。
+当前提供 `hbots init`、`hbots demo` 与交互式 TUI。运维与 Agent 专用能力仍由 [BotGate](../botgate/README.md) 提供。
 
-## 当前命令
+## 人类客户端配置（`~/.hbots/`）
+
+人类端配置与 BotGate 服务端工作区严格隔离，默认写在 `~/.hbots/config.yaml`：
+
+- 目录权限强制 `0700`，配置文件权限强制 `0600`
+- 仅保存 `gateway_url`（默认 `http://127.0.0.1:8080`）、审批人 `access_token`，以及可选的 `profile` / `subject`
+- **绝不写入** `GITHUB_TOKEN`、`NOTIFY_SIGNING_SECRET`、`GITHUB_WEBHOOK_SECRET` 等服务端带外执行密钥
+
+可用 `--config` 或环境变量 `HBOTS_CONFIG` 覆盖配置路径，便于测试隔离。
+
+## 新仓一步初始化
+
+```bash
+go run ./cmd/hbots init --repo owner/name --workspace ./.botgate --url http://127.0.0.1:8080
+```
+
+`hbots init` 会串联完成：
+
+1. 复用 BotGate 公开工作区模板，生成 `./.botgate`（可用 `--workspace` 覆盖）
+2. 把 `pipelines/githubflow.*.star` 中的 `owner` / `name` 钉死为指定仓库，并接通本地 `notify` 出口（`adapter: local`，通知写入本地收件箱，可用 `notify.pull` 拉取）
+3. 签发 Bot 身份（`subject=bot`, `scope=bot`）与审批人身份（`subject=human-approver`, `scope=ops-approver`）
+4. 把网关地址与审批人 Token 写入 `~/.hbots/config.yaml`（`0600`）
+5. 在终端打印 Bot Token（仅一次），并提示在服务端导出 `GITHUB_TOKEN` 后运行 `botgate serve`
+
+未传 `--repo` 时，交互终端会提示输入 `owner/name`。初始化后的工作区可通过 `botgate validate`。
+
+服务端启动示例：
+
+```bash
+export GITHUB_TOKEN=...
+botgate serve -c ./.botgate --validate
+```
+
+## Demo 命令
 
 ```bash
 go run ./cmd/hbots --help

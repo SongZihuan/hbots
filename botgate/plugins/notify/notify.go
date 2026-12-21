@@ -122,7 +122,9 @@ func (e *stepExec) Execute(ctx context.Context, step gate.StepSpec, state *plugi
 func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
 	to := cfgString(step, state, "to")
 	rawURL := strings.TrimSpace(e.b.cfg.WebhookURL)
-	if to == "" || rawURL == "" {
+	adapter := firstNonEmpty(cfgString(step, state, "adapter"), e.b.cfg.Adapter)
+	localOnly := strings.EqualFold(strings.TrimSpace(adapter), notifysvc.AdapterLocal)
+	if to == "" || (!localOnly && rawURL == "") {
 		return nil, fmt.Errorf("notify.send requires 'to' and plugin webhook_url")
 	}
 	kind := firstNonEmpty(cfgString(step, state, "kind"), "approval")
@@ -138,14 +140,17 @@ func (e *stepExec) send(ctx context.Context, step gate.StepSpec, state *plugin.S
 		}
 	}
 	payload = notifysvc.RedactMap(payload)
-	adapter := firstNonEmpty(cfgString(step, state, "adapter"), e.b.cfg.Adapter)
 	key := cfgString(step, state, "idempotency_key")
 	if key == "" {
 		key = defaultKey(to, kind, adapter, payload)
 	}
-	res, err := e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: key, Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
-	if err != nil {
-		return nil, err
+	res := notifysvc.DeliveryResult{Adapter: adapter, Delivered: true}
+	if !localOnly {
+		var err error
+		res, err = e.b.svc.Deliver(ctx, notifysvc.DeliveryRequest{URL: rawURL, Adapter: adapter, IdempotencyKey: key, Message: notifysvc.Message{To: to, Kind: kind, Payload: payload}})
+		if err != nil {
+			return nil, err
+		}
 	}
 	msgID, err := e.persistInbox(ctx, to, kind, key, payload)
 	if err != nil {

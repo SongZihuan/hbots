@@ -294,6 +294,19 @@ func TestNotifySigningSecretEnvIsTrimmed(t *testing.T) {
 	}
 }
 
+func TestNotifySendLocalAdapterPersistsInboxWithoutWebhook(t *testing.T) {
+	_, steps := mount(t, notifybinding.Config{Adapter: "local"})
+	out, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
+		"to": "human-approver", "kind": "approval", "payload": map[string]any{"work_id": "w-local"},
+	}}, &plugin.StepState{Vars: stubVars{actor: "human-approver"}})
+	if err != nil {
+		t.Fatalf("local notify.send: %v", err)
+	}
+	if out["delivered"] != true || out["adapter"] != "local" {
+		t.Fatalf("unexpected local send result: %#v", out)
+	}
+}
+
 func TestNotifyConfigValidate(t *testing.T) {
 	if err := notifybinding.DefaultConfig().Validate(); err != nil {
 		t.Fatal(err)

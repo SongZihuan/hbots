@@ -189,7 +189,7 @@ export BOTGATE_TOKEN=<token>
 
 `botgate client` 只读取 `--url` / `--token` / `--timeout` 与环境变量 `BOTGATE_URL` / `BOTGATE_TOKEN`，不读取 `~/.hbots/` 等人类端配置，也不提供交互向导。`query` 与 `command` 必须提供非空 Token；缺失 Token、非 2xx 响应或非法 JSON 输入都会非 0 退出。错误信息不会回显 Token 明文。
 
-仓库内唯一工作区模板位于 `botgate/cmd/botgate/workspace/`，可供本地与 CI 执行 `botgate validate -c cmd/botgate/workspace`。`botgate init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
+仓库内唯一工作区模板位于 `botgate/host/workspace/`，可供本地与 CI 执行 `botgate validate -c host/workspace`。`botgate init` 与 `hbots init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
 
 ### 默认鉴权守卫（`botgate validate` / CI）
 
@@ -221,7 +221,7 @@ BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `token` / `c
 ```bash
 make test && make build
 ./bin/botgate --help
-./bin/botgate validate -c cmd/botgate/workspace
+./bin/botgate validate -c host/workspace
 ```
 
 ### 用 HBots 体验 Demo

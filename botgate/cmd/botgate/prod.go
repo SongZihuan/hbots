@@ -2,27 +2,19 @@ package main
 
 import (
 	"context"
-	"embed"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/SongZihuan/hbots/botgate/host"
 	"github.com/SongZihuan/hbots/botgate/internal/app"
-	"github.com/SongZihuan/hbots/botgate/internal/pluginhost"
-	"github.com/SongZihuan/hbots/botgate/internal/validate"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 )
 
 const defaultWorkspace = "./.botgate"
-
-//go:embed workspace
-var workspaceFS embed.FS
-
-var pluginDefaultDB = map[string]string{"auth": "./data/auth.db", "kv": "./data/kv.db", "channel": "./data/inbox.db", "work": "./data/works.db", "cron": "./data/cron.db", "notify": "./data/notify.db", "githubflow": "./data/githubflow.db"}
 
 func newInitCmd() *cobra.Command {
 	var dir string
@@ -35,29 +27,8 @@ func runInit(cmd *cobra.Command, dir string) error {
 	if dir = filepath.Clean(strings.TrimSpace(dir)); dir == "" || dir == "." {
 		dir = defaultWorkspace
 	}
-	for _, sub := range []string{"data", "pipelines"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return err
-		}
-	}
-	cfgPath := filepath.Join(dir, "config.yaml")
-	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-		raw, err := workspaceFS.ReadFile("workspace/config.yaml")
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(cfgPath, raw, 0o644); err != nil {
-			return err
-		}
-	}
-	if err := copyWorkspacePipelines(filepath.Join(dir, "pipelines")); err != nil {
-		return err
-	}
-	cfg, err := loadWorkspaceConfig(cfgPath, nil)
+	cfgPath, err := host.InitWorkspace(cmd.Context(), dir)
 	if err != nil {
-		return err
-	}
-	if _, err := app.Init(cmd.Context(), cfg); err != nil {
 		return err
 	}
 	store, err := openTokenStore(cfgPath)
@@ -80,23 +51,6 @@ func runInit(cmd *cobra.Command, dir string) error {
 	}
 	_, _ = fmt.Fprintf(out, "初始凭证（仅显示一次，请立即保存）：\n  id=%s subject=%s\n%s\n", info.ID, info.Subject, plain)
 	return nil
-}
-
-func copyWorkspacePipelines(dst string) error {
-	return fs.WalkDir(workspaceFS, "workspace/pipelines", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		target := filepath.Join(dst, filepath.Base(path))
-		if _, statErr := os.Stat(target); statErr == nil {
-			return nil
-		}
-		raw, err := workspaceFS.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(target, raw, 0o644)
-	})
 }
 
 func newServeCmd() *cobra.Command {
@@ -148,7 +102,7 @@ func newValidateCmd() *cobra.Command {
 }
 
 func printValidate(cmd *cobra.Command, path string) error {
-	report := validate.Check(validate.Options{Path: path})
+	report := host.Check(path)
 	for _, issue := range report.Issues {
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), issue.String())
 	}
@@ -236,62 +190,13 @@ func resolveConfigPath(explicit string) (string, error) {
 }
 
 func openTokenStore(configPath string) (*authsvc.TokenStore, error) {
-	cfg, err := loadWorkspaceConfig(configPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	authDB, _ := cfg.PluginSpecOf("auth").Config["db_path"].(string)
-	if authDB == "" || authDB == ":memory:" {
-		return nil, fmt.Errorf("token 命令需要文件型 plugins.auth.config.db_path")
-	}
-	return authsvc.OpenTokenStore(filepath.Join(filepath.Dir(authDB), "tokens.json"))
+	return host.OpenTokenStore(configPath)
 }
 
 func loadWorkspaceConfig(configPath string, setList []string) (app.Config, error) {
-	cfgPath, err := configFilePath(configPath)
-	if err != nil {
-		return app.Config{}, err
-	}
-	cfg, err := app.LoadConfig(cfgPath, setList)
-	if err != nil {
-		return app.Config{}, err
-	}
-	cfg.Engine.DBPath = absFromConfig(cfgPath, cfg.Engine.DBPath)
-	cfg.Engine.WorkflowsDBPath = absFromConfig(cfgPath, cfg.Engine.WorkflowsDBPath)
-	cfg.Engine.PipelinesDir = absFromConfig(cfgPath, cfg.Engine.PipelinesDir)
-	if cfg.Plugins == nil {
-		cfg.Plugins = map[string]pluginhost.Spec{}
-	}
-	for name, def := range pluginDefaultDB {
-		spec := cfg.Plugins[name]
-		if spec.Config == nil {
-			spec.Config = map[string]any{}
-		}
-		raw, _ := spec.Config["db_path"].(string)
-		if strings.TrimSpace(raw) == "" {
-			raw = def
-		}
-		spec.Config["db_path"] = absFromConfig(cfgPath, raw)
-		cfg.Plugins[name] = spec
-	}
-	return cfg, nil
-}
-
-func configFilePath(path string) (string, error) {
-	if info, err := os.Stat(path); err != nil {
-		return "", err
-	} else if info.IsDir() {
-		path = filepath.Join(path, "config.yaml")
-	}
-	return filepath.Abs(path)
+	return host.LoadWorkspaceConfig(configPath, setList)
 }
 
 func absFromConfig(configPath, p string) string {
-	if p = strings.TrimSpace(p); p == "" || p == ":memory:" || filepath.IsAbs(p) {
-		return p
-	}
-	if cfgPath, err := configFilePath(configPath); err == nil {
-		configPath = cfgPath
-	}
-	return filepath.Join(filepath.Dir(configPath), p)
+	return host.AbsFromConfig(configPath, p)
 }
