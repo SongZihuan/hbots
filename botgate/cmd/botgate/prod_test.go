@@ -24,7 +24,7 @@ func TestHelpOmitsDemoAndTUI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help: %v\n%s", err, out)
 	}
-	for _, gone := range []string{"demo"} {
+	for _, gone := range []string{"demo", "\n  token "} {
 		if strings.Contains(out, gone) {
 			t.Fatalf("botgate help should not expose %q:\n%s", gone, out)
 		}
@@ -135,56 +135,10 @@ def run(ctx, inputs, env):
 	}
 }
 
-func TestTokenIssueListRevokeDelete(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "ws")
-	if _, err := runCLI(t, "init", "--dir", dir); err != nil {
-		t.Fatal(err)
-	}
-	cfg := filepath.Join(dir, "config.yaml")
-
-	issued, err := runCLI(t, "token", "issue", "-c", cfg, "--subject", "ops", "--scope", "human")
-	if err != nil {
-		t.Fatalf("issue: %v\n%s", err, issued)
-	}
-	plain := extractIssuedToken(t, issued)
-	if !strings.HasPrefix(plain, "bg_") {
-		t.Fatalf("unexpected token %q", plain)
-	}
-
-	listed, err := runCLI(t, "token", "list", "-c", cfg)
-	if err != nil {
-		t.Fatalf("list: %v\n%s", err, listed)
-	}
-	if strings.Contains(listed, plain) {
-		t.Fatalf("list leaked plaintext token:\n%s", listed)
-	}
-	if !strings.Contains(listed, "ops") {
-		t.Fatalf("list missing subject:\n%s", listed)
-	}
-	id := extractTokenID(t, listed, "ops")
-
-	revoked, err := runCLI(t, "token", "revoke", "-c", cfg, "--id", id)
-	if err != nil {
-		t.Fatalf("revoke: %v\n%s", err, revoked)
-	}
-	listed, err = runCLI(t, "token", "list", "-c", cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(listed, "revoked=true") && !strings.Contains(listed, "status=revoked") {
-		t.Fatalf("expected revoked status:\n%s", listed)
-	}
-
-	deleted, err := runCLI(t, "token", "delete", "-c", cfg, "--id", id)
-	if err != nil {
-		t.Fatalf("delete: %v\n%s", err, deleted)
-	}
-	listed, err = runCLI(t, "token", "list", "-c", cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(listed, "subject=ops") || strings.Contains(listed, "id="+id) {
-		t.Fatalf("deleted token still listed:\n%s", listed)
+func TestTokenSubcommandRemoved(t *testing.T) {
+	out, err := runCLI(t, "token", "issue", "--subject", "ops")
+	if err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("botgate token should be unknown, err=%v out=%s", err, out)
 	}
 }
 
@@ -310,21 +264,5 @@ func extractIssuedToken(t *testing.T, out string) string {
 		}
 	}
 	t.Fatalf("no token in output:\n%s", out)
-	return ""
-}
-
-func extractTokenID(t *testing.T, listed, subject string) string {
-	t.Helper()
-	for _, line := range strings.Split(listed, "\n") {
-		if !strings.Contains(line, "subject="+subject) && !strings.Contains(line, subject) {
-			continue
-		}
-		for _, field := range strings.Fields(line) {
-			if strings.HasPrefix(field, "id=") {
-				return strings.TrimPrefix(field, "id=")
-			}
-		}
-	}
-	t.Fatalf("no id for subject %s in:\n%s", subject, listed)
 	return ""
 }

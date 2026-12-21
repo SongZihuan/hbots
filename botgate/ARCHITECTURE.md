@@ -93,7 +93,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `plugins/notify/` | **内置 Notify 连接器插件（薄适配层）** | 封装 `pkg/services/notify`：出站人审/Bot 推送、HMAC 回调验签，并用独立 `notify.db` 提供按 `actor_id` 隔离的 `notify.pull`；注册 `notify.send` / `notify.verify` / `notify.pull`。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/notify`、`pkg/services/channel`** |
 | `plugins/githubflow/` | **内置 GitHubFlow 连接器插件（薄适配层）** | 封装 `pkg/services/githubflow`：PR 防欺骗快照、Check Runs/Commit Statuses 汇总、合并前二次校验、Webhook 验签、审批锁，以及审批通过后的合并与发版；注册 `githubflow.pr` / `snapshot` / `ci` / `checks` / `verify_ready` / `get` / `accept` / `lock` / `approve` / `reject` / `execute` / `release` / `settle`，并由受管后台任务轮询放行工单。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/githubflow`** |
 | `internal/validate/` | **外置静态校验** | 只读检查 `config.yaml`、`*.star` 语法与已启用插件 step，并用 AST 扫描 `guard*` 是否调用 `env.auth.verify`（或文件含 `# botgate:allow-unauthenticated`）。不启动 Engine，不向 Core 引入鉴权。 | `internal/config` + `internal/internal/pipeline` + `go.starlark.net/syntax` |
-| `cmd/botgate/` | **运维 CLI 入口** | 提供生产命令 `init` / `serve` / `validate` / `token`。`client.go` 预留给后续极简客户端。Demo 与 TUI 已迁至 `hbots`。默认鉴权守卫只存在于 `validate` / CI 静态检查层，微内核继续零鉴权。 | `internal/app` + `internal/validate` |
+| `cmd/botgate/` | **运维 CLI 入口** | 提供生产命令 `init` / `serve` / `validate` / `client`。对称 Token 管理在 `hbots token`，不进入本 CLI，也不进入 `internal/engine`。Demo 与 TUI 已迁至 `hbots`。默认鉴权守卫只存在于 `validate` / CI 静态检查层，微内核继续零鉴权。 | `internal/app` + `internal/validate` |
 | `tests/` | **端到端集成测试** | 独立于 `internal/` 之外，装配真实插件验证同步/异步流水线、重启恢复、Cron、嵌套配额与动态密文撤销。 | `internal/engine` + `plugins/*` |
 
 ---

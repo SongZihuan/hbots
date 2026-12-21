@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,7 +41,7 @@ func runInit(cmd *cobra.Command, dir string) error {
 		return err
 	}
 	if len(existing) > 0 {
-		_, _ = fmt.Fprintln(out, "工作区已有 Token，未重新签发。请使用 botgate token issue。")
+		_, _ = fmt.Fprintln(out, "工作区已有 Token，未重新签发。请使用 hbots token issue。")
 		return nil
 	}
 	plain, info, err := store.Issue(cmd.Context(), "admin", []string{"admin"})
@@ -111,70 +110,6 @@ func printValidate(cmd *cobra.Command, path string) error {
 	}
 	_, _ = fmt.Fprintln(cmd.OutOrStdout(), "校验通过：配置与流水线均符合默认鉴权守卫规则。")
 	return nil
-}
-
-func newTokenCmd() *cobra.Command {
-	var configFile string
-	cmd := &cobra.Command{Use: "token", Short: "Manage local hashed identity tokens"}
-	cmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "Config file or workspace directory")
-	open := func() (*authsvc.TokenStore, error) {
-		cfgPath, err := resolveConfigPath(configFile)
-		if err != nil {
-			return nil, err
-		}
-		return openTokenStore(cfgPath)
-	}
-	var subject string
-	var scopes []string
-	issue := &cobra.Command{Use: "issue", Short: "Issue a random token and print it once", RunE: func(cmd *cobra.Command, _ []string) error {
-		store, err := open()
-		if err != nil {
-			return err
-		}
-		plain, info, err := store.Issue(cmd.Context(), subject, scopes)
-		if err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "已签发 Token（仅显示一次，请立即保存）：\n  id=%s subject=%s\n%s\n", info.ID, info.Subject, plain)
-		return nil
-	}}
-	issue.Flags().StringVar(&subject, "subject", "", "Token subject")
-	issue.Flags().StringSliceVar(&scopes, "scope", nil, "Scope (repeatable)")
-	_ = issue.MarkFlagRequired("subject")
-	list := &cobra.Command{Use: "list", Short: "List token metadata without plaintext or hashes", RunE: func(cmd *cobra.Command, _ []string) error {
-		store, err := open()
-		if err != nil {
-			return err
-		}
-		items, err := store.List(cmd.Context())
-		if err != nil {
-			return err
-		}
-		for _, item := range items {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "id=%s subject=%s scopes=%s created_at=%s revoked=%t\n", item.ID, item.Subject, strings.Join(item.Scopes, ","), item.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"), item.Revoked)
-		}
-		return nil
-	}}
-	cmd.AddCommand(issue, list, tokenMutateCmd("revoke", "吊销", open, (*authsvc.TokenStore).Revoke), tokenMutateCmd("delete", "删除", open, (*authsvc.TokenStore).Delete))
-	return cmd
-}
-
-func tokenMutateCmd(use, verb string, open func() (*authsvc.TokenStore, error), fn func(*authsvc.TokenStore, context.Context, string) error) *cobra.Command {
-	var id string
-	cmd := &cobra.Command{Use: use, Short: verb + " a token by id", RunE: func(cmd *cobra.Command, _ []string) error {
-		store, err := open()
-		if err != nil {
-			return err
-		}
-		if err := fn(store, cmd.Context(), id); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "已%s Token %s。\n", verb, id)
-		return nil
-	}}
-	cmd.Flags().StringVar(&id, "id", "", "Token ID")
-	_ = cmd.MarkFlagRequired("id")
-	return cmd
 }
 
 func resolveConfigPath(explicit string) (string, error) {
