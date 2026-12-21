@@ -2,7 +2,7 @@ pipeline(
     name = "githubflow.reject",
     kind = "command",
     mode = "sync",
-    description = "驳回放行工单，并向触发 Bot 推送结构化原因",
+    description = "驳回审批锁；仅放行闭环工单通知触发 Bot",
     inputs = {"flow_id": "string", "reason": "string"},
 )
 
@@ -19,16 +19,20 @@ def run(ctx, inputs, env):
         flow_id = inputs["flow_id"],
         reason = inputs.get("reason", ""),
     )
-    env.notify.send(
-        to = rec.get("bot_target", rec.get("requester", "")),
-        kind = "pr_release_failed",
-        payload = {
-            "flow_id": rec["flow_id"],
-            "repo": "%s/%s" % (rec["owner"], rec["repo"]),
-            "pr_number": rec["pr_number"],
-            "head_sha": rec["head_sha"],
-            "reason": "human_rejected",
-            "details": inputs.get("reason", ""),
-        },
-    )
+    to = rec.get("bot_target", "")
+    if to == "":
+        to = rec.get("requester", "")
+    if to != "" and (rec.get("auto_settle") == True or rec.get("mode") == "release" or rec.get("bot_target", "") != "" or rec.get("requester", "") != ""):
+        env.notify.send(
+            to = to,
+            kind = "pr_release_failed",
+            payload = {
+                "flow_id": rec["flow_id"],
+                "repo": "%s/%s" % (rec["owner"], rec["repo"]),
+                "pr_number": rec["pr_number"],
+                "head_sha": rec["head_sha"],
+                "reason": "human_rejected",
+                "details": inputs.get("reason", ""),
+            },
+        )
     return rec
