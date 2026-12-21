@@ -35,7 +35,7 @@ func TestRunPinsRepoIssuesTokensAndValidatesWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init: %v\n%s", err, out.String())
 	}
-	for _, name := range []string{"githubflow.pr.star", "githubflow.ci.star", "githubflow.lock.star"} {
+	for _, name := range []string{"githubflow.pr.star", "githubflow.ci.star", "githubflow.lock.star", "github.release.star"} {
 		raw, err := os.ReadFile(filepath.Join(workspace, "pipelines", name))
 		if err != nil {
 			t.Fatal(err)

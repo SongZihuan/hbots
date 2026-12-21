@@ -30,11 +30,14 @@ type ApprovalStatus string
 const (
 	StatusPending, StatusApproved  ApprovalStatus = "pending", "approved"
 	StatusRejected, StatusExecuted ApprovalStatus = "rejected", "executed"
-	StatusFailed                   ApprovalStatus = "failed"
+	StatusFailed, StatusPolling    ApprovalStatus = "failed", "polling"
+	ReasonPollTimeout                             = "poll_timeout"
+	ReasonHumanRejected                           = "human_rejected"
+	ReasonMergeFailed                             = "merge_failed"
 )
 
 func (s ApprovalStatus) Valid() bool {
-	return s == StatusPending || s == StatusApproved || s == StatusRejected || s == StatusExecuted || s == StatusFailed
+	return s == StatusPending || s == StatusApproved || s == StatusRejected || s == StatusExecuted || s == StatusFailed || s == StatusPolling
 }
 
 type Repo struct{ Owner, Name string }
@@ -70,10 +73,13 @@ type Event struct {
 	PRNumber                                      int
 }
 type FlowRecord struct {
-	ID, DedupKey, DeliveryID, Reason string
-	Lock                             ApprovalLock
-	Status                           ApprovalStatus
-	CreatedAt, UpdatedAt             time.Time
+	ID, DedupKey, DeliveryID, Reason                  string
+	Requester, MergeMethod, BotTarget, ApproverTarget string
+	RunnerToken                                       string `json:"runner_token,omitempty"`
+	Lock                                              ApprovalLock
+	Status                                            ApprovalStatus
+	TicketSent                                        bool
+	PollDeadline, CreatedAt, UpdatedAt                time.Time
 }
 
 func isCommitSHA(s string) bool {
@@ -238,6 +244,52 @@ func (s *Store) PutFlow(ctx context.Context, rec *FlowRecord) (*FlowRecord, erro
 		return nil, err
 	}
 	return s.GetFlowByDedupKey(ctx, rec.DedupKey)
+}
+func (s *Store) SaveFlow(ctx context.Context, rec *FlowRecord) error {
+	db, err := s.conn()
+	if err != nil {
+		return err
+	}
+	if rec == nil || strings.TrimSpace(rec.ID) == "" || !rec.Status.Valid() {
+		return fmt.Errorf("%w: flow id and valid status are required", gate.ErrInvalidState)
+	}
+	rec.UpdatedAt = time.Now().UTC()
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	res, err := db.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(payload), rec.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return gate.ErrNotFound
+	}
+	return nil
+}
+func (s *Store) ListFlows(ctx context.Context) ([]*FlowRecord, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT payload FROM flows`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*FlowRecord
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return nil, err
+		}
+		var rec FlowRecord
+		if err := json.Unmarshal([]byte(payload), &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, &rec)
+	}
+	return out, rows.Err()
 }
 func (s *Store) GetFlow(ctx context.Context, id string) (*FlowRecord, error) {
 	return s.lookup(ctx, `SELECT payload FROM flows WHERE id = ?`, id)

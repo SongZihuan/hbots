@@ -198,7 +198,7 @@ func TestConfigValidateAndDefaults(t *testing.T) {
 
 func TestRegisterStepsAndCapabilities(t *testing.T) {
 	_, reg := mount(t, "")
-	want := []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.snapshot", "githubflow.checks", "githubflow.verify_ready", "githubflow.execute"}
+	want := []string{"githubflow.accept", "githubflow.lock", "githubflow.approve", "githubflow.reject", "githubflow.get", "githubflow.pr", "githubflow.ci", "githubflow.snapshot", "githubflow.checks", "githubflow.verify_ready", "githubflow.execute", "githubflow.release", "githubflow.settle"}
 	if len(reg.steps) != len(want) {
 		t.Fatalf("registered %d steps, want %d", len(reg.steps), len(want))
 	}

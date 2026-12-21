@@ -117,7 +117,7 @@ func pinGitHubFlow(dir, owner, name string) error {
 	ownerRe := regexp.MustCompile(`(?m)^(\s*)owner = "[^"]*"`)
 	nameRe := regexp.MustCompile(`(?m)^(\s{8,})name = "[^"]*"`)
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "githubflow.") || !strings.HasSuffix(entry.Name(), ".star") {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".star") || (!strings.HasPrefix(entry.Name(), "githubflow.") && entry.Name() != "github.release.star") {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
