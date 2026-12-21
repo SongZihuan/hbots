@@ -1,0 +1,16 @@
+version: "2"
+
+linters:
+  enable:
+    - depguard
+  settings:
+    depguard:
+      rules:
+        # 规则 1：禁止 cmd 被导入
+        no_cmd_been_import:
+          files:
+            - "!**/cmd/**/*.go"
+            - "**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/hbots/cmd"
+              desc: "禁止依赖 cmd/"

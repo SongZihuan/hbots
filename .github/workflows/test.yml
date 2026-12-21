@@ -26,7 +26,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: botgate/go.mod
-          cache-dependency-path: botgate/go.sum
+          cache-dependency-path: |
+            botgate/go.sum
+            hbots/go.sum
       - name: 检查 Go 工作区同步
         run: |
           if [ ! -f go.work.sum ]; then
@@ -51,20 +53,31 @@ jobs:
             git ls-files --others --exclude-standard -- go.work go.work.sum ':(glob)**/go.mod' ':(glob)**/go.sum'
             exit 1
           fi
-      - name: 运行代码检查
+      - name: 运行 botgate 代码检查
         uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.16.0
           working-directory: botgate
-      - name: 运行测试
+      - name: 运行 botgate 测试
         working-directory: botgate
         run: go test ./...
-      - name: 测试构建
+      - name: 测试 botgate 构建
         working-directory: botgate
         run: go build ./...
       - name: 运行静态配置校验
         working-directory: botgate
         run: go run ./cmd/botgate validate -c cmd/botgate/workspace
+      - name: 运行 hbots 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: hbots
+      - name: 运行 hbots 测试
+        working-directory: hbots
+        run: go test ./...
+      - name: 测试 hbots 构建
+        working-directory: hbots
+        run: go build ./...
       - name: 复查 Go 工作区同步
         run: |
           if [ ! -f go.work.sum ]; then
