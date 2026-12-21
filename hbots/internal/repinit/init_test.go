@@ -191,6 +191,35 @@ func TestRunRefusesRepeatInitWithoutRepinning(t *testing.T) {
 	}
 }
 
+func TestRunIgnoresBotgateEnvWhenCheckingExistingTokens(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	cfgPath := filepath.Join(root, ".hbots", "config.yaml")
+	if _, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: workspace, ConfigPath: cfgPath, Stdout: ioDiscard()}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(workspace, "pipelines", "githubflow.pr.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	override := filepath.Join(root, "override")
+	if err := os.MkdirAll(override, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOTGATE_PLUGINS__AUTH__CONFIG__DB_PATH", filepath.Join(override, "auth.db"))
+	t.Setenv("BOTGATE_ENGINE__PIPELINES_DIR", filepath.Join(override, "pipelines"))
+	if _, err := Run(context.Background(), Options{Repo: "other/repo", Workspace: workspace, ConfigPath: cfgPath, Stdout: ioDiscard()}); err == nil {
+		t.Fatal("expected repeat init to fail despite BOTGATE_* overrides")
+	}
+	after, err := os.ReadFile(filepath.Join(workspace, "pipelines", "githubflow.pr.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("BOTGATE_* override caused repeat init to rewrite workspace pipelines")
+	}
+}
+
 func TestRunUsesConfiguredPipelinesDir(t *testing.T) {
 	root := t.TempDir()
 	workspace := filepath.Join(root, "ws")

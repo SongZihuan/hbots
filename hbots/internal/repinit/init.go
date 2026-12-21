@@ -74,20 +74,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	workspace = filepath.Dir(wsCfg)
-	store, err := host.OpenTokenStore(wsCfg)
+	store, pipeDir, err := openWorkspaceState(wsCfg)
 	if err != nil {
 		return Result{}, err
 	}
 	if err := refuseExistingIdentities(ctx, store); err != nil {
 		return Result{}, err
-	}
-	loaded, err := host.LoadWorkspaceConfig(wsCfg, nil)
-	if err != nil {
-		return Result{}, err
-	}
-	pipeDir := strings.TrimSpace(loaded.Engine.PipelinesDir)
-	if pipeDir == "" {
-		pipeDir = filepath.Join(workspace, "pipelines")
 	}
 	if err := pinGitHubFlow(pipeDir, owner, name); err != nil {
 		return Result{}, err
@@ -187,14 +179,49 @@ func ensureLocalNotify(cfgPath, pipeDir string) error {
 }
 
 func refuseExistingWorkspaceIdentities(ctx context.Context, workspace string) error {
-	if _, err := os.Stat(filepath.Join(workspace, "config.yaml")); err != nil {
+	cfgPath := filepath.Join(workspace, "config.yaml")
+	if _, err := os.Stat(cfgPath); err != nil {
 		return nil
 	}
-	store, err := host.OpenTokenStore(workspace)
+	store, _, err := openWorkspaceState(cfgPath)
 	if err != nil {
-		return nil
+		return err
 	}
 	return refuseExistingIdentities(ctx, store)
+}
+
+func openWorkspaceState(cfgPath string) (*authsvc.TokenStore, string, error) {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil, "", err
+	}
+	var doc struct {
+		Engine struct {
+			PipelinesDir string `yaml:"pipelines_dir"`
+		} `yaml:"engine"`
+		Plugins map[string]struct {
+			Config map[string]any `yaml:"config"`
+		} `yaml:"plugins"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, "", err
+	}
+	authDB := "./data/auth.db"
+	if spec, ok := doc.Plugins["auth"]; ok {
+		if rawDB, _ := spec.Config["db_path"].(string); strings.TrimSpace(rawDB) != "" {
+			authDB = rawDB
+		}
+	}
+	authDB = host.AbsFromConfig(cfgPath, authDB)
+	if authDB == "" || authDB == ":memory:" {
+		return nil, "", fmt.Errorf("token 命令需要文件型 plugins.auth.config.db_path")
+	}
+	pipeDir := strings.TrimSpace(doc.Engine.PipelinesDir)
+	if pipeDir == "" {
+		pipeDir = "./pipelines"
+	}
+	store, err := authsvc.OpenTokenStore(filepath.Join(filepath.Dir(authDB), "tokens.json"))
+	return store, host.AbsFromConfig(cfgPath, pipeDir), err
 }
 
 func refuseExistingIdentities(ctx context.Context, store *authsvc.TokenStore) error {
