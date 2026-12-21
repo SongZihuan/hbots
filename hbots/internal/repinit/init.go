@@ -54,9 +54,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	workspace := strings.TrimSpace(opts.Workspace)
-	if workspace == "" {
-		workspace = DefaultWorkspace
+	workspace := host.ResolveWorkspace(opts.Workspace)
+	if strings.TrimSpace(opts.Workspace) == "" {
+		workspace = host.ResolveWorkspace(DefaultWorkspace)
 	}
 	gateway := strings.TrimSpace(opts.GatewayURL)
 	if gateway == "" {
@@ -66,33 +66,49 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	if err := refuseExistingWorkspaceIdentities(ctx, workspace); err != nil {
+		return Result{}, err
+	}
 	wsCfg, err := host.InitWorkspace(ctx, workspace)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := pinGitHubFlow(filepath.Join(workspace, "pipelines"), owner, name); err != nil {
+	workspace = filepath.Dir(wsCfg)
+	store, err := host.OpenTokenStore(wsCfg)
+	if err != nil {
 		return Result{}, err
 	}
-	if err := ensureLocalNotify(wsCfg, workspace); err != nil {
+	if err := refuseExistingIdentities(ctx, store); err != nil {
+		return Result{}, err
+	}
+	loaded, err := host.LoadWorkspaceConfig(wsCfg, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	pipeDir := strings.TrimSpace(loaded.Engine.PipelinesDir)
+	if pipeDir == "" {
+		pipeDir = filepath.Join(workspace, "pipelines")
+	}
+	if err := pinGitHubFlow(pipeDir, owner, name); err != nil {
+		return Result{}, err
+	}
+	if err := ensureLocalNotify(wsCfg, pipeDir); err != nil {
 		return Result{}, err
 	}
 	if err := host.Validate(workspace); err != nil {
 		return Result{}, err
 	}
-	store, err := host.OpenTokenStore(wsCfg)
-	if err != nil {
-		return Result{}, err
+	out := opts.Stdout
+	if out == nil {
+		out = os.Stdout
 	}
-	botToken, approverToken, err := issueIdentities(ctx, store)
+	botToken, approverToken, issued, err := issueIdentities(ctx, store)
 	if err != nil {
 		return Result{}, err
 	}
 	if err := clientcfg.Save(cfgPath, clientcfg.Config{GatewayURL: gateway, AccessToken: approverToken, Profile: approverSubject, Subject: approverSubject}); err != nil {
+		rollbackIssued(ctx, store, issued)
 		return Result{}, err
-	}
-	out := opts.Stdout
-	if out == nil {
-		out = os.Stdout
 	}
 	_, _ = fmt.Fprintf(out, "已完成新仓初始化：%s/%s\n  工作区: %s\n  人类配置: %s\n  网关: %s\n", owner, name, workspace, cfgPath, gateway)
 	_, _ = fmt.Fprintf(out, "Bot Token（仅显示一次，请立即保存）：\n%s\n", botToken)
@@ -130,10 +146,10 @@ func pinGitHubFlow(dir, owner, name string) error {
 	return nil
 }
 
-func ensureLocalNotify(cfgPath, workspace string) error {
+func ensureLocalNotify(cfgPath, pipeDir string) error {
 	for _, name := range []string{"notify.send.star", "notify.pull.star"} {
-		if _, err := os.Stat(filepath.Join(workspace, "pipelines", name)); err != nil {
-			return fmt.Errorf("notify 本地通知出口未接通：缺少 pipelines/%s", name)
+		if _, err := os.Stat(filepath.Join(pipeDir, name)); err != nil {
+			return fmt.Errorf("notify 本地通知出口未接通：缺少 %s", filepath.Join(pipeDir, name))
 		}
 	}
 	raw, err := os.ReadFile(cfgPath)
@@ -170,27 +186,48 @@ func ensureLocalNotify(cfgPath, workspace string) error {
 	return os.WriteFile(cfgPath, out, 0o644)
 }
 
-func issueIdentities(ctx context.Context, store *authsvc.TokenStore) (string, string, error) {
+func refuseExistingWorkspaceIdentities(ctx context.Context, workspace string) error {
+	if _, err := os.Stat(filepath.Join(workspace, "config.yaml")); err != nil {
+		return nil
+	}
+	store, err := host.OpenTokenStore(workspace)
+	if err != nil {
+		return nil
+	}
+	return refuseExistingIdentities(ctx, store)
+}
+
+func refuseExistingIdentities(ctx context.Context, store *authsvc.TokenStore) error {
 	existing, err := store.List(ctx)
 	if err != nil {
-		return "", "", err
+		return err
 	}
-	has := map[string]bool{}
 	for _, item := range existing {
-		if !item.Revoked {
-			has[item.Subject] = true
+		if !item.Revoked && (item.Subject == botSubject || item.Subject == approverSubject) {
+			return fmt.Errorf("工作区已有 bot 或 human-approver Token，未重新签发")
 		}
 	}
-	if has[botSubject] || has[approverSubject] {
-		return "", "", fmt.Errorf("工作区已有 bot 或 human-approver Token，未重新签发")
+	return nil
+}
+
+func issueIdentities(ctx context.Context, store *authsvc.TokenStore) (string, string, []string, error) {
+	if err := refuseExistingIdentities(ctx, store); err != nil {
+		return "", "", nil, err
 	}
-	botToken, _, err := store.Issue(ctx, botSubject, []string{botScope})
+	botToken, botInfo, err := store.Issue(ctx, botSubject, []string{botScope})
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
-	approverToken, _, err := store.Issue(ctx, approverSubject, []string{approverScope})
+	approverToken, approverInfo, err := store.Issue(ctx, approverSubject, []string{approverScope})
 	if err != nil {
-		return "", "", err
+		_ = store.Delete(ctx, botInfo.ID)
+		return "", "", nil, err
 	}
-	return botToken, approverToken, nil
+	return botToken, approverToken, []string{botInfo.ID, approverInfo.ID}, nil
+}
+
+func rollbackIssued(ctx context.Context, store *authsvc.TokenStore, ids []string) {
+	for _, id := range ids {
+		_ = store.Delete(ctx, id)
+	}
 }

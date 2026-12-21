@@ -85,3 +85,145 @@ func TestRunPinsRepoIssuesTokensAndValidatesWorkspace(t *testing.T) {
 		t.Fatalf("notify local outlet not connected:\n%s", cfgRaw)
 	}
 }
+
+func TestRunNormalizesDotWorkspace(t *testing.T) {
+	root := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+	decoy := filepath.Join(root, "pipelines")
+	if err := os.MkdirAll(decoy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decoyFile := filepath.Join(decoy, "githubflow.pr.star")
+	if err := os.WriteFile(decoyFile, []byte("owner = \"keep\"\nname = \"me\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, ".hbots", "config.yaml")
+	res, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: ".", ConfigPath: cfgPath, Stdout: ioDiscard()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(res.Workspace) != ".botgate" {
+		t.Fatalf("workspace = %q, want .botgate", res.Workspace)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, ".botgate", "pipelines", "githubflow.pr.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `owner = "acme"`) {
+		t.Fatalf("normalized workspace was not pinned:\n%s", raw)
+	}
+	kept, err := os.ReadFile(decoyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(kept) != "owner = \"keep\"\nname = \"me\"\n" {
+		t.Fatalf("cwd pipelines were rewritten:\n%s", kept)
+	}
+}
+
+func TestRunRollsBackTokensWhenClientConfigSaveFails(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	badCfg := filepath.Join(root, "not-a-file")
+	if err := os.MkdirAll(badCfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: workspace, ConfigPath: badCfg, Stdout: ioDiscard()}); err == nil {
+		t.Fatal("expected save failure")
+	}
+	store, err := host.OpenTokenStore(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Subject == "bot" || item.Subject == "human-approver" {
+			t.Fatalf("failed init left token subject=%s", item.Subject)
+		}
+	}
+	cfgPath := filepath.Join(root, ".hbots", "config.yaml")
+	if _, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: workspace, ConfigPath: cfgPath, Stdout: ioDiscard()}); err != nil {
+		t.Fatalf("retry after rollback: %v", err)
+	}
+}
+
+func TestRunRefusesRepeatInitWithoutRepinning(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	cfgPath := filepath.Join(root, ".hbots", "config.yaml")
+	if _, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: workspace, ConfigPath: cfgPath, Stdout: ioDiscard()}); err != nil {
+		t.Fatal(err)
+	}
+	beforePipe, err := os.ReadFile(filepath.Join(workspace, "pipelines", "githubflow.pr.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeCfg, err := os.ReadFile(filepath.Join(workspace, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), Options{Repo: "other/repo", Workspace: workspace, ConfigPath: cfgPath, Stdout: ioDiscard()}); err == nil {
+		t.Fatal("expected repeat init to fail")
+	}
+	afterPipe, err := os.ReadFile(filepath.Join(workspace, "pipelines", "githubflow.pr.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterCfg, err := os.ReadFile(filepath.Join(workspace, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforePipe) != string(afterPipe) || string(beforeCfg) != string(afterCfg) {
+		t.Fatal("repeat init mutated workspace files before refusal")
+	}
+	if !strings.Contains(string(afterPipe), `owner = "acme"`) || strings.Contains(string(afterPipe), `owner = "other"`) {
+		t.Fatalf("repeat init mutated pinned repo:\n%s", afterPipe)
+	}
+}
+
+func TestRunUsesConfiguredPipelinesDir(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	if _, err := host.InitWorkspace(context.Background(), workspace); err != nil {
+		t.Fatal(err)
+	}
+	custom := filepath.Join(workspace, "custom-pipelines")
+	if err := os.Rename(filepath.Join(workspace, "pipelines"), custom); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(workspace, "config.yaml")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(string(raw), "pipelines_dir: ./pipelines", "pipelines_dir: ./custom-pipelines", 1)
+	if err := os.WriteFile(cfgPath, []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, "pipelines"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	clientPath := filepath.Join(root, ".hbots", "config.yaml")
+	if _, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: workspace, ConfigPath: clientPath, Stdout: ioDiscard()}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := os.ReadFile(filepath.Join(custom, "githubflow.pr.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(pinned), `owner = "acme"`) {
+		t.Fatalf("configured pipelines dir was not pinned:\n%s", pinned)
+	}
+}
+
+func ioDiscard() *bytes.Buffer { return new(bytes.Buffer) }
