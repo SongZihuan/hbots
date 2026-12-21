@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
@@ -691,5 +693,184 @@ func TestRequiredSecretRejectsEmptyResolution(t *testing.T) {
 	}, testState())
 	if !errors.Is(err, gate.ErrUnauthorized) {
 		t.Fatalf("non-marker token must be rejected, got %v", err)
+	}
+}
+
+type captureNotifier struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (c *captureNotifier) Notify(_ context.Context, to, kind string, _ map[string]any) error {
+	c.mu.Lock()
+	c.calls = append(c.calls, to+"/"+kind)
+	c.mu.Unlock()
+	return nil
+}
+
+func TestSettleResumesOrphanSettlingFlow(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+	db := filepath.Join(t.TempDir(), "githubflow.db")
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{DBPath: db, APIBaseURL: srv.URL}, srv.Client())
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, fn := range reg.bg {
+			_ = fn(ctx, nil)
+		}
+	})
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-settle", "action": "merge", "repo": "acme/app", "pr_number": 12, "head_sha": testSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-settle"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := ghsvc.OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if ok, err := st.UpdateFlowIf(context.Background(), "flow-settle", ghsvc.StatusApproved, ghsvc.StatusSettling, "settling"); err != nil || !ok {
+		t.Fatalf("mark settling: ok=%v err=%v", ok, err)
+	}
+	got, err := execStep(t, reg, "githubflow.settle", map[string]any{"flow_id": "flow-settle", "token": secretRef("gh")})
+	if err != nil || got["status"] != "executed" || mock.mergeHits.Load() != 1 {
+		t.Fatalf("resume settling: %#v err=%v hits=%d", got, err, mock.mergeHits.Load())
+	}
+}
+
+func TestSettleCancelRevertsWithDetachedContext(t *testing.T) {
+	started := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pulls/") {
+			once.Do(func() { close(started) })
+			<-r.Context().Done()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	db := filepath.Join(t.TempDir(), "githubflow.db")
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{DBPath: db, APIBaseURL: srv.URL}, srv.Client())
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, fn := range reg.bg {
+			_ = fn(ctx, nil)
+		}
+	})
+	st, err := ghsvc.OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.PutFlow(context.Background(), &ghsvc.FlowRecord{
+		ID: "flow-cancel", Status: ghsvc.StatusApproved, AutoSettle: true, Mode: ghsvc.ModeRelease, MergeMethod: "squash",
+		Lock: ghsvc.ApprovalLock{Action: ghsvc.ActionMerge, Owner: "acme", Name: "app", PRNumber: 12, HeadSHA: testSHA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := reg.steps["githubflow.settle"].Execute(ctx, gate.StepSpec{
+			Type: "githubflow.settle", Config: map[string]any{"flow_id": "flow-cancel", "token": secretRef("gh")},
+		}, testState())
+		done <- err
+	}()
+	<-started
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("expected cancelled settle to return error")
+	}
+	got, err := st.GetFlow(context.Background(), "flow-cancel")
+	if err != nil || got.Status != ghsvc.StatusApproved {
+		t.Fatalf("cancelled settle must revert to approved, got %+v err=%v", got, err)
+	}
+}
+
+func TestReleaseNotifyUsesInjectedNotifier(t *testing.T) {
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{
+		DBPath: filepath.Join(t.TempDir(), "githubflow.db"), APIBaseURL: srv.URL, PollInterval: 20 * time.Millisecond, PollTimeout: time.Second,
+	}, srv.Client())
+	notes := &captureNotifier{}
+	b.SetNotifier(notes)
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		stop()
+		for _, fn := range reg.bg {
+			_ = fn(ctx, nil)
+		}
+	})
+	for _, fn := range reg.bg {
+		go func(fn func(context.Context, plugin.Host) error) { _ = fn(ctx, nil) }(fn)
+	}
+	if _, err := execStep(t, reg, "githubflow.release", map[string]any{
+		"repo": "acme/app", "pr_number": 12, "token": secretRef("gh"), "bot_target": "bot", "approver_target": "human-approver",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		notes.mu.Lock()
+		n := len(notes.calls)
+		notes.mu.Unlock()
+		if n > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected injected notifier to receive approval ticket")
+}
+
+func TestApproveReloadErrorIsReturned(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "githubflow.db")
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{DBPath: db}, nil)
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execStep(t, reg, "githubflow.lock", map[string]any{
+		"flow_id": "flow-approve", "action": "merge", "repo": "acme/app", "pr_number": 12, "head_sha": testSHA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := ghsvc.OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-approve"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, fn := range reg.bg {
+		_ = fn(ctx, nil)
+	}
+	if _, err := execStep(t, reg, "githubflow.approve", map[string]any{"flow_id": "flow-approve"}); err == nil {
+		t.Fatal("expected closed store reload to return error")
 	}
 }

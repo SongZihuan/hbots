@@ -1,6 +1,7 @@
 package pluginhost
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -13,7 +14,7 @@ type stubPlugin struct {
 	cfg  map[string]any
 }
 
-func (s *stubPlugin) Name() string                           { return s.name }
+func (s *stubPlugin) Name() string                    { return s.name }
 func (s *stubPlugin) Register(plugin.Registrar) error { return nil }
 
 func boolPtr(v bool) *bool { return &v }
@@ -67,6 +68,33 @@ func TestRegistryRejectsUnknownPlugin(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "typo_plugin") {
 		t.Fatalf("expected unknown plugin error, got %v", err)
+	}
+}
+
+type stubNotifier struct{}
+
+func (stubNotifier) Notify(context.Context, string, string, map[string]any) error { return nil }
+
+type notifyProviderPlugin struct{ stubPlugin }
+
+func (p *notifyProviderPlugin) Notifier() plugin.Notifier { return stubNotifier{} }
+
+type notifyConsumerPlugin struct {
+	stubPlugin
+	got plugin.Notifier
+}
+
+func (p *notifyConsumerPlugin) SetNotifier(n plugin.Notifier) { p.got = n }
+
+func TestMountWiresSharedNotifier(t *testing.T) {
+	provider := &notifyProviderPlugin{stubPlugin: stubPlugin{name: "notify"}}
+	consumer := &notifyConsumerPlugin{stubPlugin: stubPlugin{name: "githubflow"}}
+	reg := NewRegistrar(Targets{})
+	if err := reg.Mount(provider, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if consumer.got == nil {
+		t.Fatal("expected githubflow to receive shared notifier")
 	}
 }
 

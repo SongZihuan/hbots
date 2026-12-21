@@ -80,8 +80,13 @@ func NewWithConfig(cfg Config) *Binding {
 	return &Binding{cfg: cfg, secret: secret, svc: notifysvc.New(notifysvc.Config{SigningSecret: secret, Timeout: cfg.Timeout, MaxAttempts: cfg.MaxAttempts}), inbox: channelsvc.New(cfg.DBPath)}
 }
 
-func (b *Binding) Name() string { return "notify" }
-func (b *Binding) Close() error { return b.inbox.Close() }
+func (b *Binding) Name() string              { return "notify" }
+func (b *Binding) Close() error              { return b.inbox.Close() }
+func (b *Binding) Notifier() plugin.Notifier { return b }
+func (b *Binding) Notify(ctx context.Context, to, kind string, payload map[string]any) error {
+	_, err := (&stepExec{b: b, stepType: "notify.send"}).send(ctx, gate.StepSpec{Config: map[string]any{"to": to, "kind": kind, "payload": payload}}, nil)
+	return err
+}
 
 func (b *Binding) Register(r plugin.Registrar) error {
 	if err := b.inbox.Open(); err != nil {

@@ -109,10 +109,10 @@ func bootReleaseLoop(t *testing.T, gh *releaseGitHub) (*engineGate, func()) {
 	}
 	srv := httptest.NewServer(gh.handler())
 	ghB := githubflowbinding.NewWithConfig(githubflowbinding.Config{
-		DBPath: filepath.Join(tmp, "githubflow.db"), APIBaseURL: srv.URL, NotifyDBPath: filepath.Join(tmp, "notify.db"),
+		DBPath: filepath.Join(tmp, "githubflow.db"), APIBaseURL: srv.URL,
 		PollInterval: 25 * time.Millisecond, PollTimeout: 2 * time.Second, ApproverTarget: "human-approver",
 	}, srv.Client())
-	notifyB := notifybinding.NewWithConfig(notifybinding.Config{DBPath: filepath.Join(tmp, "notify.db"), Adapter: "local"})
+	notifyB := notifybinding.NewWithConfig(notifybinding.Config{DBPath: filepath.Join(tmp, "custom-notify.db"), Adapter: "local"})
 	inst, cleanup := bootTestInstance(t, engine.Config{DBPath: dbPath, WorkflowsDBPath: filepath.Join(tmp, "workflows.db"), PipelinesDir: pipeDir}, authB, envbinding.New(""), ghB, notifyB)
 	return &engineGate{t: t, gate: inst.Gate, tmp: tmp}, func() {
 		cleanup()
