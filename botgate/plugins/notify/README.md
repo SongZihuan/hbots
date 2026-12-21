@@ -20,8 +20,8 @@ plugins:
     enabled: true
     config:
       db_path: ./data/notify.db
-      adapter: webhook          # webhook / dingtalk / feishu / slack
-      webhook_url: ""           # 唯一出站地址；调用方不能覆盖
+      adapter: webhook          # webhook / local / dingtalk / feishu / slack
+      webhook_url: ""           # 唯一出站地址；调用方不能覆盖。adapter=local 时只写本地收件箱
       action_url: ""            # 写入 payload.action_url，作为审批操作入口
       signing_secret_env: NOTIFY_SIGNING_SECRET
       timeout: 10s

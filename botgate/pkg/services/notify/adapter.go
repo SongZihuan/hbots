@@ -8,6 +8,7 @@ import (
 
 const (
 	AdapterWebhook  = "webhook"
+	AdapterLocal    = "local"
 	AdapterDingTalk = "dingtalk"
 	AdapterFeishu   = "feishu"
 	AdapterSlack    = "slack"
@@ -49,6 +50,8 @@ func LookupAdapter(name string) (Adapter, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "sse", "cli", AdapterWebhook, "http":
 		return webhookAdapter{}, nil
+	case AdapterLocal:
+		return localAdapter{}, nil
 	case AdapterDingTalk, "dingding":
 		return textAdapter{AdapterDingTalk, dingTalkWrap}, nil
 	case AdapterFeishu, "lark":
@@ -61,6 +64,13 @@ func LookupAdapter(name string) (Adapter, error) {
 }
 
 type webhookAdapter struct{}
+
+type localAdapter struct{}
+
+func (localAdapter) Name() string { return AdapterLocal }
+func (localAdapter) BuildBody(envelope map[string]any) ([]byte, string, error) {
+	return webhookAdapter{}.BuildBody(envelope)
+}
 
 func (webhookAdapter) Name() string { return AdapterWebhook }
 func (webhookAdapter) BuildBody(envelope map[string]any) ([]byte, string, error) {
