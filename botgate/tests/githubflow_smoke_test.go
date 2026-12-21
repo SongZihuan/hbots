@@ -279,7 +279,7 @@ def run(ctx, inputs, env):
 `,
 		"githubflow.execute.star": `pipeline(name = "githubflow.execute", kind = "command", mode = "sync", inputs = {"flow_id": "string", "merge_method": "string"})
 def guard(ctx, inputs, env):
-    env.auth.verify(token = ctx.secret("runner", "token"))
+    env.auth.verify(token = ctx.secret("runner", "token"), allowed = ["role:ops-approver", "role:admin"])
     return True
 def run(ctx, inputs, env):
     return env.githubflow.execute(flow_id = inputs["flow_id"], token = ctx.secret("env", "GITHUB_TOKEN"), merge_method = inputs.get("merge_method", "squash"))
