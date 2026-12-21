@@ -17,7 +17,7 @@ import (
 func newTokenCmd() *cobra.Command {
 	var storePath, configFile string
 	cmd := &cobra.Command{Use: "token", Short: "管理本地哈希身份 Token（明文只在签发时打印一次）"}
-	cmd.PersistentFlags().StringVar(&storePath, "store", "", "auth 数据库文件、其所在目录，或 tokens.json")
+	cmd.PersistentFlags().StringVar(&storePath, "store", "", "auth 数据库文件（.db/.sqlite/.sqlite3）、其所在目录，或 tokens.json")
 	cmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "工作区 config.yaml 或目录；未给 --store 时从中解析 auth db_path")
 	open := func() (*authsvc.TokenStore, error) { return openManagedTokenStore(storePath, configFile) }
 	var subject string
@@ -74,8 +74,12 @@ func tokenMutateCmd(use, verb string, open func() (*authsvc.TokenStore, error), 
 }
 
 func openManagedTokenStore(storePath, configPath string) (*authsvc.TokenStore, error) {
-	if storePath = strings.TrimSpace(storePath); storePath != "" {
-		return authsvc.OpenTokenStore(tokenFileBesideAuthDB(storePath))
+	if strings.TrimSpace(storePath) != "" {
+		tokenFile, err := tokenFileBesideAuthDB(storePath)
+		if err != nil {
+			return nil, err
+		}
+		return authsvc.OpenTokenStore(tokenFile)
 	}
 	cfgPath, err := resolveWorkspaceConfig(configPath)
 	if err != nil {
@@ -86,15 +90,50 @@ func openManagedTokenStore(storePath, configPath string) (*authsvc.TokenStore, e
 
 // tokenFileBesideAuthDB maps an auth database file, its directory, or tokens.json
 // onto the hashed token file that sits beside auth.db.
-func tokenFileBesideAuthDB(storePath string) string {
-	storePath = filepath.Clean(storePath)
-	if info, err := os.Stat(storePath); err == nil && info.IsDir() {
-		return filepath.Join(storePath, "tokens.json")
+// A path is a database file only when it already exists as a regular file, or when
+// it does not exist and ends in .db, .sqlite, or .sqlite3. Anything else, including
+// a missing directory and a path with a trailing separator, is a directory: tokens.json
+// is created inside it. filepath.Clean drops the trailing separator, so that mark is
+// read from the original path.
+func tokenFileBesideAuthDB(storePath string) (string, error) {
+	raw := strings.TrimSpace(storePath)
+	if raw == "" {
+		return "", fmt.Errorf("--store 不能为空")
 	}
-	if strings.EqualFold(filepath.Base(storePath), "tokens.json") {
-		return storePath
+	asDir := hasTrailingPathSep(raw)
+	cleaned := filepath.Clean(raw)
+	info, err := os.Stat(cleaned)
+	switch {
+	case err == nil && info.IsDir():
+		return filepath.Join(cleaned, "tokens.json"), nil
+	case err == nil && asDir:
+		return "", fmt.Errorf("--store %q 以路径分隔符结尾，但指向的不是目录", raw)
+	case err == nil && strings.EqualFold(filepath.Base(cleaned), "tokens.json"):
+		return cleaned, nil
+	case err == nil:
+		return filepath.Join(filepath.Dir(cleaned), "tokens.json"), nil
+	case !os.IsNotExist(err):
+		return "", err
+	case strings.EqualFold(filepath.Base(cleaned), "tokens.json") && !asDir:
+		return cleaned, nil
+	case asDir || !isAuthDBPath(cleaned):
+		return filepath.Join(cleaned, "tokens.json"), nil
+	default:
+		return filepath.Join(filepath.Dir(cleaned), "tokens.json"), nil
 	}
-	return filepath.Join(filepath.Dir(storePath), "tokens.json")
+}
+
+func hasTrailingPathSep(path string) bool {
+	return strings.HasSuffix(path, "/") || strings.HasSuffix(path, `\`) || strings.HasSuffix(path, string(os.PathSeparator))
+}
+
+func isAuthDBPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".db", ".sqlite", ".sqlite3":
+		return true
+	default:
+		return false
+	}
 }
 
 func resolveWorkspaceConfig(explicit string) (string, error) {

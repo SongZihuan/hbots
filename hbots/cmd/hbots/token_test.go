@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -79,6 +80,75 @@ func TestTokenIssueViaStoreFlag(t *testing.T) {
 	}
 	if strings.Contains(listed, plain) || !strings.Contains(listed, "subject=ops") {
 		t.Fatalf("store list = %q", listed)
+	}
+}
+
+func TestTokenIssueMissingStoreDirectory(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(root, "fresh-data") + string(os.PathSeparator)
+	issued, err := execute(t, "token", "issue", "--store", missing, "--subject", "ops", "--scope", "human")
+	if err != nil {
+		t.Fatalf("issue missing dir: %v\n%s", err, issued)
+	}
+	inside := filepath.Join(root, "fresh-data", "tokens.json")
+	if _, err := os.Stat(inside); err != nil {
+		t.Fatalf("tokens.json should be inside the missing directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "tokens.json")); err == nil {
+		t.Fatal("token file was written beside the missing directory")
+	}
+	listed, err := execute(t, "token", "list", "--store", filepath.Join(root, "fresh-data"))
+	if err != nil {
+		t.Fatalf("list missing dir: %v\n%s", err, listed)
+	}
+	if !strings.Contains(listed, "subject=ops") || strings.Contains(listed, extractIssuedToken(t, issued)) {
+		t.Fatalf("list = %q", listed)
+	}
+}
+
+func TestTokenFileBesideAuthDB(t *testing.T) {
+	root := t.TempDir()
+	db := filepath.Join(root, "data", "auth.db")
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(db, []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(root, "notes.txt")
+	if err := os.WriteFile(plain, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		in, want string
+		wantErr  bool
+	}{
+		{in: db, want: filepath.Join(root, "data", "tokens.json")},
+		{in: filepath.Join(root, "data", "auth.sqlite"), want: filepath.Join(root, "data", "tokens.json")},
+		{in: filepath.Join(root, "new", "auth.sqlite3"), want: filepath.Join(root, "new", "tokens.json")},
+		{in: filepath.Join(root, "data"), want: filepath.Join(root, "data", "tokens.json")},
+		{in: filepath.Join(root, "absent"), want: filepath.Join(root, "absent", "tokens.json")},
+		{in: filepath.Join(root, "absent") + string(os.PathSeparator), want: filepath.Join(root, "absent", "tokens.json")},
+		{in: filepath.Join(root, "data") + "/", want: filepath.Join(root, "data", "tokens.json")},
+		{in: filepath.Join(root, "data", "tokens.json"), want: filepath.Join(root, "data", "tokens.json")},
+		{in: plain, want: filepath.Join(root, "tokens.json")},
+		{in: plain + "/", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := tokenFileBesideAuthDB(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%q: expected error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
