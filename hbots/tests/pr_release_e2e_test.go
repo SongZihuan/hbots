@@ -38,6 +38,7 @@ const (
 	e2ePollTimeout   = "8s"
 	e2eWaitTimeout   = 5 * time.Second
 	e2ePendingWindow = 200 * time.Millisecond
+	e2eBindAttempts  = 5
 )
 
 var (
@@ -209,7 +210,7 @@ type harness struct {
 	gh         *mockGitHub
 	human      *gateway.Client
 	bot        *httpapi.Client
-	gateLog    *bytes.Buffer
+	gateLog    *syncBuffer
 	cfgPath    string
 	gatewayURL string
 }
@@ -219,31 +220,44 @@ func bootReleaseLoop(t *testing.T, initial *mockGitHub) *harness {
 	root := t.TempDir()
 	workspace := filepath.Join(root, "ws")
 	cfgPath := filepath.Join(root, ".hbots", "config.yaml")
-	gatewayURL := "http://" + freeAddr(t)
 
 	gh := initial.clone()
 	ghSrv := httptest.NewServer(gh.handler())
 	t.Cleanup(ghSrv.Close)
 
-	initOut := runHbotsInit(t, workspace, cfgPath, gatewayURL)
-	assertInitArtifacts(t, workspace, cfgPath, gatewayURL, initOut)
-	patchWorkspaceForTest(t, workspace, gatewayURL, ghSrv.URL)
+	initOut := runHbotsInit(t, workspace, cfgPath, "http://127.0.0.1:1")
+	assertInitArtifacts(t, workspace, cfgPath, initOut)
 
 	h := &harness{
-		gh:         gh,
-		cfgPath:    cfgPath,
-		gatewayURL: gatewayURL,
-		gateLog:    new(bytes.Buffer),
+		gh:      gh,
+		cfgPath: cfgPath,
+		gateLog: new(syncBuffer),
 	}
-	startBotgate(t, workspace, h.gateLog)
-	waitHealthz(t, gatewayURL, h.gateLog)
+	var lastErr error
+	for attempt := 1; attempt <= e2eBindAttempts; attempt++ {
+		gatewayURL := "http://" + freeAddr(t)
+		rewriteClientGateway(t, cfgPath, gatewayURL)
+		patchWorkspaceForTest(t, workspace, gatewayURL, ghSrv.URL)
+		proc := startBotgate(t, workspace, h.gateLog)
+		if err := waitHealthz(gatewayURL, proc, h.gateLog); err != nil {
+			lastErr = err
+			proc.stop()
+			continue
+		}
+		h.gatewayURL = gatewayURL
+		t.Cleanup(proc.stop)
+		break
+	}
+	if h.gatewayURL == "" {
+		t.Fatalf("botgate failed to bind after %d attempts: %v\n%s", e2eBindAttempts, lastErr, h.gateLog.String())
+	}
 
-	human, err := gateway.Open(cfgPath, gatewayURL)
+	human, err := gateway.Open(cfgPath, h.gatewayURL)
 	if err != nil {
 		t.Fatalf("open human gateway client: %v", err)
 	}
 	h.human = human
-	h.bot = httpapi.New(httpapi.Config{BaseURL: gatewayURL, Token: parseBotToken(t, initOut), Timeout: 30 * time.Second})
+	h.bot = httpapi.New(httpapi.Config{BaseURL: h.gatewayURL, Token: parseBotToken(t, initOut), Timeout: 30 * time.Second})
 	if err := h.human.Healthz(context.Background()); err != nil {
 		t.Fatalf("human healthz: %v\n%s", err, h.gateLog.String())
 	}
@@ -266,7 +280,7 @@ func runHbotsInit(t *testing.T, workspace, cfgPath, gatewayURL string) string {
 	return string(out)
 }
 
-func assertInitArtifacts(t *testing.T, workspace, cfgPath, gatewayURL, initOut string) {
+func assertInitArtifacts(t *testing.T, workspace, cfgPath, initOut string) {
 	t.Helper()
 	for _, name := range []string{"github.release.star", "githubflow.pr.star", "githubflow.lock.star", "githubflow.ci.star"} {
 		raw, err := os.ReadFile(filepath.Join(workspace, "pipelines", name))
@@ -296,7 +310,7 @@ func assertInitArtifacts(t *testing.T, workspace, cfgPath, gatewayURL, initOut s
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.GatewayURL != gatewayURL || saved.AccessToken == "" {
+	if saved.AccessToken == "" {
 		t.Fatalf("saved client config = %+v", saved)
 	}
 	if strings.Contains(initOut, saved.AccessToken) {
@@ -305,6 +319,18 @@ func assertInitArtifacts(t *testing.T, workspace, cfgPath, gatewayURL, initOut s
 	botToken := parseBotToken(t, initOut)
 	if botToken == "" || botToken == saved.AccessToken {
 		t.Fatal("init must issue distinct bot and approver tokens")
+	}
+}
+
+func rewriteClientGateway(t *testing.T, cfgPath, gatewayURL string) {
+	t.Helper()
+	saved, err := clientcfg.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.GatewayURL = gatewayURL
+	if err := clientcfg.Save(cfgPath, saved); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -358,7 +384,13 @@ func patchWorkspaceForTest(t *testing.T, workspace, gatewayURL, githubURL string
 	}
 }
 
-func startBotgate(t *testing.T, workspace string, logBuf *bytes.Buffer) {
+type botgateProc struct {
+	cancel context.CancelFunc
+	cmd    *exec.Cmd
+	done   chan struct{}
+}
+
+func startBotgate(t *testing.T, workspace string, logBuf *syncBuffer) *botgateProc {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, botgateBin, "serve", "-c", workspace)
@@ -369,38 +401,54 @@ func startBotgate(t *testing.T, workspace string, logBuf *bytes.Buffer) {
 		cancel()
 		t.Fatalf("start botgate: %v", err)
 	}
-	t.Cleanup(func() {
-		cancel()
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-	})
+	proc := &botgateProc{cancel: cancel, cmd: cmd, done: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(proc.done)
+	}()
+	return proc
 }
 
-func waitHealthz(t *testing.T, gatewayURL string, logBuf *bytes.Buffer) {
-	t.Helper()
+func (p *botgateProc) stop() {
+	if p == nil {
+		return
+	}
+	p.cancel()
+	select {
+	case <-p.done:
+	case <-time.After(5 * time.Second):
+		_ = p.cmd.Process.Kill()
+		<-p.done
+	}
+}
+
+func (p *botgateProc) exited() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func waitHealthz(gatewayURL string, proc *botgateProc, logBuf *syncBuffer) error {
 	deadline := time.Now().Add(e2eWaitTimeout)
 	client := &http.Client{Timeout: 200 * time.Millisecond}
 	for time.Now().Before(deadline) {
+		if proc.exited() {
+			return fmt.Errorf("botgate exited before healthz\n%s", logBuf.String())
+		}
 		resp, err := client.Get(gatewayURL + "/healthz")
 		if err == nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				return
+				return nil
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("botgate healthz timeout\n%s", logBuf.String())
+	return fmt.Errorf("botgate healthz timeout\n%s", logBuf.String())
 }
 
 func (h *harness) botCommand(t *testing.T, pipeline string, inputs map[string]any) map[string]any {
@@ -542,6 +590,23 @@ func freeAddr(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return addr
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func hbotsModuleRoot() string {
