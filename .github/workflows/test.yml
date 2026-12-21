@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_call:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -17,6 +21,7 @@ jobs:
   test:
     name: 代码检查和测试
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: 检出代码仓库
         uses: actions/checkout@v7
