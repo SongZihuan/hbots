@@ -803,6 +803,141 @@ func TestSettleCancelRevertsWithDetachedContext(t *testing.T) {
 	}
 }
 
+func TestSettleCancelDuringMergeRevertsAndRetries(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var hang atomic.Bool
+	hang.Store(true)
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	inner := mock.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/merge") && hang.Load() {
+			_, _ = io.Copy(io.Discard, r.Body)
+			once.Do(func() { close(started) })
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	db := filepath.Join(t.TempDir(), "githubflow.db")
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{DBPath: db, APIBaseURL: srv.URL}, srv.Client())
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, fn := range reg.bg {
+			_ = fn(ctx, nil)
+		}
+	})
+	st, err := ghsvc.OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.PutFlow(context.Background(), &ghsvc.FlowRecord{
+		ID: "flow-merge-cancel", Status: ghsvc.StatusApproved, AutoSettle: true, Mode: ghsvc.ModeRelease, MergeMethod: "squash",
+		Lock: ghsvc.ApprovalLock{Action: ghsvc.ActionMerge, Owner: "acme", Name: "app", PRNumber: 12, HeadSHA: testSHA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := reg.steps["githubflow.settle"].Execute(ctx, gate.StepSpec{
+			Type: "githubflow.settle", Config: map[string]any{"flow_id": "flow-merge-cancel", "token": secretRef("gh")},
+		}, testState())
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("merge request did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancelled merge to return error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled merge did not return")
+	}
+	got, err := st.GetFlow(context.Background(), "flow-merge-cancel")
+	if err != nil || got.Status != ghsvc.StatusApproved {
+		t.Fatalf("cancelled merge must revert to approved, got %+v err=%v", got, err)
+	}
+	hang.Store(false)
+	out, err := execStep(t, reg, "githubflow.settle", map[string]any{"flow_id": "flow-merge-cancel", "token": secretRef("gh")})
+	if err != nil || out["status"] != "executed" || mock.mergeHits.Load() != 1 {
+		t.Fatalf("retry after cancelled merge: %#v err=%v hits=%d", out, err, mock.mergeHits.Load())
+	}
+}
+
+func TestSettleDeadlineDuringMergeRevertsToApproved(t *testing.T) {
+	release := make(chan struct{})
+	mock := &mockGitHub{}
+	mock.prSHA.Store(testSHA)
+	inner := mock.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/merge") {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	db := filepath.Join(t.TempDir(), "githubflow.db")
+	b := githubflowbinding.NewWithConfig(githubflowbinding.Config{DBPath: db, APIBaseURL: srv.URL}, srv.Client())
+	reg := &captureReg{steps: map[string]plugin.StepExecutor{}}
+	if err := b.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for _, fn := range reg.bg {
+			_ = fn(ctx, nil)
+		}
+	})
+	st, err := ghsvc.OpenStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.PutFlow(context.Background(), &ghsvc.FlowRecord{
+		ID: "flow-merge-deadline", Status: ghsvc.StatusApproved, AutoSettle: true, Mode: ghsvc.ModeRelease, MergeMethod: "squash",
+		Lock: ghsvc.ApprovalLock{Action: ghsvc.ActionMerge, Owner: "acme", Name: "app", PRNumber: 12, HeadSHA: testSHA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := reg.steps["githubflow.settle"].Execute(ctx, gate.StepSpec{
+		Type: "githubflow.settle", Config: map[string]any{"flow_id": "flow-merge-deadline", "token": secretRef("gh")},
+	}, testState()); err == nil {
+		t.Fatal("expected deadline during merge to return error")
+	}
+	got, err := st.GetFlow(context.Background(), "flow-merge-deadline")
+	if err != nil || got.Status != ghsvc.StatusApproved {
+		t.Fatalf("deadline during merge must revert to approved, got %+v err=%v", got, err)
+	}
+}
+
 func TestReleaseNotifyUsesInjectedNotifier(t *testing.T) {
 	mock := &mockGitHub{}
 	mock.prSHA.Store(testSHA)

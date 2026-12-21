@@ -294,6 +294,28 @@ func TestNotifySigningSecretEnvIsTrimmed(t *testing.T) {
 	}
 }
 
+func TestNotifyNotifyLocalAdapterRedactsIdempotentInbox(t *testing.T) {
+	b, steps := mount(t, notifybinding.Config{Adapter: "local"})
+	payload := map[string]any{"flow_id": "ghf_1", "token": "leak-me", "title": "ship it"}
+	if err := b.Notify(context.Background(), "human-approver", "pr_release_approval", payload); err != nil {
+		t.Fatalf("local Notify: %v", err)
+	}
+	if err := b.Notify(context.Background(), "human-approver", "pr_release_approval", payload); err != nil {
+		t.Fatalf("idempotent Notify: %v", err)
+	}
+	pulled, err := steps["notify.pull"].Execute(context.Background(), gate.StepSpec{}, &plugin.StepState{Vars: stubVars{actor: "human-approver"}})
+	if err != nil {
+		t.Fatalf("notify.pull: %v", err)
+	}
+	raw, _ := json.Marshal(pulled["messages"])
+	if strings.Count(string(raw), `"flow_id":"ghf_1"`) != 1 {
+		t.Fatalf("expected one inbox row after idempotent notify, got %s", raw)
+	}
+	if strings.Contains(string(raw), "leak-me") || !strings.Contains(string(raw), notify.RedactedPlaceholder) {
+		t.Fatalf("notify payload was not redacted: %s", raw)
+	}
+}
+
 func TestNotifySendLocalAdapterPersistsInboxWithoutWebhook(t *testing.T) {
 	_, steps := mount(t, notifybinding.Config{Adapter: "local"})
 	out, err := steps["notify.send"].Execute(context.Background(), gate.StepSpec{Config: map[string]any{
