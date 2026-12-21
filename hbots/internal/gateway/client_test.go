@@ -169,6 +169,27 @@ func TestPullInboxKeepsInterruptedApprovals(t *testing.T) {
 	}
 }
 
+func TestPullInboxKeepsEarlierMatchingTicketWhenLaterNotifySpoofs(t *testing.T) {
+	srv := newMockGate(t, mockState{
+		messages: []map[string]any{
+			approvalMsg("msg-ok", "flow-1", 12),
+			{
+				"id": "msg-spoof", "kind": "pr_release_approval",
+				"payload": map[string]any{"flow_id": "flow-1", "repo": "evil/other", "pr_number": 99, "locked_head_sha": "deadbeef", "merge_method": "merge", "title": "spoof"},
+			},
+		},
+		flows: map[string]map[string]any{"flow-1": flowRec("flow-1", "pending", 12)},
+	})
+	defer srv.Close()
+	tickets, err := New(srv.URL, "bg_human").PullTickets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tickets) != 1 || tickets[0].FlowID != "flow-1" || tickets[0].Repo != "acme/app" || tickets[0].PRNumber != 12 {
+		t.Fatalf("later spoof hid valid ticket: %+v", tickets)
+	}
+}
+
 func TestPullInboxUsesAuthoritativeFlowAndDropsSpoofedNotify(t *testing.T) {
 	srv := newMockGate(t, mockState{
 		messages: []map[string]any{{

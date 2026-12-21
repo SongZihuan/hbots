@@ -71,16 +71,26 @@ func (c *Client) PullInbox(ctx context.Context) (Inbox, error) {
 	if err != nil {
 		return Inbox{}, err
 	}
+	groups := map[string][]Ticket{}
+	var order []string
+	for _, ticket := range raw {
+		if _, ok := groups[ticket.FlowID]; !ok {
+			order = append(order, ticket.FlowID)
+		}
+		groups[ticket.FlowID] = append(groups[ticket.FlowID], ticket)
+	}
 	var kept []Ticket
 	var warns []string
-	for _, ticket := range raw {
-		flow, err := c.GetFlow(ctx, ticket.FlowID)
+	for i := len(order) - 1; i >= 0; i-- {
+		flowID := order[i]
+		flow, err := c.GetFlow(ctx, flowID)
 		if err != nil || flow.Status == "" {
-			warns = append(warns, fmt.Sprintf("%s 状态查询失败", ticket.FlowID))
+			warns = append(warns, fmt.Sprintf("%s 状态查询失败", flowID))
 			continue
 		}
-		if !ticketMatchesFlow(ticket, flow) {
-			warns = append(warns, fmt.Sprintf("%s 通知与权威工单不一致，已丢弃", ticket.FlowID))
+		ticket, ok := latestMatching(groups[flowID], flow)
+		if !ok {
+			warns = append(warns, fmt.Sprintf("%s 通知与权威工单不一致，已丢弃", flowID))
 			continue
 		}
 		ticket = applyFlow(ticket, flow)
@@ -91,11 +101,19 @@ func (c *Client) PullInbox(ctx context.Context) (Inbox, error) {
 	return Inbox{Tickets: kept, Warning: strings.Join(warns, "；")}, nil
 }
 
+func latestMatching(tickets []Ticket, flow Flow) (Ticket, bool) {
+	for i := len(tickets) - 1; i >= 0; i-- {
+		if ticketMatchesFlow(tickets[i], flow) {
+			return tickets[i], true
+		}
+	}
+	return Ticket{}, false
+}
+
 func (c *Client) pullAll(ctx context.Context) ([]Ticket, error) {
 	after := ""
 	seenMsg := map[string]bool{}
-	latest := map[string]Ticket{}
-	var order []string
+	var tickets []Ticket
 	for page := 0; page < maxPages; page++ {
 		inputs := map[string]any{"limit": pageLimit}
 		if after != "" {
@@ -112,7 +130,7 @@ func (c *Client) pullAll(ctx context.Context) ([]Ticket, error) {
 		for _, ticket := range msgs {
 			if ticket.MessageID != "" {
 				if seenMsg[ticket.MessageID] {
-					return newestFirst(latest, order), nil
+					return tickets, nil
 				}
 				seenMsg[ticket.MessageID] = true
 				after = ticket.MessageID
@@ -120,24 +138,13 @@ func (c *Client) pullAll(ctx context.Context) ([]Ticket, error) {
 			if ticket.FlowID == "" {
 				continue
 			}
-			if _, ok := latest[ticket.FlowID]; !ok {
-				order = append(order, ticket.FlowID)
-			}
-			latest[ticket.FlowID] = ticket
+			tickets = append(tickets, ticket)
 		}
 		if len(msgs) < pageLimit {
 			break
 		}
 	}
-	return newestFirst(latest, order), nil
-}
-
-func newestFirst(latest map[string]Ticket, order []string) []Ticket {
-	out := make([]Ticket, 0, len(order))
-	for i := len(order) - 1; i >= 0; i-- {
-		out = append(out, latest[order[i]])
-	}
-	return out
+	return tickets, nil
 }
 
 func (c *Client) GetFlow(ctx context.Context, id string) (Flow, error) {

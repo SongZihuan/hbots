@@ -62,6 +62,9 @@ func (m inboxModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notice = msg.text + "，但刷新列表失败：" + msg.err.Error()
 				m.errText = msg.err.Error()
 				m.tickets = dropTicket(m.tickets, msg.actedID)
+				if m.selected >= len(m.tickets) {
+					m.selected = max(0, len(m.tickets)-1)
+				}
 			} else {
 				m.errText, m.notice = msg.err.Error(), ""
 			}

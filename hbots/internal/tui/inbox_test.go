@@ -83,6 +83,24 @@ func TestStaleRefreshDoesNotOverrideAction(t *testing.T) {
 	}
 }
 
+func TestRefreshFailureClampsSelectionAfterDroppingLastTicket(t *testing.T) {
+	first := sampleTicket()
+	second := sampleTicket()
+	second.FlowID, second.Title, second.PRNumber = "flow-2", "second pr", 13
+	api := &fakeAPI{tickets: []gateway.Ticket{first, second}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m.selected = 1
+	api.pullErr = errString("gateway down")
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	if m.selected < 0 || m.selected >= len(m.tickets) {
+		t.Fatalf("selected=%d tickets=%d", m.selected, len(m.tickets))
+	}
+	if m.current() == nil || m.current().FlowID != "flow-1" {
+		t.Fatalf("expected remaining ticket to stay selectable, got %+v selected=%d", m.tickets, m.selected)
+	}
+}
+
 func TestRefreshFailureKeepsSuccessfulAction(t *testing.T) {
 	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, pullErr: errString("gateway down")}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
