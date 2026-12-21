@@ -21,12 +21,18 @@ var workspaceFS embed.FS
 
 var pluginDefaultDB = map[string]string{"auth": "./data/auth.db", "kv": "./data/kv.db", "channel": "./data/inbox.db", "work": "./data/works.db", "cron": "./data/cron.db", "notify": "./data/notify.db", "githubflow": "./data/githubflow.db"}
 
+// ResolveWorkspace returns the directory InitWorkspace will actually use.
+func ResolveWorkspace(dir string) string {
+	if dir = filepath.Clean(strings.TrimSpace(dir)); dir == "" || dir == "." {
+		return defaultWorkspace
+	}
+	return dir
+}
+
 // InitWorkspace writes the production workspace skeleton and initializes the Core database.
 // Existing config.yaml and pipeline files are left unchanged.
 func InitWorkspace(ctx context.Context, dir string) (string, error) {
-	if dir = filepath.Clean(strings.TrimSpace(dir)); dir == "" || dir == "." {
-		dir = defaultWorkspace
-	}
+	dir = ResolveWorkspace(dir)
 	for _, sub := range []string{"data", "pipelines"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			return "", err

@@ -77,11 +77,15 @@ func Save(path string, cfg Config) error {
 		return err
 	}
 	dir := filepath.Dir(path)
+	_, statErr := os.Stat(dir)
+	created := os.IsNotExist(statErr)
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, dirMode); err != nil {
-		return err
+	if created || filepath.Base(dir) == ".hbots" {
+		if err := os.Chmod(dir, dirMode); err != nil {
+			return err
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
@@ -147,6 +151,9 @@ func checkPerms(path string) error {
 		return fmt.Errorf("客户端配置文件权限必须为 0600：%s", path)
 	}
 	dir := filepath.Dir(path)
+	if filepath.Base(dir) != ".hbots" {
+		return nil
+	}
 	dinfo, err := os.Stat(dir)
 	if err != nil {
 		return err

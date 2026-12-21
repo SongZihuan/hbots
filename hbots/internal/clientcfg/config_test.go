@@ -64,6 +64,49 @@ func TestSaveAndLoadRejectOutOfBandSecrets(t *testing.T) {
 	}
 }
 
+func TestSaveChmodsNewlyCreatedParentDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fresh-client")
+	path := filepath.Join(dir, "config.yaml")
+	if err := Save(path, Config{AccessToken: "bg_human"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("new parent perm = %o, want 0700", info.Mode().Perm())
+	}
+}
+
+func TestSaveDoesNotChmodSharedParentDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	if err := Save(path, Config{AccessToken: "bg_human"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("shared parent perm = %o, want 0755", info.Mode().Perm())
+	}
+	finfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finfo.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %o, want 0600", finfo.Mode().Perm())
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestResolvePathPrefersFlagThenEnv(t *testing.T) {
 	t.Setenv("HBOTS_CONFIG", "/tmp/from-env.yaml")
 	got, err := ResolvePath("/tmp/from-flag.yaml")
