@@ -14,6 +14,8 @@
 | `env.githubflow.lock` | 否 | 写入审批锁，锁定仓库、PR 号、精确 `head_sha` 与目标环境或发版 tag |
 | `env.githubflow.approve` / `env.githubflow.reject` | 否 | 仅允许把 `pending` 流转为 `approved` / `rejected`。示例流水线要求调用方具备 `ops-approver` 或 `admin` 角色 |
 | `env.githubflow.execute` | 否 | 仅在 flow 为 `approved` 时合并或发版；当前 SHA 与锁定 SHA 不一致则拒绝 |
+| `env.githubflow.release` | 否 | 受理 PR 放行：写入 `polling` 工单并立即返回 `flow_id`。后台按 `poll_interval` / `poll_timeout` 轮询当前 `head_sha` 的检查与可合并性 |
+| `env.githubflow.settle` | 否 | 审批通过后用锁定 SHA 执行 `VerifyReady`；通过则合并，失败则标记 `failed` 并通知 Bot |
 
 GitHub Token 与 webhook secret 只接受 `SecretRef` 标记，明文入参直接拒绝。返回值、日志与持久化数据不含 Token 明文。`api_base_url` 只读取插件配置，默认 `https://api.github.com`；流水线与调用方都不能改写出站地址。
 
@@ -26,6 +28,9 @@ plugins:
     config:
       db_path: ./data/githubflow.db
       api_base_url: ""          # 留空则使用 https://api.github.com；仅运维配置，禁止流水线覆盖
+      poll_interval: 15s        # Check Runs 轮询间隔
+      poll_timeout: 30m         # 轮询超时后以 poll_timeout 通知 Bot
+      approver_target: human-approver
 ```
 
 不要把 GitHub Token 或 webhook secret 写进仓库或 `config.yaml`。进程启动前导出环境变量即可：
@@ -85,4 +90,6 @@ return env.githubflow.accept(
 )
 ```
 
-工作区模板与 Demo 工作区均提供 `githubflow.pr` / `ci` / `get` / `lock` / `approve` / `reject` / `execute` / `accept`。`githubflow.snapshot` / `checks` / `verify_ready` 已注册为只读 Step，供后续放行流水线复用。
+工作区模板与 Demo 工作区均提供 `github.release` 以及 `githubflow.pr` / `ci` / `get` / `lock` / `approve` / `reject` / `execute` / `accept`。`githubflow.snapshot` / `checks` / `verify_ready` 为只读 Step。
+
+`github.release` 只接受 `pr_number` 与可选 `merge_method`（`merge` / `squash` / `rebase`），仓库 `owner` / `name` 钉在脚本内。调用后立即返回 `flow_id`，Agent 无需等待 CI。检查仍为 `pending` 或 `mergeability_unknown` 时继续等待且不通知人类；失败、超时、草稿、非打开或冲突时通过 `notify` 通知触发 Bot。全绿后锁定 SHA，并向审批人推送网关直接从 GitHub 拉取的防欺骗工单。`githubflow.approve` 会二次校验后静默合并，成功不通知 Bot；SHA 变化、冲突或检查异常以及 `githubflow.reject` 都会把结构化原因推回 Bot。

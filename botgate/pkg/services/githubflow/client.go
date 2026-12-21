@@ -27,6 +27,13 @@ const (
 	ReasonMergeabilityUnknown               = "mergeability_unknown"
 )
 
+func PollWait(reason string) bool {
+	return reason == ReasonChecksPending || reason == ReasonMergeabilityUnknown
+}
+func PollStop(reason string) bool {
+	return reason == ReasonChecksFailed || reason == ReasonPRNotOpen || reason == ReasonPRDraft || reason == ReasonMergeConflict
+}
+
 type Client struct {
 	baseURL string
 	http    *http.Client

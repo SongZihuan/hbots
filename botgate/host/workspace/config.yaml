@@ -39,3 +39,4 @@ plugins:
     enabled: true
     config:
       db_path: ./data/githubflow.db
+      approver_target: human-approver

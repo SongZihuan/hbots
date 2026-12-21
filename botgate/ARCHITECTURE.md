@@ -91,7 +91,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `plugins/cron/` | **内置 Cron 插件** | 自带独立 `cron.db`（记录创建者 `owner`），注册 `cron.create`/`cron.list`/`cron.delete`（删除强制校验归属），进程内直调 `Gate.Command()`。 | **仅依赖 `pkg/gate`、`pkg/plugin`** |
 | `plugins/channel/` | **内置 Channel/通知插件（薄适配层）** | 封装 `pkg/services/channel`：始终先落本地 `inbox.db` 保证不丢消息，配置可选 `endpoint` 时尽力推送实时 SSE 通知；注册 `channel.send` 与 `inbox.list` Steps。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/channel`** |
 | `plugins/notify/` | **内置 Notify 连接器插件（薄适配层）** | 封装 `pkg/services/notify`：出站人审/Bot 推送、HMAC 回调验签，并用独立 `notify.db` 提供按 `actor_id` 隔离的 `notify.pull`；注册 `notify.send` / `notify.verify` / `notify.pull`。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/notify`、`pkg/services/channel`** |
-| `plugins/githubflow/` | **内置 GitHubFlow 连接器插件（薄适配层）** | 封装 `pkg/services/githubflow`：PR 防欺骗快照、Check Runs/Commit Statuses 汇总、合并前二次校验、Webhook 验签、审批锁，以及审批通过后的合并与发版；注册 `githubflow.pr` / `snapshot` / `ci` / `checks` / `verify_ready` / `get` / `accept` / `lock` / `approve` / `reject` / `execute`。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/githubflow`** |
+| `plugins/githubflow/` | **内置 GitHubFlow 连接器插件（薄适配层）** | 封装 `pkg/services/githubflow`：PR 防欺骗快照、Check Runs/Commit Statuses 汇总、合并前二次校验、Webhook 验签、审批锁，以及审批通过后的合并与发版；注册 `githubflow.pr` / `snapshot` / `ci` / `checks` / `verify_ready` / `get` / `accept` / `lock` / `approve` / `reject` / `execute` / `release` / `settle`，并由受管后台任务轮询放行工单。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/githubflow`** |
 | `internal/validate/` | **外置静态校验** | 只读检查 `config.yaml`、`*.star` 语法与已启用插件 step，并用 AST 扫描 `guard*` 是否调用 `env.auth.verify`（或文件含 `# botgate:allow-unauthenticated`）。不启动 Engine，不向 Core 引入鉴权。 | `internal/config` + `internal/internal/pipeline` + `go.starlark.net/syntax` |
 | `cmd/botgate/` | **运维 CLI 入口** | 提供生产命令 `init` / `serve` / `validate` / `token`。`client.go` 预留给后续极简客户端。Demo 与 TUI 已迁至 `hbots`。默认鉴权守卫只存在于 `validate` / CI 静态检查层，微内核继续零鉴权。 | `internal/app` + `internal/validate` |
 | `tests/` | **端到端集成测试** | 独立于 `internal/` 之外，装配真实插件验证同步/异步流水线、重启恢复、Cron、嵌套配额与动态密文撤销。 | `internal/engine` + `plugins/*` |
@@ -144,7 +144,8 @@ Core 不再内置可匿名直调的系统流水线，仅暴露内部 Steps `env.
 | `inbox.list` | `env.inbox.list` | Query | 拉取当前 Agent 的收件箱历史消息 |
 | `notify.send` / `notify.pull` / `notify.verify` | `env.notify.*` | Command / Query | 出站人审或 Bot 通知、按身份拉取 Notify 收件箱、校验回调签名 |
 | `githubflow.pr` / `githubflow.snapshot` / `githubflow.ci` / `githubflow.checks` / `githubflow.verify_ready` / `githubflow.get` | `env.githubflow.*` | Query | 读取已钉死仓库的 PR 快照与检查结论、合并前二次校验，或按 `flow_id` 查看审批锁 |
-| `githubflow.lock` / `approve` / `reject` / `execute` / `accept` | `env.githubflow.*` | Command | 写入审批锁、批准或拒绝、按锁定 SHA 合并或发版、校验 GitHub Webhook |
+| `github.release` | `env.githubflow.release` | Command | 受理已钉死仓库的 PR 放行，立即返回 `flow_id`，后台轮询 Check Runs |
+| `githubflow.lock` / `approve` / `reject` / `execute` / `accept` | `env.githubflow.*` | Command | 写入审批锁、批准后二次校验并静默合并、驳回并通知 Bot、按锁定 SHA 合并或发版、校验 GitHub Webhook |
 | `cron.create` / `cron.list` / `cron.delete` | `env.cron.*` | Command / Query | 动态管理 Cron 定时调度（`cron.delete` 校验创建者 `owner` 归属） |
 
 ---
