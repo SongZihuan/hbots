@@ -4,7 +4,7 @@
 
 HBots 承接人类侧交互：本地初始化、通知收件与审批入口。它通过 BotGate 的标准 HTTP API 与网关通信，不接管 Bot 的大脑与推理运行时。
 
-当前提供 `hbots init`、`hbots tui`、`hbots demo` 与交互式 TUI。运维与 Agent 专用能力仍由 [BotGate](../botgate/README.md) 提供。
+当前提供 `hbots init`、`hbots token`、`hbots tui`、`hbots demo` 与交互式 TUI。网关进程、静态校验与 HTTP 客户端仍由 [BotGate](../botgate/README.md) 的 `serve` / `validate` / `client` 提供。
 
 ## 人类客户端配置（`~/.hbots/`）
 
@@ -30,7 +30,21 @@ go run ./cmd/hbots init --repo owner/name --workspace ./.botgate --url http://12
 4. 把网关地址与审批人 Token 写入 `~/.hbots/config.yaml`（`0600`）
 5. 在终端打印 Bot Token（仅一次），并提示在服务端导出 `GITHUB_TOKEN` 后运行 `botgate serve`
 
-未传 `--repo` 时，交互终端会提示输入 `owner/name`。初始化后的工作区可通过 `botgate validate`。
+未传 `--repo` 时，交互终端会提示输入 `owner/name`。初始化后的工作区可通过 `botgate validate`。明文 Token 只在 `hbots init` 与 `hbots token issue` 当时打印，不经过 `auth.issue` 流水线。
+
+## 对称 Token 管理
+
+```bash
+hbots token issue  -c ./.botgate --subject ops --scope human
+hbots token list   -c ./.botgate
+hbots token revoke -c ./.botgate --id <token_id>
+hbots token delete -c ./.botgate --id <token_id>
+
+# 也可直接指向 auth 数据库、其所在目录，或 tokens.json
+hbots token list --store ./.botgate/data/auth.db
+```
+
+`issue` / `list` / `revoke` / `delete` 直接读写工作区 auth 数据库旁边的 `tokens.json`（只存哈希）。`--store` 指定该数据库文件、其所在目录或 `tokens.json`；省略时用 `-c`，或在当前目录的 `config.yaml` / `./.botgate/config.yaml` 中解析 `plugins.auth.config.db_path`。`list` 只打印 id、subject、scope 与吊销状态。流水线侧保留无明文的 `auth.me`（以及既有的 `auth.update`）；不提供会回执明文的签发流水线。
 
 服务端启动示例：
 

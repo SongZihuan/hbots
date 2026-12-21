@@ -156,7 +156,7 @@ def run(ctx, inputs, env):
 
 ## 生产环境 CLI
 
-生产入口与 Demo 隔离。`botgate init` 会创建独立工作区（默认 `./.botgate/`），写入相对路径的 `config.yaml`、数据目录与带 `env.auth.verify` 的起步流水线，并随机签发一枚初始 Token。配置与示例中不含硬编码明文密钥；明文 Token 只在签发当时打印一次。
+生产入口与 Demo 隔离。`botgate init` 会创建独立工作区（默认 `./.botgate/`），写入相对路径的 `config.yaml`、数据目录与带 `env.auth.verify` 的起步流水线，并随机签发一枚初始 Token。配置与示例中不含硬编码明文密钥；明文 Token 只在签发当时打印一次。后续签发、列表、吊销与删除使用 [`hbots token`](../hbots/README.md)，不经过流水线，避免审计回执带上明文。
 
 ```bash
 make test && make build
@@ -170,12 +170,6 @@ make test && make build
 # 启动核心 HTTP 服务与插件宿主；SIGINT/SIGTERM 触发优雅关闭
 # 可加 --validate 做启动前预检
 ./bin/botgate serve -c ./.botgate/config.yaml --validate
-
-# 身份 Token 管理（列表只输出脱敏元信息）
-./bin/botgate token issue  -c ./.botgate --subject ops --scope human
-./bin/botgate token list   -c ./.botgate
-./bin/botgate token revoke -c ./.botgate --id <token_id>
-./bin/botgate token delete -c ./.botgate --id <token_id>
 
 # 生产 HTTP 客户端（面向运维脚本与 Agent；stdout 为 JSON）
 export BOTGATE_URL=http://127.0.0.1:8080
@@ -216,7 +210,7 @@ pipeline(
 
 ## 快速开始
 
-BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `token` / `client`。交互式 Demo 与 TUI 已迁至 [HBots](../hbots/README.md) 的 `hbots demo`。
+BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `client`。身份 Token 管理在 [HBots](../hbots/README.md) 的 `hbots token`；交互式 Demo 与 TUI 在 `hbots demo`。
 
 ```bash
 make test && make build
