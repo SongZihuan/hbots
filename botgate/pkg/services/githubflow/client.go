@@ -443,8 +443,12 @@ func lockBroken(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "does not match approved SHA") || strings.Contains(err.Error(), "returned 409"))
 }
 func finishFlow(ctx context.Context, st *Store, id string, status ApprovalStatus, reason string) (*FlowRecord, error) {
-	if _, err := st.UpdateFlowIf(ctx, id, StatusApproved, status, reason); err != nil {
+	if ok, err := st.UpdateFlowIf(ctx, id, StatusApproved, status, reason); err != nil {
 		return nil, err
+	} else if !ok {
+		if _, err := st.UpdateFlowIf(ctx, id, StatusSettling, status, reason); err != nil {
+			return nil, err
+		}
 	}
 	got, err := st.GetFlow(ctx, id)
 	if err != nil {
@@ -465,7 +469,7 @@ func ExecuteApproved(ctx context.Context, st *Store, cli *Client, token, flowID,
 	if rec.Status == StatusExecuted {
 		return rec, nil
 	}
-	if rec.Status != StatusApproved {
+	if rec.Status != StatusApproved && rec.Status != StatusSettling {
 		return nil, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, flowID, rec.Status)
 	}
 	lock := rec.Lock

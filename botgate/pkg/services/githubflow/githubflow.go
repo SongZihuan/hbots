@@ -31,13 +31,15 @@ const (
 	StatusPending, StatusApproved  ApprovalStatus = "pending", "approved"
 	StatusRejected, StatusExecuted ApprovalStatus = "rejected", "executed"
 	StatusFailed, StatusPolling    ApprovalStatus = "failed", "polling"
+	StatusSettling                 ApprovalStatus = "settling"
 	ReasonPollTimeout                             = "poll_timeout"
 	ReasonHumanRejected                           = "human_rejected"
 	ReasonMergeFailed                             = "merge_failed"
+	ModeRelease                                   = "release"
 )
 
 func (s ApprovalStatus) Valid() bool {
-	return s == StatusPending || s == StatusApproved || s == StatusRejected || s == StatusExecuted || s == StatusFailed || s == StatusPolling
+	return s == StatusPending || s == StatusApproved || s == StatusRejected || s == StatusExecuted || s == StatusFailed || s == StatusPolling || s == StatusSettling
 }
 
 type Repo struct{ Owner, Name string }
@@ -75,11 +77,16 @@ type Event struct {
 type FlowRecord struct {
 	ID, DedupKey, DeliveryID, Reason                  string
 	Requester, MergeMethod, BotTarget, ApproverTarget string
-	RunnerToken                                       string `json:"runner_token,omitempty"`
+	Approver, Mode                                    string
+	AutoSettle                                        bool
 	Lock                                              ApprovalLock
 	Status                                            ApprovalStatus
 	TicketSent                                        bool
 	PollDeadline, CreatedAt, UpdatedAt                time.Time
+}
+
+func (r *FlowRecord) ReleaseLoop() bool {
+	return r != nil && (r.AutoSettle || r.Mode == ModeRelease)
 }
 
 func isCommitSHA(s string) bool {
@@ -245,27 +252,77 @@ func (s *Store) PutFlow(ctx context.Context, rec *FlowRecord) (*FlowRecord, erro
 	}
 	return s.GetFlowByDedupKey(ctx, rec.DedupKey)
 }
-func (s *Store) SaveFlow(ctx context.Context, rec *FlowRecord) error {
+func (s *Store) SaveFlowIf(ctx context.Context, rec *FlowRecord, from ApprovalStatus) (bool, error) {
+	if rec == nil || strings.TrimSpace(rec.ID) == "" || !rec.Status.Valid() || !from.Valid() {
+		return false, fmt.Errorf("%w: flow id and valid status are required", gate.ErrInvalidState)
+	}
 	db, err := s.conn()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if rec == nil || strings.TrimSpace(rec.ID) == "" || !rec.Status.Valid() {
-		return fmt.Errorf("%w: flow id and valid status are required", gate.ErrInvalidState)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var payload string
+	if err = tx.QueryRowContext(ctx, `SELECT payload FROM flows WHERE id = ?`, rec.ID).Scan(&payload); errors.Is(err, sql.ErrNoRows) {
+		return false, gate.ErrNotFound
+	} else if err != nil {
+		return false, err
+	}
+	var cur FlowRecord
+	if err := json.Unmarshal([]byte(payload), &cur); err != nil {
+		return false, err
+	}
+	if cur.Status != from {
+		return false, nil
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	payload, err := json.Marshal(rec)
+	raw, err := json.Marshal(rec)
 	if err != nil {
-		return err
+		return false, err
 	}
-	res, err := db.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(payload), rec.ID)
+	if _, err = tx.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(raw), rec.ID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+func (s *Store) MarkTicketSentIf(ctx context.Context, id string, from ApprovalStatus) (bool, error) {
+	if strings.TrimSpace(id) == "" || !from.Valid() {
+		return false, fmt.Errorf("%w: flow id and valid status are required", gate.ErrInvalidState)
+	}
+	db, err := s.conn()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return gate.ErrNotFound
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }()
+	var payload string
+	if err = tx.QueryRowContext(ctx, `SELECT payload FROM flows WHERE id = ?`, id).Scan(&payload); errors.Is(err, sql.ErrNoRows) {
+		return false, gate.ErrNotFound
+	} else if err != nil {
+		return false, err
+	}
+	var rec FlowRecord
+	if err := json.Unmarshal([]byte(payload), &rec); err != nil {
+		return false, err
+	}
+	if rec.Status != from {
+		return false, nil
+	}
+	rec.TicketSent, rec.UpdatedAt = true, time.Now().UTC()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE flows SET payload = ? WHERE id = ?`, string(raw), id); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 func (s *Store) ListFlows(ctx context.Context) ([]*FlowRecord, error) {
 	db, err := s.conn()

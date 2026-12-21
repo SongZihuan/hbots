@@ -61,12 +61,9 @@ func (e *stepExec) release(ctx context.Context, step gate.StepSpec, state *plugi
 	if err != nil {
 		return nil, err
 	}
-	actor, runner := "", ""
+	actor := ""
 	if state != nil && state.Vars != nil {
 		actor, _ = state.Vars.Get(ctx, "runner", "actor_id")
-	}
-	if state != nil && state.Secrets != nil {
-		runner, _ = state.Secrets.Get(ctx, "runner", "token")
 	}
 	botTarget := str(first(step, state, "bot_target"))
 	if botTarget == "" {
@@ -78,10 +75,10 @@ func (e *stepExec) release(ctx context.Context, step gate.StepSpec, state *plugi
 	}
 	id := fmt.Sprintf("ghf_%d", time.Now().UnixNano())
 	rec, err := e.b.store.PutFlow(ctx, &ghsvc.FlowRecord{
-		ID: id, Status: ghsvc.StatusPolling, Requester: actor, MergeMethod: method, BotTarget: botTarget, ApproverTarget: approver, RunnerToken: runner,
-		PollDeadline: time.Now().UTC().Add(e.b.cfg.PollTimeout),
-		Lock:         ghsvc.ApprovalLock{Action: ghsvc.ActionMerge, Owner: repo.Owner, Name: repo.Name, PRNumber: n, HeadSHA: pr.HeadSHA},
-		DedupKey:     fmt.Sprintf("release:%s/%s:%d:%d", repo.Owner, repo.Name, n, time.Now().UnixNano()),
+		ID: id, Status: ghsvc.StatusPolling, Requester: actor, MergeMethod: method, BotTarget: botTarget, ApproverTarget: approver,
+		Mode: ghsvc.ModeRelease, AutoSettle: true, PollDeadline: time.Now().UTC().Add(e.b.cfg.PollTimeout),
+		Lock:     ghsvc.ApprovalLock{Action: ghsvc.ActionMerge, Owner: repo.Owner, Name: repo.Name, PRNumber: n, HeadSHA: pr.HeadSHA},
+		DedupKey: fmt.Sprintf("release:%s/%s:%d:%d", repo.Owner, repo.Name, n, time.Now().UnixNano()),
 	})
 	if err != nil {
 		return nil, err
@@ -106,17 +103,38 @@ func (e *stepExec) settle(ctx context.Context, step gate.StepSpec, state *plugin
 	if err != nil {
 		return nil, err
 	}
-	if rec.Status == ghsvc.StatusExecuted {
+	if rec.Status == ghsvc.StatusExecuted || rec.Status == ghsvc.StatusFailed {
 		return flowOut(rec), nil
 	}
-	if rec.Status != ghsvc.StatusApproved {
+	if rec.Status != ghsvc.StatusApproved && rec.Status != ghsvc.StatusSettling {
 		return nil, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, id, rec.Status)
+	}
+	if rec.Status == ghsvc.StatusApproved {
+		ok, err := e.b.store.UpdateFlowIf(ctx, id, ghsvc.StatusApproved, ghsvc.StatusSettling, "settling")
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return e.waitSettled(ctx, id)
+		}
+		rec.Status = ghsvc.StatusSettling
+	} else {
+		return e.waitSettled(ctx, id)
 	}
 	ready, err := e.b.client.VerifyReady(ctx, token, rec.Lock.Owner, rec.Lock.Name, rec.Lock.PRNumber, rec.Lock.HeadSHA)
 	if err != nil {
-		return e.failNotify(ctx, rec, ghsvc.ReasonMergeFailed, err.Error())
+		_, _ = e.b.store.UpdateFlowIf(ctx, rec.ID, ghsvc.StatusSettling, ghsvc.StatusApproved, "retry")
+		return nil, err
 	}
 	if !ready.Ready {
+		if ready.Reason == ghsvc.ReasonPRNotOpen {
+			if pr, getErr := e.b.client.GetPR(ctx, token, rec.Lock.Owner, rec.Lock.Name, rec.Lock.PRNumber); getErr == nil && pr.Merged && strings.EqualFold(pr.HeadSHA, rec.Lock.HeadSHA) {
+				got, execErr := ghsvc.ExecuteApproved(ctx, e.b.store, e.b.client, token, id, rec.MergeMethod)
+				if execErr == nil {
+					return flowOut(got), nil
+				}
+			}
+		}
 		return e.failNotify(ctx, rec, ready.Reason, readyDetail(ready))
 	}
 	method := rec.MergeMethod
@@ -134,14 +152,48 @@ func (e *stepExec) settle(ctx context.Context, step gate.StepSpec, state *plugin
 	return flowOut(got), nil
 }
 
+func (e *stepExec) waitSettled(ctx context.Context, id string) (map[string]any, error) {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, err := e.b.store.GetFlow(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if rec.Status == ghsvc.StatusExecuted || rec.Status == ghsvc.StatusFailed {
+			return flowOut(rec), nil
+		}
+		if rec.Status != ghsvc.StatusSettling {
+			return nil, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, id, rec.Status)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	rec, err := e.b.store.GetFlow(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return flowOut(rec), nil
+}
+
 func (e *stepExec) failNotify(ctx context.Context, rec *ghsvc.FlowRecord, reason, details string) (map[string]any, error) {
-	_, _ = e.b.store.UpdateFlowIf(ctx, rec.ID, rec.Status, ghsvc.StatusFailed, reason)
+	from := rec.Status
+	if from != ghsvc.StatusSettling && from != ghsvc.StatusApproved {
+		from = ghsvc.StatusSettling
+	}
+	_, _ = e.b.store.UpdateFlowIf(ctx, rec.ID, from, ghsvc.StatusFailed, reason)
 	got, err := e.b.store.GetFlow(ctx, rec.ID)
 	if err != nil {
-		got = rec
-		got.Status, got.Reason = ghsvc.StatusFailed, reason
+		return nil, err
 	}
-	e.b.notifyBot(ctx, got, reason, details)
+	if got.Status == ghsvc.StatusExecuted {
+		return flowOut(got), nil
+	}
+	if got.Status == ghsvc.StatusFailed {
+		e.b.notifyBot(ctx, got, reason, details)
+	}
 	return flowOut(got), nil
 }
 
@@ -161,7 +213,7 @@ func (b *Binding) pollOnce(ctx context.Context) {
 		case ghsvc.StatusPolling:
 			b.pollFlow(ctx, rec)
 		case ghsvc.StatusPending, ghsvc.StatusFailed:
-			if !rec.TicketSent && rec.BotTarget != "" {
+			if !rec.TicketSent && rec.ReleaseLoop() {
 				b.deliverPending(ctx, rec)
 			}
 		}
@@ -189,15 +241,18 @@ func (b *Binding) pollFlow(ctx context.Context, rec *ghsvc.FlowRecord) {
 	}
 	switch {
 	case ready.Ready:
-		rec.Lock.HeadSHA, rec.Status, rec.Reason = pr.HeadSHA, ghsvc.StatusPending, ""
-		if err := b.store.SaveFlow(ctx, rec); err != nil {
+		next := *rec
+		next.Lock.HeadSHA, next.Status, next.Reason = pr.HeadSHA, ghsvc.StatusPending, ""
+		ok, err := b.store.SaveFlowIf(ctx, &next, ghsvc.StatusPolling)
+		if err != nil || !ok {
 			return
 		}
-		b.deliverPending(ctx, rec)
+		b.deliverPending(ctx, &next)
 	case ghsvc.PollWait(ready.Reason):
 		if rec.Lock.HeadSHA != pr.HeadSHA {
-			rec.Lock.HeadSHA = pr.HeadSHA
-			_ = b.store.SaveFlow(ctx, rec)
+			next := *rec
+			next.Lock.HeadSHA = pr.HeadSHA
+			_, _ = b.store.SaveFlowIf(ctx, &next, ghsvc.StatusPolling)
 		}
 	case ghsvc.PollStop(ready.Reason):
 		b.finishPoll(ctx, rec, ready.Reason, readyDetail(ready))
@@ -205,9 +260,15 @@ func (b *Binding) pollFlow(ctx context.Context, rec *ghsvc.FlowRecord) {
 }
 
 func (b *Binding) finishPoll(ctx context.Context, rec *ghsvc.FlowRecord, reason, details string) {
-	rec.Status, rec.Reason = ghsvc.StatusFailed, reason
-	_ = b.store.SaveFlow(ctx, rec)
-	b.notifyBot(ctx, rec, reason, details)
+	ok, err := b.store.UpdateFlowIf(ctx, rec.ID, ghsvc.StatusPolling, ghsvc.StatusFailed, reason)
+	if err != nil || !ok {
+		return
+	}
+	got, err := b.store.GetFlow(ctx, rec.ID)
+	if err != nil {
+		return
+	}
+	b.notifyBot(ctx, got, reason, details)
 }
 
 func (b *Binding) deliverPending(ctx context.Context, rec *ghsvc.FlowRecord) {
@@ -223,9 +284,8 @@ func (b *Binding) deliverPending(ctx context.Context, rec *ghsvc.FlowRecord) {
 			"locked_head_sha": rec.Lock.HeadSHA, "changed_files": pr.ChangedFiles, "additions": pr.Additions, "deletions": pr.Deletions,
 			"merge_method": rec.MergeMethod, "checks_summary": checksSummary(st),
 		}
-		if b.notify(ctx, rec, rec.ApproverTarget, "pr_release_approval", payload) {
-			rec.TicketSent = true
-			_ = b.store.SaveFlow(ctx, rec)
+		if b.notify(ctx, rec.ApproverTarget, "pr_release_approval", payload) {
+			_, _ = b.store.MarkTicketSentIf(ctx, rec.ID, ghsvc.StatusPending)
 		}
 		return
 	}
@@ -239,22 +299,27 @@ func (b *Binding) notifyBot(ctx context.Context, rec *ghsvc.FlowRecord, reason, 
 	if rec.Status == ghsvc.StatusRejected {
 		payload["reason"] = ghsvc.ReasonHumanRejected
 	}
-	if b.notify(ctx, rec, rec.BotTarget, "pr_release_failed", payload) {
-		rec.TicketSent = true
-		_ = b.store.SaveFlow(ctx, rec)
+	if b.notify(ctx, rec.BotTarget, "pr_release_failed", payload) {
+		_, _ = b.store.MarkTicketSentIf(ctx, rec.ID, rec.Status)
 	}
 }
 
-func (b *Binding) notify(ctx context.Context, rec *ghsvc.FlowRecord, to, kind string, payload map[string]any) bool {
-	b.mu.Lock()
-	g := b.gate
-	b.mu.Unlock()
-	if g == nil || strings.TrimSpace(to) == "" || rec.RunnerToken == "" {
+func (b *Binding) notify(ctx context.Context, to, kind string, payload map[string]any) bool {
+	if strings.TrimSpace(to) == "" {
 		return false
 	}
-	_, err := g.Command(ctx, gate.ExecuteRequest{PipelineName: "notify.send", Inputs: map[string]any{"to": to, "kind": kind, "payload": payload}, Secrets: map[string]string{"token": rec.RunnerToken}})
+	if b.inbox == nil {
+		return false
+	}
+	b.mu.Lock()
+	err := b.inbox.Open()
+	b.mu.Unlock()
 	if err != nil {
-		log.Printf("[githubflow] notify %s -> %s: %v", rec.ID, to, err)
+		log.Printf("[githubflow] notify inbox: %v", err)
+		return false
+	}
+	if _, err := b.inbox.Send(ctx, to, kind, payload); err != nil {
+		log.Printf("[githubflow] notify %s: %v", to, err)
 		return false
 	}
 	return true

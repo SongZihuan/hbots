@@ -2,7 +2,7 @@ pipeline(
     name = "githubflow.approve",
     kind = "command",
     mode = "sync",
-    description = "批准放行工单后二次校验锁定 SHA，通过则静默合并",
+    description = "批准审批锁；仅 github.release 放行闭环会自动二次校验并静默合并",
     inputs = {"flow_id": "string", "reason": "string"},
 )
 
@@ -15,11 +15,13 @@ def guard(ctx, inputs, env):
     return True
 
 def run(ctx, inputs, env):
-    env.githubflow.approve(
+    rec = env.githubflow.approve(
         flow_id = inputs["flow_id"],
         reason = inputs.get("reason", ""),
     )
-    return env.githubflow.settle(
-        flow_id = inputs["flow_id"],
-        token = ctx.secret("env", "GITHUB_TOKEN"),
-    )
+    if rec.get("auto_settle") == True or rec.get("mode") == "release":
+        return env.githubflow.settle(
+            flow_id = inputs["flow_id"],
+            token = ctx.secret("env", "GITHUB_TOKEN"),
+        )
+    return rec

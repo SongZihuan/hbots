@@ -10,6 +10,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
 	ghsvc "github.com/SongZihuan/hbots/botgate/pkg/services/githubflow"
 )
 
@@ -20,6 +21,7 @@ type Binding struct {
 	closed bool
 	client *ghsvc.Client
 	gate   gate.Gate
+	inbox  *channelsvc.Service
 	tokens sync.Map
 	wake   chan struct{}
 }
@@ -30,10 +32,11 @@ type Config struct {
 	PollInterval   time.Duration `koanf:"poll_interval" json:"poll_interval" yaml:"poll_interval"`
 	PollTimeout    time.Duration `koanf:"poll_timeout" json:"poll_timeout" yaml:"poll_timeout"`
 	ApproverTarget string        `koanf:"approver_target" json:"approver_target" yaml:"approver_target"`
+	NotifyDBPath   string        `koanf:"notify_db_path" json:"notify_db_path" yaml:"notify_db_path"`
 }
 
 func DefaultConfig() Config {
-	return Config{DBPath: "./data/githubflow.db", PollInterval: 15 * time.Second, PollTimeout: 30 * time.Minute, ApproverTarget: "human-approver"}
+	return Config{DBPath: "./data/githubflow.db", PollInterval: 15 * time.Second, PollTimeout: 30 * time.Minute, ApproverTarget: "human-approver", NotifyDBPath: "./data/notify.db"}
 }
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
@@ -58,7 +61,10 @@ func NewWithConfig(cfg Config, hc *http.Client) *Binding {
 	if strings.TrimSpace(cfg.ApproverTarget) == "" {
 		cfg.ApproverTarget = def.ApproverTarget
 	}
-	return &Binding{cfg: cfg, client: ghsvc.NewClient(cfg.APIBaseURL, hc), wake: make(chan struct{}, 1)}
+	if strings.TrimSpace(cfg.NotifyDBPath) == "" {
+		cfg.NotifyDBPath = def.NotifyDBPath
+	}
+	return &Binding{cfg: cfg, client: ghsvc.NewClient(cfg.APIBaseURL, hc), inbox: channelsvc.New(cfg.NotifyDBPath), wake: make(chan struct{}, 1)}
 }
 func (b *Binding) Name() string { return "githubflow" }
 func (b *Binding) Register(r plugin.Registrar) error {
@@ -92,6 +98,11 @@ func (b *Binding) close() (err error) {
 	b.closed = true
 	if b.store != nil {
 		err, b.store = b.store.Close(), nil
+	}
+	if b.inbox != nil {
+		if closeErr := b.inbox.Close(); err == nil {
+			err = closeErr
+		}
 	}
 	return err
 }
@@ -191,7 +202,17 @@ func (e *stepExec) transition(ctx context.Context, step gate.StepSpec, state *pl
 	if err != nil {
 		return nil, err
 	}
+	if ok && to == ghsvc.StatusApproved && state != nil && state.Vars != nil {
+		if actor, _ := state.Vars.Get(ctx, "runner", "actor_id"); actor != "" && rec.Approver == "" {
+			rec.Approver = actor
+			_, _ = e.b.store.SaveFlowIf(ctx, rec, ghsvc.StatusApproved)
+			rec, _ = e.b.store.GetFlow(ctx, id)
+		}
+	}
 	if !ok && rec.Status != to {
+		if to == ghsvc.StatusApproved && rec.ReleaseLoop() && (rec.Status == ghsvc.StatusExecuted || rec.Status == ghsvc.StatusSettling || rec.Status == ghsvc.StatusFailed) {
+			return flowOut(rec), nil
+		}
 		return nil, fmt.Errorf("%w: flow %s is %s", gate.ErrInvalidState, id, rec.Status)
 	}
 	return flowOut(rec), nil
@@ -353,7 +374,7 @@ func payloadBytes(v any) ([]byte, error) {
 	return nil, fmt.Errorf("%w: payload must be the raw webhook body", gate.ErrInvalidState)
 }
 func flowOut(rec *ghsvc.FlowRecord) map[string]any {
-	return map[string]any{"flow_id": rec.ID, "status": string(rec.Status), "reason": rec.Reason, "dedup_key": rec.DedupKey, "action": rec.Lock.Action, "owner": rec.Lock.Owner, "repo": rec.Lock.Name, "pr_number": rec.Lock.PRNumber, "head_sha": rec.Lock.HeadSHA, "environment": rec.Lock.Environment, "release_tag": rec.Lock.ReleaseTag, "merge_method": rec.MergeMethod, "bot_target": rec.BotTarget, "approver_target": rec.ApproverTarget, "requester": rec.Requester}
+	return map[string]any{"flow_id": rec.ID, "status": string(rec.Status), "reason": rec.Reason, "dedup_key": rec.DedupKey, "action": rec.Lock.Action, "owner": rec.Lock.Owner, "repo": rec.Lock.Name, "pr_number": rec.Lock.PRNumber, "head_sha": rec.Lock.HeadSHA, "environment": rec.Lock.Environment, "release_tag": rec.Lock.ReleaseTag, "merge_method": rec.MergeMethod, "bot_target": rec.BotTarget, "approver_target": rec.ApproverTarget, "requester": rec.Requester, "approver": rec.Approver, "mode": rec.Mode, "auto_settle": rec.AutoSettle}
 }
 func prOut(pr *ghsvc.PR) map[string]any {
 	var mergeable any

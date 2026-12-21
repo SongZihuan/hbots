@@ -375,3 +375,31 @@ func TestStoreReleaseTagDedupAndConcurrentStatus(t *testing.T) {
 		t.Fatalf("concurrent updates left inconsistent flow: %+v", got)
 	}
 }
+
+func TestSaveFlowIfAndTicketSentDoNotClobberAdvancedStatus(t *testing.T) {
+	st := openTestStore(t, ":memory:")
+	ctx := context.Background()
+	rec := &githubflow.FlowRecord{
+		ID: "flow-cas", Status: githubflow.StatusPending, AutoSettle: true, Mode: githubflow.ModeRelease,
+		Lock: githubflow.ApprovalLock{Action: githubflow.ActionMerge, Owner: "acme", Name: "app", PRNumber: 12, HeadSHA: "aaa111"},
+	}
+	if _, err := st.PutFlow(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.UpdateFlowIf(ctx, "flow-cas", githubflow.StatusPending, githubflow.StatusApproved, "lgtm"); err != nil || !ok {
+		t.Fatalf("approve cas: ok=%v err=%v", ok, err)
+	}
+	stale := *rec
+	stale.Status = githubflow.StatusPending
+	stale.TicketSent = true
+	if ok, err := st.SaveFlowIf(ctx, &stale, githubflow.StatusPending); err != nil || ok {
+		t.Fatalf("stale save must not clobber approved: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.MarkTicketSentIf(ctx, "flow-cas", githubflow.StatusPending); err != nil || ok {
+		t.Fatalf("ticket mark must require pending: ok=%v err=%v", ok, err)
+	}
+	got, err := st.GetFlow(ctx, "flow-cas")
+	if err != nil || got.Status != githubflow.StatusApproved || got.TicketSent {
+		t.Fatalf("advanced status overwritten: %+v err=%v", got, err)
+	}
+}
