@@ -132,6 +132,20 @@ func TestClientQueryAndCommandRequireToken(t *testing.T) {
 	}
 }
 
+func TestClientBlankTokenFlagDoesNotFallBackToEnv(t *testing.T) {
+	t.Setenv("BOTGATE_TOKEN", testClientToken)
+	out, err := runCLI(t, "client", "query", "auth.me", "--token", "  ")
+	if err == nil {
+		t.Fatalf("blank --token should fail closed, got:\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "missing token") {
+		t.Fatalf("expected missing token error, got %v", err)
+	}
+	if strings.Contains(out+err.Error(), testClientToken) {
+		t.Fatalf("blank token error leaked env token: out=%s err=%v", out, err)
+	}
+}
+
 func TestClientNon2xxExitsWithErrorWithoutLeakingToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
