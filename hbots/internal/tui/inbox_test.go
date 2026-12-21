@@ -66,6 +66,57 @@ func TestRejectAsksReasonThenRefreshes(t *testing.T) {
 	}
 }
 
+func TestStaleRefreshDoesNotOverrideAction(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	staleID := m.reqID
+	m.reqID++
+	m.busy = true
+	next, _ := m.Update(resultMsg{reqID: staleID, tickets: []gateway.Ticket{sampleTicket()}, err: errString("stale")})
+	m = next.(inboxModel)
+	if !m.busy {
+		t.Fatal("stale refresh cleared busy")
+	}
+	if strings.Contains(m.View(), "stale") {
+		t.Fatalf("stale refresh overwrote state:\n%s", m.View())
+	}
+}
+
+func TestRefreshFailureKeepsSuccessfulAction(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, pullErr: errString("gateway down")}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	api.pullErr = nil
+	m = applyInit(t, m)
+	api.pullErr = errString("gateway down")
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	view := m.View()
+	if !strings.Contains(view, "已批准") || !strings.Contains(view, "刷新列表失败") || !strings.Contains(view, "gateway down") {
+		t.Fatalf("missing success+refresh failure:\n%s", view)
+	}
+	if strings.Contains(view, "ship it") {
+		t.Fatalf("acted ticket should leave local inbox:\n%s", view)
+	}
+}
+
+func TestInterruptedApprovalStaysActionable(t *testing.T) {
+	ticket := sampleTicket()
+	ticket.Status = "approved"
+	api := &fakeAPI{tickets: []gateway.Ticket{ticket}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	if !strings.Contains(m.View(), "[approved]") {
+		t.Fatalf("approved ticket missing:\n%s", m.View())
+	}
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	if api.approved != "flow-1" {
+		t.Fatalf("retry approve=%q", api.approved)
+	}
+	if !strings.Contains(m.View(), "已批准") {
+		t.Fatalf("missing retry result:\n%s", m.View())
+	}
+}
+
 func TestActionErrorIsShown(t *testing.T) {
 	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, approveErr: errString("guard denied")}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
@@ -91,16 +142,20 @@ type fakeAPI struct {
 	rejected   string
 	reason     string
 	approveErr error
+	pullErr    error
 }
 
-func (f *fakeAPI) PullTickets(context.Context) ([]gateway.Ticket, error) {
+func (f *fakeAPI) PullInbox(context.Context) (gateway.Inbox, error) {
+	if f.pullErr != nil {
+		return gateway.Inbox{}, f.pullErr
+	}
 	out := make([]gateway.Ticket, 0, len(f.tickets))
 	for _, t := range f.tickets {
-		if t.Status == "" || t.Status == "pending" {
+		if t.Status == "" || t.Status == "pending" || t.Status == "approved" || t.Status == "settling" {
 			out = append(out, t)
 		}
 	}
-	return out, nil
+	return gateway.Inbox{Tickets: out}, nil
 }
 
 func (f *fakeAPI) GetFlow(_ context.Context, flowID string) (gateway.Flow, error) {

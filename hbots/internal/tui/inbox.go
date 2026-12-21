@@ -12,7 +12,7 @@ import (
 )
 
 type API interface {
-	PullTickets(context.Context) ([]gateway.Ticket, error)
+	PullInbox(context.Context) (gateway.Inbox, error)
 	GetFlow(context.Context, string) (gateway.Flow, error)
 	Approve(context.Context, string, string) (gateway.Flow, error)
 	Reject(context.Context, string, string) (gateway.Flow, error)
@@ -27,11 +27,15 @@ type inboxModel struct {
 	reason          string
 	notice, errText string
 	busy            bool
+	reqID           int
 }
 type resultMsg struct {
+	reqID   int
 	text    string
 	tickets []gateway.Ticket
+	warning string
 	err     error
+	actedID string
 }
 
 func Run(ctx context.Context, api API, gatewayURL string) error {
@@ -39,22 +43,31 @@ func Run(ctx context.Context, api API, gatewayURL string) error {
 	return err
 }
 func newInbox(ctx context.Context, api API, gatewayURL string) inboxModel {
-	return inboxModel{ctx: ctx, api: api, gatewayURL: gatewayURL}
+	return inboxModel{ctx: ctx, api: api, gatewayURL: gatewayURL, reqID: 1}
 }
-func (m inboxModel) Init() tea.Cmd { return m.pull() }
+func (m inboxModel) Init() tea.Cmd { return m.pull(m.reqID) }
 
 func (m inboxModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case resultMsg:
+		if msg.reqID != m.reqID {
+			return m, nil
+		}
 		m.busy = false
 		if msg.text != "" {
 			m.mode, m.notice, m.reason = 0, msg.text, ""
 		}
 		if msg.err != nil {
-			m.errText, m.notice = msg.err.Error(), ""
+			if msg.text != "" {
+				m.notice = msg.text + "，但刷新列表失败：" + msg.err.Error()
+				m.errText = msg.err.Error()
+				m.tickets = dropTicket(m.tickets, msg.actedID)
+			} else {
+				m.errText, m.notice = msg.err.Error(), ""
+			}
 			return m, nil
 		}
-		m.errText, m.tickets = "", msg.tickets
+		m.errText, m.tickets = msg.warning, msg.tickets
 		if m.selected >= len(m.tickets) {
 			m.selected = max(0, len(m.tickets)-1)
 		}
@@ -97,14 +110,15 @@ func (m inboxModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if m.current() != nil {
 			m.mode = 1
-			return m, m.refreshSelected()
+			m.reqID++
+			return m, m.refreshSelected(m.reqID)
 		}
 	case "esc":
 		m.mode = 0
 	case "a":
 		return m.act(true)
 	case "r":
-		if m.current() != nil {
+		if t := m.current(); t != nil && t.Status == "pending" {
 			m.mode, m.reason = 2, ""
 		}
 	}
@@ -116,8 +130,12 @@ func (m inboxModel) act(approve bool) (tea.Model, tea.Cmd) {
 	if t == nil || m.busy {
 		return m, nil
 	}
+	if approve && t.Status != "pending" && t.Status != "approved" && t.Status != "settling" {
+		return m, nil
+	}
 	m.busy = true
-	id, reason := t.FlowID, strings.TrimSpace(m.reason)
+	m.reqID++
+	id, reason, reqID := t.FlowID, strings.TrimSpace(m.reason), m.reqID
 	return m, func() tea.Msg {
 		verb, flow, err := "已驳回", gateway.Flow{}, error(nil)
 		if approve {
@@ -127,20 +145,24 @@ func (m inboxModel) act(approve bool) (tea.Model, tea.Cmd) {
 			flow, err = m.api.Reject(m.ctx, id, reason)
 		}
 		if err != nil {
-			return resultMsg{err: err}
+			return resultMsg{reqID: reqID, err: err}
 		}
-		tickets, pullErr := m.api.PullTickets(m.ctx)
-		return resultMsg{text: fmt.Sprintf("%s %s → %s", verb, flow.FlowID, flow.Status), tickets: tickets, err: pullErr}
+		text := fmt.Sprintf("%s %s → %s", verb, flow.FlowID, flow.Status)
+		inbox, pullErr := m.api.PullInbox(m.ctx)
+		if pullErr != nil {
+			return resultMsg{reqID: reqID, text: text, err: pullErr, actedID: id}
+		}
+		return resultMsg{reqID: reqID, text: text, tickets: inbox.Tickets, warning: inbox.Warning}
 	}
 }
 
-func (m inboxModel) pull() tea.Cmd {
+func (m inboxModel) pull(reqID int) tea.Cmd {
 	return func() tea.Msg {
-		tickets, err := m.api.PullTickets(m.ctx)
-		return resultMsg{tickets: tickets, err: err}
+		inbox, err := m.api.PullInbox(m.ctx)
+		return resultMsg{reqID: reqID, tickets: inbox.Tickets, warning: inbox.Warning, err: err}
 	}
 }
-func (m inboxModel) refreshSelected() tea.Cmd {
+func (m inboxModel) refreshSelected(reqID int) tea.Cmd {
 	t := m.current()
 	if t == nil {
 		return nil
@@ -149,14 +171,28 @@ func (m inboxModel) refreshSelected() tea.Cmd {
 	return func() tea.Msg {
 		flow, err := m.api.GetFlow(m.ctx, id)
 		if err != nil {
-			return resultMsg{err: err}
+			return resultMsg{reqID: reqID, err: err}
 		}
 		for i := range tickets {
-			if tickets[i].FlowID == id && flow.Status != "" {
-				tickets[i].Status = flow.Status
+			if tickets[i].FlowID == id {
+				if flow.Status != "" {
+					tickets[i].Status = flow.Status
+				}
+				if flow.HeadSHA != "" {
+					tickets[i].LockedHeadSHA = flow.HeadSHA
+				}
+				if flow.MergeMethod != "" {
+					tickets[i].MergeMethod = flow.MergeMethod
+				}
+				if flow.PRNumber != 0 {
+					tickets[i].PRNumber = flow.PRNumber
+				}
+				if full := flow.FullName(); full != "" {
+					tickets[i].Repo = full
+				}
 			}
 		}
-		return resultMsg{tickets: tickets}
+		return resultMsg{reqID: reqID, tickets: tickets}
 	}
 }
 func (m inboxModel) current() *gateway.Ticket {
@@ -164,6 +200,19 @@ func (m inboxModel) current() *gateway.Ticket {
 		return nil
 	}
 	return &m.tickets[m.selected]
+}
+
+func dropTicket(tickets []gateway.Ticket, flowID string) []gateway.Ticket {
+	if flowID == "" {
+		return tickets
+	}
+	kept := tickets[:0]
+	for _, t := range tickets {
+		if t.FlowID != flowID {
+			kept = append(kept, t)
+		}
+	}
+	return kept
 }
 
 func (m inboxModel) View() string {

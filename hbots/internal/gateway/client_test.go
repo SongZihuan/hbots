@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,7 +58,7 @@ func TestPullTicketsParsesAntiSpoofPayloadAndLiveStatus(t *testing.T) {
 			"id": "msg-2", "kind": "wakeup", "payload": map[string]any{"event": "ignore"},
 		}},
 		flows: map[string]map[string]any{
-			"flow-1": {"flow_id": "flow-1", "status": "pending", "head_sha": "abc123", "pr_number": 12, "merge_method": "squash"},
+			"flow-1": {"flow_id": "flow-1", "status": "pending", "owner": "acme", "repo": "app", "head_sha": "abc123", "pr_number": 12, "merge_method": "squash"},
 		},
 	})
 	defer srv.Close()
@@ -118,6 +119,109 @@ func TestApproveAndRejectCallGatewayCommands(t *testing.T) {
 	}
 }
 
+func TestPullInboxPaginatesAndShowsNewestFirst(t *testing.T) {
+	var messages []map[string]any
+	flows := map[string]map[string]any{}
+	for i := 1; i <= 51; i++ {
+		id := fmt.Sprintf("msg-%02d", i)
+		flowID := fmt.Sprintf("flow-%02d", i)
+		messages = append(messages, map[string]any{
+			"id": id, "kind": "pr_release_approval",
+			"payload": map[string]any{"flow_id": flowID, "repo": "acme/app", "pr_number": i, "locked_head_sha": "sha", "merge_method": "squash", "title": flowID},
+		})
+		status := "executed"
+		if i == 51 {
+			status = "pending"
+		}
+		flows[flowID] = map[string]any{"flow_id": flowID, "status": status, "owner": "acme", "repo": "app", "pr_number": i, "head_sha": "sha", "merge_method": "squash"}
+	}
+	srv := newMockGate(t, mockState{messages: messages, flows: flows})
+	defer srv.Close()
+	tickets, err := New(srv.URL, "bg_human").PullTickets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tickets) != 1 || tickets[0].FlowID != "flow-51" {
+		t.Fatalf("want newest pending ticket, got %+v", tickets)
+	}
+}
+
+func TestPullInboxKeepsInterruptedApprovals(t *testing.T) {
+	srv := newMockGate(t, mockState{
+		messages: []map[string]any{
+			approvalMsg("msg-a", "flow-a", 1),
+			approvalMsg("msg-b", "flow-b", 2),
+			approvalMsg("msg-c", "flow-c", 3),
+		},
+		flows: map[string]map[string]any{
+			"flow-a": flowRec("flow-a", "approved", 1),
+			"flow-b": flowRec("flow-b", "settling", 2),
+			"flow-c": flowRec("flow-c", "executed", 3),
+		},
+	})
+	defer srv.Close()
+	tickets, err := New(srv.URL, "bg_human").PullTickets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tickets) != 2 || tickets[0].Status != "settling" || tickets[1].Status != "approved" {
+		t.Fatalf("interrupted approvals: %+v", tickets)
+	}
+}
+
+func TestPullInboxUsesAuthoritativeFlowAndDropsSpoofedNotify(t *testing.T) {
+	srv := newMockGate(t, mockState{
+		messages: []map[string]any{{
+			"id": "msg-spoof", "kind": "pr_release_approval",
+			"payload": map[string]any{"flow_id": "flow-1", "repo": "evil/other", "pr_number": 99, "locked_head_sha": "deadbeef", "merge_method": "merge", "title": "spoof"},
+		}},
+		flows: map[string]map[string]any{
+			"flow-1": flowRec("flow-1", "pending", 12),
+		},
+	})
+	defer srv.Close()
+	inbox, err := New(srv.URL, "bg_human").PullInbox(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox.Tickets) != 0 {
+		t.Fatalf("spoofed ticket should be dropped: %+v", inbox.Tickets)
+	}
+	if !strings.Contains(inbox.Warning, "不一致") {
+		t.Fatalf("missing spoof warning: %q", inbox.Warning)
+	}
+}
+
+func TestPullInboxSkipsFailedLookupWithoutPendingFallback(t *testing.T) {
+	srv := newMockGate(t, mockState{
+		messages: []map[string]any{approvalMsg("msg-1", "flow-1", 12)},
+		flows:    map[string]map[string]any{"flow-1": flowRec("flow-1", "executed", 12)},
+		getErr:   map[string]bool{"flow-1": true},
+	})
+	defer srv.Close()
+	inbox, err := New(srv.URL, "bg_human").PullInbox(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox.Tickets) != 0 {
+		t.Fatalf("failed lookup must not show pending: %+v", inbox.Tickets)
+	}
+	if !strings.Contains(inbox.Warning, "状态查询失败") {
+		t.Fatalf("missing lookup warning: %q", inbox.Warning)
+	}
+}
+
+func approvalMsg(id, flowID string, pr int) map[string]any {
+	return map[string]any{
+		"id": id, "kind": "pr_release_approval",
+		"payload": map[string]any{"flow_id": flowID, "repo": "acme/app", "pr_number": pr, "locked_head_sha": "abc123", "merge_method": "squash", "title": "ship it"},
+	}
+}
+
+func flowRec(id, status string, pr int) map[string]any {
+	return map[string]any{"flow_id": id, "status": status, "owner": "acme", "repo": "app", "pr_number": pr, "head_sha": "abc123", "merge_method": "squash"}
+}
+
 func TestClientNeverTouchesSQLiteOrGitHubToken(t *testing.T) {
 	src, err := os.ReadFile("client.go")
 	if err != nil {
@@ -134,6 +238,32 @@ func TestClientNeverTouchesSQLiteOrGitHubToken(t *testing.T) {
 type mockState struct {
 	messages []map[string]any
 	flows    map[string]map[string]any
+	getErr   map[string]bool
+}
+
+func pageMessages(all []map[string]any, inputs map[string]any) []map[string]any {
+	after, _ := inputs["after"].(string)
+	limit := 50
+	if n, ok := inputs["limit"].(float64); ok && n > 0 {
+		limit = int(n)
+	}
+	start := 0
+	if after != "" {
+		for i, msg := range all {
+			if msg["id"] == after {
+				start = i + 1
+				break
+			}
+		}
+	}
+	if start > len(all) {
+		return nil
+	}
+	end := start + limit
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[start:end]
 }
 
 func newMockGate(t *testing.T, state mockState) *httptest.Server {
@@ -161,9 +291,13 @@ func newMockGate(t *testing.T, state mockState) *httptest.Server {
 		var output map[string]any
 		switch {
 		case r.URL.Path == "/v1/query" && req.Pipeline == "notify.pull":
-			output = map[string]any{"messages": state.messages}
+			output = map[string]any{"messages": pageMessages(state.messages, req.Inputs)}
 		case r.URL.Path == "/v1/query" && req.Pipeline == "githubflow.get":
 			id, _ := req.Inputs["flow_id"].(string)
+			if state.getErr[id] {
+				http.Error(w, `{"error":"lookup failed"}`, http.StatusBadGateway)
+				return
+			}
 			output = state.flows[id]
 		case r.URL.Path == "/v1/command" && req.Pipeline == "githubflow.approve":
 			id, _ := req.Inputs["flow_id"].(string)
