@@ -3,7 +3,7 @@ package guide_test
 import (
 	"testing"
 
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/guide"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/guide"
 )
 
 func TestLoadYAMLAndNavigation(t *testing.T) {
@@ -41,8 +41,8 @@ chapters:
 		t.Fatalf("expected s1, got %s", st.CurrentStep().ID)
 	}
 
-	// Completion accepts full pasted command (`botgate demo ...`) as well as short command.
-	st.RecordCommand("botgate demo server init", map[string]string{"work_id": "wrk_99"})
+	// Completion accepts full pasted command (`hbots demo ...`) as well as short command.
+	st.RecordCommand("hbots demo server init", map[string]string{"work_id": "wrk_99"})
 	if !st.IsStepCompleted("s1") {
 		t.Fatalf("expected s1 to be marked complete")
 	}

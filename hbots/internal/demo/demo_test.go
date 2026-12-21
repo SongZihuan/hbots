@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/botgate/internal/demo"
+	"github.com/SongZihuan/hbots/hbots/internal/demo"
 )
 
 func TestInitSandboxAndIdempotency(t *testing.T) {

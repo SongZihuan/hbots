@@ -9,7 +9,7 @@ import (
 )
 
 func testBuildRoot(_ *ExecHooks) *cobra.Command {
-	root := &cobra.Command{Use: "botgate"}
+	root := &cobra.Command{Use: "hbots"}
 	demoCmd := &cobra.Command{Use: "demo", Short: "Demo env"}
 	srvCmd := &cobra.Command{Use: "server", Short: "Server"}
 	srvCmd.AddCommand(&cobra.Command{Use: "init", Short: "Init workspace"})
@@ -67,7 +67,7 @@ func TestCompleterThreeLayers(t *testing.T) {
 	if len(cmdPipe.Items) != 1 || cmdPipe.Items[0].InsertText != "send-notice" {
 		t.Fatalf("expected only send-notice for 'client cmd ', got %#v", cmdPipe.Items)
 	}
-	cmdFull := c.Suggest("botgate demo client cmd ", len("botgate demo client cmd "))
+	cmdFull := c.Suggest("hbots demo client cmd ", len("hbots demo client cmd "))
 	if len(cmdFull.Items) != 1 || cmdFull.Items[0].InsertText != "send-notice" {
 		t.Fatalf("expected only send-notice for pasted full command, got %#v", cmdFull.Items)
 	}

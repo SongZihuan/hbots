@@ -8,7 +8,7 @@ import (
 
 func execute(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	cmd := newRootCmd()
+	cmd := newRootCmd(nil)
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
@@ -22,9 +22,21 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, want := range []string{"hbots", "version", "help"} {
+	for _, want := range []string{"hbots", "version", "demo", "help"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--help output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDemoHelp(t *testing.T) {
+	out, err := execute(t, "demo", "--help")
+	if err != nil {
+		t.Fatalf("demo --help: %v", err)
+	}
+	for _, want := range []string{"demo", "server", "client"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("demo --help output missing %q:\n%s", want, out)
 		}
 	}
 }

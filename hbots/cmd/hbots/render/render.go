@@ -10,10 +10,10 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
 
-	"github.com/SongZihuan/hbots/botgate/internal/demo"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
+	"github.com/SongZihuan/hbots/hbots/internal/demo"
 )
 
 // ResponseMeta supplies CLI context for choosing the most readable renderer.

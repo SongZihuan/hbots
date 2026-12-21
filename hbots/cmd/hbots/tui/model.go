@@ -18,12 +18,12 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/guide"
-	"github.com/SongZihuan/hbots/botgate/cmd/botgate/render"
-	"github.com/SongZihuan/hbots/botgate/internal/demo"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/guide"
+	"github.com/SongZihuan/hbots/hbots/cmd/hbots/render"
+	"github.com/SongZihuan/hbots/hbots/internal/demo"
 )
 
 const hintVisibleRows = 5
@@ -204,7 +204,7 @@ type model struct {
 
 func newModel(ctx context.Context, cfg Config, srvMgr *ServerManager, sseMgr *SSEManager, logBuf *LogBuffer) model {
 	ti := textinput.New()
-	ti.Prompt = lipgloss.NewStyle().Foreground(render.ColorAccent).Bold(true).Render("botgate demo ❯ ")
+	ti.Prompt = lipgloss.NewStyle().Foreground(render.ColorAccent).Bold(true).Render("hbots demo ❯ ")
 	ti.Placeholder = "server init  |  client me --as bot  |  /help"
 	ti.Focus()
 	ti.CharLimit = 1024
@@ -630,7 +630,7 @@ func (m model) handleSubmit() (tea.Model, tea.Cmd) {
 	blockID := m.appendBlock(timelineBlock{
 		timestamp: time.Now().Format("15:04:05"),
 		kind:      "turn",
-		cmdLine:   "botgate " + strings.Join(args, " "),
+		cmdLine:   "hbots " + strings.Join(args, " "),
 		pending:   true,
 	})
 	m.busy = true
@@ -1050,7 +1050,7 @@ func (m *model) attachCommandResult(msg cmdFinishedMsg) {
 		m.appendBlock(timelineBlock{
 			timestamp: time.Now().Format("15:04:05"),
 			kind:      "turn",
-			cmdLine:   "botgate " + strings.Join(msg.args, " "),
+			cmdLine:   "hbots " + strings.Join(msg.args, " "),
 			outputs:   outs,
 		})
 	}
@@ -1258,7 +1258,7 @@ func (m *model) syncLogContent() {
 
 func formatTUIHelp() string {
 	return strings.Join([]string{
-		"TUI controls (use '/' prefix; omit '/' to run commands under `botgate demo`):",
+		"TUI controls (use '/' prefix; omit '/' to run commands under `hbots demo`):",
 		"  /guide [toggle|next|prev|fill|chapter <n>]   Manage interactive guide panel",
 		"  /logs                                       Toggle background server log drawer",
 		"  /raw                                        Toggle raw JSON vs structured cards",

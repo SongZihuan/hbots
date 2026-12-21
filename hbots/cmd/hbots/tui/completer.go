@@ -139,10 +139,11 @@ func (c *Completer) Suggest(input string, cursor int) SuggestionResult {
 		return SuggestionResult{}
 	}
 
-	// Scope introspection under `demo`, stripping optional leading `botgate` / `demo`
-	// while preserving ReplaceStart/ReplaceEnd rune indices in the original input.
+	// Scope introspection under `demo`, stripping optional leading `hbots` /
+	// legacy `botgate` / `demo` while preserving ReplaceStart/ReplaceEnd rune
+	// indices in the original input.
 	completed := tok.Completed
-	if len(completed) > 0 && completed[0] == "botgate" {
+	if len(completed) > 0 && (completed[0] == "hbots" || completed[0] == "botgate") {
 		completed = completed[1:]
 	}
 	if len(completed) > 0 && completed[0] == "demo" {
@@ -322,7 +323,7 @@ func (c *Completer) suggestSubcommands(cmd *cobra.Command, tok ActiveToken) Sugg
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Label < items[j].Label })
 	hint := ""
-	if cmd.Name() != "botgate" && cmd.Short != "" {
+	if cmd.Name() != "hbots" && cmd.Short != "" {
 		hint = cmd.CommandPath() + " — " + cmd.Short
 	}
 	return SuggestionResult{

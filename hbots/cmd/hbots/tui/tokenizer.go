@@ -9,12 +9,12 @@ import (
 // double quotes, and backslash escapes.
 func SplitArgs(input string) ([]string, error) {
 	var (
-		args      []string
-		buf       strings.Builder
-		inToken   bool
-		inSingle  bool
-		inDouble  bool
-		escaped   bool
+		args     []string
+		buf      strings.Builder
+		inToken  bool
+		inSingle bool
+		inDouble bool
+		escaped  bool
 	)
 	for _, r := range input {
 		if escaped {
@@ -61,11 +61,11 @@ func SplitArgs(input string) ([]string, error) {
 	return args, nil
 }
 
-// NormalizeCLIArgs strips an optional leading "botgate" token and ensures the command
-// runs under "demo" so users can type `server init`, `demo server init`, or paste
-// full README commands (`botgate demo server init`) seamlessly.
+// NormalizeCLIArgs strips an optional leading "hbots" (or legacy "botgate") token
+// and ensures the command runs under "demo" so users can type `server init`,
+// `demo server init`, or paste full commands (`hbots demo server init`) seamlessly.
 func NormalizeCLIArgs(args []string) []string {
-	if len(args) > 0 && args[0] == "botgate" {
+	if len(args) > 0 && (args[0] == "hbots" || args[0] == "botgate") {
 		args = args[1:]
 	}
 	if len(args) == 0 {

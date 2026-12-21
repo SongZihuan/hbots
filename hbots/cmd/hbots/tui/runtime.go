@@ -10,9 +10,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/SongZihuan/hbots/botgate/internal/demo"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
+	"github.com/SongZihuan/hbots/hbots/internal/demo"
 )
 
 // ServerState represents the lifecycle state of the embedded demo server.

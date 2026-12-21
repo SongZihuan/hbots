@@ -31,8 +31,8 @@ func TestPromptPrefixAndFixedHintsHeight(t *testing.T) {
 	m.height = 32
 	m.relayout()
 
-	if !strings.Contains(m.input.Prompt, "botgate demo") {
-		t.Fatalf("expected 'botgate demo' prompt, got %q", m.input.Prompt)
+	if !strings.Contains(m.input.Prompt, "hbots demo") {
+		t.Fatalf("expected 'hbots demo' prompt, got %q", m.input.Prompt)
 	}
 	if m.input.Value() != "server " {
 		t.Fatalf("expected initial value 'server ', got %q", m.input.Value())
@@ -68,7 +68,7 @@ func TestPromptPrefixAndFixedHintsHeight(t *testing.T) {
 
 	// Layout order: input bar must appear above hints panel.
 	view := m.View()
-	idxInput := strings.Index(view, "botgate demo")
+	idxInput := strings.Index(view, "hbots demo")
 	idxHints := strings.Index(view, "pipe-00")
 	if idxInput < 0 || idxHints < 0 || idxInput > idxHints {
 		t.Fatalf("expected input box above hints panel (idxInput=%d, idxHints=%d)", idxInput, idxHints)
@@ -201,7 +201,7 @@ func TestTurnBlocksTopSnapAndScrolling(t *testing.T) {
 		id := m.appendBlock(timelineBlock{
 			timestamp: fmt.Sprintf("12:00:%02d", i),
 			kind:      "turn",
-			cmdLine:   fmt.Sprintf("botgate demo client cmd p-%d", i),
+			cmdLine:   fmt.Sprintf("hbots demo client cmd p-%d", i),
 			outputs: []blockOutput{{
 				rendered: "line 1\nline 2\nline 3",
 			}},
