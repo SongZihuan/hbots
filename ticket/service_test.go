@@ -1,0 +1,300 @@
+package ticket_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/SongZihuan/hbots/ticket"
+)
+
+type recordedEvent struct {
+	name     string
+	matchKey string
+	payload  map[string]any
+}
+
+type recordingSink struct {
+	mu     sync.Mutex
+	events []recordedEvent
+}
+
+func (s *recordingSink) Publish(_ context.Context, name, matchKey string, payload map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := map[string]any{}
+	for k, v := range payload {
+		copied[k] = v
+	}
+	s.events = append(s.events, recordedEvent{name: name, matchKey: matchKey, payload: copied})
+	return nil
+}
+
+func (s *recordingSink) snapshot() []recordedEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]recordedEvent, len(s.events))
+	copy(out, s.events)
+	return out
+}
+
+func openService(t *testing.T, sink ticket.EventSink) (*ticket.Service, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ticket.json")
+	svc, err := ticket.Open(ticket.Config{DBPath: path}, sink)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return svc, path
+}
+
+func TestCreateGetListAndSnapshotIsolation(t *testing.T) {
+	svc, _ := openService(t, nil)
+	input := map[string]any{
+		"head_sha":  "abc123",
+		"pr_number": 42,
+		"nested":    map[string]any{"env": "prod"},
+	}
+	created, err := svc.Create("release-approver", "ship api", input)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if created.ID == "" || created.Status != ticket.StatusPending {
+		t.Fatalf("unexpected created ticket: %#v", created)
+	}
+	if created.ApproverRole != "release-approver" || created.Summary != "ship api" {
+		t.Fatalf("unexpected identity fields: %#v", created)
+	}
+	if created.DecidedBy != "" || created.DecisionNote != "" {
+		t.Fatalf("pending ticket should not record a decision: %#v", created)
+	}
+
+	input["head_sha"] = "mutated"
+	input["nested"].(map[string]any)["env"] = "dev"
+	created.Snapshot["head_sha"] = "from-return"
+	created.Snapshot["nested"].(map[string]any)["env"] = "from-return"
+
+	got, err := svc.Get(created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Snapshot["head_sha"] != "abc123" {
+		t.Fatalf("snapshot mutated by caller: %#v", got.Snapshot)
+	}
+	nested, _ := got.Snapshot["nested"].(map[string]any)
+	if nested["env"] != "prod" {
+		t.Fatalf("nested snapshot mutated by caller: %#v", got.Snapshot)
+	}
+
+	other, err := svc.Create("ops", "rotate key", map[string]any{"head_sha": "def"})
+	if err != nil {
+		t.Fatalf("Create other: %v", err)
+	}
+	all, err := svc.List("", "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 tickets, got %d", len(all))
+	}
+	pending, err := svc.List(ticket.StatusPending, "release-approver")
+	if err != nil {
+		t.Fatalf("List filtered: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != created.ID {
+		t.Fatalf("unexpected filtered list: %#v", pending)
+	}
+	if _, err := svc.Get(other.ID); err != nil {
+		t.Fatalf("Get other: %v", err)
+	}
+	if _, err := svc.Create("  ", "missing role", nil); err == nil {
+		t.Fatal("expected empty approver_role to fail")
+	}
+}
+
+func TestApproveRejectFlowAndReentryGuard(t *testing.T) {
+	svc, _ := openService(t, nil)
+	ctx := context.Background()
+	approvedTicket, err := svc.Create("release-approver", "ship api", map[string]any{"head_sha": "abc"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	rejectedTicket, err := svc.Create("release-approver", "hold api", map[string]any{"head_sha": "def"})
+	if err != nil {
+		t.Fatalf("Create reject target: %v", err)
+	}
+
+	approved, err := svc.Approve(ctx, approvedTicket.ID, "alice", []string{"ops", "release-approver"}, "lgtm")
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if approved.Status != ticket.StatusApproved || approved.DecidedBy != "alice" || approved.DecisionNote != "lgtm" {
+		t.Fatalf("unexpected approved ticket: %#v", approved)
+	}
+	if _, err := svc.Approve(ctx, approvedTicket.ID, "alice", []string{"release-approver"}, "again"); err == nil {
+		t.Fatal("expected repeated approve to fail")
+	}
+	if _, err := svc.Reject(ctx, approvedTicket.ID, "alice", []string{"release-approver"}, "no"); err == nil {
+		t.Fatal("expected reject after approve to fail")
+	}
+
+	rejected, err := svc.Reject(ctx, rejectedTicket.ID, "bob", []string{"release-approver"}, "not ready")
+	if err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+	if rejected.Status != ticket.StatusRejected || rejected.DecidedBy != "bob" || rejected.DecisionNote != "not ready" {
+		t.Fatalf("unexpected rejected ticket: %#v", rejected)
+	}
+	if _, err := svc.Reject(ctx, rejectedTicket.ID, "bob", []string{"release-approver"}, "again"); err == nil {
+		t.Fatal("expected repeated reject to fail")
+	}
+	if _, err := svc.Approve(ctx, rejectedTicket.ID, "bob", []string{"release-approver"}, "late"); err == nil {
+		t.Fatal("expected approve after reject to fail")
+	}
+}
+
+func TestApproveRejectRejectsMismatchedRole(t *testing.T) {
+	svc, _ := openService(t, nil)
+	ctx := context.Background()
+	created, err := svc.Create("release-approver", "ship api", map[string]any{"head_sha": "abc"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := svc.Approve(ctx, created.ID, "mallory", []string{"ops"}, "nope"); err == nil {
+		t.Fatal("expected mismatched role approve to fail")
+	}
+	if _, err := svc.Reject(ctx, created.ID, "mallory", []string{"Release-Approver"}, "nope"); err == nil {
+		t.Fatal("expected case-mismatched role reject to fail")
+	}
+	got, err := svc.Get(created.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != ticket.StatusPending {
+		t.Fatalf("unauthorized decision mutated status: %#v", got)
+	}
+}
+
+func TestReloadRestoresTickets(t *testing.T) {
+	svc, path := openService(t, nil)
+	created, err := svc.Create("release-approver", "ship api", map[string]any{"head_sha": "abc", "pr_number": "7"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := svc.Approve(context.Background(), created.ID, "alice", []string{"release-approver"}, "ok"); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600, got %o", info.Mode().Perm())
+	}
+
+	reloaded, err := ticket.Open(ticket.Config{DBPath: path}, nil)
+	if err != nil {
+		t.Fatalf("reload Open: %v", err)
+	}
+	got, err := reloaded.Get(created.ID)
+	if err != nil {
+		t.Fatalf("Get after reload: %v", err)
+	}
+	if got.Status != ticket.StatusApproved || got.DecidedBy != "alice" || got.Snapshot["head_sha"] != "abc" {
+		t.Fatalf("unexpected reloaded ticket: %#v", got)
+	}
+	if _, err := reloaded.Approve(context.Background(), created.ID, "alice", []string{"release-approver"}, "again"); err == nil {
+		t.Fatal("expected reloaded store to reject repeated approve")
+	}
+}
+
+func TestDecisionEventsAndNilSink(t *testing.T) {
+	sink := &recordingSink{}
+	svc, _ := openService(t, sink)
+	ctx := context.Background()
+	approvedTicket, err := svc.Create("release-approver", "ship api", map[string]any{"head_sha": "abc"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	rejectedTicket, err := svc.Create("ops", "rotate key", map[string]any{"head_sha": "def"})
+	if err != nil {
+		t.Fatalf("Create reject target: %v", err)
+	}
+
+	if _, err := svc.Approve(ctx, approvedTicket.ID, "alice", []string{"release-approver"}, "lgtm"); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := svc.Reject(ctx, rejectedTicket.ID, "bob", []string{"ops"}, "hold"); err != nil {
+		t.Fatalf("Reject: %v", err)
+	}
+
+	events := sink.snapshot()
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events, got %#v", events)
+	}
+	assertDecisionEvent(t, events[0], "ticket.approved", approvedTicket.ID, ticket.StatusApproved, "alice", "lgtm", "abc")
+	assertDecisionEvent(t, events[1], "ticket.rejected", rejectedTicket.ID, ticket.StatusRejected, "bob", "hold", "def")
+
+	snap, _ := events[0].payload["snapshot"].(map[string]any)
+	snap["head_sha"] = "tampered"
+	got, err := svc.Get(approvedTicket.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Snapshot["head_sha"] != "abc" {
+		t.Fatal("event payload snapshot must be an isolated copy")
+	}
+
+	nilSvc, _ := openService(t, nil)
+	created, err := nilSvc.Create("ops", "nil sink", map[string]any{"head_sha": "xyz"})
+	if err != nil {
+		t.Fatalf("Create nil sink: %v", err)
+	}
+	if _, err := nilSvc.Approve(ctx, created.ID, "carol", []string{"ops"}, "ok"); err != nil {
+		t.Fatalf("Approve with nil EventSink: %v", err)
+	}
+}
+
+func TestFailedPersistKeepsMemoryState(t *testing.T) {
+	svc, path := openService(t, nil)
+	created, err := svc.Create("ops", "rotate key", map[string]any{"head_sha": "abc"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := svc.Approve(context.Background(), created.ID, "alice", []string{"ops"}, "ok"); err == nil {
+		t.Fatal("expected persist failure")
+	}
+	got, err := svc.Get(created.ID)
+	if err != nil {
+		t.Fatalf("Get after failed persist: %v", err)
+	}
+	if got.Status != ticket.StatusPending || got.DecidedBy != "" {
+		t.Fatalf("failed persist mutated memory: %#v", got)
+	}
+}
+
+func assertDecisionEvent(t *testing.T, ev recordedEvent, name, id, status, actor, note, sha string) {
+	t.Helper()
+	if ev.name != name || ev.matchKey != id {
+		t.Fatalf("unexpected event identity: %#v", ev)
+	}
+	if ev.payload["ticket_id"] != id || ev.payload["status"] != status {
+		t.Fatalf("unexpected event payload: %#v", ev.payload)
+	}
+	if ev.payload["decided_by"] != actor || ev.payload["decision_note"] != note {
+		t.Fatalf("unexpected decision fields: %#v", ev.payload)
+	}
+	snap, ok := ev.payload["snapshot"].(map[string]any)
+	if !ok || snap["head_sha"] != sha {
+		t.Fatalf("unexpected snapshot payload: %#v", ev.payload["snapshot"])
+	}
+}
