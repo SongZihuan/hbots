@@ -35,7 +35,6 @@ func WithVarProvider(namespace string, p plugin.ValueProvider) Option {
 }
 
 // WithSecretProvider registers a namespaced secret provider implemented with public types.
-// Any type with Get(context.Context, string) (string, error) can be passed here.
 func WithSecretProvider(namespace string, p plugin.ValueProvider) Option {
 	return func(o *options) {
 		if namespace != "" && p != nil {

@@ -3,7 +3,6 @@ package plugin
 import "context"
 
 // SecretLookup resolves a secret key from one backend using only standard library types.
-// Downstream secret subsystems can satisfy this interface without importing botgate.
 type SecretLookup interface {
 	Get(ctx context.Context, key string) (string, error)
 }
@@ -32,7 +31,6 @@ type EventHandler interface {
 }
 
 // NotifySink delivers a notification using only standard library types.
-// It is signature-compatible with Notifier so existing plugins keep compiling.
 type NotifySink interface {
 	Notify(ctx context.Context, to, kind string, payload map[string]any) error
 }

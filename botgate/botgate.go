@@ -15,7 +15,6 @@ import (
 const (
 	stateInit = iota
 	stateRunning
-	stateStopped
 	stateClosed
 )
 
@@ -30,7 +29,6 @@ type Instance struct {
 	runDone            chan struct{}
 
 	closeOnce sync.Once
-	closeDone chan struct{}
 	closeErr  error
 }
 
@@ -102,11 +100,6 @@ func (i *Instance) Run(ctx context.Context) error {
 	i.mu.Unlock()
 	defer func() {
 		cancel()
-		i.mu.Lock()
-		if i.state != stateClosed {
-			i.state = stateStopped
-		}
-		i.mu.Unlock()
 		close(done)
 	}()
 
@@ -120,43 +113,35 @@ func (i *Instance) Run(ctx context.Context) error {
 }
 
 // Close stops any active Run, releases plugin background resources, and closes the engine.
-// It is safe to call more than once. A supervised loop may call Close without deadlocking.
+// It is safe to call more than once.
+// Do not call Close from a supervised background task or request handler; cancel the
+// context passed to Run instead, following the same contract as http.Server.Shutdown.
 func (i *Instance) Close() error {
 	if i == nil || i.app == nil {
 		return nil
 	}
-	i.beginClose()
-	if i.app.Supervisor != nil && i.app.Supervisor.InTask() {
-		return nil
-	}
-	<-i.closeDone
-	return i.closeErr
-}
-
-func (i *Instance) beginClose() {
 	i.closeOnce.Do(func() {
-		i.closeDone = make(chan struct{})
 		i.mu.Lock()
 		i.state = stateClosed
 		cancel, done := i.runCancel, i.runDone
-		started := i.backgroundsStarted
 		i.mu.Unlock()
 		if cancel != nil {
 			cancel()
 		}
-		go func() {
-			defer close(i.closeDone)
-			if done != nil {
-				<-done
-			}
-			if !started && i.app.Supervisor != nil {
-				drainCtx, stop := context.WithCancel(context.Background())
-				stop()
-				i.app.Supervisor.StartAsync(drainCtx)
-			}
-			i.closeErr = i.app.Close()
-		}()
+		if done != nil {
+			<-done
+		}
+		i.mu.Lock()
+		started := i.backgroundsStarted
+		i.mu.Unlock()
+		if !started && i.app.Supervisor != nil {
+			drainCtx, stop := context.WithCancel(context.Background())
+			stop()
+			i.app.Supervisor.StartAsync(drainCtx)
+		}
+		i.closeErr = i.app.Close()
 	})
+	return i.closeErr
 }
 
 var _ plugin.BackgroundHost = (*Instance)(nil)
