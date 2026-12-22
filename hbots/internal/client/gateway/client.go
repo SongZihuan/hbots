@@ -236,22 +236,13 @@ func ticketMatchesFlow(ticket Ticket, flow Flow) bool {
 }
 
 // ApplyFlow overlays authoritative githubflow.get fields onto a notify ticket.
+// Locked snapshot fields always come from the flow, including empty values.
 func ApplyFlow(ticket Ticket, flow Flow) Ticket {
-	if flow.FlowID != "" {
-		ticket.FlowID = flow.FlowID
-	}
-	if flow.Status != "" {
-		ticket.Status = flow.Status
-	}
-	if flow.HeadSHA != "" {
-		ticket.LockedHeadSHA = flow.HeadSHA
-	}
-	if flow.MergeMethod != "" {
-		ticket.MergeMethod = flow.MergeMethod
-	}
-	if flow.PRNumber != 0 {
-		ticket.PRNumber = flow.PRNumber
-	}
+	ticket.FlowID = flow.FlowID
+	ticket.Status = flow.Status
+	ticket.LockedHeadSHA = flow.HeadSHA
+	ticket.MergeMethod = flow.MergeMethod
+	ticket.PRNumber = flow.PRNumber
 	if full := flow.FullName(); full != "" {
 		ticket.Repo = full
 	}
@@ -307,7 +298,11 @@ func failureNames(v any) string {
 	}
 	names := make([]string, 0, len(items))
 	for _, item := range items {
-		if name := asString(item["name"]); name != "" {
+		name := asString(item["name"])
+		if name == "" {
+			name = asString(item["Name"])
+		}
+		if name != "" {
 			names = append(names, name)
 		}
 	}
