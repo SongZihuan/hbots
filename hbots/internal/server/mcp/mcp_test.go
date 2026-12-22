@@ -52,4 +52,18 @@ def run(ctx, inputs, env):
 	if h.pipelineVisible("later", "later.star", "bot", []string{"bot"}) {
 		t.Fatal("later static allow list must still hide the pipeline")
 	}
+	branch := "def guard(ctx, inputs, env):\n    if True:\n        env.auth.verify(allowed = [\"role:admin\"])\n    else:\n        env.auth.verify(allowed = [\"role:bot\"])\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "branch.star"), []byte(branch), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !h.pipelineVisible("branch", "branch.star", "bot", []string{"bot"}) {
+		t.Fatal("caller matching one guard branch should still see the pipeline")
+	}
+	commented := "def guard(ctx, inputs, env):\n    env.auth.verify(token = ctx.secret(\"runner\", \"token\"))\n    # allowed = [\"role:admin\"]\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "commented.star"), []byte(commented), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !h.pipelineVisible("commented", "commented.star", "bot", []string{"bot"}) {
+		t.Fatal("commented allow list must not hide the pipeline")
+	}
 }
