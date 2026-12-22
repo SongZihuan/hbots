@@ -66,4 +66,14 @@ def run(ctx, inputs, env):
 	if !h.pipelineVisible("commented", "commented.star", "bot", []string{"bot"}) {
 		t.Fatal("commented allow list must not hide the pipeline")
 	}
+	seq := "def guard(ctx, inputs, env):\n    env.auth.verify(role = \"admin\")\n    env.auth.verify(allowed = [\"role:ops-approver\"])\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "seq.star"), []byte(seq), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if h.pipelineVisible("seq", "seq.star", "admin", []string{"admin"}) {
+		t.Fatal("sequential guard checks must all match")
+	}
+	if !h.pipelineVisible("seq", "seq.star", "lead", []string{"admin", "ops-approver"}) {
+		t.Fatal("identity matching every sequential check should see the pipeline")
+	}
 }
