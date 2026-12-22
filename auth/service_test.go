@@ -241,3 +241,38 @@ func TestReloadRestoresUsersAndTokens(t *testing.T) {
 		t.Fatal("expected reloaded store to reject InitFirstAdmin")
 	}
 }
+
+func TestRejectedUpdateKeepsMemoryWhenStoreFileMissing(t *testing.T) {
+	svc, path := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	plain, meta, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, err := svc.FreezeUser(admin.ID); err == nil {
+		t.Fatal("expected last-admin freeze to fail")
+	}
+	if _, err := svc.SetRoles(admin.ID, []string{"ops"}); err == nil {
+		t.Fatal("expected last-admin demotion to fail")
+	}
+	got, err := svc.VerifyToken(plain)
+	if err != nil {
+		t.Fatalf("VerifyToken after rejected update: %v", err)
+	}
+	if got.ID != admin.ID || got.Status != auth.StatusActive {
+		t.Fatalf("rejected update wiped memory state: %#v", got)
+	}
+	listed, err := svc.ListTokens(admin.ID)
+	if err != nil {
+		t.Fatalf("ListTokens after rejected update: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != meta.ID {
+		t.Fatalf("rejected update wiped token metadata: %#v", listed)
+	}
+}

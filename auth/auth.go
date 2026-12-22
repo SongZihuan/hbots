@@ -28,7 +28,6 @@ const (
 	storeFileMode = 0o600
 )
 
-// Config is the pure Go configuration for the auth subsystem.
 type Config struct{ DBPath string }
 
 // Validate checks auth configuration invariants.
@@ -145,8 +144,7 @@ func (s *Service) IssueToken(userID string) (string, TokenInfo, error) {
 		return "", TokenInfo{}, fmt.Errorf("generate token")
 	}
 	rec := storedToken{TokenInfo: TokenInfo{ID: id, UserID: userID, CreatedAt: time.Now().UTC()}, Hash: hashToken(plain)}
-	s.state.Tokens = append(s.state.Tokens, rec)
-	return plain, rec.TokenInfo, s.persistLocked()
+	return plain, rec.TokenInfo, s.commitLocked(func() { s.state.Tokens = append(s.state.Tokens, rec) })
 }
 
 func (s *Service) VerifyToken(plain string) (*User, error) {
@@ -172,8 +170,7 @@ func (s *Service) RevokeToken(id string) error {
 	defer s.mu.Unlock()
 	for i := range s.state.Tokens {
 		if s.state.Tokens[i].ID == id {
-			s.state.Tokens[i].Revoked = true
-			return s.persistLocked()
+			return s.commitLocked(func() { s.state.Tokens[i].Revoked = true })
 		}
 	}
 	return fmt.Errorf("token not found")
@@ -204,13 +201,12 @@ func (s *Service) createUserLocked(name string, roles []string, forceAdmin bool)
 	norm, err := normalizeRoles(roles)
 	id, idErr := randomHex(8)
 	if err != nil || idErr != nil {
-		return nil, fmt.Errorf("create user: %v %v", err, idErr)
+		return nil, fmt.Errorf("create user")
 	}
 	now := time.Now().UTC()
 	user := User{ID: id, Name: name, Status: StatusActive, Roles: norm, CreatedAt: now, UpdatedAt: now}
-	s.state.Users = append(s.state.Users, user)
 	out := cloneUser(user)
-	return &out, s.persistLocked()
+	return &out, s.commitLocked(func() { s.state.Users = append(s.state.Users, user) })
 }
 
 func (s *Service) updateUser(id string, fn func(*User) error) (*User, error) {
@@ -220,25 +216,13 @@ func (s *Service) updateUser(id string, fn func(*User) error) (*User, error) {
 	if i < 0 {
 		return nil, fmt.Errorf("user not found")
 	}
-	if err := fn(&s.state.Users[i]); err != nil {
-		if state, loadErr := loadState(s.path); loadErr == nil {
-			s.state = state
-		}
+	next := cloneUser(s.state.Users[i])
+	if err := fn(&next); err != nil {
 		return nil, err
 	}
-	s.state.Users[i].UpdatedAt = time.Now().UTC()
-	out := cloneUser(s.state.Users[i])
-	return &out, s.persistLocked()
-}
-
-func (s *Service) persistLocked() error {
-	err := saveState(s.path, s.state)
-	if err != nil {
-		if state, loadErr := loadState(s.path); loadErr == nil {
-			s.state = state
-		}
-	}
-	return err
+	next.UpdatedAt = time.Now().UTC()
+	out := cloneUser(next)
+	return &out, s.commitLocked(func() { s.state.Users[i] = next })
 }
 
 func (s *Service) userIndex(id string) int {
@@ -256,6 +240,16 @@ func lastActiveAdmin(s *Service, u *User) bool {
 		}
 	}
 	return n == 1
+}
+
+func (s *Service) commitLocked(apply func()) error {
+	prev := cloneState(s.state)
+	apply()
+	err := saveState(s.path, s.state)
+	if err != nil {
+		s.state = prev
+	}
+	return err
 }
 
 func normalizeRoles(roles []string) ([]string, error) {
@@ -278,6 +272,10 @@ func normalizeRoles(roles []string) ([]string, error) {
 func cloneUser(user User) User {
 	user.Roles = append([]string{}, user.Roles...)
 	return user
+}
+
+func cloneState(state diskState) diskState {
+	return diskState{Users: append([]User{}, state.Users...), Tokens: append([]storedToken{}, state.Tokens...)}
 }
 
 func randomHex(n int) (string, error) {
@@ -315,9 +313,12 @@ func saveState(path string, state diskState) error {
 	if err := os.WriteFile(tmp, raw, storeFileMode); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	err = os.Chmod(tmp, storeFileMode)
+	if err == nil {
+		err = os.Rename(tmp, path)
 	}
-	return os.Chmod(path, storeFileMode)
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
