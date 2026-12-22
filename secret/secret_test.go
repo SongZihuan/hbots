@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
-	"encoding/base64"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/secret"
+	_ "modernc.org/sqlite"
 )
 
 func TestConfigValidate(t *testing.T) {
@@ -24,31 +25,31 @@ func TestConfigValidate(t *testing.T) {
 	if err := (secret.Config{}).Validate(); err == nil {
 		t.Fatal("expected empty Config to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "   ", MasterKey: master, PrivateKey: priv}).Validate(); err == nil {
-		t.Fatal("expected blank store_path to fail Validate")
+	if err := (secret.Config{DBPath: "   ", MasterKey: master, PrivateKey: priv}).Validate(); err == nil {
+		t.Fatal("expected blank db_path to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "./data/secrets"}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "./data/secrets.db"}).Validate(); err == nil {
 		t.Fatal("expected missing master_key and private_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", PrivateKey: priv}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "s", PrivateKey: priv}).Validate(); err == nil {
 		t.Fatal("expected missing master_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", MasterKey: master}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "s", MasterKey: master}).Validate(); err == nil {
 		t.Fatal("expected missing private_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", MasterKey: []byte("short"), PrivateKey: priv}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "s", MasterKey: []byte("short"), PrivateKey: priv}).Validate(); err == nil {
 		t.Fatal("expected short master_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", MasterKey: master, PrivateKey: []byte("short")}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "s", MasterKey: master, PrivateKey: []byte("short")}).Validate(); err == nil {
 		t.Fatal("expected short private_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", MasterKey: append(master, 0x00), PrivateKey: priv}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "s", MasterKey: append(master, 0x00), PrivateKey: priv}).Validate(); err == nil {
 		t.Fatal("expected oversized master_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", MasterKey: master, PrivateKey: append(priv, 0x00)}).Validate(); err == nil {
+	if err := (secret.Config{DBPath: "s", MasterKey: master, PrivateKey: append(priv, 0x00)}).Validate(); err == nil {
 		t.Fatal("expected oversized private_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "./data/secrets", MasterKey: master, PrivateKey: priv}).Validate(); err != nil {
+	if err := (secret.Config{DBPath: "./data/secrets.db", MasterKey: master, PrivateKey: priv}).Validate(); err != nil {
 		t.Fatalf("valid Config.Validate: %v", err)
 	}
 }
@@ -57,8 +58,8 @@ func TestOpenRequiresInjectedKeys(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
-	if _, err := secret.Open(secret.Config{StorePath: path}); err == nil {
+	path := filepath.Join(dir, "secrets.db")
+	if _, err := secret.Open(secret.Config{DBPath: path}); err == nil {
 		t.Fatal("expected Open to fail without injected keys")
 	}
 	assertNoKeySidecars(t, path)
@@ -67,12 +68,12 @@ func TestOpenRequiresInjectedKeys(t *testing.T) {
 func TestOpenDoesNotWriteKeySidecars(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
-	cfg := validConfig(t, path)
-	if _, err := secret.Open(cfg); err != nil {
+	path := filepath.Join(t.TempDir(), "secrets.db")
+	store, err := secret.Open(validConfig(t, path))
+	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	assertNoKeySidecars(t, path)
 }
 
@@ -125,27 +126,20 @@ func TestEncryptedPersistReloadAndNoPlaintextOnDisk(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
+	path := filepath.Join(dir, "secrets.db")
 	cfg := validConfig(t, path)
 	store, err := secret.Open(cfg)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	secretValue := "plain-secret-should-not-hit-disk"
 	if err := store.Set("api_key", secretValue); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if bytes.Contains(raw, []byte(secretValue)) {
-		t.Fatalf("store file contains plaintext: %s", raw)
-	}
-	if !json.Valid(raw) {
-		t.Fatalf("store file is not JSON: %s", raw)
-	}
+	assertNoPlaintextOnDisk(t, path, secretValue)
+	assertCiphertextRow(t, path, "api_key", secretValue)
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -154,11 +148,15 @@ func TestEncryptedPersistReloadAndNoPlaintextOnDisk(t *testing.T) {
 		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
 	}
 	assertNoKeySidecars(t, path)
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
 	reloaded, err := secret.Open(cfg)
 	if err != nil {
 		t.Fatalf("reload Open: %v", err)
 	}
+	t.Cleanup(func() { _ = reloaded.Close() })
 	if !reloaded.Has("api_key") {
 		t.Fatal("expected reloaded store to retain api_key")
 	}
@@ -175,7 +173,7 @@ func TestInjectedKeysReload(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
+	path := filepath.Join(dir, "secrets.db")
 	cfg := validConfig(t, path)
 	store, err := secret.Open(cfg)
 	if err != nil {
@@ -184,11 +182,15 @@ func TestInjectedKeysReload(t *testing.T) {
 	if err := store.Set("db", "injected-secret"); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
 	reloaded, err := secret.Open(cfg)
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
+	t.Cleanup(func() { _ = reloaded.Close() })
 	got, err := reloaded.Resolver().Get(context.Background(), "db")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
@@ -286,19 +288,25 @@ func TestReloadRejectsMalformedNonce(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
+	path := filepath.Join(dir, "secrets.db")
 	cfg := validConfig(t, path)
-	if _, err := secret.Open(cfg); err != nil {
+	store, err := secret.Open(cfg)
+	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	raw, err := json.Marshal(map[string]string{
-		"n": base64.StdEncoding.EncodeToString([]byte("short")),
-		"c": base64.StdEncoding.EncodeToString([]byte("ciphertext-bytes!!")),
-	})
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if _, err := db.Exec(`INSERT INTO secrets(name, nonce, ciphertext) VALUES(?, ?, ?)`, "broken", []byte("short"), []byte("ciphertext-bytes!!")); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -320,17 +328,29 @@ func TestOpenRejectsStoreStatErrorWithoutCreatingKeys(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(blocker, "secrets.json")
+	path := filepath.Join(blocker, "secrets.db")
 	if _, err := secret.Open(validConfig(t, path)); err == nil {
-		t.Fatal("expected Open to fail when StorePath parent is a file")
+		t.Fatal("expected Open to fail when DBPath parent is a file")
 	}
 	assertNoKeySidecars(t, path)
 }
 
+func TestClose(t *testing.T) {
+	t.Parallel()
+
+	store := openStore(t, secret.Config{})
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
 func openStore(t *testing.T, cfg secret.Config) *secret.Store {
 	t.Helper()
-	if cfg.StorePath == "" {
-		cfg.StorePath = filepath.Join(t.TempDir(), "secrets.json")
+	if cfg.DBPath == "" {
+		cfg.DBPath = filepath.Join(t.TempDir(), "secrets.db")
 	}
 	if len(cfg.MasterKey) == 0 || len(cfg.PrivateKey) == 0 {
 		master, priv := testKeys(t)
@@ -345,13 +365,14 @@ func openStore(t *testing.T, cfg secret.Config) *secret.Store {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	return store
 }
 
 func validConfig(t *testing.T, path string) secret.Config {
 	t.Helper()
 	master, priv := testKeys(t)
-	return secret.Config{StorePath: path, MasterKey: master, PrivateKey: priv}
+	return secret.Config{DBPath: path, MasterKey: master, PrivateKey: priv}
 }
 
 func testKeys(t *testing.T) ([]byte, []byte) {
@@ -365,10 +386,51 @@ func testKeys(t *testing.T) ([]byte, []byte) {
 
 func assertNoKeySidecars(t *testing.T, path string) {
 	t.Helper()
+	if path == "" {
+		return
+	}
 	if _, err := os.Stat(path + ".master"); err == nil {
 		t.Fatal("master sidecar should not be created")
 	}
 	if _, err := os.Stat(path + ".x25519"); err == nil {
 		t.Fatal("private key sidecar should not be created")
+	}
+}
+
+func assertNoPlaintextOnDisk(t *testing.T, path, secretValue string) {
+	t.Helper()
+	for _, candidate := range []string{path, path + "-wal", path + "-shm"} {
+		raw, err := os.ReadFile(candidate)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", candidate, err)
+		}
+		if bytes.Contains(raw, []byte(secretValue)) {
+			t.Fatalf("%s contains plaintext", candidate)
+		}
+	}
+}
+
+func assertCiphertextRow(t *testing.T, path, name, secretValue string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nonce, ciphertext []byte
+	if err := db.QueryRow(`SELECT nonce, ciphertext FROM secrets WHERE name = ?`, name).Scan(&nonce, &ciphertext); err != nil {
+		_ = db.Close()
+		t.Fatalf("query secrets row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(nonce) == 0 || len(ciphertext) == 0 {
+		t.Fatal("expected nonce and ciphertext blobs")
+	}
+	if bytes.Contains(nonce, []byte(secretValue)) || bytes.Contains(ciphertext, []byte(secretValue)) {
+		t.Fatal("secrets row contains plaintext")
 	}
 }

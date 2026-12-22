@@ -14,7 +14,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	_ "modernc.org/sqlite"
 )
 
 const keySize, nonceSize, filePerm = 32, 12, 0o600
@@ -30,15 +32,15 @@ const keySize, nonceSize, filePerm = 32, 12, 0o600
 // MasterKey and PrivateKey are required 32-byte values injected by the caller.
 // This package does not read, write, or generate key sidecar files.
 type Config struct {
-	StorePath  string
+	DBPath     string
 	MasterKey  []byte
 	PrivateKey []byte
 }
 
 // Validate checks secret configuration invariants.
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.StorePath) == "" {
-		return fmt.Errorf("store_path is required")
+	if strings.TrimSpace(c.DBPath) == "" {
+		return fmt.Errorf("db_path is required")
 	}
 	if len(c.MasterKey) != keySize {
 		return fmt.Errorf("master_key must be %d bytes", keySize)
@@ -51,7 +53,7 @@ func (c Config) Validate() error {
 
 type Store struct {
 	mu     sync.Mutex
-	path   string
+	db     *sql.DB
 	master []byte
 	priv   *ecdh.PrivateKey
 	items  map[string]string
@@ -61,25 +63,70 @@ func Open(cfg Config) (*Store, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	path := strings.TrimSpace(cfg.StorePath)
+	path := strings.TrimSpace(cfg.DBPath)
 	priv, err := ecdh.X25519().NewPrivateKey(append([]byte(nil), cfg.PrivateKey...))
 	if err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS secrets (
+		name TEXT PRIMARY KEY,
+		nonce BLOB NOT NULL,
+		ciphertext BLOB NOT NULL
+	)`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := os.Chmod(path, filePerm); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	s := &Store{
-		path:   path,
+		db:     db,
 		master: append([]byte(nil), cfg.MasterKey...),
 		priv:   priv,
 		items:  map[string]string{},
 	}
-	return s, s.reload()
+	if err := s.reload(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
 }
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
+}
+
 func (s *Store) PublicKey() []byte { return append([]byte(nil), s.priv.PublicKey().Bytes()...) }
 func (s *Store) Set(name, value string) error {
 	if name = strings.TrimSpace(name); name == "" {
 		return fmt.Errorf("secret name is required")
 	}
-	return s.update(func() { s.items[name] = value })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if err := s.put(name, value); err != nil {
+		return err
+	}
+	s.items[name] = value
+	return nil
 }
 func (s *Store) SetSealed(name string, sealed []byte) error {
 	plain, err := unseal(s.priv, sealed)
@@ -89,20 +136,16 @@ func (s *Store) SetSealed(name string, sealed []byte) error {
 	return s.Set(name, plain)
 }
 func (s *Store) Delete(name string) error {
-	return s.update(func() { delete(s.items, strings.TrimSpace(name)) })
-}
-func (s *Store) update(fn func()) error {
+	name = strings.TrimSpace(name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	snap := make(map[string]string, len(s.items))
-	for k, v := range s.items {
-		snap[k] = v
-	}
-	fn()
-	if err := s.persist(); err != nil {
-		s.items = snap
+	if err := s.ready(); err != nil {
 		return err
 	}
+	if _, err := s.db.Exec(`DELETE FROM secrets WHERE name = ?`, name); err != nil {
+		return err
+	}
+	delete(s.items, name)
 	return nil
 }
 func (s *Store) ListNames() []string {
@@ -191,52 +234,49 @@ func deriveSealKey(shared, ephPub, serverPub []byte) ([]byte, error) {
 	return hkdf.Key(sha256.New, shared, append(append([]byte(nil), ephPub...), serverPub...), "hbots/secret/seal", keySize)
 }
 func (s *Store) reload() error {
-	raw, err := os.ReadFile(s.path)
-	if os.IsNotExist(err) {
-		return s.persist()
-	}
+	rows, err := s.db.Query(`SELECT name, nonce, ciphertext FROM secrets`)
 	if err != nil {
 		return err
 	}
-	var env struct{ N, C string }
-	if err := json.Unmarshal(raw, &env); err != nil {
+	items := map[string]string{}
+	for rows.Next() {
+		var name string
+		var nonce, ciphertext []byte
+		if err := rows.Scan(&name, &nonce, &ciphertext); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		plain, err := gcmOpen(s.master, nonce, ciphertext, []byte(name))
+		if err != nil {
+			_ = rows.Close()
+			return err
+		}
+		items[name] = string(plain)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return err
 	}
-	nonce, err := base64.StdEncoding.DecodeString(env.N)
-	if err != nil {
+	if err := rows.Close(); err != nil {
 		return err
 	}
-	ct, err := base64.StdEncoding.DecodeString(env.C)
-	if err != nil {
-		return err
-	}
-	plain, err := gcmOpen(s.master, nonce, ct, nil)
-	if err != nil {
-		return err
-	}
-	var state struct{ Secrets map[string]string }
-	if err := json.Unmarshal(plain, &state); err != nil {
-		return err
-	}
-	if state.Secrets != nil {
-		s.items = state.Secrets
-	}
+	s.items = items
 	return nil
 }
-func (s *Store) persist() error {
-	plain, err := json.Marshal(map[string]any{"secrets": s.items})
+func (s *Store) put(name, value string) error {
+	nonce, ct, err := gcmSeal(s.master, []byte(value), []byte(name))
 	if err != nil {
 		return err
 	}
-	nonce, ct, err := gcmSeal(s.master, plain, nil)
-	if err != nil {
-		return err
+	_, err = s.db.Exec(`INSERT INTO secrets(name, nonce, ciphertext) VALUES(?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext`, name, nonce, ct)
+	return err
+}
+func (s *Store) ready() error {
+	if s.db == nil {
+		return fmt.Errorf("secret store is closed")
 	}
-	raw, err := json.Marshal(map[string]string{"n": base64.StdEncoding.EncodeToString(nonce), "c": base64.StdEncoding.EncodeToString(ct)})
-	if err != nil {
-		return err
-	}
-	return writeFile(s.path, raw)
+	return nil
 }
 func gcmSeal(key, plaintext, aad []byte) ([]byte, []byte, error) {
 	gcm, err := newGCM(key)
@@ -265,18 +305,4 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
-}
-func writeFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, filePerm); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Chmod(path, filePerm)
 }
