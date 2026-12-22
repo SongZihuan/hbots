@@ -20,12 +20,17 @@ import (
 func openNotify(t *testing.T, cfg notify.Config) (*notify.Service, string) {
 	t.Helper()
 	if cfg.DBPath == "" {
-		cfg.DBPath = filepath.Join(t.TempDir(), "notify.json")
+		cfg.DBPath = filepath.Join(t.TempDir(), "notify.db")
 	}
 	svc, err := notify.Open(cfg)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := svc.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
 	return svc, cfg.DBPath
 }
 
@@ -107,7 +112,7 @@ func TestInboxListSinceSeqAndMarkRead(t *testing.T) {
 }
 
 func TestInboxReloadRestoresState(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "notify.json")
+	path := filepath.Join(t.TempDir(), "notify.db")
 	svc, err := notify.Open(notify.Config{DBPath: path})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -123,6 +128,9 @@ func TestInboxReloadRestoresState(t *testing.T) {
 	if err := svc.MarkRead(ctx, "alice", items[0].Seq); err != nil {
 		t.Fatalf("MarkRead: %v", err)
 	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
 	info, err := os.Stat(path)
 	if err != nil {
@@ -136,9 +144,21 @@ func TestInboxReloadRestoresState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload Open: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := reloaded.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
 	got, err := reloaded.List(ctx, notify.ListQuery{UserID: "alice"})
 	if err != nil || len(got) != 1 || !got[0].Read || got[0].Kind != "ping" {
 		t.Fatalf("reloaded inbox: %#v err=%v", got, err)
+	}
+	if err := reloaded.Notify(ctx, "user:alice", "ping", map[string]any{"ok": false}); err != nil {
+		t.Fatalf("Notify after reload: %v", err)
+	}
+	got, err = reloaded.List(ctx, notify.ListQuery{UserID: "alice"})
+	if err != nil || len(got) != 2 || got[1].Seq <= got[0].Seq {
+		t.Fatalf("seq after reload: %#v err=%v", got, err)
 	}
 }
 
@@ -366,13 +386,21 @@ func TestSendAndListPropagatePayloadCloneErrors(t *testing.T) {
 	if err != nil || len(items) != 0 {
 		t.Fatalf("failed Send must not store inbox items: %#v err=%v", items, err)
 	}
-	if err := os.WriteFile(path, []byte(`{"next_seq":1,"items":[{"seq":1,"to":"alice","user_id":"alice","kind":"ping","payload":{"n":1}}]}`), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify valid payload: %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	reloaded, err := notify.Open(notify.Config{DBPath: path})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := reloaded.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
 	got, err := reloaded.List(context.Background(), notify.ListQuery{UserID: "alice"})
 	if err != nil || len(got) != 1 || got[0].Payload["n"] != float64(1) {
 		t.Fatalf("List valid payload: %#v err=%v", got, err)
@@ -436,13 +464,25 @@ func TestMarkReadRolePrefixedUserID(t *testing.T) {
 }
 
 func TestOpenRejectsCorruptInboxSeq(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "notify.json")
-	raw := []byte(`{"next_seq":1,"items":[{"seq":2,"to":"alice","user_id":"alice","kind":"ping"}]}`)
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	path := filepath.Join(t.TempDir(), "notify.db")
+	if err := os.WriteFile(path, []byte("not a sqlite database"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	if _, err := notify.Open(notify.Config{DBPath: path}); err == nil {
-		t.Fatal("expected corrupt inbox seq to fail Open")
+		t.Fatal("expected corrupt inbox store to fail Open")
+	}
+}
+
+func TestCloseRejectsFurtherInboxAccess(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{})
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := svc.Notify(context.Background(), "alice", "ping", nil); err == nil {
+		t.Fatal("expected Notify after Close to fail")
+	}
+	if _, err := svc.List(context.Background(), notify.ListQuery{UserID: "alice"}); err == nil {
+		t.Fatal("expected List after Close to fail")
 	}
 }
 

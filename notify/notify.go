@@ -3,6 +3,7 @@ package notify
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 type Config struct {
@@ -48,20 +51,14 @@ type ListQuery struct {
 
 type WebhookFailure struct{ URL, To, Kind, Error string }
 
-type diskState struct {
-	NextSeq int64  `json:"next_seq"`
-	Items   []Item `json:"items"`
-}
-
 type Service struct {
-	path    string
+	db      *sql.DB
 	client  *http.Client
 	timeout time.Duration
 	hooks   []WebhookConfig
 	resolve RoleResolver
 	onFail  func(WebhookFailure)
 	mu      sync.Mutex
-	state   diskState
 	queue   []Item
 	wake    chan struct{}
 }
@@ -85,7 +82,7 @@ func Open(cfg Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	state, err := loadState(cfg.DBPath)
+	db, err := openDB(cfg.DBPath)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +91,18 @@ func Open(cfg Config) (*Service, error) {
 	if client == nil {
 		client = &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
-	return &Service{path: cfg.DBPath, client: client, timeout: timeout, hooks: append([]WebhookConfig(nil), cfg.Webhooks...), resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, state: state, wake: make(chan struct{}, 1)}, nil
+	return &Service{db: db, client: client, timeout: timeout, hooks: append([]WebhookConfig(nil), cfg.Webhooks...), resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
+}
+
+func (s *Service) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
 }
 
 func (s *Service) Notify(ctx context.Context, to, kind string, payload map[string]any) error {
@@ -103,6 +111,9 @@ func (s *Service) Notify(ctx context.Context, to, kind string, payload map[strin
 
 func (s *Service) Send(ctx context.Context, msg Message) error {
 	to, kind := strings.TrimSpace(msg.To), strings.TrimSpace(msg.Kind)
+	if to == "" || kind == "" {
+		return fmt.Errorf("to and kind are required")
+	}
 	users, role, roleInbox, err := s.route(ctx, to)
 	if err != nil {
 		return err
@@ -111,26 +122,9 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 	if err != nil {
 		return err
 	}
-	var stored []Item
-	if err := s.commit(func(st *diskState) error {
-		add := func(userID, itemRole string) {
-			st.NextSeq++
-			item := Item{Seq: st.NextSeq, To: to, UserID: userID, Role: itemRole, Kind: kind, Payload: payload}
-			st.Items = append(st.Items, item)
-			stored = append(stored, item)
-		}
-		if roleInbox {
-			add("", role)
-		}
-		for _, userID := range users {
-			add(userID, role)
-		}
-		return nil
-	}); err != nil {
+	stored, err := s.insert(ctx, to, kind, role, roleInbox, users, payload)
+	if err != nil || len(s.hooks) == 0 {
 		return err
-	}
-	if len(s.hooks) == 0 {
-		return nil
 	}
 	s.mu.Lock()
 	s.queue = append(s.queue, stored...)
@@ -142,37 +136,59 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 	return nil
 }
 
-func (s *Service) List(_ context.Context, q ListQuery) ([]Item, error) {
+func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Item, 0)
-	for _, item := range s.state.Items {
-		if item.Seq > q.SinceSeq && (q.UserID == "" || item.UserID == q.UserID) && (q.Role == "" || item.Role == q.Role) {
-			payload, err := clonePayload(item.Payload)
-			if err != nil {
-				return nil, err
-			}
-			item.Payload = payload
-			out = append(out, item)
-		}
+	if s.db == nil {
+		return nil, fmt.Errorf("notify closed")
 	}
-	return out, nil
+	rows, err := s.db.QueryContext(ctx, `SELECT seq, recipient, user_id, role, kind, payload, read FROM inbox WHERE seq > ? AND (? = '' OR user_id = ?) AND (? = '' OR role = ?) ORDER BY seq`, q.SinceSeq, q.UserID, q.UserID, q.Role, q.Role)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]Item, 0)
+	for rows.Next() {
+		var item Item
+		var raw string
+		var read int
+		if err := rows.Scan(&item.Seq, &item.To, &item.UserID, &item.Role, &item.Kind, &raw, &read); err != nil {
+			return nil, err
+		}
+		item.Read = read != 0
+		if err := json.Unmarshal([]byte(raw), &item.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
-func (s *Service) MarkRead(_ context.Context, to string, seqs ...int64) error {
+func (s *Service) MarkRead(ctx context.Context, to string, seqs ...int64) error {
 	to = strings.TrimSpace(to)
-	want := map[int64]struct{}{}
-	for _, seq := range seqs {
-		want[seq] = struct{}{}
-	}
-	return s.commit(func(st *diskState) error {
-		for i := range st.Items {
-			if _, ok := want[st.Items[i].Seq]; ok && owns(st.Items[i], to) {
-				st.Items[i].Read = true
-			}
-		}
+	if len(seqs) == 0 || to == "" {
 		return nil
-	})
+	}
+	args := make([]any, len(seqs))
+	holders := make([]string, len(seqs))
+	for i, seq := range seqs {
+		holders[i], args[i] = "?", seq
+	}
+	where, extra := "seq IN ("+strings.Join(holders, ",")+")", []any{to, to}
+	if id, ok := strings.CutPrefix(to, "user:"); ok {
+		where, extra = where+" AND user_id != '' AND user_id = ?", []any{strings.TrimSpace(id)}
+	} else if role, ok := strings.CutPrefix(to, "role:"); ok {
+		where, extra = where+" AND user_id = '' AND role = ?", []any{strings.TrimSpace(role)}
+	} else {
+		where += " AND ((user_id != '' AND user_id = ?) OR (user_id = '' AND role = ?))"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("notify closed")
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE inbox SET read = 1 WHERE "+where, append(args, extra...)...)
+	return err
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -241,44 +257,42 @@ func (s *Service) route(ctx context.Context, to string) ([]string, string, bool,
 	return ids, role, false, err
 }
 
-func (s *Service) commit(mutate func(*diskState) error) error {
+func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox bool, users []string, payload map[string]any) ([]Item, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := diskState{NextSeq: s.state.NextSeq, Items: append([]Item(nil), s.state.Items...)}
-	if err := mutate(&next); err != nil {
+	if s.db == nil {
+		return nil, fmt.Errorf("notify closed")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var stored []Item
+	add := func(userID, itemRole string) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO inbox(recipient, user_id, role, kind, payload) VALUES(?, ?, ?, ?, ?)`, to, userID, itemRole, kind, string(raw))
+		if err != nil {
+			return err
+		}
+		seq, err := res.LastInsertId()
+		stored = append(stored, Item{Seq: seq, To: to, UserID: userID, Role: itemRole, Kind: kind, Payload: payload})
 		return err
 	}
-	if err := checkState(next); err != nil {
-		return err
+	if roleInbox {
+		users = []string{""}
 	}
-	if err := saveState(s.path, next); err != nil {
-		return err
-	}
-	s.state = next
-	return nil
-}
-
-func owns(item Item, to string) bool {
-	if id, ok := strings.CutPrefix(to, "user:"); ok {
-		return item.UserID != "" && item.UserID == strings.TrimSpace(id)
-	}
-	if role, ok := strings.CutPrefix(to, "role:"); ok {
-		return item.UserID == "" && item.Role == strings.TrimSpace(role)
-	}
-	if item.UserID != "" {
-		return item.UserID == to
-	}
-	return to != "" && item.Role == to
-}
-
-func checkState(st diskState) error {
-	for i, item := range st.Items {
-		if item.To == "" || item.Kind == "" || item.Seq > st.NextSeq || item.Seq <= 0 || (i > 0 && item.Seq <= st.Items[i-1].Seq) {
-			return fmt.Errorf("invalid inbox item")
+	for _, userID := range users {
+		if err := add(userID, role); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return stored, tx.Commit()
 }
+
 func clonePayload(in map[string]any) (map[string]any, error) {
 	raw, err := json.Marshal(in)
 	var out map[string]any
@@ -288,37 +302,22 @@ func clonePayload(in map[string]any) (map[string]any, error) {
 	return out, err
 }
 
-func loadState(path string) (diskState, error) {
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return diskState{}, nil
-	}
-	var state diskState
-	if err == nil {
-		if err = json.Unmarshal(raw, &state); err == nil {
-			err = checkState(state)
-		}
-	}
-	return state, err
-}
-
-func saveState(path string, state diskState) error {
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
+func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+		return nil, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
 	}
-	if err = os.Chmod(tmp, 0o600); err == nil {
-		err = os.Rename(tmp, path)
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0)`)
+	if err == nil {
+		err = os.Chmod(path, 0o600)
 	}
 	if err != nil {
-		_ = os.Remove(tmp)
+		_ = db.Close()
+		return nil, err
 	}
-	return err
+	return db, nil
 }
