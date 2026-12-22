@@ -693,22 +693,26 @@ func TestSecretTemplateValidation(t *testing.T) {
 	}
 }
 
-func TestMalformedURLQueryIsRejectedWhenMerging(t *testing.T) {
+func TestQueryMergePreservesOriginalRawQuery(t *testing.T) {
 	t.Parallel()
 
+	var saw atomic.Value
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "should-not-reach")
+		saw.Store(r.URL.RawQuery)
+		_, _ = io.WriteString(w, "ok")
 	}))
 	t.Cleanup(srv.Close)
 
 	client := newTLSClient(t, srv, outhttp.Config{}, nil)
-	_, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), outhttp.Request{
 		Method: http.MethodGet,
-		URL:    srv.URL + "/v1?keep=1&bad=%zz",
+		URL:    srv.URL + "/v1?keep=1;flag=2&bad=%zz",
 		Query:  url.Values{"q": []string{"ok"}},
-	})
-	if err == nil {
-		t.Fatal("expected malformed original query to be rejected instead of dropped")
+	}); err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if got, _ := saw.Load().(string); got != "keep=1;flag=2&bad=%zz&q=ok" {
+		t.Fatalf("raw query = %q, want original pairs preserved", got)
 	}
 }
 
