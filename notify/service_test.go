@@ -216,6 +216,146 @@ func TestWebhookDeliverySuccessAndFailureIsolation(t *testing.T) {
 	}
 }
 
+func TestMarkReadDoesNotCrossRecipients(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{
+		RoleResolver: func(context.Context, string) ([]string, error) {
+			return []string{"alice", "carol"}, nil
+		},
+	})
+	ctx := context.Background()
+	if err := svc.Notify(ctx, "role:ops", "alert", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	items, err := svc.List(ctx, notify.ListQuery{Role: "ops"})
+	if err != nil || len(items) != 2 {
+		t.Fatalf("role fan-out: %#v err=%v", items, err)
+	}
+	if err := svc.MarkRead(ctx, "alice", items[0].Seq, items[1].Seq); err != nil {
+		t.Fatalf("MarkRead alice: %v", err)
+	}
+	if err := svc.MarkRead(ctx, "role:ops", items[0].Seq, items[1].Seq); err != nil {
+		t.Fatalf("MarkRead role: %v", err)
+	}
+	if err := svc.MarkRead(ctx, "", items[0].Seq, items[1].Seq); err != nil {
+		t.Fatalf("MarkRead empty: %v", err)
+	}
+	alice, _ := svc.List(ctx, notify.ListQuery{UserID: "alice"})
+	carol, _ := svc.List(ctx, notify.ListQuery{UserID: "carol"})
+	if len(alice) != 1 || !alice[0].Read {
+		t.Fatalf("alice read: %#v", alice)
+	}
+	if len(carol) != 1 || carol[0].Read {
+		t.Fatalf("carol should stay unread: %#v", carol)
+	}
+}
+
+func TestPayloadCloneIsIndependent(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{})
+	payload := map[string]any{"nested": map[string]any{"n": 1}}
+	if err := svc.Notify(context.Background(), "alice", "ping", payload); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	payload["nested"].(map[string]any)["n"] = 2
+	items, err := svc.List(context.Background(), notify.ListQuery{UserID: "alice"})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("List: %#v err=%v", items, err)
+	}
+	nested := items[0].Payload["nested"].(map[string]any)
+	if nested["n"] != float64(1) {
+		t.Fatalf("stored payload mutated: %#v", items[0].Payload)
+	}
+	nested["n"] = 3
+	again, _ := svc.List(context.Background(), notify.ListQuery{UserID: "alice"})
+	if again[0].Payload["nested"].(map[string]any)["n"] != float64(1) {
+		t.Fatalf("list payload mutated store: %#v", again[0].Payload)
+	}
+}
+
+func TestRejectEmptyPrefixedRecipients(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{})
+	ctx := context.Background()
+	if err := svc.Notify(ctx, "user:", "ping", nil); err == nil {
+		t.Fatal("expected empty user: to fail")
+	}
+	if err := svc.Notify(ctx, "role:  ", "ping", nil); err == nil {
+		t.Fatal("expected empty role: to fail")
+	}
+}
+
+func TestRunDrainsQueueAfterRestart(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	svc, _ := openNotify(t, notify.Config{Webhooks: []notify.WebhookConfig{{URL: srv.URL}}})
+	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hits.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("webhook hits = %d", hits.Load())
+	}
+}
+
+func TestWebhookRedirectIsFailure(t *testing.T) {
+	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(dst.Close)
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dst.URL, http.StatusFound)
+	}))
+	t.Cleanup(redir.Close)
+
+	var mu sync.Mutex
+	var callbacks []notify.WebhookFailure
+	svc, _ := openNotify(t, notify.Config{
+		Webhooks: []notify.WebhookConfig{{URL: redir.URL}},
+		OnWebhookError: func(f notify.WebhookFailure) {
+			mu.Lock()
+			callbacks = append(callbacks, f)
+			mu.Unlock()
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	if err := svc.Notify(context.Background(), "alice", "ping", nil); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(callbacks)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(callbacks) != 1 {
+		t.Fatalf("expected redirect to fail delivery, callbacks=%#v", callbacks)
+	}
+}
+
 func TestRunHonorsContextCancel(t *testing.T) {
 	svc, _ := openNotify(t, notify.Config{})
 	ctx, cancel := context.WithCancel(context.Background())
