@@ -80,7 +80,14 @@ go run ./cmd/hbots demo client me --as bot
 
 ## 开发
 
-在仓库根目录使用 Go workspace（`go.work` 已包含 `./hbots`）：
+在仓库根目录使用 Go workspace（`go.work` 已包含 `./hbots`），可直接运行顶层 `Makefile`：
+
+```bash
+make check
+# 或按需执行：make build / make test / make lint
+```
+
+也可以进入 `hbots/` 单独执行：
 
 ```bash
 cd hbots
