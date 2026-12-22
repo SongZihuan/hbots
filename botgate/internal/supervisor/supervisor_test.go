@@ -7,6 +7,27 @@ import (
 	"time"
 )
 
+func TestAddDuringSnapshotDoesNotRace(t *testing.T) {
+	sup := New()
+	sup.Add("base", func(ctx context.Context) error {
+		<-ctx.Done()
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	sup.StartAsync(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 100; i++ {
+			sup.Add("late", func(context.Context) error { return nil })
+		}
+		close(done)
+	}()
+	<-done
+	cancel()
+	sup.Wait()
+}
+
 func TestStartAsyncWaitReturnsAfterCancel(t *testing.T) {
 	sup := New()
 	var stopped atomic.Bool

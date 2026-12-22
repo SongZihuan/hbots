@@ -12,18 +12,25 @@ import (
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 )
 
+const (
+	stateInit = iota
+	stateRunning
+	stateStopped
+	stateClosed
+)
+
 // Instance is an assembled BotGate kernel.
 type Instance struct {
 	app *app.App
 
 	mu                 sync.Mutex
-	closed             bool
-	running            bool
+	state              int
 	backgroundsStarted bool
 	runCancel          context.CancelFunc
 	runDone            chan struct{}
 
 	closeOnce sync.Once
+	closeDone chan struct{}
 	closeErr  error
 }
 
@@ -66,17 +73,17 @@ func (i *Instance) Gate() gate.Gate {
 	return i.app.Gate
 }
 
-// AddBackground registers a supervised loop that can call Gate while Run is active.
+// AddBackground registers a supervised loop. Registration is accepted only before Run.
 func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	if i == nil || i.app == nil || fn == nil {
 		return
 	}
 	i.mu.Lock()
-	closed := i.closed
-	i.mu.Unlock()
-	if !closed {
-		i.app.AddBackground(name, fn)
+	defer i.mu.Unlock()
+	if i.state != stateInit {
+		return
 	}
+	i.app.AddBackground(name, fn)
 }
 
 // Run starts the kernel and blocks until ctx is cancelled or a background task fails.
@@ -85,22 +92,20 @@ func (i *Instance) Run(ctx context.Context) error {
 		return fmt.Errorf("botgate instance is nil")
 	}
 	i.mu.Lock()
-	if i.closed {
+	if i.state != stateInit {
 		i.mu.Unlock()
-		return fmt.Errorf("botgate instance is closed")
-	}
-	if i.running {
-		i.mu.Unlock()
-		return fmt.Errorf("botgate instance is already running")
+		return fmt.Errorf("botgate instance is not runnable")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	i.runCancel, i.runDone, i.running = cancel, make(chan struct{}), true
+	i.runCancel, i.runDone, i.state = cancel, make(chan struct{}), stateRunning
 	done := i.runDone
 	i.mu.Unlock()
 	defer func() {
 		cancel()
 		i.mu.Lock()
-		i.running = false
+		if i.state != stateClosed {
+			i.state = stateStopped
+		}
 		i.mu.Unlock()
 		close(done)
 	}()
@@ -115,33 +120,43 @@ func (i *Instance) Run(ctx context.Context) error {
 }
 
 // Close stops any active Run, releases plugin background resources, and closes the engine.
-// It is safe to call more than once.
+// It is safe to call more than once. A supervised loop may call Close without deadlocking.
 func (i *Instance) Close() error {
 	if i == nil || i.app == nil {
 		return nil
 	}
+	i.beginClose()
+	if i.app.Supervisor != nil && i.app.Supervisor.InTask() {
+		return nil
+	}
+	<-i.closeDone
+	return i.closeErr
+}
+
+func (i *Instance) beginClose() {
 	i.closeOnce.Do(func() {
+		i.closeDone = make(chan struct{})
 		i.mu.Lock()
-		i.closed = true
+		i.state = stateClosed
 		cancel, done := i.runCancel, i.runDone
+		started := i.backgroundsStarted
 		i.mu.Unlock()
 		if cancel != nil {
 			cancel()
 		}
-		if done != nil {
-			<-done
-		}
-		i.mu.Lock()
-		started := i.backgroundsStarted
-		i.mu.Unlock()
-		if !started && i.app.Supervisor != nil {
-			drainCtx, stop := context.WithCancel(context.Background())
-			stop()
-			i.app.Supervisor.StartAsync(drainCtx)
-		}
-		i.closeErr = i.app.Close()
+		go func() {
+			defer close(i.closeDone)
+			if done != nil {
+				<-done
+			}
+			if !started && i.app.Supervisor != nil {
+				drainCtx, stop := context.WithCancel(context.Background())
+				stop()
+				i.app.Supervisor.StartAsync(drainCtx)
+			}
+			i.closeErr = i.app.Close()
+		}()
 	})
-	return i.closeErr
 }
 
 var _ plugin.BackgroundHost = (*Instance)(nil)

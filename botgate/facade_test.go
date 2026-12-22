@@ -195,6 +195,117 @@ func TestAdaptBackgroundNilDoesNotPanicOnRun(t *testing.T) {
 	}
 }
 
+func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	plugin := &lifecyclePlugin{name: "life-late"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plugin))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- inst.Run(ctx) }()
+	waitUntil(t, plugin.started.Load, "plugin background did not start")
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	var lateRan atomic.Bool
+	inst.AddBackground("late", func(context.Context) error {
+		lateRan.Store(true)
+		return nil
+	})
+	if err := inst.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if lateRan.Load() {
+		t.Fatal("late AddBackground after Run must be ignored")
+	}
+	if !plugin.released.Load() {
+		t.Fatal("expected plugin resource released after Close")
+	}
+}
+
+func TestCloseFromBackgroundLoopDoesNotDeadlock(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	inst, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	started := make(chan struct{})
+	inst.AddBackground("close-from-loop", func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		return inst.Close()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- inst.Run(ctx) }()
+	<-started
+	cancel()
+
+	select {
+	case err := <-runDone:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run deadlocked after background Close")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- inst.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked after background Close")
+	}
+}
+
+func TestIdleCloseFromDrainLoopDoesNotDeadlock(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	var inst *botgate.Instance
+	plugin := &closeOnDrainPlugin{get: func() *botgate.Instance { return inst }}
+	var err error
+	inst, err = botgate.New(cfg, botgate.WithPlugin(plugin))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- inst.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle Close deadlocked when drain loop called Close")
+	}
+	if !plugin.released.Load() {
+		t.Fatal("expected drain loop to release plugin resource")
+	}
+}
+
 func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
@@ -245,6 +356,25 @@ func (p *lifecyclePlugin) Register(r plugin.Registrar) error {
 	r.AddBackground(p.name+"-lifecycle", func(ctx context.Context, _ plugin.Host) error {
 		p.started.Store(true)
 		<-ctx.Done()
+		p.released.Store(true)
+		return nil
+	})
+	return nil
+}
+
+type closeOnDrainPlugin struct {
+	get      func() *botgate.Instance
+	released atomic.Bool
+}
+
+func (p *closeOnDrainPlugin) Name() string { return "close-on-drain" }
+
+func (p *closeOnDrainPlugin) Register(r plugin.Registrar) error {
+	r.AddBackground("close-on-drain", func(ctx context.Context, _ plugin.Host) error {
+		<-ctx.Done()
+		if inst := p.get(); inst != nil {
+			_ = inst.Close()
+		}
 		p.released.Store(true)
 		return nil
 	})
