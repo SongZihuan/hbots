@@ -7,6 +7,8 @@ import (
 )
 
 // ValueProvider resolves a key from a specific backend (e.g. env, 1Password/op, HashiCorp Vault, config).
+// The signature uses only standard library types so downstream secret subsystems can
+// satisfy it without importing botgate.
 type ValueProvider interface {
 	Get(ctx context.Context, key string) (string, error)
 }
