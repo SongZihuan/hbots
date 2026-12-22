@@ -1,6 +1,12 @@
 package http_test
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,4 +28,272 @@ func TestConfigValidate(t *testing.T) {
 	if err := (outhttp.Config{Timeout: 30 * time.Second, MaxResponseBytes: 1 << 20}).Validate(); err != nil {
 		t.Fatalf("valid Config.Validate: %v", err)
 	}
+	if err := (outhttp.Config{SecretRules: map[string]outhttp.SecretRule{
+		"token": {Hosts: []string{"api.example.com"}, PathPrefixes: []string{"/v1/../admin"}},
+	}}).Validate(); err == nil {
+		t.Fatal("expected path prefix with .. to fail Validate")
+	}
+}
+
+func TestRejectPlainHTTPAndMissingHost(t *testing.T) {
+	t.Parallel()
+
+	client := newClient(t, outhttp.Config{}, nil)
+	if _, err := client.Do(context.Background(), outhttp.Request{URL: "http://example.com/v1"}); err == nil {
+		t.Fatal("expected plain HTTP to be rejected")
+	} else if !strings.Contains(err.Error(), "https") {
+		t.Fatalf("plain HTTP error = %v", err)
+	}
+	if _, err := client.Do(context.Background(), outhttp.Request{URL: "https:///no-host"}); err == nil {
+		t.Fatal("expected URL without host to be rejected")
+	}
+}
+
+func TestHTTPSAllowAndSecretInjection(t *testing.T) {
+	t.Parallel()
+
+	const token = "super-secret-token"
+	var sawAuth atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth.Store(r.Header.Get("Authorization"))
+		if r.URL.Path != "/v1/resource" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+
+	resolver := &mapResolver{values: map[string]string{"api_token": token}, calls: &atomic.Int32{}}
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
+		},
+	}, resolver)
+
+	resp, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
+		URL:           srv.URL + "/v1/resource",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	})
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(resp.Body) != "ok" {
+		t.Fatalf("response = %d %q", resp.StatusCode, resp.Body)
+	}
+	if got, _ := sawAuth.Load().(string); got != token {
+		t.Fatalf("Authorization = %q, want injected secret", got)
+	}
+	if resolver.calls.Load() != 1 {
+		t.Fatalf("resolver calls = %d, want 1", resolver.calls.Load())
+	}
+}
+
+func TestWhitelistHostAndPath(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+
+	resolver := &mapResolver{values: map[string]string{"api_token": "tok"}, calls: &atomic.Int32{}}
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{strings.ToUpper(hostOf(srv))}, PathPrefixes: []string{"/v1"}},
+		},
+	}, resolver)
+
+	if _, err := client.Do(context.Background(), outhttp.Request{
+		URL:           srv.URL + "/v1/ok",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	}); err != nil {
+		t.Fatalf("allowed host/path: %v", err)
+	}
+
+	resolver.calls.Store(0)
+	if _, err := client.Do(context.Background(), outhttp.Request{
+		URL:           srv.URL + "/admin",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	}); err == nil {
+		t.Fatal("expected path outside prefix to be rejected")
+	}
+	if resolver.calls.Load() != 0 {
+		t.Fatal("secret must not be released before whitelist checks pass")
+	}
+
+	other := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(other.Close)
+	if _, err := client.Do(context.Background(), outhttp.Request{
+		URL:           other.URL + "/v1/ok",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	}); err == nil {
+		t.Fatal("expected host outside whitelist to be rejected")
+	}
+	if resolver.calls.Load() != 0 {
+		t.Fatal("secret must not be released for a disallowed host")
+	}
+
+	if _, err := client.Do(context.Background(), outhttp.Request{
+		URL:           srv.URL + "/v1/../admin",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	}); err == nil {
+		t.Fatal("expected .. path traversal to be rejected")
+	}
+}
+
+func TestSameHostRedirectAllowedCrossHostBlocked(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/from", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/to", http.StatusFound)
+	})
+	mux.HandleFunc("/to", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "landed")
+	})
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{}, nil)
+	resp, err := client.Do(context.Background(), outhttp.Request{URL: srv.URL + "/from"})
+	if err != nil {
+		t.Fatalf("same-host HTTPS redirect: %v", err)
+	}
+	if string(resp.Body) != "landed" {
+		t.Fatalf("body = %q", resp.Body)
+	}
+
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "leaked")
+	}))
+	t.Cleanup(other.Close)
+
+	cross := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/steal", http.StatusFound)
+	}))
+	t.Cleanup(cross.Close)
+
+	crossClient := newTLSClient(t, cross, outhttp.Config{}, nil)
+	if _, err := crossClient.Do(context.Background(), outhttp.Request{URL: cross.URL + "/jump"}); err == nil {
+		t.Fatal("expected cross-host redirect to be blocked")
+	} else if !strings.Contains(err.Error(), "different host") {
+		t.Fatalf("cross-host error = %v", err)
+	}
+}
+
+func TestRedactSecretInErrorAndBody(t *testing.T) {
+	t.Parallel()
+
+	const token = "plain-secret-value"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "echo:"+r.Header.Get("Authorization")+":"+r.URL.Query().Get("access_token"))
+	}))
+	t.Cleanup(srv.Close)
+
+	resolver := &mapResolver{values: map[string]string{"api_token": token}}
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}},
+		},
+	}, resolver)
+
+	resp, err := client.Do(context.Background(), outhttp.Request{
+		URL:           srv.URL + "/v1?access_token={{secret:api_token}}",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	})
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if strings.Contains(string(resp.Body), token) {
+		t.Fatalf("response body leaked secret: %q", resp.Body)
+	}
+	if !strings.Contains(string(resp.Body), "<redacted:api_token>") {
+		t.Fatalf("response body missing redaction: %q", resp.Body)
+	}
+
+	failClient := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}},
+		},
+	}, resolver)
+	failClient.Transport = errTransport{msg: "dial failed for token " + token}
+	_, err = failClient.Do(context.Background(), outhttp.Request{
+		URL:           srv.URL + "/v1",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	})
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "<redacted:api_token>") {
+		t.Fatalf("error missing redaction: %v", err)
+	}
+}
+
+func TestMaxResponseBytes(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "abcdef")
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{MaxResponseBytes: 4}, nil)
+	if _, err := client.Do(context.Background(), outhttp.Request{URL: srv.URL + "/"}); err == nil {
+		t.Fatal("expected oversized response to fail")
+	}
+}
+
+type mapResolver struct {
+	values map[string]string
+	err    error
+	calls  *atomic.Int32
+}
+
+func (m *mapResolver) Get(_ context.Context, key string) (string, error) {
+	if m.calls != nil {
+		m.calls.Add(1)
+	}
+	if m.err != nil {
+		return m.values[key], m.err
+	}
+	value, ok := m.values[key]
+	if !ok {
+		return "", errString("missing " + key)
+	}
+	return value, nil
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
+type errTransport struct{ msg string }
+
+func (e errTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errString(e.msg)
+}
+
+func newClient(t *testing.T, cfg outhttp.Config, secrets outhttp.SecretResolver) *outhttp.Client {
+	t.Helper()
+	client, err := outhttp.New(cfg, secrets)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return client
+}
+
+func newTLSClient(t *testing.T, srv *httptest.Server, cfg outhttp.Config, secrets outhttp.SecretResolver) *outhttp.Client {
+	t.Helper()
+	client := newClient(t, cfg, secrets)
+	client.Transport = srv.Client().Transport
+	return client
+}
+
+func hostOf(srv *httptest.Server) string {
+	return strings.TrimPrefix(srv.URL, "https://")
 }
