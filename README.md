@@ -91,7 +91,18 @@
 ### 1. 核心中枢
 
 - [Botgate](./botgate/README.md): 作为 Bot 与人类协作的工作流中枢，保持极简微内核，提供确定性流水线编排、持久化挂起与唤醒、零密钥带外执行与可扩展的身份/审批/审计边界。它是纯 Go 嵌入式库，不读取配置文件或环境变量，也不提供独立用户 CLI。默认鉴权守卫由外置静态检查承担，Core 继续零鉴权。
-- [HBots](./hbots/README.md): 面向人类的 CLI / TUI 入口，也是仓库对外唯一二进制。提供 `hbots init`、`hbots serve`、`hbots validate`、`hbots client`、`hbots token`（本地 auth 存储上的对称 Token 管理）、`~/.hbots/` 人类客户端配置、`hbots tui` 审批收件箱、`hbots demo` 与原有交互式 TUI。配置文件、环境变量与工作区模板的读取和装配全部归 HBots。
+- [HBots](./hbots/README.md): 面向人类的 CLI / TUI 入口，也是仓库对外唯一二进制。提供 `hbots init`、`hbots serve`、`hbots validate`、`hbots client`、`hbots token`（本地 auth 存储上的对称 Token 管理）、`~/.hbots/` 人类客户端配置、`hbots tui` 审批收件箱、`hbots demo` 与原有交互式 TUI。配置文件、环境变量与工作区模板的读取和装配全部归 HBots。HBots 是唯一装配层，负责把平级业务子系统接入 BotGate。
+
+### 1.1 平级业务子系统
+
+以下 6 个目录是互相独立的 Go 模块。它们只接受调用方填好的纯 Go `Config`（带 `Validate()`），不读配置文件、不读环境变量，也不引入配置加载或 CLI 解析库。子系统之间禁止互相 import，也禁止反向依赖 `botgate` 或 `hbots`。仓库用 `tools/depguard` 在 `make check` 与 CI 中强制这些边界。
+
+- `auth/`: 统一 Human / Bot 身份与角色模型。
+- `secret/`: 加密密钥存储与不透明句柄提供器。
+- `http/`: 受控 HTTPS 出站与白名单护栏。
+- `notify/`: 按主体或角色路由的通知与内置 Inbox。
+- `ticket/`: 通用工单状态机与状态变更事件。
+- `cron/`: 进程内定时轮询调度。
 
 ### 2. 外部系统连接器插件（Connector Plugins）
 
