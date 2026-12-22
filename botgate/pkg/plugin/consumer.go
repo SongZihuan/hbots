@@ -1,47 +1,36 @@
 package plugin
 
-import "context"
+import (
+	"context"
 
-// SecretLookup resolves a secret key from one backend using only standard library types.
-type SecretLookup interface {
-	Get(ctx context.Context, key string) (string, error)
-}
+	"github.com/SongZihuan/hbots/contract"
+)
 
-// NamespacedSecretLookup resolves secrets by namespace and key using only standard library types.
-type NamespacedSecretLookup interface {
-	Get(ctx context.Context, namespace, key string) (string, error)
-}
+// SecretLookup resolves a secret key from one backend.
+type SecretLookup = contract.SecretLookup
 
-// BackgroundLoop is a supervised in-process loop that uses only standard library types.
-type BackgroundLoop func(ctx context.Context) error
+// NamespacedSecretLookup resolves secrets by namespace and key.
+type NamespacedSecretLookup = contract.NamespacedSecretLookup
 
-// BackgroundHost registers stdlib background loops without exposing kernel internals.
-type BackgroundHost interface {
-	AddBackground(name string, fn func(ctx context.Context) error)
-}
+// BackgroundLoop is a supervised in-process loop.
+type BackgroundLoop = contract.BackgroundLoop
 
-// EventSink publishes an event using only standard library types.
-type EventSink interface {
-	Publish(ctx context.Context, name, matchKey string, payload map[string]any) error
-}
+// BackgroundHost registers stdlib background loops.
+type BackgroundHost = contract.BackgroundHost
 
-// EventHandler consumes an event using only standard library types.
-type EventHandler interface {
-	Handle(ctx context.Context, name, matchKey string, payload map[string]any) error
-}
+// EventSink publishes an event.
+type EventSink = contract.EventSink
 
-// NotifySink delivers a notification using only standard library types.
-type NotifySink interface {
-	Notify(ctx context.Context, to, kind string, payload map[string]any) error
-}
+// EventHandler consumes an event.
+type EventHandler = contract.EventHandler
+
+// NotifySink delivers a notification.
+type NotifySink = contract.NotifySink
 
 // AdaptBackground converts a stdlib loop into the plugin Registrar background callback.
-// A nil loop becomes a no-op callback so Registrar wrappers cannot panic at runtime.
 func AdaptBackground(fn BackgroundLoop) func(ctx context.Context, host Host) error {
-	if fn == nil {
-		return func(context.Context, Host) error { return nil }
-	}
-	return func(ctx context.Context, _ Host) error {
-		return fn(ctx)
+	inner := contract.AdaptBackground(fn)
+	return func(ctx context.Context, host Host) error {
+		return inner(ctx, host)
 	}
 }

@@ -3,12 +3,15 @@ module github.com/SongZihuan/hbots/botgate
 go 1.27.5
 
 require (
+	github.com/SongZihuan/hbots/contract v0.0.0
 	github.com/cschleiden/go-workflows v1.4.2
 	github.com/go-viper/mapstructure/v2 v2.4.0
 	github.com/robfig/cron/v3 v3.0.1
 	go.starlark.net v0.0.0-20261216210017-a2370b75088e
 	modernc.org/sqlite v1.64.0
 )
+
+replace github.com/SongZihuan/hbots/contract => ../contract
 
 require (
 	github.com/benbjohnson/clock v1.3.0 // indirect

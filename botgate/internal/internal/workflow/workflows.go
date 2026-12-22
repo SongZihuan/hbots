@@ -326,7 +326,10 @@ type workflowBridge struct {
 	runVars    map[string]string
 	runSecrets map[string]string
 	eventCh    workflow.Channel[map[string]any]
+	stage      string
 }
+
+func (b *workflowBridge) UseStage(name string) { b.stage = name }
 
 func (b *workflowBridge) deriveBudget() (*core.CallBudgetSnapshot, error) {
 	if b.budget == nil {
@@ -341,7 +344,7 @@ func (b *workflowBridge) deriveBudget() (*core.CallBudgetSnapshot, error) {
 
 func (b *workflowBridge) RunID() string        { return b.in.RunID }
 func (b *workflowBridge) PipelineName() string { return b.in.PipelineName }
-func (b *workflowBridge) StageName() string    { return "" }
+func (b *workflowBridge) StageName() string    { return b.stage }
 func (b *workflowBridge) PipelineKind() gate.PipelineKind {
 	if b.in.Kind != "" {
 		return b.in.Kind
@@ -365,15 +368,8 @@ func (b *workflowBridge) Log(msg string) error {
 }
 
 func (b *workflowBridge) GetVar(namespace, key string) (string, error) {
-	if namespace == "sys" {
-		switch key {
-		case "run_id":
-			return b.in.RunID, nil
-		case "pipeline":
-			return b.in.PipelineName, nil
-		case "stage":
-			return b.StageName(), nil
-		}
+	if namespace == pipeline.SysNamespace {
+		return core.LookupSys(core.SysValues(b.in.RunID, b.in.PipelineName, b.StageName(), b.runVars["actor_id"]), key)
 	}
 	if namespace == pipeline.RunNamespace {
 		val, ok := b.runVars[key]
@@ -407,6 +403,7 @@ func (b *workflowBridge) CallBinding(stepType string, args map[string]any, kind 
 		Budget:       childBudget,
 		RunVars:      copyStringMap(b.runVars),
 		RunSecrets:   copyStringMap(b.runSecrets),
+		Stage:        b.stage,
 		Step: gate.StepSpec{
 			ID:     stepType,
 			Type:   stepType,
@@ -590,7 +587,8 @@ type execStepIn struct {
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
 	RunVars      map[string]string           `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
-	Step         gate.StepSpec            `json:"step"`
+	Stage        string                      `json:"stage,omitempty"`
+	Step         gate.StepSpec               `json:"step"`
 }
 
 type execStepOut struct {
@@ -620,10 +618,12 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 	runVars := pipeline.NewRunScopedResolver(r.vars, in.RunVars)
 	runSecrets := pipeline.NewRunScopedResolver(r.secrets, in.RunSecrets)
 	var varsDelta, secretsDelta map[string]string
+	actorID := in.RunVars["actor_id"]
+	sys := core.SysValues(in.RunID, in.PipelineName, in.Stage, actorID)
 	state := &plugin.StepState{
-		Run:     &gate.Run{ID: in.RunID, PipelineName: in.PipelineName, ActorID: in.RunVars["actor_id"], Inputs: in.Inputs},
+		Run:     &gate.Run{ID: in.RunID, PipelineName: in.PipelineName, ActorID: actorID, Inputs: in.Inputs},
 		Inputs:  in.Inputs,
-		Vars:    runVars,
+		Vars:    core.AttachSys(runVars, sys),
 		Secrets: runSecrets,
 		SetRunVar: func(k, v string) {
 			runVars.Set(k, v)
@@ -640,7 +640,7 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 			secretsDelta[k] = v
 		},
 	}
-	out, err := exec.Execute(ctx, in.Step, state)
+	out, err := exec.Execute(ctx, in.Step, core.ScopeStepState(state, exec, in.Step, sys))
 	if err != nil {
 		log.Printf("[workflow] run=%s pipeline=%s step=%s failed: %v", in.RunID, in.PipelineName, in.Step.ID, err)
 		return execStepOut{}, err
