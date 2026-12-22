@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -335,5 +337,442 @@ func TestLoadStateRejectsCorruptJSONAndValidation(t *testing.T) {
 	}
 	if err := Run(context.Background(), Options{Puller: &fakePuller{}, Interval: -time.Second, StatePath: filepath.Join(t.TempDir(), "s.json")}); err == nil {
 		t.Fatal("expected negative interval to fail")
+	}
+}
+
+func breakStateSavePath(t *testing.T, parentDir, statePath string) func() {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err := os.Mkdir(statePath, 0o700); err != nil {
+			t.Fatalf("mkdir blocker at statePath: %v", err)
+		}
+		return func() {
+			if err := os.Remove(statePath); err != nil {
+				t.Fatalf("remove blocker dir: %v", err)
+			}
+		}
+	}
+	if err := os.RemoveAll(parentDir); err != nil {
+		t.Fatalf("remove state parent dir: %v", err)
+	}
+	if err := os.WriteFile(parentDir, []byte("not-a-directory"), 0o600); err != nil {
+		t.Fatalf("write blocker file at parentDir: %v", err)
+	}
+	return func() {
+		if err := os.Remove(parentDir); err != nil {
+			t.Fatalf("remove blocker file: %v", err)
+		}
+	}
+}
+
+func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("once returns save error", func(t *testing.T) {
+		t.Parallel()
+		parentDir := filepath.Join(t.TempDir(), "state-parent")
+		statePath := filepath.Join(parentDir, "state.json")
+
+		ticket := gateway.Ticket{MessageID: "msg-once-fail", Repo: "acme/app", PRNumber: 1, Title: "save fail"}
+		puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+			return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+		}}
+		notifier := &fakeNotifier{
+			onNote: func(sentNote) {
+				_ = breakStateSavePath(t, parentDir, statePath)
+			},
+		}
+
+		err := Run(context.Background(), Options{
+			Puller:    puller,
+			Notifier:  notifier,
+			StatePath: statePath,
+			Once:      true,
+			Stderr:    &bytes.Buffer{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "保存去重状态失败") {
+			t.Fatalf("Run(--once) err = %v, want 保存去重状态失败", err)
+		}
+		if got := notifier.snapshot(); len(got) != 1 {
+			t.Fatalf("notifications = %d, want 1", len(got))
+		}
+	})
+
+	t.Run("pollOnce retries dirty state even on empty inbox without duplicate notify", func(t *testing.T) {
+		t.Parallel()
+		parentDir := filepath.Join(t.TempDir(), "state-parent")
+		statePath := filepath.Join(parentDir, "state.json")
+
+		store, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+
+		ticket := gateway.Ticket{MessageID: "msg-retry-1", Repo: "acme/app", PRNumber: 2, Title: "retry save"}
+		var repair func()
+		notifier := &fakeNotifier{}
+		notifier.onNote = func(sentNote) {
+			repair = breakStateSavePath(t, parentDir, statePath)
+			notifier.onNote = nil
+		}
+
+		pullSame := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+			return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+		}}
+		pullEmpty := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+			return gateway.Inbox{}, nil
+		}}
+
+		// Round 1: Notify succeeds, Save fails -> returns error and keeps dirty state.
+		var stderr bytes.Buffer
+		if err := pollOnce(context.Background(), pullSame, notifier, store, &stderr); err == nil {
+			t.Fatal("first pollOnce: expected save error, got nil")
+		}
+		if !store.Dirty() {
+			t.Fatal("expected store.Dirty() to be true after failed Save")
+		}
+		if got := notifier.snapshot(); len(got) != 1 {
+			t.Fatalf("after round 1 notifications = %d, want 1", len(got))
+		}
+
+		// Round 2 (still broken): returns error, stays dirty, does NOT duplicate-notify.
+		if err := pollOnce(context.Background(), pullSame, notifier, store, &stderr); err == nil {
+			t.Fatal("second pollOnce while path broken: expected error, got nil")
+		}
+		if !store.Dirty() {
+			t.Fatal("expected store.Dirty() to remain true while path is broken")
+		}
+		if got := notifier.snapshot(); len(got) != 1 {
+			t.Fatalf("after round 2 notifications = %d, want 1", len(got))
+		}
+
+		// Repair the path.
+		repair()
+
+		// Round 3 (empty inbox): retries saving pending dirty state and clears dirty.
+		if err := pollOnce(context.Background(), pullEmpty, notifier, store, &stderr); err != nil {
+			t.Fatalf("third pollOnce after repair: %v", err)
+		}
+		if store.Dirty() {
+			t.Fatal("expected store.Dirty() to be cleared after successful retry")
+		}
+
+		reloaded, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("LoadState after retry: %v", err)
+		}
+		if !reloaded.Has("msg-retry-1") {
+			t.Fatal("expected msg-retry-1 persisted to disk after retry")
+		}
+
+		// Round 4 (same ticket again): still no duplicate notification.
+		if err := pollOnce(context.Background(), pullSame, notifier, store, &stderr); err != nil {
+			t.Fatalf("fourth pollOnce: %v", err)
+		}
+		if got := notifier.snapshot(); len(got) != 1 {
+			t.Fatalf("after round 4 notifications = %d, want 1", len(got))
+		}
+	})
+
+	t.Run("daemon loop logs save failure and recovers on next poll", func(t *testing.T) {
+		t.Parallel()
+		parentDir := filepath.Join(t.TempDir(), "state-parent")
+		statePath := filepath.Join(parentDir, "state.json")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var (
+			mu       sync.Mutex
+			repair   func()
+			repaired bool
+		)
+		ticket := gateway.Ticket{MessageID: "msg-loop-retry", Repo: "acme/app", PRNumber: 3, Title: "loop retry"}
+		notifier := &fakeNotifier{}
+		notifier.onNote = func(sentNote) {
+			mu.Lock()
+			repair = breakStateSavePath(t, parentDir, statePath)
+			mu.Unlock()
+			notifier.onNote = nil
+		}
+
+		puller := &fakePuller{fn: func(_ context.Context, call int) (gateway.Inbox, error) {
+			if call >= 2 {
+				mu.Lock()
+				if repair != nil && !repaired {
+					repair()
+					repaired = true
+				}
+				mu.Unlock()
+			}
+			if call >= 3 {
+				if st, err := LoadState(statePath); err == nil && st.Has("msg-loop-retry") {
+					cancel()
+				}
+			}
+			return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+		}}
+
+		var stderr bytes.Buffer
+		if err := Run(ctx, Options{
+			Puller:    puller,
+			Notifier:  notifier,
+			StatePath: statePath,
+			Interval:  5 * time.Millisecond,
+			Stderr:    &stderr,
+		}); err != nil {
+			t.Fatalf("daemon Run returned error: %v", err)
+		}
+		if got := notifier.snapshot(); len(got) != 1 {
+			t.Fatalf("notifications = %d, want 1", len(got))
+		}
+		if !strings.Contains(stderr.String(), "保存去重状态失败") {
+			t.Fatalf("expected save failure logged to stderr, got:\n%s", stderr.String())
+		}
+		reloaded, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		if !reloaded.Has("msg-loop-retry") {
+			t.Fatal("expected msg-loop-retry persisted after daemon retry")
+		}
+	})
+}
+
+func TestConcurrentStateStoresDoNotOverwrite(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	// Sequential two-store view: s1 and s2 both load before either saves.
+	s1, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState s1: %v", err)
+	}
+	s2, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState s2: %v", err)
+	}
+	s1.Mark("id-first", time.Now())
+	if err := s1.Save(); err != nil {
+		t.Fatalf("s1.Save: %v", err)
+	}
+	s2.Mark("id-second", time.Now())
+	if err := s2.Save(); err != nil {
+		t.Fatalf("s2.Save: %v", err)
+	}
+
+	// Concurrent goroutines each loading and saving their own IDs.
+	const workers = 8
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			store, err := LoadState(statePath)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			<-start
+			store.Mark(fmt.Sprintf("worker-%d", idx), time.Now())
+			errCh <- store.Save()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent Save error: %v", err)
+		}
+	}
+
+	final, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState final: %v", err)
+	}
+	for _, id := range []string{"id-first", "id-second"} {
+		if !final.Has(id) {
+			t.Fatalf("final state lost %q", id)
+		}
+	}
+	for i := range workers {
+		id := fmt.Sprintf("worker-%d", i)
+		if !final.Has(id) {
+			t.Fatalf("final state lost %q", id)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		linfo, err := os.Stat(statePath + ".lock")
+		if err != nil {
+			t.Fatalf("stat lock file: %v", err)
+		}
+		if perm := linfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("lock file mode = %04o, want 0600", perm)
+		}
+	}
+}
+
+func TestConcurrentOnceRunsDeduplicateAndMerge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same ticket notified only once across concurrent runs", func(t *testing.T) {
+		t.Parallel()
+		statePath := filepath.Join(t.TempDir(), "state.json")
+
+		const runners = 4
+		start := make(chan struct{})
+		sharedTicket := gateway.Ticket{MessageID: "msg-shared", Repo: "acme/app", PRNumber: 99, Title: "concurrent pr"}
+		notifier := &fakeNotifier{
+			onNote: func(sentNote) {
+				// Hold lock briefly to guarantee overlap with sibling goroutines.
+				time.Sleep(40 * time.Millisecond)
+			},
+		}
+
+		errCh := make(chan error, runners)
+		var wg sync.WaitGroup
+		for range runners {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+					<-start
+					return gateway.Inbox{Tickets: []gateway.Ticket{sharedTicket}}, nil
+				}}
+				var stderr bytes.Buffer
+				errCh <- Run(context.Background(), Options{
+					Puller:    puller,
+					Notifier:  notifier,
+					StatePath: statePath,
+					Once:      true,
+					Stderr:    &stderr,
+				})
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("concurrent Run(--once) error: %v", err)
+			}
+		}
+		if got := notifier.snapshot(); len(got) != 1 {
+			t.Fatalf("notifications for shared ticket = %d, want 1: %+v", len(got), got)
+		}
+		final, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		if !final.Has("msg-shared") {
+			t.Fatal("expected msg-shared in final state")
+		}
+	})
+
+	t.Run("distinct tickets from concurrent runs are all preserved", func(t *testing.T) {
+		t.Parallel()
+		statePath := filepath.Join(t.TempDir(), "state.json")
+
+		tickets := []gateway.Ticket{
+			{MessageID: "msg-alpha", Repo: "acme/a", PRNumber: 1, Title: "alpha"},
+			{MessageID: "msg-beta", Repo: "acme/b", PRNumber: 2, Title: "beta"},
+		}
+		start := make(chan struct{})
+		notifier := &fakeNotifier{
+			onNote: func(sentNote) {
+				time.Sleep(30 * time.Millisecond)
+			},
+		}
+
+		errCh := make(chan error, len(tickets))
+		var wg sync.WaitGroup
+		for _, tk := range tickets {
+			wg.Add(1)
+			go func(ticket gateway.Ticket) {
+				defer wg.Done()
+				puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+					<-start
+					return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+				}}
+				var stderr bytes.Buffer
+				errCh <- Run(context.Background(), Options{
+					Puller:    puller,
+					Notifier:  notifier,
+					StatePath: statePath,
+					Once:      true,
+					Stderr:    &stderr,
+				})
+			}(tk)
+		}
+		close(start)
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("concurrent Run(--once) error: %v", err)
+			}
+		}
+		if got := notifier.snapshot(); len(got) != 2 {
+			t.Fatalf("notifications = %d, want 2: %+v", len(got), got)
+		}
+		final, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		for _, tk := range tickets {
+			if !final.Has(tk.MessageID) {
+				t.Fatalf("final state missing %q", tk.MessageID)
+			}
+		}
+	})
+}
+
+func TestLockWaitRespectsContextCancel(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	held, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
+	if err != nil {
+		t.Fatalf("acquireFileLock: %v", err)
+	}
+	defer func() { _ = held.Unlock() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	notifier := &fakeNotifier{}
+	puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+		return gateway.Inbox{Tickets: []gateway.Ticket{
+			{MessageID: "msg-blocked", Repo: "acme/app", PRNumber: 7, Title: "blocked"},
+		}}, nil
+	}}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			Puller:    puller,
+			Notifier:  notifier,
+			StatePath: statePath,
+			Once:      true,
+			Stderr:    &bytes.Buffer{},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after ctx cancel during lock wait = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run hung while waiting for locked state file after ctx cancel")
+	}
+	if got := notifier.snapshot(); len(got) != 0 {
+		t.Fatalf("expected 0 notifications when lock wait canceled, got %d", len(got))
 	}
 }
