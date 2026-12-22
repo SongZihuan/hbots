@@ -237,14 +237,19 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	if src == "" {
 		return false
 	}
-	constrained, matched := false, false
-	for _, m := range roleRE.FindAllStringSubmatch(src, -1) {
-		if len(m) != 2 {
-			continue
-		}
+	branched := strings.Contains(src, "if ") || strings.Contains(src, "elif ") || strings.Contains(src, "else:")
+	constrained, anyMatch, allMatch := false, false, true
+	check := func(ok bool) {
 		constrained = true
-		if contains(roles, m[1]) {
-			matched = true
+		if ok {
+			anyMatch = true
+		} else {
+			allMatch = false
+		}
+	}
+	for _, m := range roleRE.FindAllStringSubmatch(src, -1) {
+		if len(m) == 2 {
+			check(contains(roles, m[1]))
 		}
 	}
 	for _, m := range allowedRE.FindAllStringSubmatch(src, -1) {
@@ -252,17 +257,24 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 		if len(names) == 0 {
 			continue
 		}
-		constrained = true
+		ok := false
 		for _, item := range names {
 			if item[1] == "*" || item[1] == id {
-				matched = true
+				ok = true
 			}
-			if role, ok := strings.CutPrefix(item[1], "role:"); ok && contains(roles, role) {
-				matched = true
+			if role, okRole := strings.CutPrefix(item[1], "role:"); okRole && contains(roles, role) {
+				ok = true
 			}
 		}
+		check(ok)
 	}
-	return !constrained || matched
+	if !constrained {
+		return true
+	}
+	if branched {
+		return anyMatch
+	}
+	return allMatch
 }
 
 func stripComments(src string) string {
