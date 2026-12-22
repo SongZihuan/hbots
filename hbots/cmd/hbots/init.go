@@ -10,7 +10,7 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/repinit"
 )
 
@@ -43,7 +43,7 @@ func newInitCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&repo, "repo", "", "Target GitHub repository as owner/name")
 	cmd.Flags().StringVar(&workspace, "workspace", repinit.DefaultWorkspace, "BotGate workspace directory")
-	cmd.Flags().StringVar(&gateway, "url", clientcfg.DefaultGatewayURL, "BotGate gateway URL")
+	cmd.Flags().StringVar(&gateway, "url", config.DefaultGatewayURL, "BotGate gateway URL")
 	cmd.Flags().StringVar(&configPath, "config", "", "Human client config path (default ~/.hbots/config.yaml or HBOTS_CONFIG)")
 	return cmd
 }

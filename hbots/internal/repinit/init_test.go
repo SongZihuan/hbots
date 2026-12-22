@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	wscfg "github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
@@ -66,7 +66,7 @@ func TestRunPinsRepoIssuesTokensAndValidatesWorkspace(t *testing.T) {
 	if !strings.Contains(strings.Join(botID.Roles, ","), "bot") || !strings.Contains(strings.Join(humanID.Roles, ","), "ops-approver") {
 		t.Fatalf("unexpected roles bot=%v human=%v", botID.Roles, humanID.Roles)
 	}
-	saved, err := clientcfg.Load(cfgPath)
+	saved, err := config.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}

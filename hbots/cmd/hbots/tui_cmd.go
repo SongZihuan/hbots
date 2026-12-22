@@ -7,8 +7,8 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/hbots/internal/gateway"
-	inbox "github.com/SongZihuan/hbots/hbots/internal/tui"
+	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
+	inbox "github.com/SongZihuan/hbots/hbots/internal/client/tui"
 )
 
 // isTerminal reports whether fd is an interactive terminal. Tests may override it.

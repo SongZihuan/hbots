@@ -23,8 +23,8 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
-	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
-	"github.com/SongZihuan/hbots/hbots/internal/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
 )
 
 const (
@@ -301,7 +301,7 @@ func assertInitArtifacts(t *testing.T, workspace, cfgPath, initOut string) {
 	if strings.Contains(string(raw), "GITHUB_TOKEN") || strings.Contains(string(raw), e2eGitHubToken) {
 		t.Fatalf("human config leaked GitHub secret:\n%s", raw)
 	}
-	saved, err := clientcfg.Load(cfgPath)
+	saved, err := config.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,12 +319,12 @@ func assertInitArtifacts(t *testing.T, workspace, cfgPath, initOut string) {
 
 func rewriteClientGateway(t *testing.T, cfgPath, gatewayURL string) {
 	t.Helper()
-	saved, err := clientcfg.Load(cfgPath)
+	saved, err := config.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	saved.GatewayURL = gatewayURL
-	if err := clientcfg.Save(cfgPath, saved); err != nil {
+	if err := config.Save(cfgPath, saved); err != nil {
 		t.Fatal(err)
 	}
 }

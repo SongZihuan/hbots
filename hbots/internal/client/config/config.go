@@ -1,6 +1,6 @@
-// Package clientcfg stores the human-facing HBots client settings under ~/.hbots/.
+// Package config stores the human-facing HBots client settings under ~/.hbots/.
 // It never persists out-of-band execution secrets such as GITHUB_TOKEN.
-package clientcfg
+package config
 
 import (
 	"fmt"
