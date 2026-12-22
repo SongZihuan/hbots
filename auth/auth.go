@@ -6,14 +6,30 @@
 package auth
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	StatusActive  = "active"
+	StatusFrozen  = "frozen"
+	RoleAdmin     = "admin"
+	storeFileMode = 0o600
 )
 
 // Config is the pure Go configuration for the auth subsystem.
-type Config struct {
-	DBPath string
-}
+type Config struct{ DBPath string }
 
 // Validate checks auth configuration invariants.
 func (c Config) Validate() error {
@@ -21,4 +37,287 @@ func (c Config) Validate() error {
 		return fmt.Errorf("db_path is required")
 	}
 	return nil
+}
+
+type User struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Status    string    `json:"status"`
+	Roles     []string  `json:"roles"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type TokenInfo struct {
+	ID        string    `json:"id"`
+	UserID    string    `json:"user_id"`
+	CreatedAt time.Time `json:"created_at"`
+	Revoked   bool      `json:"revoked"`
+}
+
+type storedToken struct {
+	TokenInfo
+	Hash string `json:"hash"`
+}
+
+type diskState struct {
+	Users  []User        `json:"users"`
+	Tokens []storedToken `json:"tokens"`
+}
+
+type Service struct {
+	path  string
+	mu    sync.RWMutex
+	state diskState
+}
+
+func New(cfg Config) (*Service, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	state, err := loadState(cfg.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{path: cfg.DBPath, state: state}, nil
+}
+
+func (s *Service) InitFirstAdmin(name string) (*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.state.Users) > 0 {
+		return nil, fmt.Errorf("auth store already initialized")
+	}
+	return s.createUserLocked(name, []string{RoleAdmin}, true)
+}
+
+func (s *Service) CreateUser(name string, roles []string) (*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.createUserLocked(name, roles, len(s.state.Users) == 0)
+}
+
+func (s *Service) RenameUser(id, name string) (*User, error) {
+	if name = strings.TrimSpace(name); name == "" {
+		return nil, fmt.Errorf("name is required")
+	}
+	return s.updateUser(id, func(u *User) error { u.Name = name; return nil })
+}
+
+func (s *Service) SetRoles(id string, roles []string) (*User, error) {
+	norm, err := normalizeRoles(roles)
+	if err != nil {
+		return nil, err
+	}
+	return s.updateUser(id, func(u *User) error {
+		if lastActiveAdmin(s, u) && !slices.Contains(norm, RoleAdmin) {
+			return fmt.Errorf("cannot demote the last active admin")
+		}
+		u.Roles = norm
+		return nil
+	})
+}
+
+func (s *Service) FreezeUser(id string) (*User, error) {
+	return s.updateUser(id, func(u *User) error {
+		if lastActiveAdmin(s, u) {
+			return fmt.Errorf("cannot freeze the last active admin")
+		}
+		u.Status = StatusFrozen
+		return nil
+	})
+}
+
+func (s *Service) UnfreezeUser(id string) (*User, error) {
+	return s.updateUser(id, func(u *User) error { u.Status = StatusActive; return nil })
+}
+
+func (s *Service) IssueToken(userID string) (string, TokenInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.userIndex(userID)
+	if i < 0 || s.state.Users[i].Status != StatusActive {
+		return "", TokenInfo{}, fmt.Errorf("user unavailable")
+	}
+	plain, err := randomHex(32)
+	id, idErr := randomHex(8)
+	if err != nil || idErr != nil {
+		return "", TokenInfo{}, fmt.Errorf("generate token")
+	}
+	rec := storedToken{TokenInfo: TokenInfo{ID: id, UserID: userID, CreatedAt: time.Now().UTC()}, Hash: hashToken(plain)}
+	s.state.Tokens = append(s.state.Tokens, rec)
+	return plain, rec.TokenInfo, s.persistLocked()
+}
+
+func (s *Service) VerifyToken(plain string) (*User, error) {
+	want := []byte(hashToken(plain))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.state.Tokens {
+		if rec.Revoked || subtle.ConstantTimeCompare([]byte(rec.Hash), want) != 1 {
+			continue
+		}
+		i := s.userIndex(rec.UserID)
+		if i < 0 || s.state.Users[i].Status != StatusActive {
+			return nil, fmt.Errorf("unauthorized")
+		}
+		out := cloneUser(s.state.Users[i])
+		return &out, nil
+	}
+	return nil, fmt.Errorf("unauthorized")
+}
+
+func (s *Service) RevokeToken(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tokens {
+		if s.state.Tokens[i].ID == id {
+			s.state.Tokens[i].Revoked = true
+			return s.persistLocked()
+		}
+	}
+	return fmt.Errorf("token not found")
+}
+
+func (s *Service) ListTokens(userID string) ([]TokenInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.userIndex(userID) < 0 {
+		return nil, fmt.Errorf("user not found")
+	}
+	out := make([]TokenInfo, 0)
+	for _, rec := range s.state.Tokens {
+		if rec.UserID == userID {
+			out = append(out, rec.TokenInfo)
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) createUserLocked(name string, roles []string, forceAdmin bool) (*User, error) {
+	if name = strings.TrimSpace(name); name == "" {
+		return nil, fmt.Errorf("name is required")
+	}
+	if forceAdmin {
+		roles = append(append([]string{}, roles...), RoleAdmin)
+	}
+	norm, err := normalizeRoles(roles)
+	id, idErr := randomHex(8)
+	if err != nil || idErr != nil {
+		return nil, fmt.Errorf("create user: %v %v", err, idErr)
+	}
+	now := time.Now().UTC()
+	user := User{ID: id, Name: name, Status: StatusActive, Roles: norm, CreatedAt: now, UpdatedAt: now}
+	s.state.Users = append(s.state.Users, user)
+	out := cloneUser(user)
+	return &out, s.persistLocked()
+}
+
+func (s *Service) updateUser(id string, fn func(*User) error) (*User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.userIndex(id)
+	if i < 0 {
+		return nil, fmt.Errorf("user not found")
+	}
+	if err := fn(&s.state.Users[i]); err != nil {
+		if state, loadErr := loadState(s.path); loadErr == nil {
+			s.state = state
+		}
+		return nil, err
+	}
+	s.state.Users[i].UpdatedAt = time.Now().UTC()
+	out := cloneUser(s.state.Users[i])
+	return &out, s.persistLocked()
+}
+
+func (s *Service) persistLocked() error {
+	err := saveState(s.path, s.state)
+	if err != nil {
+		if state, loadErr := loadState(s.path); loadErr == nil {
+			s.state = state
+		}
+	}
+	return err
+}
+
+func (s *Service) userIndex(id string) int {
+	return slices.IndexFunc(s.state.Users, func(u User) bool { return u.ID == id })
+}
+
+func lastActiveAdmin(s *Service, u *User) bool {
+	if u.Status != StatusActive || !slices.Contains(u.Roles, RoleAdmin) {
+		return false
+	}
+	n := 0
+	for _, user := range s.state.Users {
+		if user.Status == StatusActive && slices.Contains(user.Roles, RoleAdmin) {
+			n++
+		}
+	}
+	return n == 1
+}
+
+func normalizeRoles(roles []string) ([]string, error) {
+	seen, out := map[string]struct{}{}, make([]string, 0, len(roles))
+	for _, role := range roles {
+		if role = strings.TrimSpace(role); role == "" {
+			return nil, fmt.Errorf("role must not be empty")
+		}
+		if _, ok := seen[role]; !ok {
+			seen[role], out = struct{}{}, append(out, role)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("roles must not be empty")
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func cloneUser(user User) User {
+	user.Roles = append([]string{}, user.Roles...)
+	return user
+}
+
+func randomHex(n int) (string, error) {
+	buf := make([]byte, n)
+	_, err := rand.Read(buf)
+	return hex.EncodeToString(buf), err
+}
+
+func hashToken(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(sum[:])
+}
+
+func loadState(path string) (diskState, error) {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return diskState{}, nil
+	}
+	var state diskState
+	if err == nil {
+		err = json.Unmarshal(raw, &state)
+	}
+	return state, err
+}
+
+func saveState(path string, state diskState) error {
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, storeFileMode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Chmod(path, storeFileMode)
 }
