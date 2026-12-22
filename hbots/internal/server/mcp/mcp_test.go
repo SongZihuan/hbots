@@ -31,4 +31,18 @@ def run(ctx, inputs, env):
 	if h.pipelineVisible("missing", "missing.star", "admin", []string{"admin"}) {
 		t.Fatal("unreadable pipeline source must fail closed")
 	}
+	spaced := "def guard (ctx, inputs, env):\n    env.auth.verify(allowed = [\"role:admin\"])\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "spaced.star"), []byte(spaced), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if h.pipelineVisible("spaced", "spaced.star", "bot", []string{"bot"}) {
+		t.Fatal("spaced guard definition must still hide admin-only pipeline")
+	}
+	dynamic := "def guard(ctx, inputs, env):\n    env.auth.verify(allowed = [needed])\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "dynamic.star"), []byte(dynamic), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !h.pipelineVisible("dynamic", "dynamic.star", "bot", []string{"bot"}) {
+		t.Fatal("dynamic allow list should remain callable and be enforced by the gate")
+	}
 }

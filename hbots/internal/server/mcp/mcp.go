@@ -28,7 +28,8 @@ var (
 	allowedRE = regexp.MustCompile(`allowed\s*=\s*\[([^\]]*)\]`)
 	roleRE    = regexp.MustCompile(`(?:^|[^\w])role\s*=\s*["']([^"']+)["']`)
 	quotedRE  = regexp.MustCompile(`["']([^"']+)["']`)
-	guardDef  = regexp.MustCompile(`(?m)^def (guard[\w]*)\(`)
+	guardDef  = regexp.MustCompile(`(?m)^def\s+(guard[\w]*)\s*\(`)
+	nextDefRE = regexp.MustCompile(`(?m)^def\s+`)
 )
 
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
@@ -217,6 +218,9 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 		return false
 	}
 	src := guardSource(string(raw))
+	if src == "" {
+		return false
+	}
 	if m := roleRE.FindStringSubmatch(src); len(m) == 2 && !contains(roles, m[1]) {
 		return false
 	}
@@ -226,7 +230,7 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	}
 	names := quotedRE.FindAllStringSubmatch(m[1], -1)
 	if len(names) == 0 {
-		return false
+		return true
 	}
 	for _, item := range names {
 		if item[1] == "*" || item[1] == id {
@@ -247,8 +251,8 @@ func guardSource(src string) string {
 	var b strings.Builder
 	for _, idx := range idxs {
 		rest := src[idx[0]:]
-		if next := strings.Index(rest[1:], "\ndef "); next >= 0 {
-			rest = rest[:next+1]
+		if next := nextDefRE.FindStringIndex(rest[1:]); next != nil {
+			rest = rest[:next[0]+1]
 		}
 		b.WriteString(rest)
 		b.WriteByte('\n')
