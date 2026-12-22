@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -305,6 +306,52 @@ func TestURLSecretEscapedAndGzipRedacted(t *testing.T) {
 	}
 	if got, _ := sawQuery.Load().(string); got != token {
 		t.Fatalf("query token = %q, want escaped secret preserved", got)
+	}
+}
+
+func TestEncodedURLSecretRedactedInError(t *testing.T) {
+	t.Parallel()
+
+	const token = "a&b=c"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}},
+		},
+	}, &mapResolver{values: map[string]string{"api_token": token}})
+	client.Transport = errTransport{msg: "request failed for " + srv.URL + "/v1?access_token=" + url.QueryEscape(token)}
+	_, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1?access_token={{secret:api_token}}",
+	})
+	if err == nil {
+		t.Fatal("expected transport error")
+	}
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), url.QueryEscape(token)) {
+		t.Fatalf("error leaked encoded secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "<redacted:api_token>") {
+		t.Fatalf("error missing redaction: %v", err)
+	}
+}
+
+func TestRedirectLoopCapped(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{Timeout: 2 * time.Second}, nil)
+	_, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: srv.URL + "/loop"})
+	if err == nil {
+		t.Fatal("expected redirect loop to stop")
+	}
+	if !strings.Contains(err.Error(), "10 redirects") {
+		t.Fatalf("redirect loop error = %v", err)
 	}
 }
 
