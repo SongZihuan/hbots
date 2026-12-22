@@ -68,12 +68,11 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 
 | 路径 | 角色 | 核心职责 | 内部依赖边界 |
 | :--- | :--- | :--- | :--- |
-| `botgate/` (`botgate`) | **嵌入式微内核公开门面** | 向调用方暴露纯 Go 装配入口：`Config`（纯 struct + `Validate`，不读文件/环境变量）、`New` / `Gate` / `AddBackground` / `Run` / `Close`，以及 `WithPlugin`。变量与密文 Provider 由插件通过 `Registrar` 注册。导出签名不出现 `internal/` 类型。 | 可依赖 `internal/app` 装配，**禁止**依赖 `internal/config` 或配置加载库 |
+| `botgate/` (`botgate`) | **嵌入式微内核公开门面** | 向调用方暴露纯 Go 装配入口：内核 `Config` / `New` / `Gate` / `AddBackground` / `Run` / `Close` / `WithPlugin`，以及过渡期服务端装配 `ServerConfig` / `Init` / `Build` / `Serve` / `Check`。导出签名不出现 `internal/` 类型，不读文件或环境变量。 | 可依赖 `internal/app` 装配，**禁止**依赖配置加载库 |
 | `pkg/gate/` (`gate`) | **调用方与宿主契约** | 定义引擎对外核心模型与入口契约（零用户/鉴权/具体业务插件概念）：`Gate`、`PipelineStore`、`CallLimits`、`Pipeline`、`StepSpec`、`Run`、`ExecuteRequest`、`ExecuteResult` 与标准哨兵错误。 | **零内部依赖**（仅标准库，`depguard` 禁止反向依赖 `pkg/plugin`） |
 | `pkg/plugin/` (`plugin`) | **插件开发 SDK** | 定义插件与扩展能力契约：`Plugin`、`Registrar`、`Host`、`StepExecutor`、`StepState`、二维 `StepCapabilities`、`ValueProvider`/`ValueResolver`、不透明密文句柄 `SecretRef`/`SecretTemplate`/`ResolveSecrets`，以及供下游子系统隐式满足的纯标准库消费端接口（`SecretLookup`、`BackgroundLoop`、`EventSink`/`EventHandler`、`NotifySink`）。 | **仅依赖 `pkg/gate`** |
 | `pkg/client/httpapi/` (`httpapi`) | **HTTP 客户端 SDK** | 面向核心协议 `/v1/command`、`/v1/query`、`/healthz` 的标准 HTTP 客户端，供下游项目、Webhook 网关与 CLI 复用。 | **仅依赖标准库** |
 | `pkg/services/{auth,channel,notify,githubflow,webhook}/` | **独立外围基础设施服务** | 可独立复用或挂载的参考基础设施（`auth` 身份库、`channel` 消息落库+SSE 广播+HTTP/SSE 客户端、`notify` 出站投递/签名/重试/回调验签、`githubflow` GitHub PR/CI/合并/发版与审批锁存储、`webhook` 外部回调转发网关），零 `pkg/plugin` 依赖；供 `plugins/*` 薄封装接入，也供 `hbots` demo 或外部宿主直接管理。 | **仅依赖标准库与 `pkg/gate`/`pkg/client/httpapi`** |
-| `host/` | **跨模块嵌入契约** | 向其他 Go 模块公开 `internal/app` 的最小装配入口（`Init` / `Build` / `Serve`）以及流水线静态检查，避免外部模块导入 `botgate/internal`。不读取配置文件或环境变量，不改变微内核零用户、零鉴权边界。 | `internal/app` |
 | `internal/server/` (`server`) | **协议服务收口层** | 统一聚合所有对外协议服务配置（`server.Config`）与生命周期（`server.Server`），向下编排 `httpapi`（及未来 `mcp`），向上屏蔽协议细节。 | **仅依赖 `pkg/gate` 与 `internal/server/*`** |
 | `internal/server/httpapi/` (`httpapi`) | **HTTP 协议服务端** | 将 `gate.Gate` 暴露为极简核心 HTTP 服务（仅 `/v1/command`、`/v1/query`、`/healthz`）；零业务插件概念、不做业务鉴权，仅把 Header Token/签名注入 `ExecuteRequest.Secrets`（`secrets.runner`）。 | **仅依赖 `pkg/gate`**（未来与 `internal/server/mcp` 平级解耦） |
 | `internal/app/` | **应用装配宿主** | 组装 `Engine`、`Supervisor`、`pluginhost` 与 `server`，只接受调用方填好的纯 Go `Config`，零具体插件子包与协议子包依赖。 | `internal/engine`、`internal/server`、`internal/pluginhost`、`internal/supervisor` |

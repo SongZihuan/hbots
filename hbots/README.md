@@ -69,7 +69,7 @@ hbots client command notify.send --input '{"to":"ops","text":"hello"}'
 
 `hbots client` 只读取 `--url` / `--token` / `--timeout` 与环境变量 `BOTGATE_URL` / `BOTGATE_TOKEN`，不读取 `~/.hbots/` 等人类端配置。`query` 与 `command` 必须提供非空 Token；缺失 Token、非 2xx 响应或非法 JSON 输入都会非 0 退出。错误信息不会回显 Token 明文。
 
-生产工作区模板位于 `internal/workspace/files/workspace/`。
+生产工作区模板位于 `internal/server/workspace/templates/`。
 
 ## 审批收件箱 TUI
 

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/hbots/internal/workspace"
+	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
 func TestValidatePassesInitializedWorkspace(t *testing.T) {

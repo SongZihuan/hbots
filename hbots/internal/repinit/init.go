@@ -16,7 +16,7 @@ import (
 
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
-	"github.com/SongZihuan/hbots/hbots/internal/workspace"
+	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
 const (

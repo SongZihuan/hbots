@@ -12,14 +12,14 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/SongZihuan/hbots/botgate/host"
+	"github.com/SongZihuan/hbots/botgate"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
-	"github.com/SongZihuan/hbots/hbots/internal/config"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 const defaultWorkspace = "./.botgate"
 
-//go:embed files/workspace
+//go:embed templates
 var workspaceFS embed.FS
 
 var pluginDefaultDB = map[string]string{"auth": "./data/auth.db", "kv": "./data/kv.db", "channel": "./data/inbox.db", "work": "./data/works.db", "cron": "./data/cron.db", "notify": "./data/notify.db", "githubflow": "./data/githubflow.db"}
@@ -33,11 +33,11 @@ func ResolveWorkspace(dir string) string {
 }
 
 // LoadConfig loads and validates the four-layer server Config.
-func LoadConfig(configFile string, setOverrides []string) (host.Config, error) {
+func LoadConfig(configFile string, setOverrides []string) (botgate.ServerConfig, error) {
 	return loadConfig(configFile, setOverrides, true)
 }
 
-func loadConfig(configFile string, setOverrides []string, useEnv bool) (host.Config, error) {
+func loadConfig(configFile string, setOverrides []string, useEnv bool) (botgate.ServerConfig, error) {
 	opts := []config.Option{
 		config.WithFile(configFile),
 		config.WithSetOverrides(setOverrides),
@@ -45,12 +45,12 @@ func loadConfig(configFile string, setOverrides []string, useEnv bool) (host.Con
 	if !useEnv {
 		opts = append(opts, config.WithEnvPrefix(""))
 	}
-	cfg, err := config.Load(host.DefaultConfig(), opts...)
+	cfg, err := config.Load(botgate.DefaultServerConfig(), opts...)
 	if err != nil {
-		return host.Config{}, err
+		return botgate.ServerConfig{}, err
 	}
 	if err := cfg.Validate(); err != nil {
-		return host.Config{}, err
+		return botgate.ServerConfig{}, err
 	}
 	return cfg, nil
 }
@@ -66,7 +66,7 @@ func Init(ctx context.Context, dir string) (string, error) {
 	}
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-		raw, err := workspaceFS.ReadFile("files/workspace/config.yaml")
+		raw, err := workspaceFS.ReadFile("templates/config.yaml")
 		if err != nil {
 			return "", err
 		}
@@ -81,14 +81,14 @@ func Init(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := host.Init(ctx, cfg); err != nil {
+	if _, err := botgate.Init(ctx, cfg); err != nil {
 		return "", err
 	}
 	return cfgPath, nil
 }
 
 func copyWorkspacePipelines(dst string) error {
-	return fs.WalkDir(workspaceFS, "files/workspace/pipelines", func(path string, d fs.DirEntry, err error) error {
+	return fs.WalkDir(workspaceFS, "templates/pipelines", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -105,23 +105,23 @@ func copyWorkspacePipelines(dst string) error {
 }
 
 // LoadWorkspaceConfig loads config.yaml (or a workspace directory) and resolves relative paths.
-func LoadWorkspaceConfig(configPath string, setList []string) (host.Config, error) {
+func LoadWorkspaceConfig(configPath string, setList []string) (botgate.ServerConfig, error) {
 	return loadWorkspaceConfig(configPath, setList, true)
 }
 
-func loadWorkspaceConfig(configPath string, setList []string, useEnv bool) (host.Config, error) {
+func loadWorkspaceConfig(configPath string, setList []string, useEnv bool) (botgate.ServerConfig, error) {
 	cfgPath, err := ConfigFilePath(configPath)
 	if err != nil {
-		return host.Config{}, err
+		return botgate.ServerConfig{}, err
 	}
 	cfg, err := loadConfig(cfgPath, setList, useEnv)
 	if err != nil {
-		return host.Config{}, err
+		return botgate.ServerConfig{}, err
 	}
 	cfg.Engine.DBPath = AbsFromConfig(cfgPath, cfg.Engine.DBPath)
 	cfg.Engine.WorkflowsDBPath = AbsFromConfig(cfgPath, cfg.Engine.WorkflowsDBPath)
 	cfg.Engine.PipelinesDir = AbsFromConfig(cfgPath, cfg.Engine.PipelinesDir)
-	host.EnsurePluginMap(&cfg)
+	botgate.EnsurePluginMap(&cfg)
 	for name, def := range pluginDefaultDB {
 		spec := cfg.PluginSpecOf(name)
 		if spec.Config == nil {
@@ -174,12 +174,12 @@ func OpenTokenStore(configPath string) (*authsvc.TokenStore, error) {
 // Check loads workspace configuration from the config file only and statically
 // validates its pipelines. Environment overrides are ignored so validate inspects
 // the workspace declaration rather than the process environment.
-func Check(path string) (host.Report, error) {
+func Check(path string) (botgate.Report, error) {
 	cfg, err := loadWorkspaceConfig(path, nil, false)
 	if err != nil {
-		return host.Report{}, err
+		return botgate.Report{}, err
 	}
-	return host.Check(cfg), nil
+	return botgate.Check(cfg), nil
 }
 
 // Validate returns an error when Check finds any failing issue.
