@@ -581,7 +581,7 @@ func waitUntil(t *testing.T, timeout time.Duration, ok func() bool) {
 	t.Fatal("condition not met before timeout")
 }
 
-func jobStatus(sched *cron.Scheduler, name string) cron.JobStatus {
+func jobStatus(sched *cron.Service, name string) cron.JobStatus {
 	for _, st := range sched.Status() {
 		if st.Name == name {
 			return st

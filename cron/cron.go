@@ -66,7 +66,7 @@ type jobRuntime struct {
 	done     chan struct{}
 }
 
-type Scheduler struct {
+type Service struct {
 	db        *sql.DB
 	syncEvery time.Duration
 	loc       *time.Location
@@ -102,8 +102,8 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// New constructs a scheduler and reloads persisted job status when present.
-func New(cfg Config) (*Scheduler, error) {
+// New constructs a Service and reloads persisted job status when present.
+func New(cfg Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func New(cfg Config) (*Scheduler, error) {
 	if loc == nil {
 		loc = time.Local
 	}
-	s := &Scheduler{db: db, syncEvery: cfg.SyncInterval, loc: loc, run: cfg.Runner, onError: cfg.OnError}
+	s := &Service{db: db, syncEvery: cfg.SyncInterval, loc: loc, run: cfg.Runner, onError: cfg.OnError}
 	if err := s.syncJobs(cfg.Jobs); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -127,7 +127,7 @@ func New(cfg Config) (*Scheduler, error) {
 }
 
 // Close releases the SQLite handle.
-func (s *Scheduler) Close() error {
+func (s *Service) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -139,7 +139,7 @@ func (s *Scheduler) Close() error {
 }
 
 // Status returns a snapshot of every configured job.
-func (s *Scheduler) Status() []JobStatus {
+func (s *Service) Status() []JobStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]JobStatus, 0, len(s.jobs))
@@ -152,11 +152,11 @@ func (s *Scheduler) Status() []JobStatus {
 }
 
 // Run starts the cron engine until ctx is cancelled, then waits for in-flight jobs and returns nil.
-func (s *Scheduler) Run(ctx context.Context) error {
+func (s *Service) Run(ctx context.Context) error {
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
-		return fmt.Errorf("cron scheduler already running")
+		return fmt.Errorf("cron service already running")
 	}
 	s.started = true
 	s.mu.Unlock()
@@ -202,7 +202,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	return nil
 }
 
-func (s *Scheduler) syncLoop(ctx context.Context) {
+func (s *Service) syncLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.syncEvery)
 	defer ticker.Stop()
 	for {
@@ -215,7 +215,7 @@ func (s *Scheduler) syncLoop(ctx context.Context) {
 	}
 }
 
-func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
+func (s *Service) tryStart(ctx context.Context, job *jobRuntime) {
 	s.mu.Lock()
 	if ctx.Err() != nil {
 		s.mu.Unlock()
@@ -244,7 +244,7 @@ func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
 	go s.invoke(ctx, job, spec, done)
 }
 
-func (s *Scheduler) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, done chan struct{}) {
+func (s *Service) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, done chan struct{}) {
 	defer close(done)
 	err := s.call(ctx, spec)
 	interrupted := err != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
@@ -269,7 +269,7 @@ func (s *Scheduler) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, d
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) call(ctx context.Context, spec JobSpec) (err error) {
+func (s *Service) call(ctx context.Context, spec JobSpec) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("job panic: %v", rec)
@@ -292,7 +292,7 @@ func cloneJob(job JobSpec) JobSpec {
 	return job
 }
 
-func (s *Scheduler) waitIdle(job *jobRuntime) {
+func (s *Service) waitIdle(job *jobRuntime) {
 	s.mu.Lock()
 	done := job.done
 	s.mu.Unlock()
@@ -301,7 +301,7 @@ func (s *Scheduler) waitIdle(job *jobRuntime) {
 	}
 }
 
-func (s *Scheduler) persist() error {
+func (s *Service) persist() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -376,7 +376,7 @@ func chmodStore(path string) error {
 	return nil
 }
 
-func (s *Scheduler) syncJobs(jobs []JobSpec) error {
+func (s *Service) syncJobs(jobs []JobSpec) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err

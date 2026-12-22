@@ -217,7 +217,7 @@ func TestWriteOnlyManagementAndHandleRedaction(t *testing.T) {
 
 	storeType := reflect.TypeOf(store)
 	if _, ok := storeType.MethodByName("Get"); ok {
-		t.Fatal("Store must not expose a management Get method")
+		t.Fatal("Service must not expose a management Get method")
 	}
 
 	h := store.Handle("bot_token")
@@ -347,7 +347,7 @@ func TestClose(t *testing.T) {
 	}
 }
 
-func openStore(t *testing.T, cfg secret.Config) *secret.Store {
+func openStore(t *testing.T, cfg secret.Config) *secret.Service {
 	t.Helper()
 	if cfg.DBPath == "" {
 		cfg.DBPath = filepath.Join(t.TempDir(), "secrets.db")

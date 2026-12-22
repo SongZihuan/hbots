@@ -36,8 +36,8 @@ func TestCheckImportsRejectsPeerImportingBotgate(t *testing.T) {
 	t.Parallel()
 
 	findings := CheckImports([]PackageImports{{
-		Module:     "github.com/SongZihuan/hbots/http",
-		ImportPath: "github.com/SongZihuan/hbots/http",
+		Module:     "github.com/SongZihuan/hbots/httpclient",
+		ImportPath: "github.com/SongZihuan/hbots/httpclient",
 		Imports:    []string{"github.com/SongZihuan/hbots/botgate/pkg/plugin"},
 	}})
 	assertFindingContains(t, findings, "must not import botgate")
@@ -80,7 +80,7 @@ func TestCheckImportsAllowsConsumersToImportContract(t *testing.T) {
 	t.Parallel()
 
 	findings := CheckImports([]PackageImports{
-		{Module: "github.com/SongZihuan/hbots/http", ImportPath: "github.com/SongZihuan/hbots/http", Imports: []string{ContractModule}},
+		{Module: "github.com/SongZihuan/hbots/httpclient", ImportPath: "github.com/SongZihuan/hbots/httpclient", Imports: []string{ContractModule}},
 		{Module: BotgateModule, ImportPath: BotgateModule, Imports: []string{ContractModule}},
 		{Module: HbotsModule, ImportPath: HbotsModule, Imports: []string{ContractModule}},
 	})
@@ -201,7 +201,7 @@ func TestScanDetectsInjectedPeerImport(t *testing.T) {
 
 import "github.com/SongZihuan/hbots/secret"
 `)
-	for _, name := range []string{"secret", "http", "notify", "ticket", "cron"} {
+	for _, name := range []string{"secret", "httpclient", "notify", "ticket", "cron"} {
 		writePeerSkeleton(t, root, name, "package "+name+"\n")
 	}
 	writeModuleSkeleton(t, root, "botgate", "github.com/SongZihuan/hbots/botgate", "package botgate\n")
@@ -218,7 +218,7 @@ import "github.com/SongZihuan/hbots/secret"
 func TestScanDetectsContractNonStdlibImport(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.work"), "go 1.27.5\n")
-	for _, name := range []string{"auth", "secret", "http", "notify", "ticket", "cron"} {
+	for _, name := range []string{"auth", "secret", "httpclient", "notify", "ticket", "cron"} {
 		writePeerSkeleton(t, root, name, "package "+name+"\n")
 	}
 	writeModuleSkeleton(t, root, "botgate", BotgateModule, "package botgate\n")
@@ -308,13 +308,13 @@ func leak() { use(LookupEnv) }
 	}
 	assertFindingContains(t, findings, "os.LookupEnv")
 
-	writePeerSkeleton(t, root, "http", `package http
+	writePeerSkeleton(t, root, "httpclient", `package httpclient
 
 import . "os"
 
 func leak() []string { return (Environ)() }
 `)
-	findings, err = scanEnvReads("github.com/SongZihuan/hbots/http", filepath.Join(root, "http"))
+	findings, err = scanEnvReads("github.com/SongZihuan/hbots/httpclient", filepath.Join(root, "httpclient"))
 	if err != nil {
 		t.Fatal(err)
 	}

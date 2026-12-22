@@ -1,4 +1,10 @@
-package http
+// Package httpclient is the controlled outbound HTTPS client.
+//
+// Callers populate Config in process and inject a contract.ValueResolver for
+// last-moment secret release. This package does not read configuration files
+// or environment variables, and it does not import botgate, hbots, or sibling
+// subsystems.
+package httpclient
 
 import (
 	"bytes"
@@ -15,6 +21,8 @@ import (
 	"time"
 
 	stdhttp "net/http"
+
+	"github.com/SongZihuan/hbots/contract"
 )
 
 var blockedNets = []*net.IPNet{
@@ -67,43 +75,19 @@ func (c Config) Validate() error {
 	return nil
 }
 
-type SecretRef struct {
-	Namespace string
-	Key       string
-}
-
-func (s SecretRef) String() string {
-	if s.Namespace != "" {
-		return "<secret:" + s.Namespace + "." + s.Key + ">"
+func canonicalName(ref contract.SecretRef) string {
+	if ref.Namespace != "" {
+		return ref.Namespace + "." + ref.Key
 	}
-	return "<secret:" + s.Key + ">"
+	return ref.Key
 }
 
-func (s SecretRef) CanonicalName() string {
-	if s.Namespace != "" {
-		return s.Namespace + "." + s.Key
-	}
-	return s.Key
+// RefTemplate wraps a single SecretRef as a one-placeholder SecretTemplate.
+func RefTemplate(ref contract.SecretRef) contract.SecretTemplate {
+	return contract.SecretTemplate{Template: "{}", Refs: []contract.SecretRef{ref}}
 }
 
-type SecretTemplate struct {
-	Template string
-	Refs     []SecretRef
-}
-
-func (t SecretTemplate) String() string {
-	out := t.Template
-	for _, ref := range t.Refs {
-		out = strings.Replace(out, "{}", ref.String(), 1)
-	}
-	return out
-}
-
-func RefTemplate(ref SecretRef) SecretTemplate {
-	return SecretTemplate{Template: "{}", Refs: []SecretRef{ref}}
-}
-
-func (t SecretTemplate) validate() error {
+func validateTemplate(t contract.SecretTemplate) error {
 	if strings.Count(t.Template, "{}") != len(t.Refs) {
 		return fmt.Errorf("secret template placeholder count must match refs")
 	}
@@ -115,20 +99,16 @@ func (t SecretTemplate) validate() error {
 	return nil
 }
 
-type SecretResolver interface {
-	Resolve(ctx context.Context, ref SecretRef) (string, error)
-}
-
 type Request struct {
 	Method           string
 	URL              string
-	URLTemplate      *SecretTemplate
+	URLTemplate      *contract.SecretTemplate
 	Query            url.Values
-	SecretQuery      map[string]SecretTemplate
+	SecretQuery      map[string]contract.SecretTemplate
 	Header           stdhttp.Header
-	SecretHeaders    map[string]SecretTemplate
+	SecretHeaders    map[string]contract.SecretTemplate
 	Body             []byte
-	BodyTemplate     *SecretTemplate
+	BodyTemplate     *contract.SecretTemplate
 	Timeout          time.Duration
 	DisableRedirects bool
 }
@@ -139,14 +119,14 @@ type Response struct {
 	Body       []byte
 }
 
-type Client struct {
+type Service struct {
 	cfg       Config
-	secrets   SecretResolver
+	secrets   contract.ValueResolver
 	Transport stdhttp.RoundTripper
 	safe      stdhttp.RoundTripper
 }
 
-func New(cfg Config, secrets SecretResolver) (*Client, error) {
+func New(cfg Config, secrets contract.ValueResolver) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -156,10 +136,10 @@ func New(cfg Config, secrets SecretResolver) (*Client, error) {
 	if cfg.MaxResponseBytes == 0 {
 		cfg.MaxResponseBytes = defaultMaxResponseBytes
 	}
-	return &Client{cfg: cfg, secrets: secrets, safe: publicTransport()}, nil
+	return &Service{cfg: cfg, secrets: secrets, safe: publicTransport()}, nil
 }
 
-func (c *Client) Do(ctx context.Context, in Request) (*Response, error) {
+func (c *Service) Do(ctx context.Context, in Request) (*Response, error) {
 	released := map[string]string{}
 	resp, err := c.do(ctx, in, released)
 	if err != nil {
@@ -176,7 +156,7 @@ type redactedError struct {
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
-func (c *Client) do(ctx context.Context, in Request, released map[string]string) (*Response, error) {
+func (c *Service) do(ctx context.Context, in Request, released map[string]string) (*Response, error) {
 	if in.Timeout < 0 {
 		return nil, fmt.Errorf("timeout must be >= 0, got %s", in.Timeout)
 	}
@@ -243,7 +223,7 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	return &Response{StatusCode: res.StatusCode, Header: redactHeader(res.Header, released), Body: []byte(redact(string(raw), released))}, nil
 }
 
-func (c *Client) roundTripper() stdhttp.RoundTripper {
+func (c *Service) roundTripper() stdhttp.RoundTripper {
 	if c.Transport != nil {
 		return c.Transport
 	}
@@ -325,7 +305,7 @@ func mustCIDR(raw string) *net.IPNet {
 	return network
 }
 
-func (c *Client) guard(refs map[string]SecretRef, target *url.URL) error {
+func (c *Service) guard(refs map[string]contract.SecretRef, target *url.URL) error {
 	reqPath, err := cleanPath(target.EscapedPath())
 	if err != nil {
 		return err
@@ -345,12 +325,12 @@ func (c *Client) guard(refs map[string]SecretRef, target *url.URL) error {
 	return nil
 }
 
-func (c *Client) release(ctx context.Context, refs map[string]SecretRef, released map[string]string) error {
+func (c *Service) release(ctx context.Context, refs map[string]contract.SecretRef, released map[string]string) error {
 	if len(refs) > 0 && c.secrets == nil {
 		return fmt.Errorf("secret resolver is required")
 	}
 	for name, ref := range refs {
-		value, err := c.secrets.Resolve(ctx, ref)
+		value, err := c.secrets.Get(ctx, ref.Namespace, ref.Key)
 		if err != nil {
 			return err
 		}
@@ -359,7 +339,7 @@ func (c *Client) release(ctx context.Context, refs map[string]SecretRef, release
 	return nil
 }
 
-func (c *Client) checkRedirect(refs map[string]SecretRef, disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
+func (c *Service) checkRedirect(refs map[string]contract.SecretRef, disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
 		if disable {
 			return stdhttp.ErrUseLastResponse
@@ -388,12 +368,12 @@ func parseHTTPS(raw string) (*url.URL, error) {
 	return target, nil
 }
 
-func requestURL(in Request) (string, *SecretTemplate, error) {
+func requestURL(in Request) (string, *contract.SecretTemplate, error) {
 	if strings.TrimSpace(in.URL) != "" && in.URLTemplate != nil {
 		return "", nil, fmt.Errorf("url and url template cannot both be set")
 	}
 	if in.URLTemplate != nil {
-		if err := in.URLTemplate.validate(); err != nil {
+		if err := validateTemplate(*in.URLTemplate); err != nil {
 			return "", nil, err
 		}
 		if err := rejectPlaceholderAuthority(in.URLTemplate.Template); err != nil {
@@ -424,14 +404,14 @@ func rejectPlaceholderAuthority(raw string) error {
 	return nil
 }
 
-func collectRefs(in Request) (map[string]SecretRef, error) {
-	refs := map[string]SecretRef{}
-	add := func(tpl SecretTemplate) error {
-		if err := tpl.validate(); err != nil {
+func collectRefs(in Request) (map[string]contract.SecretRef, error) {
+	refs := map[string]contract.SecretRef{}
+	add := func(tpl contract.SecretTemplate) error {
+		if err := validateTemplate(tpl); err != nil {
 			return err
 		}
 		for _, ref := range tpl.Refs {
-			refs[ref.CanonicalName()] = ref
+			refs[canonicalName(ref)] = ref
 		}
 		return nil
 	}
@@ -458,7 +438,7 @@ func collectRefs(in Request) (map[string]SecretRef, error) {
 	return refs, nil
 }
 
-func inject(in Request, rawURL string, urlTpl *SecretTemplate, released map[string]string) (string, stdhttp.Header, []byte, error) {
+func inject(in Request, rawURL string, urlTpl *contract.SecretTemplate, released map[string]string) (string, stdhttp.Header, []byte, error) {
 	finalURL := rawURL
 	if urlTpl != nil {
 		rendered, err := renderURL(*urlTpl, released)
@@ -496,7 +476,7 @@ func inject(in Request, rawURL string, urlTpl *SecretTemplate, released map[stri
 	return finalURL, header, body, nil
 }
 
-func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTemplate, released map[string]string) (string, error) {
+func applyQuery(raw string, query url.Values, secretQuery map[string]contract.SecretTemplate, released map[string]string) (string, error) {
 	if len(query) == 0 && len(secretQuery) == 0 {
 		return raw, nil
 	}
@@ -529,7 +509,7 @@ func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTempl
 	return target.String(), nil
 }
 
-func renderURL(tpl SecretTemplate, released map[string]string) (string, error) {
+func renderURL(tpl contract.SecretTemplate, released map[string]string) (string, error) {
 	var b strings.Builder
 	inQuery := false
 	refi := 0
@@ -546,7 +526,7 @@ func renderURL(tpl SecretTemplate, released map[string]string) (string, error) {
 		if refi >= len(tpl.Refs) {
 			return "", fmt.Errorf("secret template placeholder count must match refs")
 		}
-		value := released[tpl.Refs[refi].CanonicalName()]
+		value := released[canonicalName(tpl.Refs[refi])]
 		if inQuery {
 			b.WriteString(url.QueryEscape(value))
 		} else {
@@ -557,8 +537,8 @@ func renderURL(tpl SecretTemplate, released map[string]string) (string, error) {
 	}
 }
 
-func render(tpl SecretTemplate, released map[string]string, escape func(string) string) (string, error) {
-	if err := tpl.validate(); err != nil {
+func render(tpl contract.SecretTemplate, released map[string]string, escape func(string) string) (string, error) {
+	if err := validateTemplate(tpl); err != nil {
 		return "", err
 	}
 	var b strings.Builder
@@ -569,7 +549,7 @@ func render(tpl SecretTemplate, released map[string]string, escape func(string) 
 			return "", fmt.Errorf("secret template placeholder count must match refs")
 		}
 		b.WriteString(before)
-		value := released[ref.CanonicalName()]
+		value := released[canonicalName(ref)]
 		if escape != nil {
 			value = escape(value)
 		}

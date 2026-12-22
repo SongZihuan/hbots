@@ -32,24 +32,6 @@ type SignedContext struct {
 	Signature   string    `json:"signature"`
 }
 
-// Gateway exchanges a raw token for a signed request ticket.
-// The signing key is injected by the caller.
-type Gateway struct {
-	svc *Service
-	key []byte
-}
-
-// NewGateway binds an auth service to a caller-supplied HMAC-SHA256 signing key.
-func NewGateway(svc *Service, signKey []byte) (*Gateway, error) {
-	if svc == nil {
-		return nil, fmt.Errorf("service is required")
-	}
-	if len(signKey) == 0 {
-		return nil, fmt.Errorf("signing key is required")
-	}
-	return &Gateway{svc: svc, key: append([]byte(nil), signKey...)}, nil
-}
-
 // Fingerprint returns a deterministic SHA-256 digest of the canonical request
 // and RequestedAt.UTC().UnixNano(). The same request always yields the same digest.
 func Fingerprint(req RequestContext) (string, error) {
@@ -63,8 +45,8 @@ func Fingerprint(req RequestContext) (string, error) {
 
 // Exchange authenticates rawToken and returns a signed ticket bound to the
 // request fingerprint. The returned ticket does not include the raw token.
-func (g *Gateway) Exchange(rawToken string, req RequestContext) (SignedContext, error) {
-	if err := g.ready(); err != nil {
+func (s *Service) Exchange(rawToken string, req RequestContext) (SignedContext, error) {
+	if err := s.signingReady(); err != nil {
 		return SignedContext{}, err
 	}
 	if strings.TrimSpace(rawToken) == "" {
@@ -74,7 +56,7 @@ func (g *Gateway) Exchange(rawToken string, req RequestContext) (SignedContext, 
 	if err != nil {
 		return SignedContext{}, err
 	}
-	user, err := g.svc.VerifyToken(rawToken)
+	user, err := s.VerifyToken(rawToken)
 	if err != nil {
 		return SignedContext{}, err
 	}
@@ -85,21 +67,21 @@ func (g *Gateway) Exchange(rawToken string, req RequestContext) (SignedContext, 
 		Fingerprint: fp,
 		IssuedAt:    time.Now().UTC(),
 	}
-	signed.Signature = g.sign(signed)
+	signed.Signature = s.sign(signed)
 	return signed, nil
 }
 
 // Verify checks the ticket signature, recomputes the request fingerprint, and
 // optionally requires roles. Ticket age is not used as an expiry condition.
-func (g *Gateway) Verify(signed SignedContext, req RequestContext, requiredRoles ...string) error {
-	if err := g.ready(); err != nil {
+func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles ...string) error {
+	if err := s.signingReady(); err != nil {
 		return err
 	}
 	got, err := hex.DecodeString(signed.Signature)
 	if err != nil || len(got) != sha256.Size {
 		return fmt.Errorf("invalid signature")
 	}
-	want, err := hex.DecodeString(g.sign(signed))
+	want, err := hex.DecodeString(s.sign(signed))
 	if err != nil || !hmac.Equal(got, want) {
 		return fmt.Errorf("invalid signature")
 	}
@@ -124,15 +106,15 @@ func (g *Gateway) Verify(signed SignedContext, req RequestContext, requiredRoles
 	return nil
 }
 
-func (g *Gateway) ready() error {
-	if g == nil || g.svc == nil || len(g.key) == 0 {
-		return fmt.Errorf("gateway is not configured")
+func (s *Service) signingReady() error {
+	if s == nil || len(s.signKey) == 0 {
+		return fmt.Errorf("signing key is required")
 	}
 	return nil
 }
 
-func (g *Gateway) sign(signed SignedContext) string {
-	mac := hmac.New(sha256.New, g.key)
+func (s *Service) sign(signed SignedContext) string {
+	mac := hmac.New(sha256.New, s.signKey)
 	_, _ = mac.Write(canonicalTicket(signed))
 	return hex.EncodeToString(mac.Sum(nil))
 }

@@ -51,7 +51,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
-type Store struct {
+type Service struct {
 	mu     sync.Mutex
 	db     *sql.DB
 	master []byte
@@ -59,7 +59,11 @@ type Store struct {
 	items  map[string]string
 }
 
-func Open(cfg Config) (*Store, error) {
+// New opens the encrypted secret store.
+func New(cfg Config) (*Service, error) { return Open(cfg) }
+
+// Open opens the encrypted secret store.
+func Open(cfg Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -88,7 +92,7 @@ func Open(cfg Config) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &Store{
+	s := &Service{
 		db:     db,
 		master: append([]byte(nil), cfg.MasterKey...),
 		priv:   priv,
@@ -101,7 +105,7 @@ func Open(cfg Config) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() error {
+func (s *Service) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -112,8 +116,8 @@ func (s *Store) Close() error {
 	return err
 }
 
-func (s *Store) PublicKey() []byte { return append([]byte(nil), s.priv.PublicKey().Bytes()...) }
-func (s *Store) Set(name, value string) error {
+func (s *Service) PublicKey() []byte { return append([]byte(nil), s.priv.PublicKey().Bytes()...) }
+func (s *Service) Set(name, value string) error {
 	if name = strings.TrimSpace(name); name == "" {
 		return fmt.Errorf("secret name is required")
 	}
@@ -128,14 +132,14 @@ func (s *Store) Set(name, value string) error {
 	s.items[name] = value
 	return nil
 }
-func (s *Store) SetSealed(name string, sealed []byte) error {
+func (s *Service) SetSealed(name string, sealed []byte) error {
 	plain, err := unseal(s.priv, sealed)
 	if err != nil {
 		return err
 	}
 	return s.Set(name, plain)
 }
-func (s *Store) Delete(name string) error {
+func (s *Service) Delete(name string) error {
 	name = strings.TrimSpace(name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -148,7 +152,7 @@ func (s *Store) Delete(name string) error {
 	delete(s.items, name)
 	return nil
 }
-func (s *Store) ListNames() []string {
+func (s *Service) ListNames() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := make([]string, 0, len(s.items))
@@ -158,14 +162,14 @@ func (s *Store) ListNames() []string {
 	sort.Strings(names)
 	return names
 }
-func (s *Store) Has(name string) bool {
+func (s *Service) Has(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, ok := s.items[strings.TrimSpace(name)]
 	return ok
 }
-func (s *Store) Handle(name string) Handle { return Handle{name: strings.TrimSpace(name)} }
-func (s *Store) Resolver() Resolver        { return Resolver{store: s} }
+func (s *Service) Handle(name string) Handle { return Handle{name: strings.TrimSpace(name)} }
+func (s *Service) Resolver() Resolver        { return Resolver{store: s} }
 
 type Handle struct{ name string }
 
@@ -175,7 +179,7 @@ func (h Handle) GoString() string             { return h.placeholder() }
 func (h Handle) MarshalJSON() ([]byte, error) { return json.Marshal(h.placeholder()) }
 func (h Handle) MarshalText() ([]byte, error) { return []byte(h.placeholder()), nil }
 
-type Resolver struct{ store *Store }
+type Resolver struct{ store *Service }
 
 func (r Resolver) Get(ctx context.Context, key string) (string, error) {
 	r.store.mu.Lock()
@@ -233,7 +237,7 @@ func unseal(priv *ecdh.PrivateKey, sealed []byte) (string, error) {
 func deriveSealKey(shared, ephPub, serverPub []byte) ([]byte, error) {
 	return hkdf.Key(sha256.New, shared, append(append([]byte(nil), ephPub...), serverPub...), "hbots/secret/seal", keySize)
 }
-func (s *Store) reload() error {
+func (s *Service) reload() error {
 	rows, err := s.db.Query(`SELECT name, nonce, ciphertext FROM secrets`)
 	if err != nil {
 		return err
@@ -263,7 +267,7 @@ func (s *Store) reload() error {
 	s.items = items
 	return nil
 }
-func (s *Store) put(name, value string) error {
+func (s *Service) put(name, value string) error {
 	nonce, ct, err := gcmSeal(s.master, []byte(value), []byte(name))
 	if err != nil {
 		return err
@@ -272,7 +276,7 @@ func (s *Store) put(name, value string) error {
 		ON CONFLICT(name) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext`, name, nonce, ct)
 	return err
 }
-func (s *Store) ready() error {
+func (s *Service) ready() error {
 	if s.db == nil {
 		return fmt.Errorf("secret store is closed")
 	}
