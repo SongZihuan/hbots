@@ -39,10 +39,16 @@ func TestConfigValidate(t *testing.T) {
 	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "CRON_TZ=Not/AZone 0 9 * * *"}}}).Validate(); err == nil {
 		t.Fatal("expected invalid CRON_TZ to fail Validate")
 	}
+	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "CRON_TZ=UTC"}}}).Validate(); err == nil {
+		t.Fatal("expected timezone-only CRON_TZ to fail Validate")
+	}
+	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "TZ=Asia/Tokyo"}}}).Validate(); err == nil {
+		t.Fatal("expected timezone-only TZ to fail Validate")
+	}
 	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "@every 0s"}}}).Validate(); err == nil {
 		t.Fatal("expected non-positive @every duration to fail Validate")
 	}
-	for _, schedule := range []string{"0 9 * * *", "@hourly", "@every 5m", "CRON_TZ=UTC 0 9 * * *", "CRON_TZ=Asia/Tokyo @hourly"} {
+	for _, schedule := range []string{"0 9 * * *", "@hourly", "@every 5m", "CRON_TZ=UTC 0 9 * * *", "CRON_TZ=Asia/Tokyo @hourly", "CRON_TZ=Local 0 9 * * *"} {
 		if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: schedule}}}).Validate(); err != nil {
 			t.Fatalf("schedule %q Validate: %v", schedule, err)
 		}

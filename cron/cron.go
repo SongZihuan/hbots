@@ -165,17 +165,19 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	engine := cronv3.New(cronv3.WithLocation(s.loc), cronv3.WithLogger(cronv3.DiscardLogger))
+	// Evaluate unspecified and CRON_TZ=Local schedules in the process local zone.
+	// Config.Location is applied only to schedules that do not name a timezone.
+	engine := cronv3.New(cronv3.WithLocation(time.Local), cronv3.WithLogger(cronv3.DiscardLogger))
 	for _, job := range s.jobs {
 		j := job
 		engine.Schedule(j.schedule, cronv3.FuncJob(func() { s.tryStart(ctx, j) }))
 	}
+	engine.Start()
 	for _, job := range s.jobs {
 		if job.spec.Immediate {
 			s.tryStart(ctx, job)
 		}
 	}
-	engine.Start()
 
 	var wg sync.WaitGroup
 	if s.syncEvery > 0 {
@@ -417,6 +419,9 @@ func parseJobSchedule(job JobSpec, loc *time.Location) (cronv3.Schedule, error) 
 			return nil, fmt.Errorf("job %q needs schedule or interval > 0, got %s", name, job.Interval)
 		}
 		return intervalSchedule(job.Interval), nil
+	}
+	if hasExplicitTZ(spec) && !strings.Contains(spec, " ") {
+		return nil, fmt.Errorf("job %q schedule: timezone prefix requires a schedule", name)
 	}
 	if err := checkEvery(spec); err != nil {
 		return nil, fmt.Errorf("job %q schedule: %w", name, err)
