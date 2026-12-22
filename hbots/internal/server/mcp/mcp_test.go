@@ -45,4 +45,11 @@ def run(ctx, inputs, env):
 	if !h.pipelineVisible("dynamic", "dynamic.star", "bot", []string{"bot"}) {
 		t.Fatal("dynamic allow list should remain callable and be enforced by the gate")
 	}
+	later := "def guard(ctx, inputs, env):\n    env.auth.verify(allowed = [needed])\n    env.auth.verify(allowed = [\"role:admin\"])\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "later.star"), []byte(later), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if h.pipelineVisible("later", "later.star", "bot", []string{"bot"}) {
+		t.Fatal("later static allow list must still hide the pipeline")
+	}
 }

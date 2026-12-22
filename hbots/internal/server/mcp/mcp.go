@@ -221,26 +221,32 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	if src == "" {
 		return false
 	}
-	if m := roleRE.FindStringSubmatch(src); len(m) == 2 && !contains(roles, m[1]) {
-		return false
-	}
-	m := allowedRE.FindStringSubmatch(src)
-	if len(m) != 2 {
-		return true
-	}
-	names := quotedRE.FindAllStringSubmatch(m[1], -1)
-	if len(names) == 0 {
-		return true
-	}
-	for _, item := range names {
-		if item[1] == "*" || item[1] == id {
-			return true
-		}
-		if role, ok := strings.CutPrefix(item[1], "role:"); ok && contains(roles, role) {
-			return true
+	for _, m := range roleRE.FindAllStringSubmatch(src, -1) {
+		if len(m) == 2 && !contains(roles, m[1]) {
+			return false
 		}
 	}
-	return false
+	for _, m := range allowedRE.FindAllStringSubmatch(src, -1) {
+		names := quotedRE.FindAllStringSubmatch(m[1], -1)
+		if len(names) == 0 {
+			continue
+		}
+		matched := false
+		for _, item := range names {
+			if item[1] == "*" || item[1] == id {
+				matched = true
+				break
+			}
+			if role, ok := strings.CutPrefix(item[1], "role:"); ok && contains(roles, role) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 func guardSource(src string) string {
