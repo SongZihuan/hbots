@@ -1,14 +1,9 @@
 // Package http is the controlled outbound HTTPS subsystem.
-//
-// Callers populate Config in process. This package does not read configuration
-// files or environment variables, and it does not import botgate, hbots, or
-// sibling subsystems.
 package http
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -27,14 +22,12 @@ type SecretRule struct {
 	PathPrefixes []string
 }
 
-// Config is the pure Go configuration for the http subsystem.
 type Config struct {
 	Timeout          time.Duration
 	MaxResponseBytes int64
 	SecretRules      map[string]SecretRule
 }
 
-// Validate checks http configuration invariants.
 func (c Config) Validate() error {
 	if c.Timeout < 0 {
 		return fmt.Errorf("timeout must be >= 0, got %s", c.Timeout)
@@ -95,10 +88,18 @@ func (c *Client) Do(ctx context.Context, in Request) (*Response, error) {
 	released := map[string]string{}
 	resp, err := c.do(ctx, in, released)
 	if err != nil {
-		return nil, errors.New(redact(err.Error(), released))
+		return nil, &redactedError{msg: redact(err.Error(), released), err: err}
 	}
 	return resp, nil
 }
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
 
 func (c *Client) do(ctx context.Context, in Request, released map[string]string) (*Response, error) {
 	target, err := parseHTTPS(in.URL)
@@ -123,14 +124,12 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if err := c.guard(names, parsed); err != nil {
 		return nil, err
 	}
-	if in.Method == "" {
-		in.Method = stdhttp.MethodGet
-	}
 	req, err := stdhttp.NewRequestWithContext(ctx, in.Method, finalURL, bytes.NewReader(in.Body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header = header
+	req.Header.Del("Accept-Encoding")
 	res, err := (&stdhttp.Client{Timeout: c.cfg.Timeout, Transport: c.Transport, CheckRedirect: c.checkRedirect(names)}).Do(req)
 	if err != nil {
 		return nil, err
@@ -167,10 +166,10 @@ func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
 }
 
 func (c *Client) release(ctx context.Context, names map[string]struct{}, released map[string]string) error {
-	if len(names) > 0 && c.secrets == nil {
-		return fmt.Errorf("secret resolver is required")
-	}
 	for name := range names {
+		if c.secrets == nil {
+			return fmt.Errorf("secret resolver is required")
+		}
 		value, err := c.secrets.Get(ctx, name)
 		if err != nil {
 			return err
@@ -182,9 +181,6 @@ func (c *Client) release(ctx context.Context, names map[string]struct{}, release
 
 func (c *Client) checkRedirect(names map[string]struct{}) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
-		if len(via) >= 10 {
-			return fmt.Errorf("stopped after 10 redirects")
-		}
 		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") || req.URL.Hostname() == "" {
 			return fmt.Errorf("redirect target must be https with a host")
 		}
@@ -216,21 +212,21 @@ func collectSecrets(in Request) map[string]struct{} {
 	for _, name := range in.SecretHeaders {
 		add(name)
 	}
-	_, _ = walkTemplates(in.URL, add, nil)
+	_, _ = walkTemplates(in.URL, add, nil, false)
 	for _, value := range in.Header {
-		_, _ = walkTemplates(value, add, nil)
+		_, _ = walkTemplates(value, add, nil, false)
 	}
 	return seen
 }
 
 func inject(in Request, released map[string]string) (string, stdhttp.Header, error) {
-	finalURL, err := walkTemplates(in.URL, nil, released)
+	finalURL, err := walkTemplates(in.URL, nil, released, true)
 	if err != nil {
 		return "", nil, err
 	}
 	header := make(stdhttp.Header, len(in.Header)+len(in.SecretHeaders))
 	for key, value := range in.Header {
-		resolved, err := walkTemplates(value, nil, released)
+		resolved, err := walkTemplates(value, nil, released, false)
 		if err != nil {
 			return "", nil, err
 		}
@@ -242,7 +238,7 @@ func inject(in Request, released map[string]string) (string, stdhttp.Header, err
 	return finalURL, header, nil
 }
 
-func walkTemplates(s string, add func(string), released map[string]string) (string, error) {
+func walkTemplates(s string, add func(string), released map[string]string, escapeURL bool) (string, error) {
 	var b strings.Builder
 	for {
 		before, rest, found := strings.Cut(s, "{{secret:")
@@ -251,17 +247,19 @@ func walkTemplates(s string, add func(string), released map[string]string) (stri
 			return b.String(), nil
 		}
 		b.WriteString(before)
-		name, after, found := strings.Cut(rest, "}}")
+		rawName, after, found := strings.Cut(rest, "}}")
 		if !found {
 			return "", fmt.Errorf("unterminated secret template")
 		}
-		s = after
-		name = strings.TrimSpace(name)
+		name := strings.TrimSpace(rawName)
 		if add != nil {
 			add(name)
+		} else if escapeURL {
+			b.WriteString(url.QueryEscape(released[name]))
 		} else {
 			b.WriteString(released[name])
 		}
+		s = after
 	}
 }
 
@@ -282,6 +280,9 @@ func hostAllowed(target *url.URL, hosts []string) bool {
 	for _, allowed := range hosts {
 		allowed = strings.TrimSpace(allowed)
 		host, port, err := net.SplitHostPort(allowed)
+		if err != nil {
+			allowed = strings.Trim(allowed, "[]")
+		}
 		if (err != nil && strings.EqualFold(reqHost, allowed)) || (err == nil && strings.EqualFold(reqHost, host) && reqPort == port) {
 			return true
 		}
@@ -290,13 +291,14 @@ func hostAllowed(target *url.URL, hosts []string) bool {
 }
 
 func sameOrigin(a, b *url.URL) bool {
-	port := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		return "443"
+	ap, bp := a.Port(), b.Port()
+	if ap == "" {
+		ap = "443"
 	}
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
+	if bp == "" {
+		bp = "443"
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && ap == bp
 }
 
 func pathAllowed(reqPath string, prefixes []string) bool {
@@ -311,11 +313,8 @@ func pathAllowed(reqPath string, prefixes []string) bool {
 
 func cleanPath(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		raw = "/"
-	}
-	if !strings.HasPrefix(raw, "/") {
-		raw = "/" + raw
+	if raw == "" || raw[0] != '/' {
+		raw = "/" + strings.TrimPrefix(raw, "/")
 	}
 	decoded, err := url.PathUnescape(raw)
 	if err != nil {
