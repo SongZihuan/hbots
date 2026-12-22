@@ -7,9 +7,7 @@ import (
 )
 
 // Config is the pure Go embedding configuration for the BotGate kernel.
-// Callers such as hbots parse files and environment variables themselves, then
-// pass a populated Config into New. This type does not load files, read the
-// environment, or depend on a configuration library.
+// Callers parse files and environment themselves and pass the result into New.
 type Config struct {
 	DBPath          string
 	WorkflowsDBPath string
