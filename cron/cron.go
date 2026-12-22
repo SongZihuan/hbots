@@ -172,12 +172,19 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		j := job
 		engine.Schedule(j.schedule, cronv3.FuncJob(func() { s.tryStart(ctx, j) }))
 	}
-	engine.Start()
 	for _, job := range s.jobs {
 		if job.spec.Immediate {
 			s.tryStart(ctx, job)
 		}
 	}
+	if ctx.Err() != nil {
+		for _, job := range s.jobs {
+			s.waitIdle(job)
+		}
+		_ = s.persist()
+		return nil
+	}
+	engine.Start()
 
 	var wg sync.WaitGroup
 	if s.syncEvery > 0 {
