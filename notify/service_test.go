@@ -464,6 +464,23 @@ func TestMarkReadRolePrefixedUserID(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsDirectoryDBPath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	if _, err := notify.Open(notify.Config{DBPath: dir}); err == nil {
+		t.Fatal("expected directory db_path to fail Open")
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("directory perm = %o, want 0700", info.Mode().Perm())
+	}
+}
+
 func TestOpenRejectsCorruptInboxSeq(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "notify.db")
 	if err := os.WriteFile(path, []byte("not a sqlite database"), 0o600); err != nil {

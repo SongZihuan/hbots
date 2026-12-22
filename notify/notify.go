@@ -148,11 +148,9 @@ func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 	for rows.Next() {
 		var item Item
 		var raw string
-		var read int
-		if err := rows.Scan(&item.Seq, &item.To, &item.UserID, &item.Role, &item.Kind, &raw, &read); err != nil {
+		if err := rows.Scan(&item.Seq, &item.To, &item.UserID, &item.Role, &item.Kind, &raw, &item.Read); err != nil {
 			return nil, err
 		}
-		item.Read = read != 0
 		if err := json.Unmarshal([]byte(raw), &item.Payload); err != nil {
 			return nil, err
 		}
@@ -312,6 +310,9 @@ func chmodStore(path string) error {
 		_ = f.Close()
 	} else if !os.IsExist(err) {
 		return err
+	}
+	if info, err := os.Stat(path); err != nil || info.IsDir() {
+		return cmp.Or(err, fmt.Errorf("db_path is a directory"))
 	}
 	for _, name := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(name, 0o600); err != nil && (name == path || !os.IsNotExist(err)) {
