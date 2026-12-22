@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/auth"
+	_ "modernc.org/sqlite"
 )
 
 func openService(t *testing.T) (*auth.Service, string) {
@@ -279,6 +281,56 @@ func TestRejectedUpdateKeepsMemoryWhenStoreFileMissing(t *testing.T) {
 	}
 	if len(listed) != 1 || listed[0].ID != meta.ID {
 		t.Fatalf("rejected update wiped token metadata: %#v", listed)
+	}
+}
+
+func TestReloadListTokensOrdersByCreatedAtDespiteNanoWidth(t *testing.T) {
+	svc, path := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	_, first, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken first: %v", err)
+	}
+	_, second, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken second: %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("Open sqlite: %v", err)
+	}
+	// RFC3339Nano omits trailing zeros, so "....00Z" sorts after "....00.1Z" as text.
+	if _, err := db.Exec(`UPDATE tokens SET created_at = ? WHERE id = ?`, "2026-12-22T08:00:00Z", first.ID); err != nil {
+		t.Fatalf("update first created_at: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE tokens SET created_at = ? WHERE id = ?`, "2026-12-22T08:00:00.1Z", second.ID); err != nil {
+		t.Fatalf("update second created_at: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
+	}
+
+	reloaded, err := auth.New(auth.Config{DBPath: path})
+	if err != nil {
+		t.Fatalf("reload New: %v", err)
+	}
+	t.Cleanup(func() { _ = reloaded.Close() })
+	listed, err := reloaded.ListTokens(admin.ID)
+	if err != nil {
+		t.Fatalf("ListTokens after reload: %v", err)
+	}
+	if len(listed) != 2 || listed[0].ID != first.ID || listed[1].ID != second.ID {
+		t.Fatalf("expected creation order after reload, got %#v", listed)
+	}
+	if !listed[0].CreatedAt.Before(listed[1].CreatedAt) {
+		t.Fatalf("expected parsed CreatedAt order, got %s then %s", listed[0].CreatedAt, listed[1].CreatedAt)
 	}
 }
 

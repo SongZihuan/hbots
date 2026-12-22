@@ -430,7 +430,16 @@ func loadUsers(db *sql.DB) ([]User, error) {
 		}
 		users[i].Roles = append(users[i].Roles, role)
 	}
-	return users, roleRows.Err()
+	if err := roleRows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(users, func(i, j int) bool {
+		if users[i].CreatedAt.Equal(users[j].CreatedAt) {
+			return users[i].ID < users[j].ID
+		}
+		return users[i].CreatedAt.Before(users[j].CreatedAt)
+	})
+	return users, nil
 }
 
 func loadTokens(db *sql.DB) ([]storedToken, error) {
@@ -454,7 +463,16 @@ func loadTokens(db *sql.DB) ([]storedToken, error) {
 		rec.Revoked = revoked == 1
 		tokens = append(tokens, rec)
 	}
-	return tokens, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(tokens, func(i, j int) bool {
+		if tokens[i].CreatedAt.Equal(tokens[j].CreatedAt) {
+			return tokens[i].ID < tokens[j].ID
+		}
+		return tokens[i].CreatedAt.Before(tokens[j].CreatedAt)
+	})
+	return tokens, nil
 }
 
 func saveState(db *sql.DB, path string, state diskState) error {
@@ -504,9 +522,14 @@ func chmodStore(path string) error {
 	return nil
 }
 
-func formatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+const storeTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func formatTime(t time.Time) string { return t.UTC().Format(storeTimeLayout) }
 
 func parseTime(value string) (time.Time, error) {
+	if ts, err := time.Parse(storeTimeLayout, value); err == nil {
+		return ts.UTC(), nil
+	}
 	if ts, err := time.Parse(time.RFC3339Nano, value); err == nil {
 		return ts.UTC(), nil
 	}
