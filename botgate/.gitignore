@@ -1,35 +1,5 @@
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
+# Module-specific build & runtime artifacts
 /bin/
 /botgate
 /data/
 /pipelines/
-/.botgate-demo/
-/.botgate/
-*.db
-*.db-wal
-*.db-shm
-
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool
-*.out
-coverage.*
-
-# Go workspace file
-go.work
-go.work.sum
-
-# Environment & local config
-.env
-.env.local
-
-# IDE / OS files
-.DS_Store
-.idea/
-.vscode/
