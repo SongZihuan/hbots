@@ -1,0 +1,309 @@
+// Package mcp exposes BotGate cmd/query as a Streamable HTTP MCP endpoint.
+package mcp
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+
+	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+)
+
+const protocolVersion = "2025-11-25"
+
+var (
+	allowedRE = regexp.MustCompile(`allowed\s*=\s*\[([^\]]*)\]`)
+	roleRE    = regexp.MustCompile(`(?:^|[^\w])role\s*=\s*"([^"]+)"`)
+	quotedRE  = regexp.MustCompile(`"([^"]+)"`)
+)
+
+// Handler serves JSON-RPC MCP methods over Streamable HTTP.
+type Handler struct {
+	gate         gate.Gate
+	pipelinesDir string
+	mu           sync.Mutex
+	sessions     map[string]struct{}
+}
+
+// New returns an MCP handler that forwards tools to g and discovers pipelines in dir.
+func New(g gate.Gate, pipelinesDir string) *Handler {
+	return &Handler{gate: g, pipelinesDir: pipelinesDir, sessions: map[string]struct{}{}}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+	if token == "" {
+		token = r.URL.Query().Get("token")
+	}
+	if token == "" {
+		httpError(w, 401, "missing bearer token")
+		return
+	}
+	secrets := map[string]string{"token": token}
+	switch r.Method {
+	case http.MethodDelete:
+		h.dropSession(w, r)
+	case http.MethodGet:
+		http.Error(w, "sse listen is not offered", http.StatusMethodNotAllowed)
+	case http.MethodPost:
+		h.post(w, r, secrets)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[string]string) {
+	if _, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets}); err != nil {
+		status := 401
+		if errors.Is(err, gate.ErrForbidden) || errors.Is(err, gate.ErrGuardDenied) {
+			status = 403
+		}
+		httpError(w, status, err.Error())
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(body, &raw) != nil {
+		writeRPC(w, r, map[string]any{"jsonrpc": "2.0", "error": map[string]any{"code": -32700, "message": "parse error"}})
+		return
+	}
+	method := strings.Trim(string(raw["method"]), `"`)
+	if method == "" {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if method != "initialize" && !h.knownSession(r.Header.Get("MCP-Session-Id")) {
+		httpError(w, 400, "missing or unknown MCP-Session-Id")
+		return
+	}
+	if _, hasID := raw["id"]; !hasID {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	var id any
+	_ = json.Unmarshal(raw["id"], &id)
+	result, code, msg := h.dispatch(r, method, raw["params"], secrets)
+	if method == "initialize" && code == 0 {
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		sid := hex.EncodeToString(b[:])
+		h.mu.Lock()
+		h.sessions[sid] = struct{}{}
+		h.mu.Unlock()
+		w.Header().Set("MCP-Session-Id", sid)
+	}
+	if code != 0 {
+		writeRPC(w, r, map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
+		return
+	}
+	writeRPC(w, r, map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessage, secrets map[string]string) (any, int, string) {
+	switch method {
+	case "initialize":
+		return map[string]any{"protocolVersion": protocolVersion, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "hbots", "version": "0.0.0-dev"}}, 0, ""
+	case "ping":
+		return map[string]any{}, 0, ""
+	case "tools/list":
+		visible, err := h.visible(r, secrets)
+		if err != nil {
+			return nil, -32000, err.Error()
+		}
+		return map[string]any{"tools": []map[string]any{toolSchema("query", visible, gate.KindQuery), toolSchema("cmd", visible, gate.KindCommand)}}, 0, ""
+	case "tools/call":
+		return h.call(r, params, secrets)
+	default:
+		return nil, -32601, "method not found"
+	}
+}
+
+func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[string]string) (any, int, string) {
+	var in struct {
+		Name      string `json:"name"`
+		Arguments struct {
+			Pipeline string         `json:"pipeline"`
+			Inputs   map[string]any `json:"inputs"`
+		} `json:"arguments"`
+	}
+	if json.Unmarshal(params, &in) != nil || strings.TrimSpace(in.Arguments.Pipeline) == "" {
+		return nil, -32602, "tools/call requires name and arguments.pipeline"
+	}
+	visible, err := h.visible(r, secrets)
+	if err != nil {
+		return toolErr(err.Error()), 0, ""
+	}
+	kind, ok := visible[in.Arguments.Pipeline]
+	if !ok {
+		return toolErr("pipeline is not visible to the current identity"), 0, ""
+	}
+	req := gate.ExecuteRequest{PipelineName: in.Arguments.Pipeline, Inputs: in.Arguments.Inputs, Secrets: secrets}
+	var res *gate.ExecuteResult
+	switch in.Name {
+	case "query":
+		if kind != string(gate.KindQuery) {
+			return toolErr("pipeline is not a query"), 0, ""
+		}
+		res, err = h.gate.Query(r.Context(), req)
+	case "cmd":
+		if kind != string(gate.KindCommand) {
+			return toolErr("pipeline is not a command"), 0, ""
+		}
+		res, err = h.gate.Command(r.Context(), req)
+	default:
+		return nil, -32602, "unknown tool"
+	}
+	if err != nil {
+		return toolErr(err.Error()), 0, ""
+	}
+	raw, _ := json.Marshal(res)
+	return map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}, 0, ""
+}
+
+func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[string]string, error) {
+	me, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets})
+	if err != nil {
+		return nil, err
+	}
+	ident, _ := me.Output["identity"].(map[string]any)
+	if ident == nil {
+		ident = me.Output
+	}
+	id, _ := ident["id"].(string)
+	roles := stringList(ident["roles"])
+	listed, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	items, _ := listed.Output["pipelines"].([]any)
+	for _, item := range items {
+		m, _ := item.(map[string]any)
+		name, _ := m["name"].(string)
+		kind, _ := m["kind"].(string)
+		file, _ := m["file_name"].(string)
+		if name == "" {
+			continue
+		}
+		if kind == string(gate.KindQuery) {
+			_, qerr := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: name, Inputs: map[string]any{}, Secrets: secrets})
+			if errors.Is(qerr, gate.ErrUnauthorized) || errors.Is(qerr, gate.ErrForbidden) {
+				continue
+			}
+		} else if !h.commandVisible(name, file, id, roles) {
+			continue
+		}
+		out[name] = kind
+	}
+	return out, nil
+}
+
+func (h *Handler) commandVisible(name, file, id string, roles []string) bool {
+	if file == "" {
+		file = name + ".star"
+	}
+	raw, err := os.ReadFile(filepath.Join(h.pipelinesDir, filepath.Base(file)))
+	if err != nil {
+		return true
+	}
+	src := string(raw)
+	if m := roleRE.FindStringSubmatch(src); len(m) == 2 && !contains(roles, m[1]) {
+		return false
+	}
+	m := allowedRE.FindStringSubmatch(src)
+	if len(m) != 2 {
+		return true
+	}
+	for _, item := range quotedRE.FindAllStringSubmatch(m[1], -1) {
+		if item[1] == "*" || item[1] == id {
+			return true
+		}
+		if role, ok := strings.CutPrefix(item[1], "role:"); ok && contains(roles, role) {
+			return true
+		}
+	}
+	return false
+}
+
+func toolSchema(name string, visible map[string]string, kind gate.PipelineKind) map[string]any {
+	names := []string{}
+	for pipe, k := range visible {
+		if k == string(kind) {
+			names = append(names, pipe)
+		}
+	}
+	return map[string]any{"name": name, "description": "Visible pipelines: " + strings.Join(names, ", "), "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"pipeline": map[string]any{"type": "string", "enum": names}, "inputs": map[string]any{"type": "object"}}, "required": []string{"pipeline"}}}
+}
+
+func (h *Handler) knownSession(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.sessions[id]
+	return id != "" && ok
+}
+
+func (h *Handler) dropSession(w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get("MCP-Session-Id")
+	h.mu.Lock()
+	_, ok := h.sessions[id]
+	delete(h.sessions, id)
+	h.mu.Unlock()
+	if !ok {
+		httpError(w, 404, "unknown MCP-Session-Id")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func stringList(v any) []string {
+	var out []string
+	switch items := v.(type) {
+	case []any:
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+	case []string:
+		out = items
+	}
+	return out
+}
+
+func toolErr(msg string) map[string]any {
+	return map[string]any{"content": []map[string]any{{"type": "text", "text": msg}}, "isError": true}
+}
+
+func writeRPC(w http.ResponseWriter, r *http.Request, payload map[string]any) {
+	raw, _ := json.Marshal(payload)
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: message\ndata: " + string(raw) + "\n\n"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(append(raw, '\n'))
+}
+
+func httpError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func contains(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
