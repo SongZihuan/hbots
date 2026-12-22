@@ -245,10 +245,7 @@ func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {
 		return nil
 	}
 
-	inst, err := botgate.New(cfg,
-		botgate.WithSecretProvider("vault", secrets),
-		botgate.WithPlugin(stdlibPlugin{}),
-	)
+	inst, err := botgate.New(cfg, botgate.WithPlugin(stdlibPlugin{secret: secrets}))
 	if err != nil {
 		t.Fatalf("New with stdlib providers: %v", err)
 	}
@@ -300,12 +297,15 @@ func (nilAdaptPlugin) Register(r plugin.Registrar) error {
 	return nil
 }
 
-type stdlibPlugin struct{}
+type stdlibPlugin struct {
+	secret plugin.SecretLookup
+}
 
 func (stdlibPlugin) Name() string { return "stdlib-plugin" }
 
-func (stdlibPlugin) Register(r plugin.Registrar) error {
-	r.RegisterSecretProvider("plugin-vault", stdlibSecret{})
+func (p stdlibPlugin) Register(r plugin.Registrar) error {
+	r.RegisterSecretProvider("vault", p.secret)
+	r.RegisterVarProvider("plugin-vault", stdlibSecret{})
 	r.AddBackground("plugin-loop", func(ctx context.Context, _ plugin.Host) error {
 		<-ctx.Done()
 		return nil

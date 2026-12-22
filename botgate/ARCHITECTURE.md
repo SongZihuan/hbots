@@ -68,7 +68,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 
 | 路径 | 角色 | 核心职责 | 内部依赖边界 |
 | :--- | :--- | :--- | :--- |
-| `botgate/` (`botgate`) | **嵌入式微内核公开门面** | 向调用方暴露纯 Go 装配入口：`Config`（纯 struct + `Validate`，不读文件/环境变量）、`New` / `Gate` / `AddBackground` / `Run` / `Close`，以及 `WithPlugin` / `WithSecretProvider`。导出签名不出现 `internal/` 类型。 | 可依赖 `internal/app` 装配，**禁止**依赖 `internal/config` 或配置加载库 |
+| `botgate/` (`botgate`) | **嵌入式微内核公开门面** | 向调用方暴露纯 Go 装配入口：`Config`（纯 struct + `Validate`，不读文件/环境变量）、`New` / `Gate` / `AddBackground` / `Run` / `Close`，以及 `WithPlugin`。变量与密文 Provider 由插件通过 `Registrar` 注册。导出签名不出现 `internal/` 类型。 | 可依赖 `internal/app` 装配，**禁止**依赖 `internal/config` 或配置加载库 |
 | `pkg/gate/` (`gate`) | **调用方与宿主契约** | 定义引擎对外核心模型与入口契约（零用户/鉴权/具体业务插件概念）：`Gate`、`PipelineStore`、`CallLimits`、`Pipeline`、`StepSpec`、`Run`、`ExecuteRequest`、`ExecuteResult` 与标准哨兵错误。 | **零内部依赖**（仅标准库，`depguard` 禁止反向依赖 `pkg/plugin`） |
 | `pkg/plugin/` (`plugin`) | **插件开发 SDK** | 定义插件与扩展能力契约：`Plugin`、`Registrar`、`Host`、`StepExecutor`、`StepState`、二维 `StepCapabilities`、`ValueProvider`/`ValueResolver`、不透明密文句柄 `SecretRef`/`SecretTemplate`/`ResolveSecrets`，以及供下游子系统隐式满足的纯标准库消费端接口（`SecretLookup`、`BackgroundLoop`、`EventSink`/`EventHandler`、`NotifySink`）。 | **仅依赖 `pkg/gate`** |
 | `pkg/client/httpapi/` (`httpapi`) | **HTTP 客户端 SDK** | 面向核心协议 `/v1/command`、`/v1/query`、`/healthz` 的标准 HTTP 客户端，供下游项目、Webhook 网关与 CLI 复用。 | **仅依赖标准库** |
