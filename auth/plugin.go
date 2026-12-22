@@ -45,9 +45,13 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	if role, _ := spec.Config["role"].(string); strings.TrimSpace(role) != "" && !slices.Contains(user.Roles, strings.TrimSpace(role)) {
 		return nil, fmt.Errorf("identity %q lacks role %q", user.ID, role)
 	}
+	if allowed := allowedOf(spec.Config["allowed"]); len(allowed) > 0 && !identityAllowed(user, allowed) {
+		return nil, fmt.Errorf("identity %q is not in allowed list", user.ID)
+	}
 	if state != nil && state.SetRunVar != nil {
 		state.SetRunVar("actor_id", user.ID)
 		state.SetRunVar("actor_name", user.Name)
+		state.SetRunVar("actor_roles", strings.Join(user.Roles, ","))
 	}
 	return map[string]any{"ok": true, "id": user.ID, "name": user.Name, "roles": user.Roles}, nil
 }
@@ -74,4 +78,33 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 		return nil, fmt.Errorf("token is required")
 	}
 	return s.svc.VerifyToken(token)
+}
+
+func allowedOf(v any) []string {
+	switch items := v.(type) {
+	case []string:
+		return items
+	case []any:
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func identityAllowed(user *User, allowed []string) bool {
+	for _, item := range allowed {
+		item = strings.TrimSpace(item)
+		if item == "*" || item == user.ID {
+			return true
+		}
+		if role, ok := strings.CutPrefix(item, "role:"); ok && slices.Contains(user.Roles, strings.TrimSpace(role)) {
+			return true
+		}
+	}
+	return false
 }

@@ -53,6 +53,11 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 	if err != nil || me["name"] != "root" {
 		t.Fatalf("me = %#v, %v", me, err)
 	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"allowed": []any{"someone-else"},
+	}}, state); err == nil {
+		t.Fatal("expected allowed list to reject unmatched identity")
+	}
 }
 
 func TestNewPluginRejectsNilService(t *testing.T) {

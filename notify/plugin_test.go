@@ -38,7 +38,17 @@ func TestNewPluginSendPullAndNotifier(t *testing.T) {
 	}}, nil); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	out, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:alice"}}, nil)
+	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{}, nil); err == nil {
+		t.Fatal("expected pull without authenticated actor to fail")
+	}
+	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:bob"}}, &contract.StepState{
+		Vars: actorVars{id: "alice"},
+	}); err == nil {
+		t.Fatal("expected pull of another inbox to fail")
+	}
+	out, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:alice"}}, &contract.StepState{
+		Vars: actorVars{id: "alice"},
+	})
 	if err != nil {
 		t.Fatalf("pull: %v", err)
 	}
@@ -53,6 +63,19 @@ func TestNewPluginRejectsNilService(t *testing.T) {
 		t.Fatal("expected nil service to fail Register")
 	}
 }
+
+type actorVars struct{ id string }
+
+func (v actorVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" && key == "actor_id" {
+		return v.id, nil
+	}
+	return "", errString("missing")
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 type captureRegistrar struct {
 	steps map[string]contract.StepExecutor

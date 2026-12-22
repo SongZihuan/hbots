@@ -42,9 +42,17 @@ func TestNewPluginCreateListApprove(t *testing.T) {
 		t.Fatalf("created=%#v listed=%#v", created, listed)
 	}
 
+	if _, err := reg.steps["ticket.approve"].Execute(ctx, contract.StepSpec{Config: map[string]any{
+		"id": id, "actor_id": "lead", "actor_roles": []any{"ops"}, "note": "spoof",
+	}}, nil); err == nil {
+		t.Fatal("expected approve without authenticated actor to fail")
+	}
 	approved, err := reg.steps["ticket.approve"].Execute(ctx, contract.StepSpec{Config: map[string]any{
-		"id": id, "actor_id": "lead", "actor_roles": []any{"ops"}, "note": "ok",
-	}}, &contract.StepState{Run: &contract.RunMeta{ActorID: "lead"}})
+		"id": id, "note": "ok",
+	}}, &contract.StepState{
+		Run:  &contract.RunMeta{ActorID: "lead"},
+		Vars: actorVars{id: "lead", roles: "ops"},
+	})
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
@@ -58,6 +66,25 @@ func TestNewPluginRejectsNilService(t *testing.T) {
 		t.Fatal("expected nil service to fail Register")
 	}
 }
+
+type actorVars struct{ id, roles string }
+
+func (v actorVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns != "runner" {
+		return "", errString("missing")
+	}
+	switch key {
+	case "actor_id":
+		return v.id, nil
+	case "actor_roles":
+		return v.roles, nil
+	}
+	return "", errString("missing")
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 type captureRegistrar struct {
 	steps map[string]contract.StepExecutor

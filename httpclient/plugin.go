@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -73,8 +74,14 @@ func requestFrom(cfg map[string]any) (Request, error) {
 			return Request{}, err
 		} else if ok {
 			req.BodyTemplate = &tpl
-		} else if s, _ := raw.(string); s != "" {
+		} else if s, ok := raw.(string); ok {
 			req.Body = []byte(s)
+		} else {
+			body, err := json.Marshal(raw)
+			if err != nil {
+				return Request{}, err
+			}
+			req.Body = body
 		}
 	}
 	return req, nil

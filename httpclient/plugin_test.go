@@ -55,6 +55,29 @@ func TestNewPluginExecutesRequestWithSecretHandle(t *testing.T) {
 	if got, _ := sawAuth.Load().(string); got != token {
 		t.Fatalf("Authorization = %q", got)
 	}
+
+	var sawBody atomic.Value
+	bodySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		sawBody.Store(string(raw))
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(bodySrv.Close)
+	bodySvc := newTLSClient(t, bodySrv, httpclient.Config{}, nil)
+	bodyReg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := httpclient.NewPlugin(bodySvc).Register(bodyReg); err != nil {
+		t.Fatalf("Register body plugin: %v", err)
+	}
+	if _, err := bodyReg.steps["http.request"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"method": http.MethodPost,
+		"url":    bodySrv.URL + "/v1/resource",
+		"body":   map[string]any{"n": 1},
+	}}, nil); err != nil {
+		t.Fatalf("structured body: %v", err)
+	}
+	if got, _ := sawBody.Load().(string); got != `{"n":1}` {
+		t.Fatalf("posted body = %q", got)
+	}
 }
 
 func TestNewPluginRejectsNilService(t *testing.T) {
