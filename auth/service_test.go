@@ -1,0 +1,243 @@
+package auth_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/SongZihuan/hbots/auth"
+)
+
+func openService(t *testing.T) (*auth.Service, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "auth.json")
+	svc, err := auth.New(auth.Config{DBPath: path})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return svc, path
+}
+
+func TestInitFirstAdminAndRejectReentry(t *testing.T) {
+	svc, _ := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	if admin.ID == "" || admin.Name != "root" || admin.Status != auth.StatusActive {
+		t.Fatalf("unexpected admin: %#v", admin)
+	}
+	if len(admin.Roles) != 1 || admin.Roles[0] != auth.RoleAdmin {
+		t.Fatalf("expected admin role, got %#v", admin.Roles)
+	}
+	if _, err := svc.InitFirstAdmin("other"); err == nil {
+		t.Fatal("expected repeated InitFirstAdmin to fail")
+	}
+}
+
+func TestCreateFirstUserOnEmptyStoreBecomesAdmin(t *testing.T) {
+	svc, _ := openService(t)
+	user, err := svc.CreateUser("pair", []string{"bot", "bot", "ops"})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if user.ID == "" || user.Status != auth.StatusActive {
+		t.Fatalf("unexpected user: %#v", user)
+	}
+	if got := strings.Join(user.Roles, ","); got != "admin,bot,ops" {
+		t.Fatalf("expected sorted unique roles with admin, got %q", got)
+	}
+	if _, err := svc.InitFirstAdmin("late"); err == nil {
+		t.Fatal("expected InitFirstAdmin after first user to fail")
+	}
+}
+
+func TestCreateRenameRolesFreezeUnfreezeAndLastAdminGuard(t *testing.T) {
+	svc, _ := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	bot, err := svc.CreateUser("worker", []string{"bot"})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if bot.ID == admin.ID {
+		t.Fatal("expected distinct generated IDs")
+	}
+
+	renamed, err := svc.RenameUser(bot.ID, "worker-2")
+	if err != nil {
+		t.Fatalf("RenameUser: %v", err)
+	}
+	if renamed.ID != bot.ID || renamed.Name != "worker-2" {
+		t.Fatalf("rename mutated identity: %#v", renamed)
+	}
+
+	updated, err := svc.SetRoles(bot.ID, []string{"ops", "bot", "ops"})
+	if err != nil {
+		t.Fatalf("SetRoles: %v", err)
+	}
+	if got := strings.Join(updated.Roles, ","); got != "bot,ops" {
+		t.Fatalf("expected sorted unique roles, got %q", got)
+	}
+	if _, err := svc.SetRoles(bot.ID, nil); err == nil {
+		t.Fatal("expected empty roles to fail")
+	}
+
+	if _, err := svc.FreezeUser(admin.ID); err == nil {
+		t.Fatal("expected freezing the last active admin to fail")
+	}
+	if _, err := svc.SetRoles(admin.ID, []string{"ops"}); err == nil {
+		t.Fatal("expected demoting the last active admin to fail")
+	}
+
+	frozen, err := svc.FreezeUser(bot.ID)
+	if err != nil {
+		t.Fatalf("FreezeUser: %v", err)
+	}
+	if frozen.Status != auth.StatusFrozen {
+		t.Fatalf("expected frozen status, got %#v", frozen)
+	}
+	active, err := svc.UnfreezeUser(bot.ID)
+	if err != nil {
+		t.Fatalf("UnfreezeUser: %v", err)
+	}
+	if active.Status != auth.StatusActive {
+		t.Fatalf("expected active status, got %#v", active)
+	}
+
+	second, err := svc.CreateUser("backup", []string{auth.RoleAdmin})
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	if _, err := svc.FreezeUser(admin.ID); err != nil {
+		t.Fatalf("FreezeUser with remaining admin: %v", err)
+	}
+	if _, err := svc.SetRoles(second.ID, []string{"ops"}); err == nil {
+		t.Fatal("expected demoting the remaining active admin to fail")
+	}
+}
+
+func TestTokenIssueVerifyFreezeAndRevoke(t *testing.T) {
+	svc, path := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	plain, meta, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	if plain == "" || meta.ID == "" || meta.UserID != admin.ID || meta.Revoked {
+		t.Fatalf("unexpected issue result: plain empty=%v meta=%#v", plain == "", meta)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(raw), plain) {
+		t.Fatal("plaintext token must not be persisted")
+	}
+
+	got, err := svc.VerifyToken(plain)
+	if err != nil {
+		t.Fatalf("VerifyToken: %v", err)
+	}
+	if got.ID != admin.ID || got.Name != "root" {
+		t.Fatalf("unexpected verified user: %#v", got)
+	}
+	got.Name = "mutated"
+	again, err := svc.VerifyToken(plain)
+	if err != nil {
+		t.Fatalf("VerifyToken copy: %v", err)
+	}
+	if again.Name != "root" {
+		t.Fatal("VerifyToken must return a copy")
+	}
+
+	listed, err := svc.ListTokens(admin.ID)
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != meta.ID {
+		t.Fatalf("unexpected list: %#v", listed)
+	}
+	encoded, err := json.Marshal(listed[0])
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(encoded), plain) || strings.Contains(strings.ToLower(string(encoded)), "hash") {
+		t.Fatalf("token metadata leaked secret material: %s", encoded)
+	}
+
+	if _, err := svc.CreateUser("ops", []string{"ops"}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	ops, err := svc.CreateUser("ops-bot", []string{"bot"})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	opsPlain, _, err := svc.IssueToken(ops.ID)
+	if err != nil {
+		t.Fatalf("IssueToken ops: %v", err)
+	}
+	if _, err := svc.FreezeUser(ops.ID); err != nil {
+		t.Fatalf("FreezeUser: %v", err)
+	}
+	if _, err := svc.VerifyToken(opsPlain); err == nil {
+		t.Fatal("expected frozen user token to fail")
+	}
+
+	if err := svc.RevokeToken(meta.ID); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	if _, err := svc.VerifyToken(plain); err == nil {
+		t.Fatal("expected revoked token to fail")
+	}
+}
+
+func TestReloadRestoresUsersAndTokens(t *testing.T) {
+	svc, path := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	plain, meta, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600, got %o", info.Mode().Perm())
+	}
+
+	reloaded, err := auth.New(auth.Config{DBPath: path})
+	if err != nil {
+		t.Fatalf("reload New: %v", err)
+	}
+	got, err := reloaded.VerifyToken(plain)
+	if err != nil {
+		t.Fatalf("VerifyToken after reload: %v", err)
+	}
+	if got.ID != admin.ID || got.Roles[0] != auth.RoleAdmin {
+		t.Fatalf("unexpected reloaded user: %#v", got)
+	}
+	listed, err := reloaded.ListTokens(admin.ID)
+	if err != nil {
+		t.Fatalf("ListTokens after reload: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != meta.ID || listed[0].Revoked {
+		t.Fatalf("unexpected reloaded tokens: %#v", listed)
+	}
+	if _, err := reloaded.InitFirstAdmin("again"); err == nil {
+		t.Fatal("expected reloaded store to reject InitFirstAdmin")
+	}
+}
