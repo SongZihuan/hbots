@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,6 +61,9 @@ func Open(cfg Config) (*Store, error) {
 	}
 	path := strings.TrimSpace(cfg.StorePath)
 	_, storeErr := os.Stat(path)
+	if storeErr != nil && !errors.Is(storeErr, os.ErrNotExist) {
+		return nil, storeErr
+	}
 	mustHaveKeys := storeErr == nil
 	master, err := loadOrCreateKey(cfg.MasterKey, path+".master", mustHaveKeys)
 	if err != nil {
