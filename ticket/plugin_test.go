@@ -51,7 +51,7 @@ func TestNewPluginCreateListApprove(t *testing.T) {
 		"id": id, "note": "ok",
 	}}, &contract.StepState{
 		Run:  &contract.RunMeta{ActorID: "lead"},
-		Vars: actorVars{id: "lead", roles: "ops"},
+		Vars: actorVars{id: "lead", roles: `["ops"]`},
 	})
 	if err != nil {
 		t.Fatalf("approve: %v", err)

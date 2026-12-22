@@ -58,6 +58,16 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 	}}, state); err == nil {
 		t.Fatal("expected allowed list to reject unmatched identity")
 	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"allowed": []any{"root"},
+	}}, state); err != nil {
+		t.Fatalf("allowed by name: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"allowed": "root",
+	}}, state); err == nil {
+		t.Fatal("expected malformed allowed to fail closed")
+	}
 }
 
 func TestNewPluginRejectsNilService(t *testing.T) {
