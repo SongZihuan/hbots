@@ -19,7 +19,6 @@ import (
 
 const storeFileMode, maxErrorLen = 0o600, 256
 
-// JobSpec describes one polling job.
 type JobSpec struct {
 	Name      string
 	Interval  time.Duration
@@ -32,7 +31,6 @@ type Runner func(ctx context.Context, job JobSpec) error
 
 type EventSink = Runner
 
-// Config is the pure Go configuration for the cron subsystem.
 type Config struct {
 	DBPath       string
 	SyncInterval time.Duration
@@ -41,7 +39,6 @@ type Config struct {
 	OnError      func(JobSpec, error)
 }
 
-// JobStatus is the observable state of one job.
 type JobStatus struct {
 	Name        string    `json:"name"`
 	LastTrigger time.Time `json:"last_trigger,omitempty"`
@@ -199,6 +196,7 @@ func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
 		_ = s.persist()
 		return
 	}
+	prevTrigger := job.status.LastTrigger
 	job.running, job.status.Running, job.status.LastTrigger = true, true, time.Now().UTC()
 	job.done = make(chan struct{})
 	done, spec := job.done, job.spec
@@ -206,9 +204,10 @@ func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
 	_ = s.persist()
 	if ctx.Err() != nil {
 		s.mu.Lock()
-		job.running, job.status.Running = false, false
+		job.running, job.status.Running, job.status.LastTrigger = false, false, prevTrigger
 		s.mu.Unlock()
 		close(done)
+		_ = s.persist()
 		return
 	}
 	go s.invoke(ctx, job, spec, done)
