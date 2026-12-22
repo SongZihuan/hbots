@@ -268,10 +268,13 @@ func TestIPv6BracketHostAllowed(t *testing.T) {
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	})
 	if err == nil {
-		t.Fatal("expected dial failure against unused IPv6 port")
+		t.Fatal("expected loopback IPv6 address to be blocked")
 	}
 	if strings.Contains(err.Error(), "not allowed") {
 		t.Fatalf("bracketed IPv6 host should match whitelist: %v", err)
+	}
+	if !strings.Contains(err.Error(), "blocked non-public address") {
+		t.Fatalf("expected SSRF guard to block [::1], got %v", err)
 	}
 }
 
@@ -299,7 +302,7 @@ func TestURLSecretEscapedAndGzipRedacted(t *testing.T) {
 	_, err := client.Do(context.Background(), outhttp.Request{
 		Method: http.MethodGet,
 		URL:    srv.URL + "/v1?access_token={{secret:api_token}}",
-		Header: map[string]string{"Accept-Encoding": "gzip"},
+		Header: http.Header{"Accept-Encoding": []string{"gzip"}},
 	})
 	if err == nil {
 		t.Fatal("expected decompressed body to exceed max_response_bytes")
@@ -399,6 +402,96 @@ func TestInjectedURLRechecksPathGuard(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "parent directory") && !strings.Contains(err.Error(), "not allowed for path") {
 		t.Fatalf("injected path error = %v", err)
+	}
+}
+
+func TestResponseHeaderQueryTimeoutAndDisableRedirects(t *testing.T) {
+	t.Parallel()
+
+	const token = "a&b=c"
+	var sawQuery atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/resource", func(w http.ResponseWriter, r *http.Request) {
+		sawQuery.Store(r.URL.Query().Get("access_token") + "|" + r.URL.Query().Get("q"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"abc"`)
+		w.Header().Add("X-RateLimit-Remaining", "9")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	mux.HandleFunc("/from", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/to", http.StatusFound)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = io.WriteString(w, "late")
+	})
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{
+		Timeout: time.Second,
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
+		},
+	}, &mapResolver{values: map[string]string{"api_token": token}})
+
+	resp, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1/resource?keep=1",
+		Query:  url.Values{"q": []string{"hello world"}, "access_token": []string{"{{secret:api_token}}"}},
+	})
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("ETag") != `"abc"` || resp.Header.Get("X-RateLimit-Remaining") != "9" {
+		t.Fatalf("response headers = %v", resp.Header)
+	}
+	if got, _ := sawQuery.Load().(string); got != token+"|hello world" {
+		t.Fatalf("query = %q", got)
+	}
+
+	redirected, err := client.Do(context.Background(), outhttp.Request{
+		Method:           http.MethodGet,
+		URL:              srv.URL + "/from",
+		DisableRedirects: true,
+	})
+	if err != nil {
+		t.Fatalf("DisableRedirects: %v", err)
+	}
+	if redirected.StatusCode != http.StatusFound || redirected.Header.Get("Location") != "/to" {
+		t.Fatalf("disabled redirect response = %d %v", redirected.StatusCode, redirected.Header)
+	}
+
+	if _, err := client.Do(context.Background(), outhttp.Request{
+		Method:  http.MethodGet,
+		URL:     srv.URL + "/slow",
+		Timeout: 20 * time.Millisecond,
+	}); err == nil {
+		t.Fatal("expected per-request timeout to fail")
+	}
+}
+
+func TestSSRFBlocksNonPublicAddresses(t *testing.T) {
+	t.Parallel()
+
+	client := newClient(t, outhttp.Config{Timeout: time.Second}, nil)
+	for _, raw := range []string{
+		"https://127.0.0.1/",
+		"https://localhost/",
+		"https://[::1]/",
+		"https://10.0.0.1/",
+		"https://192.168.1.1/",
+		"https://169.254.169.254/",
+		"https://0.0.0.0/",
+		"https://224.0.0.1/",
+	} {
+		_, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: raw})
+		if err == nil {
+			t.Fatalf("%s: expected non-public address to be blocked", raw)
+		}
+		if !strings.Contains(err.Error(), "blocked non-public address") {
+			t.Fatalf("%s: error = %v", raw, err)
+		}
 	}
 }
 

@@ -14,7 +14,10 @@ import (
 	stdhttp "net/http"
 )
 
-const defaultMaxResponseBytes = 1 << 20
+const (
+	defaultTimeout          = 30 * time.Second
+	defaultMaxResponseBytes = 1 << 20
+)
 
 type SecretRule struct {
 	Hosts        []string
@@ -52,15 +55,19 @@ type SecretResolver interface {
 }
 
 type Request struct {
-	Method        string
-	URL           string
-	Header        map[string]string
-	SecretHeaders map[string]string
-	Body          []byte
+	Method           string
+	URL              string
+	Query            url.Values
+	Header           stdhttp.Header
+	SecretHeaders    map[string]string
+	Body             []byte
+	Timeout          time.Duration
+	DisableRedirects bool
 }
 
 type Response struct {
 	StatusCode int
+	Header     stdhttp.Header
 	Body       []byte
 }
 
@@ -73,6 +80,9 @@ type Client struct {
 func New(cfg Config, secrets SecretResolver) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = defaultTimeout
 	}
 	if cfg.MaxResponseBytes == 0 {
 		cfg.MaxResponseBytes = defaultMaxResponseBytes
@@ -98,6 +108,9 @@ func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
 func (c *Client) do(ctx context.Context, in Request, released map[string]string) (*Response, error) {
+	if in.Timeout < 0 {
+		return nil, fmt.Errorf("timeout must be >= 0, got %s", in.Timeout)
+	}
 	target, err := parseHTTPS(in.URL)
 	if err != nil {
 		return nil, err
@@ -120,13 +133,19 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if err := c.guard(names, parsed); err != nil {
 		return nil, err
 	}
+	timeout := c.cfg.Timeout
+	if in.Timeout > 0 {
+		timeout = in.Timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	req, err := stdhttp.NewRequestWithContext(ctx, in.Method, finalURL, bytes.NewReader(in.Body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header = header
 	req.Header.Del("Accept-Encoding")
-	res, err := (&stdhttp.Client{Timeout: c.cfg.Timeout, Transport: c.Transport, CheckRedirect: c.checkRedirect(names)}).Do(req)
+	res, err := (&stdhttp.Client{Timeout: timeout, Transport: c.roundTripper(), CheckRedirect: c.checkRedirect(names, in.DisableRedirects)}).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +157,63 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if int64(len(raw)) > c.cfg.MaxResponseBytes {
 		return nil, fmt.Errorf("response exceeds max_response_bytes %d", c.cfg.MaxResponseBytes)
 	}
-	return &Response{StatusCode: res.StatusCode, Body: []byte(redact(string(raw), released))}, nil
+	return &Response{StatusCode: res.StatusCode, Header: redactHeader(res.Header, released), Body: []byte(redact(string(raw), released))}, nil
+}
+
+func (c *Client) roundTripper() stdhttp.RoundTripper {
+	if c.Transport != nil {
+		return c.Transport
+	}
+	return publicTransport()
+}
+
+func publicTransport() stdhttp.RoundTripper {
+	base, ok := stdhttp.DefaultTransport.(*stdhttp.Transport)
+	if !ok {
+		return stdhttp.DefaultTransport
+	}
+	transport := base.Clone()
+	transport.DialContext = safeDialContext
+	return transport
+}
+
+func safeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	for _, ip := range ips {
+		if blockedIP(ip.IP) {
+			return nil, fmt.Errorf("blocked non-public address %s", ip.IP)
+		}
+	}
+	var last error
+	dialer := net.Dialer{}
+	for _, ip := range ips {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+	}
+	return nil, last
+}
+
+func blockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
 }
 
 func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
@@ -175,8 +250,11 @@ func (c *Client) release(ctx context.Context, names map[string]struct{}, release
 	return nil
 }
 
-func (c *Client) checkRedirect(names map[string]struct{}) func(*stdhttp.Request, []*stdhttp.Request) error {
+func (c *Client) checkRedirect(names map[string]struct{}, disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
+		if disable {
+			return stdhttp.ErrUseLastResponse
+		}
 		if len(via) >= 10 {
 			return fmt.Errorf("stopped after 10 redirects")
 		}
@@ -212,8 +290,15 @@ func collectSecrets(in Request) map[string]struct{} {
 		add(name)
 	}
 	_, _ = walkTemplates(in.URL, add, nil, false)
-	for _, value := range in.Header {
-		_, _ = walkTemplates(value, add, nil, false)
+	for _, values := range in.Header {
+		for _, value := range values {
+			_, _ = walkTemplates(value, add, nil, false)
+		}
+	}
+	for _, values := range in.Query {
+		for _, value := range values {
+			_, _ = walkTemplates(value, add, nil, false)
+		}
 	}
 	return seen
 }
@@ -223,18 +308,46 @@ func inject(in Request, released map[string]string) (string, stdhttp.Header, err
 	if err != nil {
 		return "", nil, err
 	}
+	finalURL, err = applyQuery(finalURL, in.Query, released)
+	if err != nil {
+		return "", nil, err
+	}
 	header := make(stdhttp.Header, len(in.Header)+len(in.SecretHeaders))
-	for key, value := range in.Header {
-		resolved, err := walkTemplates(value, nil, released, false)
-		if err != nil {
-			return "", nil, err
+	for key, values := range in.Header {
+		for _, value := range values {
+			resolved, err := walkTemplates(value, nil, released, false)
+			if err != nil {
+				return "", nil, err
+			}
+			header.Add(key, resolved)
 		}
-		header.Set(key, resolved)
 	}
 	for key, name := range in.SecretHeaders {
 		header.Set(key, released[strings.TrimSpace(name)])
 	}
 	return finalURL, header, nil
+}
+
+func applyQuery(raw string, query url.Values, released map[string]string) (string, error) {
+	if len(query) == 0 {
+		return raw, nil
+	}
+	target, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	merged := target.Query()
+	for key, values := range query {
+		for _, value := range values {
+			resolved, err := walkTemplates(value, nil, released, false)
+			if err != nil {
+				return "", err
+			}
+			merged.Add(key, resolved)
+		}
+	}
+	target.RawQuery = merged.Encode()
+	return target.String(), nil
 }
 
 func walkTemplates(s string, add func(string), released map[string]string, escapeURL bool) (string, error) {
@@ -271,6 +384,20 @@ func redact(s string, released map[string]string) string {
 		s = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, value, token), url.QueryEscape(value), token), url.PathEscape(value), token)
 	}
 	return s
+}
+
+func redactHeader(header stdhttp.Header, released map[string]string) stdhttp.Header {
+	out := header.Clone()
+	if out == nil {
+		return stdhttp.Header{}
+	}
+	for key, values := range out {
+		for i, value := range values {
+			values[i] = redact(value, released)
+		}
+		out[key] = values
+	}
+	return out
 }
 
 func hostAllowed(target *url.URL, hosts []string) bool {
