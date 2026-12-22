@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -36,14 +35,8 @@ type App struct {
 
 // New opens the six subsystems and mounts their NewPlugin adapters on botgate.
 func New(cfg Config) (*App, error) {
-	if cfg.Workspace != "" || !filepath.IsAbs(cfg.Kernel.DBPath) {
-		base := cfg.Workspace
-		if base == "" {
-			base = "."
-		}
-		if err := cfg.resolve(base); err != nil {
-			return nil, err
-		}
+	if err := cfg.resolve("."); err != nil {
+		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -65,7 +58,7 @@ func New(cfg Config) (*App, error) {
 	if a.notify, err = notify.Open(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks)}); err != nil {
 		return nil, err
 	}
-	if a.ticket, err = ticket.Open(ticket.Config{DBPath: cfg.Ticket.DBPath}, ticketSink{notify: a.notify}); err != nil {
+	if a.ticket, err = ticket.Open(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
 		return nil, err
 	}
 	if a.http, err = httpclient.New(httpclient.Config{Timeout: cfg.HTTP.Timeout, MaxResponseBytes: cfg.HTTP.MaxResponseBytes, Secrets: httpRules(cfg.HTTP.Secrets)}, namespacedSecrets{ns: a.ns, inner: a.secrets.Resolver()}); err != nil {
@@ -116,12 +109,14 @@ func (a *App) Stop(context.Context) error {
 	a.stopped = true
 	kernel := a.kernel
 	cronSvc, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
-	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth, a.http = nil, nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
 	var err error
 	if kernel != nil {
 		err = kernel.Close()
 	}
+	a.mu.Lock()
+	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth, a.http = nil, nil, nil, nil, nil, nil, nil
+	a.mu.Unlock()
 	return errors.Join(err, closeOpened(cronSvc, tickets, inbox, store, users))
 }
 
@@ -152,7 +147,7 @@ func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.S
 func (a *App) Gate() gate.Gate {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a == nil || a.stopped || a.kernel == nil {
+	if a == nil || a.kernel == nil {
 		return nil
 	}
 	return a.kernel.Gate()
@@ -222,15 +217,6 @@ func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (stri
 		return "", fmt.Errorf("secret namespace %q is not available", namespace)
 	}
 	return s.inner.Get(ctx, key)
-}
-
-type ticketSink struct{ notify *notify.Service }
-
-func (s ticketSink) Publish(ctx context.Context, name, matchKey string, payload map[string]any) error {
-	if s.notify == nil {
-		return nil
-	}
-	return s.notify.Notify(ctx, matchKey, name, payload)
 }
 
 func notifyHooks(in []NotifyWebhook) []notify.WebhookConfig {
