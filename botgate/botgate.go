@@ -32,7 +32,7 @@ type Instance struct {
 	closeErr  error
 }
 
-// New assembles a kernel from a caller-populated Config and optional plugins or providers.
+// New assembles a kernel from a caller-populated Config and optional plugins.
 func New(cfg Config, opts ...Option) (*Instance, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -53,12 +53,6 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	}, o.plugins...)
 	if err != nil {
 		return nil, err
-	}
-	for _, item := range o.vars {
-		hosted.Engine.RegisterVarProvider(item.namespace, item.provider)
-	}
-	for _, item := range o.secrets {
-		hosted.Engine.RegisterSecretProvider(item.namespace, item.provider)
 	}
 	return &Instance{app: hosted}, nil
 }
