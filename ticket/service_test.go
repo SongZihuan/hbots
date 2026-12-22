@@ -2,10 +2,12 @@ package ticket_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SongZihuan/hbots/ticket"
 )
@@ -76,6 +78,24 @@ func TestCreateGetListAndSnapshotIsolation(t *testing.T) {
 	created.Snapshot["head_sha"] = "from-return"
 	created.Snapshot["nested"].(map[string]any)["env"] = "from-return"
 
+	labels := []string{"keep"}
+	meta := map[string]string{"k": "v"}
+	typed, err := svc.Create("ops", "typed snapshot", map[string]any{"labels": labels, "meta": meta})
+	if err != nil {
+		t.Fatalf("Create typed snapshot: %v", err)
+	}
+	labels[0] = "mutated"
+	meta["k"] = "mutated"
+	typedGot, err := svc.Get(typed.ID)
+	if err != nil {
+		t.Fatalf("Get typed snapshot: %v", err)
+	}
+	gotLabels, _ := typedGot.Snapshot["labels"].([]any)
+	gotMeta, _ := typedGot.Snapshot["meta"].(map[string]any)
+	if len(gotLabels) != 1 || gotLabels[0] != "keep" || gotMeta["k"] != "v" {
+		t.Fatalf("typed nested snapshot mutated by caller: %#v", typedGot.Snapshot)
+	}
+
 	got, err := svc.Get(created.ID)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
@@ -96,8 +116,8 @@ func TestCreateGetListAndSnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if len(all) != 2 {
-		t.Fatalf("expected 2 tickets, got %d", len(all))
+	if len(all) != 3 {
+		t.Fatalf("expected 3 tickets, got %d", len(all))
 	}
 	pending, err := svc.List(ticket.StatusPending, "release-approver")
 	if err != nil {
@@ -179,7 +199,9 @@ func TestApproveRejectRejectsMismatchedRole(t *testing.T) {
 
 func TestReloadRestoresTickets(t *testing.T) {
 	svc, path := openService(t, nil)
-	created, err := svc.Create("release-approver", "ship api", map[string]any{"head_sha": "abc", "pr_number": "7"})
+	created, err := svc.Create("release-approver", "ship api", map[string]any{
+		"head_sha": "abc", "pr_number": 7, "build_id": int64(9007199254740993),
+	})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -205,6 +227,9 @@ func TestReloadRestoresTickets(t *testing.T) {
 	}
 	if got.Status != ticket.StatusApproved || got.DecidedBy != "alice" || got.Snapshot["head_sha"] != "abc" {
 		t.Fatalf("unexpected reloaded ticket: %#v", got)
+	}
+	if numberString(got.Snapshot["pr_number"]) != "7" || numberString(got.Snapshot["build_id"]) != "9007199254740993" {
+		t.Fatalf("reloaded snapshot numbers changed: %#v", got.Snapshot)
 	}
 	if _, err := reloaded.Approve(context.Background(), created.ID, "alice", []string{"release-approver"}, "again"); err == nil {
 		t.Fatal("expected reloaded store to reject repeated approve")
@@ -255,6 +280,45 @@ func TestDecisionEventsAndNilSink(t *testing.T) {
 	}
 	if _, err := nilSvc.Approve(ctx, created.ID, "carol", []string{"ops"}, "ok"); err != nil {
 		t.Fatalf("Approve with nil EventSink: %v", err)
+	}
+
+	callback := &callbackSink{}
+	callbackSvc, _ := openService(t, callback)
+	callback.get = callbackSvc.Get
+	callbackTicket, err := callbackSvc.Create("ops", "callback", map[string]any{"head_sha": "cb"})
+	if err != nil {
+		t.Fatalf("Create callback ticket: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := callbackSvc.Approve(ctx, callbackTicket.ID, "dana", []string{"ops"}, "ok")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Approve with callback EventSink: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventSink callback deadlocked ticket service")
+	}
+}
+
+type callbackSink struct {
+	get func(string) (*ticket.Ticket, error)
+}
+
+func (s *callbackSink) Publish(_ context.Context, _, matchKey string, _ map[string]any) error {
+	_, err := s.get(matchKey)
+	return err
+}
+
+func numberString(v any) string {
+	switch n := v.(type) {
+	case json.Number:
+		return n.String()
+	default:
+		return ""
 	}
 }
 

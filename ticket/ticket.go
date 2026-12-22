@@ -6,6 +6,7 @@
 package ticket
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -28,9 +29,7 @@ const (
 )
 
 // Config is the pure Go configuration for the ticket subsystem.
-type Config struct {
-	DBPath string
-}
+type Config struct{ DBPath string }
 
 // Validate checks ticket configuration invariants.
 func (c Config) Validate() error {
@@ -92,10 +91,14 @@ func (s *Service) Create(approverRole, summary string, snapshot map[string]any) 
 	if err != nil {
 		return nil, fmt.Errorf("create ticket")
 	}
+	snap, err := cloneMap(snapshot)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot is not serializable")
+	}
 	now := time.Now().UTC()
 	item := Ticket{
 		ID: id, ApproverRole: approverRole, Summary: strings.TrimSpace(summary),
-		Snapshot: cloneMap(snapshot), Status: StatusPending, CreatedAt: now, UpdatedAt: now,
+		Snapshot: snap, Status: StatusPending, CreatedAt: now, UpdatedAt: now,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -153,16 +156,18 @@ func (s *Service) decide(ctx context.Context, ticketID, actorID string, actorRol
 		return nil, fmt.Errorf("actor_id is required")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	i := s.indexLocked(ticketID)
 	if i < 0 {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("ticket not found")
 	}
 	current := s.state.Tickets[i]
 	if current.Status != StatusPending {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("ticket is not pending")
 	}
 	if !hasRole(actorRoles, current.ApproverRole) {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("actor role does not match approver_role")
 	}
 	nextItem := cloneTicket(current)
@@ -173,9 +178,11 @@ func (s *Service) decide(ctx context.Context, ticketID, actorID string, actorRol
 	next := cloneState(s.state)
 	next.Tickets[i] = nextItem
 	if err := s.commitLocked(next); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
 	out := cloneTicket(nextItem)
+	s.mu.Unlock()
 	if s.events != nil {
 		if err := s.events.Publish(ctx, event, out.ID, eventPayload(out)); err != nil {
 			return &out, err
@@ -217,12 +224,12 @@ func eventPayload(item Ticket) map[string]any {
 		"status":        item.Status,
 		"decided_by":    item.DecidedBy,
 		"decision_note": item.DecisionNote,
-		"snapshot":      cloneMap(item.Snapshot),
+		"snapshot":      mustCloneMap(item.Snapshot),
 	}
 }
 
 func cloneTicket(item Ticket) Ticket {
-	item.Snapshot = cloneMap(item.Snapshot)
+	item.Snapshot = mustCloneMap(item.Snapshot)
 	return item
 }
 
@@ -234,30 +241,36 @@ func cloneState(state diskState) diskState {
 	return out
 }
 
-func cloneMap(in map[string]any) map[string]any {
+func cloneMap(in map[string]any) (map[string]any, error) {
 	if in == nil {
-		return map[string]any{}
+		return map[string]any{}, nil
 	}
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		out[k] = cloneValue(v)
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMap(raw)
+}
+
+func mustCloneMap(in map[string]any) map[string]any {
+	out, err := cloneMap(in)
+	if err != nil {
+		return map[string]any{}
 	}
 	return out
 }
 
-func cloneValue(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		return cloneMap(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = cloneValue(item)
-		}
-		return out
-	default:
-		return v
+func decodeMap(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
 	}
+	if out == nil {
+		return map[string]any{}, nil
+	}
+	return out, nil
 }
 
 func randomHex(n int) (string, error) {
@@ -275,14 +288,13 @@ func loadState(path string) (diskState, error) {
 		return diskState{}, err
 	}
 	var state diskState
-	if err := json.Unmarshal(raw, &state); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&state); err != nil {
 		return diskState{}, err
 	}
 	if state.Tickets == nil {
 		state.Tickets = []Ticket{}
-	}
-	for i := range state.Tickets {
-		state.Tickets[i] = cloneTicket(state.Tickets[i])
 	}
 	return state, nil
 }
