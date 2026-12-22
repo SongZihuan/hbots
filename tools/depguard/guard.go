@@ -1,6 +1,6 @@
 // Package depguard enforces zero-coupling import boundaries across the HBots workspace.
 //
-// The six peer subsystems (auth, secret, http, notify, ticket, cron) must not
+// The six peer subsystems (auth, secret, httpclient, notify, ticket, cron) must not
 // import each other, botgate, or hbots. Those subsystems and botgate must not
 // import configuration loaders or CLI parsers. Only hbots may wire modules together.
 //
@@ -33,7 +33,7 @@ const (
 var PeerModules = []string{
 	"github.com/SongZihuan/hbots/auth",
 	"github.com/SongZihuan/hbots/secret",
-	"github.com/SongZihuan/hbots/http",
+	"github.com/SongZihuan/hbots/httpclient",
 	"github.com/SongZihuan/hbots/notify",
 	"github.com/SongZihuan/hbots/ticket",
 	"github.com/SongZihuan/hbots/cron",

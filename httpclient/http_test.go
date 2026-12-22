@@ -1,4 +1,4 @@
-package http_test
+package httpclient_test
 
 import (
 	"compress/gzip"
@@ -13,25 +13,26 @@ import (
 	"testing"
 	"time"
 
-	outhttp "github.com/SongZihuan/hbots/http"
+	"github.com/SongZihuan/hbots/contract"
+	httpclient "github.com/SongZihuan/hbots/httpclient"
 )
 
 func TestConfigValidate(t *testing.T) {
 	t.Parallel()
 
-	if err := (outhttp.Config{Timeout: -time.Second}).Validate(); err == nil {
+	if err := (httpclient.Config{Timeout: -time.Second}).Validate(); err == nil {
 		t.Fatal("expected negative timeout to fail Validate")
 	}
-	if err := (outhttp.Config{MaxResponseBytes: -1}).Validate(); err == nil {
+	if err := (httpclient.Config{MaxResponseBytes: -1}).Validate(); err == nil {
 		t.Fatal("expected negative max_response_bytes to fail Validate")
 	}
-	if err := (outhttp.Config{}).Validate(); err != nil {
+	if err := (httpclient.Config{}).Validate(); err != nil {
 		t.Fatalf("zero Config.Validate: %v", err)
 	}
-	if err := (outhttp.Config{Timeout: 30 * time.Second, MaxResponseBytes: 1 << 20}).Validate(); err != nil {
+	if err := (httpclient.Config{Timeout: 30 * time.Second, MaxResponseBytes: 1 << 20}).Validate(); err != nil {
 		t.Fatalf("valid Config.Validate: %v", err)
 	}
-	if err := (outhttp.Config{Secrets: map[string]outhttp.SecretRule{
+	if err := (httpclient.Config{Secrets: map[string]httpclient.SecretRule{
 		"token": {Hosts: []string{"api.example.com"}, PathPrefixes: []string{"/v1/../admin"}},
 	}}).Validate(); err == nil {
 		t.Fatal("expected path prefix with .. to fail Validate")
@@ -41,30 +42,30 @@ func TestConfigValidate(t *testing.T) {
 func TestSecretHandleHelpers(t *testing.T) {
 	t.Parallel()
 
-	ref := outhttp.SecretRef{Namespace: "vault", Key: "api_token"}
-	if ref.String() != "<secret:vault.api_token>" || ref.CanonicalName() != "vault.api_token" {
-		t.Fatalf("namespaced ref = %q %q", ref.String(), ref.CanonicalName())
+	ref := contract.SecretRef{Namespace: "vault", Key: "api_token"}
+	if ref.Redacted() != "<secret:vault.api_token>" || canonicalName(ref) != "vault.api_token" {
+		t.Fatalf("namespaced ref = %q %q", ref.Redacted(), canonicalName(ref))
 	}
-	plain := outhttp.SecretRef{Key: "api_token"}
-	if plain.String() != "<secret:api_token>" || plain.CanonicalName() != "api_token" {
-		t.Fatalf("plain ref = %q %q", plain.String(), plain.CanonicalName())
+	plain := contract.SecretRef{Key: "api_token"}
+	if plain.Redacted() != "<secret:api_token>" || canonicalName(plain) != "api_token" {
+		t.Fatalf("plain ref = %q %q", plain.Redacted(), canonicalName(plain))
 	}
-	tpl := outhttp.RefTemplate(ref)
-	if tpl.String() != "<secret:vault.api_token>" {
-		t.Fatalf("RefTemplate = %q", tpl.String())
+	tpl := httpclient.RefTemplate(ref)
+	if tpl.Redacted() != "<secret:vault.api_token>" {
+		t.Fatalf("RefTemplate = %q", tpl.Redacted())
 	}
 }
 
 func TestRejectPlainHTTPAndMissingHost(t *testing.T) {
 	t.Parallel()
 
-	client := newClient(t, outhttp.Config{}, nil)
-	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: "http://example.com/v1"}); err == nil {
+	client := newClient(t, httpclient.Config{}, nil)
+	if _, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: "http://example.com/v1"}); err == nil {
 		t.Fatal("expected plain HTTP to be rejected")
 	} else if !strings.Contains(err.Error(), "https") {
 		t.Fatalf("plain HTTP error = %v", err)
 	}
-	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: "https:///no-host"}); err == nil {
+	if _, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: "https:///no-host"}); err == nil {
 		t.Fatal("expected URL without host to be rejected")
 	}
 }
@@ -85,16 +86,16 @@ func TestHTTPSAllowAndSecretInjection(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resolver := &mapResolver{values: map[string]string{"api_token": token}, calls: &atomic.Int32{}}
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
 		},
 	}, resolver)
 
-	resp, err := client.Do(context.Background(), outhttp.Request{
+	resp, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1/resource",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	})
 	if err != nil {
 		t.Fatalf("Do: %v", err)
@@ -119,25 +120,25 @@ func TestWhitelistHostAndPath(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resolver := &mapResolver{values: map[string]string{"api_token": "tok"}, calls: &atomic.Int32{}}
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{strings.ToUpper(hostOf(srv))}, PathPrefixes: []string{"/v1"}},
 		},
 	}, resolver)
 
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1/ok",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	}); err != nil {
 		t.Fatalf("allowed host/path: %v", err)
 	}
 
 	resolver.calls.Store(0)
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/admin",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	}); err == nil {
 		t.Fatal("expected path outside prefix to be rejected")
 	}
@@ -147,10 +148,10 @@ func TestWhitelistHostAndPath(t *testing.T) {
 
 	other := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(other.Close)
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           other.URL + "/v1/ok",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	}); err == nil {
 		t.Fatal("expected host outside whitelist to be rejected")
 	}
@@ -158,10 +159,10 @@ func TestWhitelistHostAndPath(t *testing.T) {
 		t.Fatal("secret must not be released for a disallowed host")
 	}
 
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1/../admin",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	}); err == nil {
 		t.Fatal("expected .. path traversal to be rejected")
 	}
@@ -180,8 +181,8 @@ func TestSameHostRedirectAllowedCrossHostBlocked(t *testing.T) {
 	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{}, nil)
-	resp, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: srv.URL + "/from"})
+	client := newTLSClient(t, srv, httpclient.Config{}, nil)
+	resp, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: srv.URL + "/from"})
 	if err != nil {
 		t.Fatalf("same-host HTTPS redirect: %v", err)
 	}
@@ -199,8 +200,8 @@ func TestSameHostRedirectAllowedCrossHostBlocked(t *testing.T) {
 	}))
 	t.Cleanup(cross.Close)
 
-	crossClient := newTLSClient(t, cross, outhttp.Config{}, nil)
-	if _, err := crossClient.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: cross.URL + "/jump"}); err == nil {
+	crossClient := newTLSClient(t, cross, httpclient.Config{}, nil)
+	if _, err := crossClient.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: cross.URL + "/jump"}); err == nil {
 		t.Fatal("expected cross-host redirect to be blocked")
 	} else if !strings.Contains(err.Error(), "different host") {
 		t.Fatalf("cross-host error = %v", err)
@@ -217,17 +218,17 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resolver := &mapResolver{values: map[string]string{"api_token": token}}
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}},
 		},
 	}, resolver)
 
-	resp, err := client.Do(context.Background(), outhttp.Request{
+	resp, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1",
-		SecretQuery:   map[string]outhttp.SecretTemplate{"access_token": secretTpl("api_token")},
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretQuery:   map[string]contract.SecretTemplate{"access_token": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	})
 	if err != nil {
 		t.Fatalf("Do: %v", err)
@@ -239,16 +240,16 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 		t.Fatalf("response body missing redaction: %q", resp.Body)
 	}
 
-	failClient := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	failClient := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}},
 		},
 	}, resolver)
 	failClient.Transport = errTransport{msg: "dial failed for token " + token}
-	_, err = failClient.Do(context.Background(), outhttp.Request{
+	_, err = failClient.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	})
 	if err == nil {
 		t.Fatal("expected transport error")
@@ -261,10 +262,10 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 	}
 
 	failClient.Transport = errTransport{err: context.Canceled}
-	_, err = failClient.Do(context.Background(), outhttp.Request{
+	_, err = failClient.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected wrapped cancellation, got %v", err)
@@ -274,16 +275,16 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 func TestIPv6BracketHostAllowed(t *testing.T) {
 	t.Parallel()
 
-	client := newClient(t, outhttp.Config{
+	client := newClient(t, httpclient.Config{
 		Timeout: time.Second,
-		Secrets: map[string]outhttp.SecretRule{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{"[::1]"}},
 		},
 	}, &mapResolver{values: map[string]string{"api_token": "tok"}})
-	_, err := client.Do(context.Background(), outhttp.Request{
+	_, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           "https://[::1]/v1",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	})
 	if err == nil {
 		t.Fatal("expected loopback IPv6 address to be blocked")
@@ -310,17 +311,17 @@ func TestURLSecretEscapedAndGzipRedacted(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{
+	client := newTLSClient(t, srv, httpclient.Config{
 		MaxResponseBytes: 16,
-		Secrets: map[string]outhttp.SecretRule{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}},
 		},
 	}, &mapResolver{values: map[string]string{"api_token": token}})
 
-	_, err := client.Do(context.Background(), outhttp.Request{
+	_, err := client.Do(context.Background(), httpclient.Request{
 		Method:      http.MethodGet,
 		URL:         srv.URL + "/v1",
-		SecretQuery: map[string]outhttp.SecretTemplate{"access_token": secretTpl("api_token")},
+		SecretQuery: map[string]contract.SecretTemplate{"access_token": secretTpl("api_token")},
 		Header:      http.Header{"Accept-Encoding": []string{"gzip"}},
 	})
 	if err == nil {
@@ -338,16 +339,16 @@ func TestEncodedURLSecretRedactedInError(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}},
 		},
 	}, &mapResolver{values: map[string]string{"api_token": token}})
 	client.Transport = errTransport{msg: "request failed for " + srv.URL + "/v1?access_token=" + url.QueryEscape(token)}
-	_, err := client.Do(context.Background(), outhttp.Request{
+	_, err := client.Do(context.Background(), httpclient.Request{
 		Method:      http.MethodGet,
 		URL:         srv.URL + "/v1",
-		SecretQuery: map[string]outhttp.SecretTemplate{"access_token": secretTpl("api_token")},
+		SecretQuery: map[string]contract.SecretTemplate{"access_token": secretTpl("api_token")},
 	})
 	if err == nil {
 		t.Fatal("expected transport error")
@@ -368,8 +369,8 @@ func TestRedirectLoopCapped(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{Timeout: 2 * time.Second}, nil)
-	_, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: srv.URL + "/loop"})
+	client := newTLSClient(t, srv, httpclient.Config{Timeout: 2 * time.Second}, nil)
+	_, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: srv.URL + "/loop"})
 	if err == nil {
 		t.Fatal("expected redirect loop to stop")
 	}
@@ -381,15 +382,15 @@ func TestRedirectLoopCapped(t *testing.T) {
 func TestNilSecretResolverReturnsError(t *testing.T) {
 	t.Parallel()
 
-	client := newClient(t, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newClient(t, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{"api.example.com"}, PathPrefixes: []string{"/v1"}},
 		},
 	}, nil)
-	_, err := client.Do(context.Background(), outhttp.Request{
+	_, err := client.Do(context.Background(), httpclient.Request{
 		Method:        http.MethodGet,
 		URL:           "https://api.example.com/v1/resource",
-		SecretHeaders: map[string]outhttp.SecretTemplate{"Authorization": secretTpl("api_token")},
+		SecretHeaders: map[string]contract.SecretTemplate{"Authorization": secretTpl("api_token")},
 	})
 	if err == nil {
 		t.Fatal("expected nil secret resolver to return an error")
@@ -407,14 +408,14 @@ func TestInjectedURLRechecksPathGuard(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
 		},
 	}, &mapResolver{values: map[string]string{"api_token": "../outside"}})
 
-	tpl := outhttp.SecretTemplate{Template: srv.URL + "/v1/{}", Refs: []outhttp.SecretRef{{Key: "api_token"}}}
-	_, err := client.Do(context.Background(), outhttp.Request{
+	tpl := contract.SecretTemplate{Template: srv.URL + "/v1/{}", Refs: []contract.SecretRef{{Key: "api_token"}}}
+	_, err := client.Do(context.Background(), httpclient.Request{
 		Method:      http.MethodGet,
 		URLTemplate: &tpl,
 	})
@@ -449,18 +450,18 @@ func TestResponseHeaderQueryTimeoutAndDisableRedirects(t *testing.T) {
 	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{
+	client := newTLSClient(t, srv, httpclient.Config{
 		Timeout: time.Second,
-		Secrets: map[string]outhttp.SecretRule{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
 		},
 	}, &mapResolver{values: map[string]string{"api_token": token}})
 
-	resp, err := client.Do(context.Background(), outhttp.Request{
+	resp, err := client.Do(context.Background(), httpclient.Request{
 		Method:      http.MethodGet,
 		URL:         srv.URL + "/v1/resource?keep=1",
 		Query:       url.Values{"q": []string{"hello world"}},
-		SecretQuery: map[string]outhttp.SecretTemplate{"access_token": secretTpl("api_token")},
+		SecretQuery: map[string]contract.SecretTemplate{"access_token": secretTpl("api_token")},
 	})
 	if err != nil {
 		t.Fatalf("Do: %v", err)
@@ -472,7 +473,7 @@ func TestResponseHeaderQueryTimeoutAndDisableRedirects(t *testing.T) {
 		t.Fatalf("query = %q", got)
 	}
 
-	redirected, err := client.Do(context.Background(), outhttp.Request{
+	redirected, err := client.Do(context.Background(), httpclient.Request{
 		Method:           http.MethodGet,
 		URL:              srv.URL + "/from",
 		DisableRedirects: true,
@@ -484,7 +485,7 @@ func TestResponseHeaderQueryTimeoutAndDisableRedirects(t *testing.T) {
 		t.Fatalf("disabled redirect response = %d %v", redirected.StatusCode, redirected.Header)
 	}
 
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:  http.MethodGet,
 		URL:     srv.URL + "/slow",
 		Timeout: 20 * time.Millisecond,
@@ -496,7 +497,7 @@ func TestResponseHeaderQueryTimeoutAndDisableRedirects(t *testing.T) {
 func TestSSRFBlocksNonPublicAddresses(t *testing.T) {
 	t.Parallel()
 
-	client := newClient(t, outhttp.Config{Timeout: time.Second}, nil)
+	client := newClient(t, httpclient.Config{Timeout: time.Second}, nil)
 	for _, raw := range []string{
 		"https://127.0.0.1/",
 		"https://localhost/",
@@ -515,7 +516,7 @@ func TestSSRFBlocksNonPublicAddresses(t *testing.T) {
 		"https://[64:ff9b::808:808]/",
 		"https://224.0.0.1/",
 	} {
-		_, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: raw})
+		_, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: raw})
 		if err == nil {
 			t.Fatalf("%s: expected non-public address to be blocked", raw)
 		}
@@ -536,14 +537,14 @@ func TestPathSecretUsesPathEscape(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
 		},
 	}, &mapResolver{values: map[string]string{"api_token": token}})
 
-	tpl := outhttp.SecretTemplate{Template: srv.URL + "/v1/{}", Refs: []outhttp.SecretRef{{Key: "api_token"}}}
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	tpl := contract.SecretTemplate{Template: srv.URL + "/v1/{}", Refs: []contract.SecretRef{{Key: "api_token"}}}
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:      http.MethodGet,
 		URLTemplate: &tpl,
 	}); err != nil {
@@ -565,17 +566,17 @@ func TestJSONAndOverlappingSecretsRedacted(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"short": {Hosts: []string{hostOf(srv)}},
 			"long":  {Hosts: []string{hostOf(srv)}},
 		},
 	}, &mapResolver{values: map[string]string{"short": short, "long": long}})
 
-	resp, err := client.Do(context.Background(), outhttp.Request{
+	resp, err := client.Do(context.Background(), httpclient.Request{
 		Method: http.MethodGet,
 		URL:    srv.URL + "/v1",
-		SecretHeaders: map[string]outhttp.SecretTemplate{
+		SecretHeaders: map[string]contract.SecretTemplate{
 			"X-Short": secretTpl("short"),
 			"X-Long":  secretTpl("long"),
 		},
@@ -604,13 +605,13 @@ func TestPlainFieldsAreNotScannedForSecrets(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resolver := &mapResolver{values: map[string]string{"api_token": "tok"}, calls: &atomic.Int32{}}
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"api_token": {Hosts: []string{hostOf(srv)}},
 		},
 	}, resolver)
 
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method: http.MethodPost,
 		URL:    srv.URL + "/v1",
 		Query:  url.Values{"access_token": []string{"{{secret:api_token}}"}},
@@ -639,18 +640,18 @@ func TestNamespaceIsolationAndBodyTemplate(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resolver := &mapResolver{values: map[string]string{"vault.api_token": "vault-secret", "runner.api_token": "runner-secret"}}
-	client := newTLSClient(t, srv, outhttp.Config{
-		Secrets: map[string]outhttp.SecretRule{
+	client := newTLSClient(t, srv, httpclient.Config{
+		Secrets: map[string]httpclient.SecretRule{
 			"vault.api_token": {Hosts: []string{hostOf(srv)}},
 		},
 	}, resolver)
 
-	bodyTpl := outhttp.SecretTemplate{Template: "token={}", Refs: []outhttp.SecretRef{{Namespace: "vault", Key: "api_token"}}}
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	bodyTpl := contract.SecretTemplate{Template: "token={}", Refs: []contract.SecretRef{{Namespace: "vault", Key: "api_token"}}}
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method: http.MethodPost,
 		URL:    srv.URL + "/v1",
-		SecretHeaders: map[string]outhttp.SecretTemplate{
-			"Authorization": outhttp.RefTemplate(outhttp.SecretRef{Namespace: "vault", Key: "api_token"}),
+		SecretHeaders: map[string]contract.SecretTemplate{
+			"Authorization": httpclient.RefTemplate(contract.SecretRef{Namespace: "vault", Key: "api_token"}),
 		},
 		BodyTemplate: &bodyTpl,
 	}); err != nil {
@@ -660,11 +661,11 @@ func TestNamespaceIsolationAndBodyTemplate(t *testing.T) {
 		t.Fatalf("namespaced secret = %q", got)
 	}
 
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method: http.MethodGet,
 		URL:    srv.URL + "/v1",
-		SecretHeaders: map[string]outhttp.SecretTemplate{
-			"Authorization": outhttp.RefTemplate(outhttp.SecretRef{Namespace: "runner", Key: "api_token"}),
+		SecretHeaders: map[string]contract.SecretTemplate{
+			"Authorization": httpclient.RefTemplate(contract.SecretRef{Namespace: "runner", Key: "api_token"}),
 		},
 	}); err == nil {
 		t.Fatal("expected runner namespace to miss the vault rule")
@@ -674,20 +675,20 @@ func TestNamespaceIsolationAndBodyTemplate(t *testing.T) {
 func TestSecretTemplateValidation(t *testing.T) {
 	t.Parallel()
 
-	client := newClient(t, outhttp.Config{}, nil)
-	tpl := outhttp.SecretTemplate{Template: "https://example.com/{}", Refs: nil}
-	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URLTemplate: &tpl}); err == nil {
+	client := newClient(t, httpclient.Config{}, nil)
+	tpl := contract.SecretTemplate{Template: "https://example.com/{}", Refs: nil}
+	if _, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URLTemplate: &tpl}); err == nil {
 		t.Fatal("expected placeholder/ref mismatch to fail")
 	}
-	hostTpl := outhttp.SecretTemplate{Template: "https://{}/v1", Refs: []outhttp.SecretRef{{Key: "api_token"}}}
-	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URLTemplate: &hostTpl}); err == nil {
+	hostTpl := contract.SecretTemplate{Template: "https://{}/v1", Refs: []contract.SecretRef{{Key: "api_token"}}}
+	if _, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URLTemplate: &hostTpl}); err == nil {
 		t.Fatal("expected host placeholder to fail")
 	}
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method:       http.MethodPost,
 		URL:          "https://example.com/v1",
 		Body:         []byte("plain"),
-		BodyTemplate: &outhttp.SecretTemplate{Template: "{}", Refs: []outhttp.SecretRef{{Key: "api_token"}}},
+		BodyTemplate: &contract.SecretTemplate{Template: "{}", Refs: []contract.SecretRef{{Key: "api_token"}}},
 	}); err == nil {
 		t.Fatal("expected Body and BodyTemplate together to fail")
 	}
@@ -703,8 +704,8 @@ func TestQueryMergePreservesOriginalRawQuery(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{}, nil)
-	if _, err := client.Do(context.Background(), outhttp.Request{
+	client := newTLSClient(t, srv, httpclient.Config{}, nil)
+	if _, err := client.Do(context.Background(), httpclient.Request{
 		Method: http.MethodGet,
 		URL:    srv.URL + "/v1?keep=1;flag=2&bad=%zz",
 		Query:  url.Values{"q": []string{"ok"}},
@@ -724,8 +725,8 @@ func TestMaxResponseBytes(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newTLSClient(t, srv, outhttp.Config{MaxResponseBytes: 4}, nil)
-	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: srv.URL + "/"}); err == nil {
+	client := newTLSClient(t, srv, httpclient.Config{MaxResponseBytes: 4}, nil)
+	if _, err := client.Do(context.Background(), httpclient.Request{Method: http.MethodGet, URL: srv.URL + "/"}); err == nil {
 		t.Fatal("expected oversized response to fail")
 	}
 }
@@ -736,11 +737,11 @@ type mapResolver struct {
 	calls  *atomic.Int32
 }
 
-func (m *mapResolver) Resolve(_ context.Context, ref outhttp.SecretRef) (string, error) {
+func (m *mapResolver) Get(_ context.Context, namespace, key string) (string, error) {
 	if m.calls != nil {
 		m.calls.Add(1)
 	}
-	key := ref.CanonicalName()
+	key = canonicalName(contract.SecretRef{Namespace: namespace, Key: key})
 	if m.err != nil {
 		return m.values[key], m.err
 	}
@@ -767,20 +768,27 @@ func (e errTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errString(e.msg)
 }
 
-func secretTpl(key string) outhttp.SecretTemplate {
-	return outhttp.RefTemplate(outhttp.SecretRef{Key: key})
+func canonicalName(ref contract.SecretRef) string {
+	if ref.Namespace != "" {
+		return ref.Namespace + "." + ref.Key
+	}
+	return ref.Key
 }
 
-func newClient(t *testing.T, cfg outhttp.Config, secrets outhttp.SecretResolver) *outhttp.Client {
+func secretTpl(key string) contract.SecretTemplate {
+	return httpclient.RefTemplate(contract.SecretRef{Key: key})
+}
+
+func newClient(t *testing.T, cfg httpclient.Config, secrets contract.ValueResolver) *httpclient.Service {
 	t.Helper()
-	client, err := outhttp.New(cfg, secrets)
+	client, err := httpclient.New(cfg, secrets)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	return client
 }
 
-func newTLSClient(t *testing.T, srv *httptest.Server, cfg outhttp.Config, secrets outhttp.SecretResolver) *outhttp.Client {
+func newTLSClient(t *testing.T, srv *httptest.Server, cfg httpclient.Config, secrets contract.ValueResolver) *httpclient.Service {
 	t.Helper()
 	client := newClient(t, cfg, secrets)
 	client.Transport = srv.Client().Transport

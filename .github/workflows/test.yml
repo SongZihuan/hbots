@@ -37,7 +37,7 @@ jobs:
             contract/go.mod
             auth/go.mod
             secret/go.mod
-            http/go.mod
+            httpclient/go.mod
             notify/go.mod
             ticket/go.mod
             cron/go.mod
@@ -112,11 +112,11 @@ jobs:
         with:
           version: v2.16.0
           working-directory: secret
-      - name: 运行 http 代码检查
+      - name: 运行 httpclient 代码检查
         uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.16.0
-          working-directory: http
+          working-directory: httpclient
       - name: 运行 notify 代码检查
         uses: golangci/golangci-lint-action@v10.0.0
         with:
@@ -134,7 +134,7 @@ jobs:
           working-directory: cron
       - name: 运行平级子系统测试与构建
         run: |
-          for module in auth secret http notify ticket cron; do
+          for module in auth secret httpclient notify ticket cron; do
             (cd "$module" && go test ./... && go build ./...)
           done
       - name: 运行依赖守卫代码检查

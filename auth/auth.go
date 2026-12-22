@@ -30,7 +30,10 @@ const (
 	storeFileMode = 0o600
 )
 
-type Config struct{ DBPath string }
+type Config struct {
+	DBPath  string
+	SignKey []byte
+}
 
 // Validate checks auth configuration invariants.
 func (c Config) Validate() error {
@@ -67,10 +70,11 @@ type diskState struct {
 }
 
 type Service struct {
-	path  string
-	db    *sql.DB
-	mu    sync.RWMutex
-	state diskState
+	path    string
+	db      *sql.DB
+	mu      sync.RWMutex
+	state   diskState
+	signKey []byte
 }
 
 func New(cfg Config) (*Service, error) {
@@ -86,7 +90,7 @@ func New(cfg Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Service{path: cfg.DBPath, db: db, state: state}, nil
+	return &Service{path: cfg.DBPath, db: db, state: state, signKey: append([]byte(nil), cfg.SignKey...)}, nil
 }
 
 // Close releases the SQLite connection and WAL lock files.

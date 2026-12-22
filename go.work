@@ -10,7 +10,7 @@ use ./cron
 
 use ./hbots
 
-use ./http
+use ./httpclient
 
 use ./notify
 
