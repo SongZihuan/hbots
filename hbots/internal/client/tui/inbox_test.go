@@ -150,6 +150,47 @@ func TestActionErrorIsShown(t *testing.T) {
 	if !strings.Contains(m.View(), "guard denied") {
 		t.Fatalf("missing error:\n%s", m.View())
 	}
+	if strings.Contains(m.View(), "确认批准") {
+		t.Fatalf("failed approve should leave confirmation:\n%s", m.View())
+	}
+	api.approveErr = nil
+	_ = sendKey(t, m, tea.KeyEnter)
+	if api.approved != "" {
+		t.Fatalf("enter after failed approve resent command: %q", api.approved)
+	}
+}
+
+func TestApproveConfirmCtrlCQuits(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("ctrl+c during approve confirmation should quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("ctrl+c should return tea.Quit")
+	}
+}
+
+func TestRefreshDetailBlocksApproveUntilDone(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(inboxModel)
+	if !m.busy {
+		t.Fatal("detail refresh should mark the workbench busy")
+	}
+	blocked, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if blocked.(inboxModel).mode == modeConfirmApprove {
+		t.Fatal("approve confirmation opened while detail refresh was in flight")
+	}
+	m = drain(t, m, cmd)
+	if m.busy {
+		t.Fatal("detail refresh stayed busy")
+	}
 }
 
 func TestApproveCancelDoesNotSendCommand(t *testing.T) {

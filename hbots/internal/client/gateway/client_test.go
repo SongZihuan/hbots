@@ -98,6 +98,22 @@ func TestFormatChecksIncludesFailures(t *testing.T) {
 	if got != "failed · 3 checks · 失败: lint,unit" {
 		t.Fatalf("checks summary=%q", got)
 	}
+	got = formatChecks(map[string]any{
+		"verdict":     "failed",
+		"check_count": 1,
+		"failures":    []any{map[string]any{"Name": "lint"}},
+	})
+	if got != "failed · 1 checks · 失败: lint" {
+		t.Fatalf("exported failure name summary=%q", got)
+	}
+}
+
+func TestApplyFlowClearsEmptyAuthoritativeSnapshot(t *testing.T) {
+	ticket := Ticket{FlowID: "flow-1", LockedHeadSHA: "notify-sha", MergeMethod: "squash", PRNumber: 12, Status: "pending"}
+	got := ApplyFlow(ticket, Flow{FlowID: "flow-1", Status: "pending"})
+	if got.LockedHeadSHA != "" || got.MergeMethod != "" || got.PRNumber != 0 {
+		t.Fatalf("empty authoritative snapshot leaked notify values: %+v", got)
+	}
 }
 
 func TestApproveAndRejectCallGatewayCommands(t *testing.T) {

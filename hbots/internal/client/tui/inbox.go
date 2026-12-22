@@ -72,6 +72,7 @@ func (m inboxModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.selected = max(0, len(m.tickets)-1)
 				}
 			} else {
+				m.mode, m.reason = modeBrowse, ""
 				m.errText, m.notice = msg.err.Error(), ""
 			}
 			return m, nil
@@ -87,6 +88,9 @@ func (m inboxModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m inboxModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		return m, tea.Quit
+	}
 	if m.mode == modeRejectReason {
 		return m.handleReasonKey(msg)
 	}
@@ -104,7 +108,7 @@ func (m inboxModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.String() {
-	case "ctrl+c", "q":
+	case "q":
 		return m, tea.Quit
 	case "up", "k":
 		if m.selected > 0 {
@@ -197,6 +201,7 @@ func (m inboxModel) refreshDetail() (tea.Model, tea.Cmd) {
 	if m.current() == nil || m.busy {
 		return m, nil
 	}
+	m.busy = true
 	m.reqID++
 	return m, m.refreshSelected(m.reqID)
 }
