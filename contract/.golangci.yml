@@ -1,0 +1,16 @@
+version: "2"
+
+linters:
+  enable:
+    - depguard
+  settings:
+    depguard:
+      rules:
+        # contract 只能导入 Go 标准库，禁止仓库内其他模块与任何第三方库。
+        stdlib_only:
+          list-mode: strict
+          files:
+            - "**/*.go"
+          allow:
+            - $gostd
+            - github.com/SongZihuan/hbots/contract

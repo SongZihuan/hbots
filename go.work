@@ -4,6 +4,8 @@ use ./auth
 
 use ./botgate
 
+use ./contract
+
 use ./cron
 
 use ./hbots
