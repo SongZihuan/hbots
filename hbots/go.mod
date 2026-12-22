@@ -5,8 +5,9 @@ go 1.27.5
 require (
 	github.com/SongZihuan/hbots/auth v0.0.0
 	github.com/SongZihuan/hbots/botgate v0.0.0
+	github.com/SongZihuan/hbots/contract v0.0.0
 	github.com/SongZihuan/hbots/cron v0.0.0
-	github.com/SongZihuan/hbots/http v0.0.0
+	github.com/SongZihuan/hbots/httpclient v0.0.0
 	github.com/SongZihuan/hbots/notify v0.0.0
 	github.com/SongZihuan/hbots/secret v0.0.0
 	github.com/SongZihuan/hbots/ticket v0.0.0
@@ -36,7 +37,7 @@ replace github.com/SongZihuan/hbots/contract => ../contract
 
 replace github.com/SongZihuan/hbots/cron => ../cron
 
-replace github.com/SongZihuan/hbots/http => ../http
+replace github.com/SongZihuan/hbots/httpclient => ../httpclient
 
 replace github.com/SongZihuan/hbots/notify => ../notify
 
@@ -45,7 +46,6 @@ replace github.com/SongZihuan/hbots/secret => ../secret
 replace github.com/SongZihuan/hbots/ticket => ../ticket
 
 require (
-	github.com/SongZihuan/hbots/contract v0.0.0 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
 	github.com/benbjohnson/clock v1.3.0 // indirect

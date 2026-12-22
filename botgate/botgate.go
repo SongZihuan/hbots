@@ -43,6 +43,9 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 			opt(&o)
 		}
 	}
+	if o.err != nil {
+		return nil, o.err
+	}
 	hosted, err := app.New(engine.Config{
 		DBPath:          cfg.DBPath,
 		WorkflowsDBPath: cfg.WorkflowsDBPath,
