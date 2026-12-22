@@ -34,10 +34,18 @@ func ResolveWorkspace(dir string) string {
 
 // LoadConfig loads and validates the four-layer server Config.
 func LoadConfig(configFile string, setOverrides []string) (host.Config, error) {
-	cfg, err := config.Load(host.DefaultConfig(),
+	return loadConfig(configFile, setOverrides, true)
+}
+
+func loadConfig(configFile string, setOverrides []string, useEnv bool) (host.Config, error) {
+	opts := []config.Option{
 		config.WithFile(configFile),
 		config.WithSetOverrides(setOverrides),
-	)
+	}
+	if !useEnv {
+		opts = append(opts, config.WithEnvPrefix(""))
+	}
+	cfg, err := config.Load(host.DefaultConfig(), opts...)
 	if err != nil {
 		return host.Config{}, err
 	}
@@ -98,11 +106,15 @@ func copyWorkspacePipelines(dst string) error {
 
 // LoadWorkspaceConfig loads config.yaml (or a workspace directory) and resolves relative paths.
 func LoadWorkspaceConfig(configPath string, setList []string) (host.Config, error) {
+	return loadWorkspaceConfig(configPath, setList, true)
+}
+
+func loadWorkspaceConfig(configPath string, setList []string, useEnv bool) (host.Config, error) {
 	cfgPath, err := ConfigFilePath(configPath)
 	if err != nil {
 		return host.Config{}, err
 	}
-	cfg, err := LoadConfig(cfgPath, setList)
+	cfg, err := loadConfig(cfgPath, setList, useEnv)
 	if err != nil {
 		return host.Config{}, err
 	}
@@ -159,9 +171,11 @@ func OpenTokenStore(configPath string) (*authsvc.TokenStore, error) {
 	return authsvc.OpenTokenStore(filepath.Join(filepath.Dir(authDB), "tokens.json"))
 }
 
-// Check loads workspace configuration and statically validates its pipelines.
+// Check loads workspace configuration from the config file only and statically
+// validates its pipelines. Environment overrides are ignored so validate inspects
+// the workspace declaration rather than the process environment.
 func Check(path string) (host.Report, error) {
-	cfg, err := LoadWorkspaceConfig(path, nil)
+	cfg, err := loadWorkspaceConfig(path, nil, false)
 	if err != nil {
 		return host.Report{}, err
 	}
