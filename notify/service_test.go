@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/notify"
+	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
 
 func openNotify(t *testing.T, cfg notify.Config) (*notify.Service, string) {
@@ -189,6 +190,7 @@ func TestWebhookDeliverySuccessAndFailureIsolation(t *testing.T) {
 			{URL: failSrv.URL},
 			{URL: okSrv.URL},
 		},
+		WebhookRetryInitialInterval: time.Millisecond,
 		OnWebhookError: func(f notify.WebhookFailure) {
 			mu.Lock()
 			callbacks = append(callbacks, f)
@@ -203,7 +205,7 @@ func TestWebhookDeliverySuccessAndFailureIsolation(t *testing.T) {
 	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		n := len(callbacks)
@@ -501,6 +503,194 @@ func TestCloseRejectsFurtherInboxAccess(t *testing.T) {
 	}
 	if _, err := svc.List(context.Background(), notify.ListQuery{UserID: "alice"}); err == nil {
 		t.Fatal("expected List after Close to fail")
+	}
+}
+
+func TestWebhookSignsStandardHeaders(t *testing.T) {
+	const secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+	wh, err := standardwebhooks.NewWebhook(secret)
+	if err != nil {
+		t.Fatalf("NewWebhook: %v", err)
+	}
+	var mu sync.Mutex
+	var gotBody []byte
+	var gotHeader http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { _ = r.Body.Close() }()
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = append([]byte(nil), raw...)
+		gotHeader = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	svc, _ := openNotify(t, notify.Config{
+		Webhooks: []notify.WebhookConfig{{
+			URL:     srv.URL,
+			Secret:  secret,
+			Headers: map[string]string{"X-Notify-Source": "inbox"},
+		}},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ready := len(gotBody) > 0
+		mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotHeader.Get("X-Notify-Source") != "inbox" {
+		t.Fatalf("custom header = %q", gotHeader.Get("X-Notify-Source"))
+	}
+	if err := wh.Verify(gotBody, gotHeader); err != nil {
+		t.Fatalf("Verify: %v headers=%v body=%s", err, gotHeader, gotBody)
+	}
+}
+
+func TestWebhookRetriesTransientFailureThenSucceeds(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var callbacks []notify.WebhookFailure
+	svc, _ := openNotify(t, notify.Config{
+		Webhooks:                    []notify.WebhookConfig{{URL: srv.URL}},
+		WebhookRetryInitialInterval: time.Millisecond,
+		OnWebhookError: func(f notify.WebhookFailure) {
+			mu.Lock()
+			callbacks = append(callbacks, f)
+			mu.Unlock()
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hits.Load() < 3 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("webhook hits = %d, want 3", hits.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(callbacks) != 0 {
+		t.Fatalf("unexpected failure callbacks: %#v", callbacks)
+	}
+}
+
+func TestWebhookDoesNotRetryClientError(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var callbacks []notify.WebhookFailure
+	svc, _ := openNotify(t, notify.Config{
+		Webhooks:                    []notify.WebhookConfig{{URL: srv.URL}},
+		WebhookRetryInitialInterval: time.Millisecond,
+		OnWebhookError: func(f notify.WebhookFailure) {
+			mu.Lock()
+			callbacks = append(callbacks, f)
+			mu.Unlock()
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	if err := svc.Notify(context.Background(), "alice", "ping", nil); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(callbacks)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("client error hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestWebhookRetryHonorsContextCancel(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	svc, _ := openNotify(t, notify.Config{
+		Webhooks:                    []notify.WebhookConfig{{URL: srv.URL}},
+		WebhookRetryInitialInterval: 200 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	if err := svc.Notify(context.Background(), "alice", "ping", nil); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("webhook was not attempted")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after ctx cancel during retry")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("retry continued after cancel, hits=%d", hits.Load())
 	}
 }
 

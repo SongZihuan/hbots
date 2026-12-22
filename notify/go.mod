@@ -2,7 +2,11 @@ module github.com/SongZihuan/hbots/notify
 
 go 1.27.5
 
-require modernc.org/sqlite v1.64.0
+require (
+	github.com/cenkalti/backoff/v5 v5.0.3
+	github.com/standard-webhooks/standard-webhooks/libraries v1.4.2
+	modernc.org/sqlite v1.64.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

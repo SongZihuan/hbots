@@ -30,4 +30,13 @@ func TestConfigValidate(t *testing.T) {
 	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "  "}}}).Validate(); err == nil {
 		t.Fatal("expected blank webhook url to fail Validate")
 	}
+	if err := (notify.Config{DBPath: "./data/notify.db", WebhookMaxRetries: -1}).Validate(); err == nil {
+		t.Fatal("expected negative webhook_max_retries to fail Validate")
+	}
+	if err := (notify.Config{DBPath: "./data/notify.db", WebhookRetryInitialInterval: -time.Second}).Validate(); err == nil {
+		t.Fatal("expected negative webhook_retry_initial_interval to fail Validate")
+	}
+	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "https://example.test", Secret: "not-a-secret"}}}).Validate(); err == nil {
+		t.Fatal("expected invalid webhook secret to fail Validate")
+	}
 }
