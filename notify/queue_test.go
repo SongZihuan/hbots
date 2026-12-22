@@ -1,0 +1,23 @@
+package notify
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+)
+
+func TestSendWithoutWebhooksDoesNotQueue(t *testing.T) {
+	svc, err := Open(Config{DBPath: filepath.Join(t.TempDir(), "notify.json")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	svc.mu.Lock()
+	queued := len(svc.queue)
+	svc.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("queue retained %d items without webhooks", queued)
+	}
+}
