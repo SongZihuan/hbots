@@ -19,6 +19,11 @@ func TestConfigValidate(t *testing.T) {
 	if err := (notify.Config{DBPath: "./data/notify.db"}).Validate(); err != nil {
 		t.Fatalf("valid Config.Validate: %v", err)
 	}
+	for _, path := range []string{":memory:", "file:notify.db", "notify.db?mode=memory"} {
+		if err := (notify.Config{DBPath: path}).Validate(); err == nil {
+			t.Fatalf("expected db_path %q to fail Validate", path)
+		}
+	}
 	if err := (notify.Config{DBPath: "./data/notify.db", WebhookTimeout: -time.Second}).Validate(); err == nil {
 		t.Fatal("expected negative webhook_timeout to fail Validate")
 	}

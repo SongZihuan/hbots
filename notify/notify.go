@@ -59,8 +59,9 @@ type Service struct {
 }
 
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.DBPath) == "" {
-		return fmt.Errorf("db_path is required")
+	path := strings.TrimSpace(c.DBPath)
+	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") || strings.Contains(path, "?") {
+		return fmt.Errorf("db_path must be a local file path")
 	}
 	if c.WebhookTimeout < 0 {
 		return fmt.Errorf("webhook_timeout must be >= 0, got %s", c.WebhookTimeout)
@@ -110,13 +111,13 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 		return fmt.Errorf("to and kind are required")
 	}
 	users, role, roleInbox, err := s.route(ctx, to)
-	raw, cloneErr := json.Marshal(msg.Payload)
 	var payload map[string]any
+	raw, cloneErr := json.Marshal(msg.Payload)
 	if cloneErr == nil {
 		cloneErr = json.Unmarshal(raw, &payload)
 	}
-	if err != nil || cloneErr != nil {
-		return cmp.Or(err, cloneErr)
+	if err = cmp.Or(err, cloneErr); err != nil {
+		return err
 	}
 	stored, err := s.insert(ctx, to, kind, role, roleInbox, users, payload)
 	if err != nil || len(s.hooks) == 0 {
@@ -256,11 +257,8 @@ func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox b
 	raw, err := json.Marshal(payload)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil && s.db == nil {
-		err = fmt.Errorf("notify closed")
-	}
-	if err != nil {
-		return nil, err
+	if err != nil || s.db == nil {
+		return nil, cmp.Or(err, fmt.Errorf("notify closed"))
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -310,15 +308,15 @@ func openDB(path string) (*sql.DB, error) {
 }
 
 func chmodStore(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	} else if !os.IsExist(err) {
 		return err
 	}
-	_ = f.Close()
 	for _, name := range []string{path, path + "-wal", path + "-shm"} {
-		if e := os.Chmod(name, 0o600); err == nil && e != nil && (name == path || !os.IsNotExist(e)) {
-			err = e
+		if err := os.Chmod(name, 0o600); err != nil && (name == path || !os.IsNotExist(err)) {
+			return err
 		}
 	}
-	return err
+	return nil
 }
