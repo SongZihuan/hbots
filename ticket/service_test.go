@@ -386,6 +386,29 @@ func assertOwnerOnly(t *testing.T, path string) {
 	}
 }
 
+func TestReopenKeepsLiveStoreUsable(t *testing.T) {
+	svc, path := openService(t, nil)
+	created, err := svc.Create("ops", "live reopen", map[string]any{"head_sha": "abc"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	reopened, err := ticket.Open(ticket.Config{DBPath: path}, nil)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if _, err := svc.Approve(context.Background(), created.ID, "alice", []string{"ops"}, "ok"); err != nil {
+		t.Fatalf("Approve on original store after reopen: %v", err)
+	}
+	got, err := reopened.Get(created.ID)
+	if err != nil {
+		t.Fatalf("Get on reopened store: %v", err)
+	}
+	if got.Status != ticket.StatusApproved {
+		t.Fatalf("reopened store missed committed decision: %#v", got)
+	}
+}
+
 func TestClosedStoreRejectsWrites(t *testing.T) {
 	svc, path := openService(t, nil)
 	created, err := svc.Create("ops", "rotate key", map[string]any{"head_sha": "abc"})

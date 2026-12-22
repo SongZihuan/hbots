@@ -68,12 +68,7 @@ func Open(cfg Config, events EventSink) (*Service, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	_ = f.Close()
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := prepareStoreFile(path); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
@@ -89,6 +84,15 @@ CREATE TABLE IF NOT EXISTS ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, 
 	}
 	restrictStorePerms(path)
 	return &Service{db: db, events: events}, nil
+}
+
+func prepareStoreFile(path string) error {
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	} else if !os.IsExist(err) {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 func restrictStorePerms(path string) {
