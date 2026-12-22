@@ -9,8 +9,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const (
@@ -66,6 +68,7 @@ type diskState struct {
 
 type Service struct {
 	path  string
+	db    *sql.DB
 	mu    sync.RWMutex
 	state diskState
 }
@@ -74,11 +77,29 @@ func New(cfg Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	state, err := loadState(cfg.DBPath)
+	db, err := openStore(cfg.DBPath)
 	if err != nil {
 		return nil, err
 	}
-	return &Service{path: cfg.DBPath, state: state}, nil
+	state, err := loadState(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Service{path: cfg.DBPath, db: db, state: state}, nil
+}
+
+// Close releases the SQLite connection and WAL lock files.
+func (s *Service) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	err := s.db.Close()
+	s.db = nil
+	return err
 }
 
 func (s *Service) InitFirstAdmin(name string) (*User, error) {
@@ -243,9 +264,12 @@ func lastActiveAdmin(s *Service, u *User) bool {
 }
 
 func (s *Service) commitLocked(apply func()) error {
+	if s.db == nil {
+		return fmt.Errorf("auth store is closed")
+	}
 	prev := cloneState(s.state)
 	apply()
-	err := saveState(s.path, s.state)
+	err := saveState(s.db, s.path, s.state)
 	if err != nil {
 		s.state = prev
 	}
@@ -289,36 +313,206 @@ func hashToken(plain string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func loadState(path string) (diskState, error) {
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return diskState{}, nil
+func openStore(path string) (*sql.DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
 	}
-	var state diskState
-	if err == nil {
-		err = json.Unmarshal(raw, &state)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
 	}
-	return state, err
+	db.SetMaxOpenConns(1)
+	for _, pragma := range []string{
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA foreign_keys=ON",
+		"PRAGMA synchronous=NORMAL",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	if _, err := db.Exec(storeSchema); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := chmodStore(path); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
-func saveState(path string, state diskState) error {
-	raw, err := json.Marshal(state)
+const storeSchema = `
+CREATE TABLE IF NOT EXISTS users (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('active', 'frozen')),
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_roles (
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	role TEXT NOT NULL,
+	PRIMARY KEY (user_id, role)
+);
+CREATE TABLE IF NOT EXISTS tokens (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users(id),
+	hash TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL,
+	revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_tokens_user_id ON tokens(user_id);
+`
+
+func loadState(db *sql.DB) (diskState, error) {
+	users, err := loadUsers(db)
+	if err != nil {
+		return diskState{}, err
+	}
+	tokens, err := loadTokens(db)
+	if err != nil {
+		return diskState{}, err
+	}
+	return diskState{Users: users, Tokens: tokens}, nil
+}
+
+func loadUsers(db *sql.DB) ([]User, error) {
+	rows, err := db.Query(`SELECT id, name, status, created_at, updated_at FROM users ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	users := make([]User, 0)
+	index := map[string]int{}
+	for rows.Next() {
+		var user User
+		var created, updated string
+		if err := rows.Scan(&user.ID, &user.Name, &user.Status, &created, &updated); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		user.CreatedAt, err = parseTime(created)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		user.UpdatedAt, err = parseTime(updated)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		user.Roles = []string{}
+		index[user.ID] = len(users)
+		users = append(users, user)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	roleRows, err := db.Query(`SELECT user_id, role FROM user_roles ORDER BY user_id, role`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = roleRows.Close() }()
+	for roleRows.Next() {
+		var userID, role string
+		if err := roleRows.Scan(&userID, &role); err != nil {
+			return nil, err
+		}
+		i, ok := index[userID]
+		if !ok {
+			return nil, fmt.Errorf("role %q references missing user", role)
+		}
+		users[i].Roles = append(users[i].Roles, role)
+	}
+	return users, roleRows.Err()
+}
+
+func loadTokens(db *sql.DB) ([]storedToken, error) {
+	rows, err := db.Query(`SELECT id, user_id, hash, created_at, revoked FROM tokens ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	tokens := make([]storedToken, 0)
+	for rows.Next() {
+		var rec storedToken
+		var created string
+		var revoked int
+		if err := rows.Scan(&rec.ID, &rec.UserID, &rec.Hash, &created, &revoked); err != nil {
+			return nil, err
+		}
+		rec.CreatedAt, err = parseTime(created)
+		if err != nil {
+			return nil, err
+		}
+		rec.Revoked = revoked == 1
+		tokens = append(tokens, rec)
+	}
+	return tokens, rows.Err()
+}
+
+func saveState(db *sql.DB, path string, state diskState) error {
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range []string{`DELETE FROM tokens`, `DELETE FROM user_roles`, `DELETE FROM users`} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	for _, user := range state.Users {
+		if _, err := tx.Exec(`INSERT INTO users (id, name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			user.ID, user.Name, user.Status, formatTime(user.CreatedAt), formatTime(user.UpdatedAt)); err != nil {
+			return err
+		}
+		for _, role := range user.Roles {
+			if _, err := tx.Exec(`INSERT INTO user_roles (user_id, role) VALUES (?, ?)`, user.ID, role); err != nil {
+				return err
+			}
+		}
+	}
+	for _, rec := range state.Tokens {
+		revoked := 0
+		if rec.Revoked {
+			revoked = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO tokens (id, user_id, hash, created_at, revoked) VALUES (?, ?, ?, ?, ?)`,
+			rec.ID, rec.UserID, rec.Hash, formatTime(rec.CreatedAt), revoked); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, storeFileMode); err != nil {
-		return err
+	return chmodStore(path)
+}
+
+func chmodStore(path string) error {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(name, storeFileMode); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
-	err = os.Chmod(tmp, storeFileMode)
-	if err == nil {
-		err = os.Rename(tmp, path)
+	return nil
+}
+
+func formatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func parseTime(value string) (time.Time, error) {
+	if ts, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return ts.UTC(), nil
 	}
+	ts, err := time.Parse(time.RFC3339, value)
 	if err != nil {
-		_ = os.Remove(tmp)
+		return time.Time{}, err
 	}
-	return err
+	return ts.UTC(), nil
 }
