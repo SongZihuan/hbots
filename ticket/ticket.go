@@ -24,7 +24,7 @@ import (
 
 const (
 	StatusPending, StatusApproved, StatusRejected = "pending", "approved", "rejected"
-	eventApproved, eventRejected, timeLayout      = "ticket.approved", "ticket.rejected", time.RFC3339Nano
+	eventApproved, eventRejected, timeLayout      = "ticket.approved", "ticket.rejected", "2006-01-02T15:04:05.000000000Z"
 	selectTicket                                  = `SELECT id, approver_role, summary, snapshot, status, decided_by, decision_note, created_at, updated_at FROM tickets`
 )
 
@@ -68,6 +68,14 @@ func Open(cfg Config, events EventSink) (*Service, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Close()
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
@@ -79,8 +87,14 @@ CREATE TABLE IF NOT EXISTS ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, 
 		_ = db.Close()
 		return nil, err
 	}
-	_ = os.Chmod(path, 0o600)
+	restrictStorePerms(path)
 	return &Service{db: db, events: events}, nil
+}
+
+func restrictStorePerms(path string) {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		_ = os.Chmod(name, 0o600)
+	}
 }
 
 // Close releases the SQLite handle.

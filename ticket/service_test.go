@@ -2,6 +2,7 @@ package ticket_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/ticket"
+	_ "modernc.org/sqlite"
 )
 
 type recordedEvent struct {
@@ -210,13 +212,9 @@ func TestReloadRestoresTickets(t *testing.T) {
 		t.Fatalf("Approve: %v", err)
 	}
 
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("Stat: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600, got %o", info.Mode().Perm())
-	}
+	assertOwnerOnly(t, path)
+	assertOwnerOnly(t, path+"-wal")
+	assertOwnerOnly(t, path+"-shm")
 
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -324,6 +322,67 @@ func numberString(v any) string {
 		return n.String()
 	default:
 		return ""
+	}
+}
+
+func TestListOrdersByCreatedAt(t *testing.T) {
+	svc, path := openService(t, nil)
+	var ids []string
+	for i := 0; i < 8; i++ {
+		created, err := svc.Create("ops", "order", map[string]any{"n": i})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		ids = append(ids, created.ID)
+	}
+	listed, err := svc.List("", "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != len(ids) {
+		t.Fatalf("expected %d tickets, got %d", len(ids), len(listed))
+	}
+	for i := range listed {
+		if listed[i].ID != ids[i] {
+			t.Fatalf("List order mismatch at %d: got %s want %s", i, listed[i].ID, ids[i])
+		}
+		if i > 0 && listed[i].CreatedAt.Before(listed[i-1].CreatedAt) {
+			t.Fatalf("List is not chronological: %#v then %#v", listed[i-1].CreatedAt, listed[i].CreatedAt)
+		}
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := db.Query(`SELECT created_at FROM tickets`)
+	if err != nil {
+		t.Fatalf("Query created_at: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var createdAt string
+		if err := rows.Scan(&createdAt); err != nil {
+			t.Fatalf("Scan created_at: %v", err)
+		}
+		if len(createdAt) != len("2006-01-02T15:04:05.000000000Z") {
+			t.Fatalf("created_at is not fixed-width UTC nanos: %q", createdAt)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+}
+
+func assertOwnerOnly(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat %s: %v", path, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("%s expected 0600, got %o", path, info.Mode().Perm())
 	}
 }
 
