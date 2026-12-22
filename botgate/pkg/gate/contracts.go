@@ -4,6 +4,8 @@ import "context"
 
 // Gate is the standard Inbound contract exposed by BotGate Core.
 // All transports and external systems interact with Core strictly through these 2 primitives.
+// Method signatures use context.Context plus public gate types so downstream callers
+// can depend on this contract without importing botgate internals.
 type Gate interface {
 	Command(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error)
 	Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error)
