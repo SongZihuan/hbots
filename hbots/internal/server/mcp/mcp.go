@@ -145,13 +145,13 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[stri
 	if json.Unmarshal(params, &in) != nil || strings.TrimSpace(in.Arguments.Pipeline) == "" {
 		return nil, -32602, "tools/call requires name and arguments.pipeline"
 	}
-	visible, err := h.visible(r, secrets)
+	kinds, err := h.pipelineKinds(r, secrets)
 	if err != nil {
 		return toolErr(err.Error()), 0, ""
 	}
-	kind, ok := visible[in.Arguments.Pipeline]
+	kind, ok := kinds[in.Arguments.Pipeline]
 	if !ok {
-		return toolErr("pipeline is not visible to the current identity"), 0, ""
+		return toolErr("pipeline not found"), 0, ""
 	}
 	req := gate.ExecuteRequest{PipelineName: in.Arguments.Pipeline, Inputs: in.Arguments.Inputs, Secrets: secrets}
 	var res *gate.ExecuteResult
@@ -187,11 +187,30 @@ func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[strin
 	}
 	id, _ := ident["id"].(string)
 	roles := stringList(ident["roles"])
-	listed, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
+	kinds, files, err := h.listPipelines(r, secrets)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]string{}
+	for name, kind := range kinds {
+		if h.pipelineVisible(name, files[name], id, roles) {
+			out[name] = kind
+		}
+	}
+	return out, nil
+}
+
+func (h *Handler) pipelineKinds(r *http.Request, secrets map[string]string) (map[string]string, error) {
+	kinds, _, err := h.listPipelines(r, secrets)
+	return kinds, err
+}
+
+func (h *Handler) listPipelines(r *http.Request, secrets map[string]string) (map[string]string, map[string]string, error) {
+	listed, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
+	if err != nil {
+		return nil, nil, err
+	}
+	kinds, files := map[string]string{}, map[string]string{}
 	items, _ := listed.Output["pipelines"].([]any)
 	for _, item := range items {
 		m, _ := item.(map[string]any)
@@ -201,12 +220,9 @@ func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[strin
 		if name == "" {
 			continue
 		}
-		if !h.pipelineVisible(name, file, id, roles) {
-			continue
-		}
-		out[name] = kind
+		kinds[name], files[name] = kind, file
 	}
-	return out, nil
+	return kinds, files, nil
 }
 
 func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
@@ -217,13 +233,18 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	if err != nil {
 		return false
 	}
-	src := guardSource(string(raw))
+	src := stripComments(guardSource(string(raw)))
 	if src == "" {
 		return false
 	}
+	constrained, matched := false, false
 	for _, m := range roleRE.FindAllStringSubmatch(src, -1) {
-		if len(m) == 2 && !contains(roles, m[1]) {
-			return false
+		if len(m) != 2 {
+			continue
+		}
+		constrained = true
+		if contains(roles, m[1]) {
+			matched = true
 		}
 	}
 	for _, m := range allowedRE.FindAllStringSubmatch(src, -1) {
@@ -231,22 +252,47 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 		if len(names) == 0 {
 			continue
 		}
-		matched := false
+		constrained = true
 		for _, item := range names {
 			if item[1] == "*" || item[1] == id {
 				matched = true
-				break
 			}
 			if role, ok := strings.CutPrefix(item[1], "role:"); ok && contains(roles, role) {
 				matched = true
+			}
+		}
+	}
+	return !constrained || matched
+}
+
+func stripComments(src string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(src, "\n") {
+		quote, cut := byte(0), -1
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+				continue
+			}
+			if c == '#' {
+				cut = i
 				break
 			}
 		}
-		if !matched {
-			return false
+		if cut >= 0 {
+			line = line[:cut]
 		}
+		b.WriteString(line)
+		b.WriteByte('\n')
 	}
-	return true
+	return b.String()
 }
 
 func guardSource(src string) string {
