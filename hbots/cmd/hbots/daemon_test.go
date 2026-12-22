@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
-	"github.com/SongZihuan/hbots/hbots/internal/client/notifydaemon"
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 )
 
 type stubNotifier struct {
@@ -24,28 +24,28 @@ func (s *stubNotifier) Notify(_ context.Context, title, body string) error {
 	return nil
 }
 
-func TestNotifyDaemonHelp(t *testing.T) {
-	out, err := execute(t, "notify-daemon", "--help")
+func TestDaemonHelp(t *testing.T) {
+	out, err := execute(t, "daemon", "--help")
 	if err != nil {
-		t.Fatalf("notify-daemon --help: %v", err)
+		t.Fatalf("daemon --help: %v", err)
 	}
-	for _, want := range []string{"notify-daemon", "--config", "--gateway-url", "--interval", "--once", "--state-file"} {
+	for _, want := range []string{"daemon", "--config", "--gateway-url", "--interval", "--once", "--state-file", "daemon-state.json"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("notify-daemon --help missing %q:\n%s", want, out)
+			t.Errorf("daemon --help missing %q:\n%s", want, out)
 		}
 	}
 }
 
-func TestNotifyDaemonRejectsNonPositiveInterval(t *testing.T) {
-	if _, err := execute(t, "notify-daemon", "--interval", "0s"); err == nil {
+func TestDaemonRejectsNonPositiveInterval(t *testing.T) {
+	if _, err := execute(t, "daemon", "--interval", "0s"); err == nil {
 		t.Fatal("expected error for --interval 0s")
 	}
-	if _, err := execute(t, "notify-daemon", "--interval", "-5s"); err == nil {
+	if _, err := execute(t, "daemon", "--interval", "-5s"); err == nil {
 		t.Fatal("expected error for --interval -5s")
 	}
 }
 
-func TestNotifyDaemonOnceEndToEndAndDedup(t *testing.T) {
+func TestDaemonOnceEndToEndAndDedup(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/query" {
 			http.NotFound(w, r)
@@ -100,15 +100,15 @@ func TestNotifyDaemonOnceEndToEndAndDedup(t *testing.T) {
 	if err := config.Save(cfgPath, config.Config{GatewayURL: srv.URL, AccessToken: "tok-test"}); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
-	statePath := filepath.Join(tmp, "notify-state.json")
+	statePath := filepath.Join(tmp, "daemon-state.json")
 
 	stub := &stubNotifier{}
 	orig := newDaemonNotifier
-	newDaemonNotifier = func(io.Writer) notifydaemon.Notifier { return stub }
+	newDaemonNotifier = func(io.Writer) daemon.Notifier { return stub }
 	t.Cleanup(func() { newDaemonNotifier = orig })
 
-	if _, err := execute(t, "notify-daemon", "--config", cfgPath, "--state-file", statePath, "--once"); err != nil {
-		t.Fatalf("first notify-daemon --once: %v", err)
+	if _, err := execute(t, "daemon", "--config", cfgPath, "--state-file", statePath, "--once"); err != nil {
+		t.Fatalf("first daemon --once: %v", err)
 	}
 	if len(stub.calls) != 1 {
 		t.Fatalf("first run notifications = %d, want 1: %+v", len(stub.calls), stub.calls)
@@ -125,8 +125,8 @@ func TestNotifyDaemonOnceEndToEndAndDedup(t *testing.T) {
 	}
 
 	// Second run with same state file should deduplicate.
-	if _, err := execute(t, "notify-daemon", "--config", cfgPath, "--state-file", statePath, "--once"); err != nil {
-		t.Fatalf("second notify-daemon --once: %v", err)
+	if _, err := execute(t, "daemon", "--config", cfgPath, "--state-file", statePath, "--once"); err != nil {
+		t.Fatalf("second daemon --once: %v", err)
 	}
 	if len(stub.calls) != 1 {
 		t.Fatalf("second run should not re-notify, got %d calls: %+v", len(stub.calls), stub.calls)

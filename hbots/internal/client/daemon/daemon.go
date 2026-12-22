@@ -1,6 +1,6 @@
-// Package notifydaemon implements a zero-dependency local Inbox polling daemon
-// that triggers OS notifications with persistent 0600 deduplication state.
-package notifydaemon
+// Package daemon implements a zero-dependency local client daemon that polls
+// BotGate Inbox and triggers OS notifications with persistent 0600 deduplication state.
+package daemon
 
 import (
 	"context"
@@ -89,7 +89,7 @@ func DefaultStatePath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".hbots", "notify-daemon-state.json"), nil
+	return filepath.Join(home, ".hbots", "daemon-state.json"), nil
 }
 
 func readStateFile(path string) (map[string]time.Time, error) {
@@ -201,7 +201,7 @@ func (s *StateStore) saveLocked() error {
 	if err := ensureStateDir(dir); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".notify-state-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".daemon-state-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -261,7 +261,7 @@ func Run(ctx context.Context, opts Options) error {
 	poll := func() error {
 		if err := pollOnce(ctx, opts.Puller, opts.Notifier, store, opts.Stderr); err != nil && ctx.Err() == nil {
 			if !opts.Once {
-				_, _ = fmt.Fprintf(opts.Stderr, "notify-daemon: %v\n", err)
+				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %v\n", err)
 			}
 			return err
 		}
@@ -291,7 +291,7 @@ func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store 
 		return fmt.Errorf("拉取 Inbox 失败: %w", err)
 	}
 	if inbox.Warning != "" {
-		_, _ = fmt.Fprintf(stderr, "notify-daemon: 警告: %s\n", inbox.Warning)
+		_, _ = fmt.Fprintf(stderr, "daemon: 警告: %s\n", inbox.Warning)
 	}
 	if len(inbox.Tickets) == 0 && !store.Dirty() {
 		return nil
@@ -326,7 +326,7 @@ func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store 
 			if ctx.Err() != nil {
 				return nil
 			}
-			_, _ = fmt.Fprintf(stderr, "notify-daemon: 发送通知失败 (%s): %v\n", id, err)
+			_, _ = fmt.Fprintf(stderr, "daemon: 发送通知失败 (%s): %v\n", id, err)
 			continue
 		}
 		store.Mark(id, time.Now())
