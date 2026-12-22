@@ -1,16 +1,41 @@
-# Build artifacts
-botgate/bin/
-hbots/bin/
-botgate/.botgate-demo/
-botgate/.botgate/
-hbots/.botgate-demo/
+# Build outputs & binaries
+/.bin/
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test & coverage
+*.test
+*.out
+coverage.*
+
+# Runtime data & SQLite
+.botgate/
 .botgate-demo/
 *.db
 *.db-wal
 *.db-shm
-*.exe
-*.test
-*.out
 
-# OS files
+# Environment & local config
+.env
+.env.*
+.envrc
+!.env.example
+
+# Temp & logs
+*.bak
+*.backup
+*.tmp
+*.temp
+*.log
+*.log.[0-9]*
+*.logs
+*.local
+
+# IDE & OS
 .DS_Store
+.idea/
+.vscode/
