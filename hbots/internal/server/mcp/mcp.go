@@ -238,7 +238,8 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	if src == "" {
 		return false
 	}
-	branched := branchRE.MatchString(stripStrings(src))
+	code := stripStrings(src)
+	branched := branchRE.MatchString(code) || strings.Contains(code, " if ") || strings.Contains(code, " else ")
 	constrained, anyMatch, allMatch := false, false, true
 	check := func(ok bool) {
 		constrained = true
