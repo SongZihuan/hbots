@@ -1,4 +1,3 @@
-// Package notify is the notification and inbox subsystem.
 package notify
 
 import (
@@ -71,6 +70,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
 		return fmt.Errorf("db_path is required")
 	}
+	if c.WebhookTimeout < 0 {
+		return fmt.Errorf("webhook_timeout must be >= 0, got %s", c.WebhookTimeout)
+	}
 	for i, hook := range c.Webhooks {
 		if strings.TrimSpace(hook.URL) == "" {
 			return fmt.Errorf("webhooks[%d].url is required", i)
@@ -126,6 +128,9 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 		return nil
 	}); err != nil {
 		return err
+	}
+	if len(s.hooks) == 0 {
+		return nil
 	}
 	s.mu.Lock()
 	s.queue = append(s.queue, stored...)
@@ -267,22 +272,20 @@ func owns(item Item, to string) bool {
 }
 
 func checkState(st diskState) error {
-	var prev int64
-	for _, item := range st.Items {
-		if item.Seq <= prev || item.To == "" || item.Kind == "" || item.Seq > st.NextSeq {
+	for i, item := range st.Items {
+		if item.To == "" || item.Kind == "" || item.Seq > st.NextSeq || item.Seq <= 0 || (i > 0 && item.Seq <= st.Items[i-1].Seq) {
 			return fmt.Errorf("invalid inbox item")
 		}
-		prev = item.Seq
 	}
 	return nil
 }
 func clonePayload(in map[string]any) (map[string]any, error) {
 	raw, err := json.Marshal(in)
-	if err != nil {
-		return nil, err
-	}
 	var out map[string]any
-	return out, json.Unmarshal(raw, &out)
+	if err == nil {
+		err = json.Unmarshal(raw, &out)
+	}
+	return out, err
 }
 
 func loadState(path string) (diskState, error) {
@@ -292,10 +295,9 @@ func loadState(path string) (diskState, error) {
 	}
 	var state diskState
 	if err == nil {
-		err = json.Unmarshal(raw, &state)
-	}
-	if err == nil {
-		err = checkState(state)
+		if err = json.Unmarshal(raw, &state); err == nil {
+			err = checkState(state)
+		}
 	}
 	return state, err
 }
@@ -312,8 +314,7 @@ func saveState(path string, state diskState) error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	err = os.Chmod(tmp, 0o600)
-	if err == nil {
+	if err = os.Chmod(tmp, 0o600); err == nil {
 		err = os.Rename(tmp, path)
 	}
 	if err != nil {
