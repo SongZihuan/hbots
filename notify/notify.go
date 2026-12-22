@@ -5,27 +5,39 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v5"
+	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 	_ "modernc.org/sqlite"
 )
 
 type Config struct {
-	DBPath         string
-	Webhooks       []WebhookConfig
-	HTTPClient     *http.Client
-	WebhookTimeout time.Duration
-	RoleResolver   RoleResolver
-	OnWebhookError func(WebhookFailure)
+	DBPath                      string
+	Webhooks                    []WebhookConfig
+	HTTPClient                  *http.Client
+	WebhookTimeout              time.Duration
+	WebhookMaxRetries           int
+	WebhookRetryInitialInterval time.Duration
+	RoleResolver                RoleResolver
+	OnWebhookError              func(WebhookFailure)
 }
 
-type WebhookConfig struct{ URL string }
+type WebhookConfig struct {
+	URL     string
+	Secret  string
+	Headers map[string]string
+}
 type RoleResolver func(context.Context, string) ([]string, error)
 type Message struct {
 	To, Kind string
@@ -47,15 +59,17 @@ type ListQuery struct {
 type WebhookFailure struct{ URL, To, Kind, Error string }
 
 type Service struct {
-	db      *sql.DB
-	client  *http.Client
-	timeout time.Duration
-	hooks   []WebhookConfig
-	resolve RoleResolver
-	onFail  func(WebhookFailure)
-	mu      sync.Mutex
-	queue   []Item
-	wake    chan struct{}
+	db           *sql.DB
+	client       *http.Client
+	timeout      time.Duration
+	maxTries     uint
+	retryInitial time.Duration
+	hooks        []WebhookConfig
+	resolve      RoleResolver
+	onFail       func(WebhookFailure)
+	mu           sync.Mutex
+	queue        []Item
+	wake         chan struct{}
 }
 
 func (c Config) Validate() error {
@@ -66,9 +80,20 @@ func (c Config) Validate() error {
 	if c.WebhookTimeout < 0 {
 		return fmt.Errorf("webhook_timeout must be >= 0, got %s", c.WebhookTimeout)
 	}
+	if c.WebhookMaxRetries < 0 {
+		return fmt.Errorf("webhook_max_retries must be >= 0, got %d", c.WebhookMaxRetries)
+	}
+	if c.WebhookRetryInitialInterval < 0 {
+		return fmt.Errorf("webhook_retry_initial_interval must be >= 0, got %s", c.WebhookRetryInitialInterval)
+	}
 	for i, hook := range c.Webhooks {
 		if strings.TrimSpace(hook.URL) == "" {
 			return fmt.Errorf("webhooks[%d].url is required", i)
+		}
+		if hook.Secret != "" {
+			if _, err := standardwebhooks.NewWebhook(hook.Secret); err != nil {
+				return fmt.Errorf("webhooks[%d].secret: %w", i, err)
+			}
 		}
 	}
 	return nil
@@ -87,7 +112,12 @@ func Open(cfg Config) (*Service, error) {
 	if client == nil {
 		client = &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
-	return &Service{db: db, client: client, timeout: timeout, hooks: append([]WebhookConfig(nil), cfg.Webhooks...), resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
+	hooks := make([]WebhookConfig, len(cfg.Webhooks))
+	for i, hook := range cfg.Webhooks {
+		hook.Headers = maps.Clone(hook.Headers)
+		hooks[i] = hook
+	}
+	return &Service{db: db, client: client, timeout: timeout, maxTries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
 }
 
 func (s *Service) Close() error {
@@ -198,7 +228,7 @@ func (s *Service) Run(ctx context.Context) error {
 			s.mu.Unlock()
 			body, _ := json.Marshal(item)
 			for _, hook := range s.hooks {
-				if err := s.post(ctx, hook.URL, body); err != nil && s.onFail != nil {
+				if err := s.post(ctx, hook, item, body); err != nil && s.onFail != nil {
 					s.onFail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
 				}
 			}
@@ -211,23 +241,68 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Service) post(ctx context.Context, rawURL string, body []byte) error {
+func (s *Service) post(ctx context.Context, hook WebhookConfig, item Item, body []byte) error {
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = s.retryInitial
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		err := s.deliver(ctx, hook, item, body)
+		if err == nil {
+			return struct{}{}, nil
+		}
+		if !retryable(err) {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		return struct{}{}, err
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(s.maxTries), backoff.WithMaxElapsedTime(0))
+	return err
+}
+
+func (s *Service) deliver(ctx context.Context, hook WebhookConfig, item Item, body []byte) error {
 	reqCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, rawURL, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, hook.URL, strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
+	for key, value := range hook.Headers {
+		req.Header.Set(key, value)
+	}
 	req.Header.Set("Content-Type", "application/json")
+	if hook.Secret != "" {
+		wh, err := standardwebhooks.NewWebhook(hook.Secret)
+		if err != nil {
+			return err
+		}
+		msgID, now := strconv.FormatInt(item.Seq, 10), time.Now()
+		sig, err := wh.Sign(msgID, now, body)
+		if err != nil {
+			return err
+		}
+		req.Header.Set(standardwebhooks.HeaderWebhookID, msgID)
+		req.Header.Set(standardwebhooks.HeaderWebhookTimestamp, strconv.FormatInt(now.Unix(), 10))
+		req.Header.Set(standardwebhooks.HeaderWebhookSignature, sig)
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return err
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook status %d", resp.StatusCode)
+		return statusError(resp.StatusCode)
 	}
 	return nil
+}
+
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("webhook status %d", e) }
+
+func retryable(err error) bool {
+	if code, ok := err.(statusError); ok {
+		return code == 429 || code >= 500
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func (s *Service) route(ctx context.Context, to string) ([]string, string, bool, error) {
