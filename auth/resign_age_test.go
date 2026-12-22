@@ -7,10 +7,11 @@ import (
 )
 
 func TestVerifyAcceptsTicketIssuedHoursAgo(t *testing.T) {
-	svc, err := New(Config{DBPath: filepath.Join(t.TempDir(), "auth.json")})
+	svc, err := New(Config{DBPath: filepath.Join(t.TempDir(), "auth.db")})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = svc.Close() })
 	admin, err := svc.InitFirstAdmin("root")
 	if err != nil {
 		t.Fatalf("InitFirstAdmin: %v", err)

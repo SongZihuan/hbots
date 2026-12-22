@@ -12,11 +12,12 @@ import (
 
 func openService(t *testing.T) (*auth.Service, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "auth.json")
+	path := filepath.Join(t.TempDir(), "auth.db")
 	svc, err := auth.New(auth.Config{DBPath: path})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = svc.Close() })
 	return svc, path
 }
 
@@ -219,10 +220,14 @@ func TestReloadRestoresUsersAndTokens(t *testing.T) {
 		t.Fatalf("expected 0600, got %o", info.Mode().Perm())
 	}
 
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	reloaded, err := auth.New(auth.Config{DBPath: path})
 	if err != nil {
 		t.Fatalf("reload New: %v", err)
 	}
+	t.Cleanup(func() { _ = reloaded.Close() })
 	got, err := reloaded.VerifyToken(plain)
 	if err != nil {
 		t.Fatalf("VerifyToken after reload: %v", err)
@@ -274,5 +279,63 @@ func TestRejectedUpdateKeepsMemoryWhenStoreFileMissing(t *testing.T) {
 	}
 	if len(listed) != 1 || listed[0].ID != meta.ID {
 		t.Fatalf("rejected update wiped token metadata: %#v", listed)
+	}
+}
+
+func TestCloseReleasesSQLiteLockFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.db")
+	svc, err := auth.New(auth.Config{DBPath: path})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := svc.InitFirstAdmin("root"); err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(path + suffix); err == nil {
+			t.Fatalf("expected Close to release %s", suffix)
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("Stat %s: %v", suffix, err)
+		}
+	}
+}
+
+func TestConcurrentIssueAndVerify(t *testing.T) {
+	svc, _ := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	const n = 8
+	errCh := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			plain, _, err := svc.IssueToken(admin.ID)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			_, err = svc.VerifyToken(plain)
+			errCh <- err
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent token op: %v", err)
+		}
+	}
+	listed, err := svc.ListTokens(admin.ID)
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(listed) != n {
+		t.Fatalf("expected %d tokens, got %d", n, len(listed))
 	}
 }
