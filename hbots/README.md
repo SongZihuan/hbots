@@ -4,7 +4,7 @@
 
 HBots 承接人类侧交互：本地初始化、通知收件与审批入口。它通过 BotGate 的标准 HTTP API 与网关通信，不接管 Bot 的大脑与推理运行时。
 
-当前提供 `hbots init`、`hbots token`、`hbots tui`、`hbots demo` 与交互式 TUI。网关进程、静态校验与 HTTP 客户端仍由 [BotGate](../botgate/README.md) 的 `serve` / `validate` / `client` 提供。
+当前提供 `hbots init`、`hbots serve`、`hbots validate`、`hbots client`、`hbots token`、`hbots tui`、`hbots demo` 与交互式 TUI。仓库对外唯一二进制是 `hbots`。[BotGate](../botgate/README.md) 作为嵌入式库被本模块装配，不提供独立用户 CLI。
 
 ## 人类客户端配置（`~/.hbots/`）
 
@@ -28,9 +28,9 @@ go run ./cmd/hbots init --repo owner/name --workspace ./.botgate --url http://12
 2. 把 `pipelines/githubflow.*.star` 与 `pipelines/github.release.star` 中的 `owner` / `name` 钉死为指定仓库，并接通本地 `notify` 出口（`adapter: local`，通知写入本地收件箱，可用 `notify.pull` 拉取）
 3. 签发 Bot 身份（`subject=bot`, `scope=bot`）与审批人身份（`subject=human-approver`, `scope=ops-approver`）
 4. 把网关地址与审批人 Token 写入 `~/.hbots/config.yaml`（`0600`）
-5. 在终端打印 Bot Token（仅一次），并提示在服务端导出 `GITHUB_TOKEN` 后运行 `botgate serve`
+5. 在终端打印 Bot Token（仅一次），并提示在服务端导出 `GITHUB_TOKEN` 后运行 `hbots serve`
 
-未传 `--repo` 时，交互终端会提示输入 `owner/name`。初始化后的工作区可通过 `botgate validate`。明文 Token 只在 `hbots init` 与 `hbots token issue` 当时打印，不经过 `auth.issue` 流水线。
+未传 `--repo` 时，交互终端会提示输入 `owner/name`。初始化后的工作区可通过 `hbots validate`。明文 Token 只在 `hbots init` 与 `hbots token issue` 当时打印，不经过 `auth.issue` 流水线。
 
 ## 对称 Token 管理
 
@@ -46,12 +46,30 @@ hbots token list --store ./.botgate/data/auth.db
 
 `issue` / `list` / `revoke` / `delete` 直接读写工作区 auth 数据库旁边的 `tokens.json`（只存哈希）。`--store` 指定该数据库文件、其所在目录或 `tokens.json`；省略时用 `-c`，或在当前目录的 `config.yaml` / `./.botgate/config.yaml` 中解析 `plugins.auth.config.db_path`。`list` 只打印 id、subject、scope 与吊销状态。流水线侧保留无明文的 `auth.me`（以及既有的 `auth.update`）；不提供会回执明文的签发流水线。
 
-服务端启动示例：
+## 网关进程、静态校验与 HTTP 客户端
+
+配置文件读取、环境变量覆盖、默认值合并与总装配都在 HBots 完成。BotGate 只接收已经填好的纯 Go `Config`。
 
 ```bash
+# 离线校验配置与流水线（失败时非 0 退出）
+hbots validate -c ./.botgate
+
+# 启动核心 HTTP 服务与插件宿主；SIGINT/SIGTERM 触发优雅关闭
 export GITHUB_TOKEN=...
-botgate serve -c ./.botgate --validate
+hbots serve -c ./.botgate --validate
+
+# 生产 HTTP 客户端（面向运维脚本与 Agent；stdout 为 JSON）
+export BOTGATE_URL=http://127.0.0.1:8080
+export BOTGATE_TOKEN=<token>
+hbots client health
+hbots client query pipeline.list
+hbots client query auth.me --input '{}'
+hbots client command notify.send --input '{"to":"ops","text":"hello"}'
 ```
+
+`hbots client` 只读取 `--url` / `--token` / `--timeout` 与环境变量 `BOTGATE_URL` / `BOTGATE_TOKEN`，不读取 `~/.hbots/` 等人类端配置。`query` 与 `command` 必须提供非空 Token；缺失 Token、非 2xx 响应或非法 JSON 输入都会非 0 退出。错误信息不会回显 Token 明文。
+
+生产工作区模板位于 `internal/workspace/files/workspace/`。
 
 ## 审批收件箱 TUI
 
@@ -96,4 +114,4 @@ go build ./...
 golangci-lint run
 ```
 
-`tests/pr_release_e2e_test.go` 覆盖跨模块 PR 放行闭环：本地 Mock GitHub、真实 `hbots init`、真实 `botgate serve` HTTP，以及人类侧 `PullInbox` / `Approve` / `Reject`。路径包括静默合并、检查失败、人工驳回、批准时 SHA 漂移与合并冲突。
+`tests/pr_release_e2e_test.go` 覆盖跨模块 PR 放行闭环：本地 Mock GitHub、真实 `hbots init`、真实 `hbots serve` HTTP，以及人类侧 `PullInbox` / `Approve` / `Reject`。路径包括静默合并、检查失败、人工驳回、批准时 SHA 漂移与合并冲突。

@@ -19,6 +19,7 @@ import (
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
 	webhooksvc "github.com/SongZihuan/hbots/botgate/pkg/services/webhook"
+	"github.com/SongZihuan/hbots/hbots/internal/workspace"
 )
 
 //go:embed resource/config.yaml
@@ -168,7 +169,7 @@ func Init(ctx context.Context, dir string, setOverrides []string) (InitSummary, 
 		return InitSummary{}, err
 	}
 
-	cfg, err := host.LoadConfig(layout.ConfigPath, setOverrides)
+	cfg, err := workspace.LoadConfig(layout.ConfigPath, setOverrides)
 	if err != nil {
 		return InitSummary{}, err
 	}
@@ -211,7 +212,7 @@ func Serve(ctx context.Context, dir, configFile, gatewayAddr string, setOverride
 		}
 	}
 
-	cfg, err := host.LoadConfig(cfgPath, setOverrides)
+	cfg, err := workspace.LoadConfig(cfgPath, setOverrides)
 	if err != nil {
 		return err
 	}

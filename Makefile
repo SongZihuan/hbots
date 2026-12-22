@@ -1,19 +1,14 @@
 BIN_DIR := $(CURDIR)/.bin
-BOTGATE_BIN := $(BIN_DIR)/botgate
 HBOTS_BIN := $(BIN_DIR)/hbots
 
-.PHONY: all build build-botgate build-hbots \
+.PHONY: all build build-hbots \
 	test test-botgate test-hbots \
 	lint lint-botgate lint-hbots \
 	validate check sync clean
 
 all: build
 
-build: build-botgate build-hbots
-
-build-botgate:
-	@mkdir -p "$(BIN_DIR)"
-	cd botgate && go build -o "$(BOTGATE_BIN)" ./cmd/botgate
+build: build-hbots
 
 build-hbots:
 	@mkdir -p "$(BIN_DIR)"
@@ -36,7 +31,7 @@ lint-hbots:
 	cd hbots && golangci-lint run
 
 validate:
-	cd botgate && go run ./cmd/botgate validate -c host/workspace
+	cd hbots && go run ./cmd/hbots validate -c internal/workspace/files/workspace
 
 check: lint test validate build
 

@@ -1,4 +1,7 @@
-package host
+// Package workspace loads BotGate server configuration and materializes the
+// production workspace template. File, environment, and CLI override handling
+// live here so the botgate kernel stays a pure Go library.
+package workspace
 
 import (
 	"context"
@@ -9,19 +12,19 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/SongZihuan/hbots/botgate/internal/pluginhost"
-	"github.com/SongZihuan/hbots/botgate/internal/validate"
+	"github.com/SongZihuan/hbots/botgate/host"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
+	"github.com/SongZihuan/hbots/hbots/internal/config"
 )
 
 const defaultWorkspace = "./.botgate"
 
-//go:embed workspace
+//go:embed files/workspace
 var workspaceFS embed.FS
 
 var pluginDefaultDB = map[string]string{"auth": "./data/auth.db", "kv": "./data/kv.db", "channel": "./data/inbox.db", "work": "./data/works.db", "cron": "./data/cron.db", "notify": "./data/notify.db", "githubflow": "./data/githubflow.db"}
 
-// ResolveWorkspace returns the directory InitWorkspace will actually use.
+// ResolveWorkspace returns the directory Init will actually use.
 func ResolveWorkspace(dir string) string {
 	if dir = filepath.Clean(strings.TrimSpace(dir)); dir == "" || dir == "." {
 		return defaultWorkspace
@@ -29,9 +32,24 @@ func ResolveWorkspace(dir string) string {
 	return dir
 }
 
-// InitWorkspace writes the production workspace skeleton and initializes the Core database.
+// LoadConfig loads and validates the four-layer server Config.
+func LoadConfig(configFile string, setOverrides []string) (host.Config, error) {
+	cfg, err := config.Load(host.DefaultConfig(),
+		config.WithFile(configFile),
+		config.WithSetOverrides(setOverrides),
+	)
+	if err != nil {
+		return host.Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return host.Config{}, err
+	}
+	return cfg, nil
+}
+
+// Init writes the production workspace skeleton and initializes the Core database.
 // Existing config.yaml and pipeline files are left unchanged.
-func InitWorkspace(ctx context.Context, dir string) (string, error) {
+func Init(ctx context.Context, dir string) (string, error) {
 	dir = ResolveWorkspace(dir)
 	for _, sub := range []string{"data", "pipelines"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
@@ -40,7 +58,7 @@ func InitWorkspace(ctx context.Context, dir string) (string, error) {
 	}
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-		raw, err := workspaceFS.ReadFile("workspace/config.yaml")
+		raw, err := workspaceFS.ReadFile("files/workspace/config.yaml")
 		if err != nil {
 			return "", err
 		}
@@ -55,14 +73,14 @@ func InitWorkspace(ctx context.Context, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := Init(ctx, cfg); err != nil {
+	if _, err := host.Init(ctx, cfg); err != nil {
 		return "", err
 	}
 	return cfgPath, nil
 }
 
 func copyWorkspacePipelines(dst string) error {
-	return fs.WalkDir(workspaceFS, "workspace/pipelines", func(path string, d fs.DirEntry, err error) error {
+	return fs.WalkDir(workspaceFS, "files/workspace/pipelines", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -79,23 +97,21 @@ func copyWorkspacePipelines(dst string) error {
 }
 
 // LoadWorkspaceConfig loads config.yaml (or a workspace directory) and resolves relative paths.
-func LoadWorkspaceConfig(configPath string, setList []string) (Config, error) {
+func LoadWorkspaceConfig(configPath string, setList []string) (host.Config, error) {
 	cfgPath, err := ConfigFilePath(configPath)
 	if err != nil {
-		return Config{}, err
+		return host.Config{}, err
 	}
 	cfg, err := LoadConfig(cfgPath, setList)
 	if err != nil {
-		return Config{}, err
+		return host.Config{}, err
 	}
 	cfg.Engine.DBPath = AbsFromConfig(cfgPath, cfg.Engine.DBPath)
 	cfg.Engine.WorkflowsDBPath = AbsFromConfig(cfgPath, cfg.Engine.WorkflowsDBPath)
 	cfg.Engine.PipelinesDir = AbsFromConfig(cfgPath, cfg.Engine.PipelinesDir)
-	if cfg.Plugins == nil {
-		cfg.Plugins = map[string]pluginhost.Spec{}
-	}
+	host.EnsurePluginMap(&cfg)
 	for name, def := range pluginDefaultDB {
-		spec := cfg.Plugins[name]
+		spec := cfg.PluginSpecOf(name)
 		if spec.Config == nil {
 			spec.Config = map[string]any{}
 		}
@@ -143,14 +159,21 @@ func OpenTokenStore(configPath string) (*authsvc.TokenStore, error) {
 	return authsvc.OpenTokenStore(filepath.Join(filepath.Dir(authDB), "tokens.json"))
 }
 
-// Check statically validates a workspace config and its pipelines.
-func Check(path string) validate.Report {
-	return validate.Check(validate.Options{Path: path})
+// Check loads workspace configuration and statically validates its pipelines.
+func Check(path string) (host.Report, error) {
+	cfg, err := LoadWorkspaceConfig(path, nil)
+	if err != nil {
+		return host.Report{}, err
+	}
+	return host.Check(cfg), nil
 }
 
 // Validate returns an error when Check finds any failing issue.
 func Validate(path string) error {
-	report := Check(path)
+	report, err := Check(path)
+	if err != nil {
+		return err
+	}
 	if report.Failed() {
 		return report.Error()
 	}

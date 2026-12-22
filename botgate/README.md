@@ -154,41 +154,17 @@ def run(ctx, inputs, env):
 
 ---
 
-## 生产环境 CLI
+## 嵌入式库边界
 
-生产入口与 Demo 隔离。`botgate init` 会创建独立工作区（默认 `./.botgate/`），写入相对路径的 `config.yaml`、数据目录与带 `env.auth.verify` 的起步流水线，并随机签发一枚初始 Token。配置与示例中不含硬编码明文密钥；明文 Token 只在签发当时打印一次。后续签发、列表、吊销与删除使用 [`hbots token`](../hbots/README.md)，不经过流水线，避免审计回执带上明文。
+BotGate 是纯 Go 嵌入式微内核库，不提供面向最终用户的独立 CLI，也不读取配置文件或环境变量。调用方自行填充 `Config` 并调用 `Validate()`，再通过根包门面或 `host` 装配 Engine、PluginHost、Event 总线、Secret 句柄与进程内 Supervisor。
 
-```bash
-# 在仓库根目录
-make test && make build
+生产工作区初始化、配置加载、静态校验、网关进程与 HTTP 客户端由 [HBots](../hbots/README.md) 提供：`hbots init`、`hbots serve`、`hbots validate`、`hbots client`。身份 Token 的签发、列表、吊销与删除使用 `hbots token`。
 
-# 初始化生产工作区（随机凭证，仅显示一次）
-./.bin/botgate init --dir ./.botgate
+仓库内生产工作区模板位于 `hbots/internal/workspace/files/workspace/`，可供本地与 CI 执行 `hbots validate -c internal/workspace/files/workspace`。`hbots init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
 
-# 离线校验配置与流水线（失败时非 0 退出）
-./.bin/botgate validate -c ./.botgate
+### 默认鉴权守卫（`hbots validate` / CI）
 
-# 启动核心 HTTP 服务与插件宿主；SIGINT/SIGTERM 触发优雅关闭
-# 可加 --validate 做启动前预检
-./.bin/botgate serve -c ./.botgate/config.yaml --validate
-
-# 生产 HTTP 客户端（面向运维脚本与 Agent；stdout 为 JSON）
-export BOTGATE_URL=http://127.0.0.1:8080
-export BOTGATE_TOKEN=<token>
-./.bin/botgate client health
-./.bin/botgate client query pipeline.list
-./.bin/botgate client query auth.me --input '{}'
-./.bin/botgate client command notify.send --input '{"to":"ops","text":"hello"}'
-./.bin/botgate client command notify.send --input-file ./inputs.json
-```
-
-`botgate client` 只读取 `--url` / `--token` / `--timeout` 与环境变量 `BOTGATE_URL` / `BOTGATE_TOKEN`，不读取 `~/.hbots/` 等人类端配置，也不提供交互向导。`query` 与 `command` 必须提供非空 Token；缺失 Token、非 2xx 响应或非法 JSON 输入都会非 0 退出。错误信息不会回显 Token 明文。
-
-仓库内唯一工作区模板位于 `botgate/host/workspace/`，可供本地与 CI 执行 `botgate validate -c host/workspace`。`botgate init` 与 `hbots init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
-
-### 默认鉴权守卫（`botgate validate` / CI）
-
-Core 继续保持零用户、零鉴权。身份核验仍由流水线 `guard_*` 调用 `env.auth.verify` 完成。为避免新流水线漏写鉴权后被直接用于生产，**默认鉴权守卫放在外置静态检查层**（`botgate validate` 与 GitHub CI），不进入 `internal/engine` / `pkg/core` 运行时。
+Core 继续保持零用户、零鉴权。身份核验仍由流水线 `guard_*` 调用 `env.auth.verify` 完成。为避免新流水线漏写鉴权后被直接用于生产，**默认鉴权守卫放在外置静态检查层**（`hbots validate` 与 GitHub CI），不进入 `internal/engine` / `pkg/core` 运行时。
 
 规则：
 
@@ -204,20 +180,19 @@ pipeline(
 )
 ```
 
-4. `botgate validate` 失败时返回非 0，并用中文指出流水线与缺失项。`botgate serve --validate` 会在启动前执行同一套预检。
+4. `hbots validate` 失败时返回非 0，并用中文指出流水线与缺失项。`hbots serve --validate` 会在启动前执行同一套预检。
 5. 含 `env.auth.verify` 的流水线，以及带豁免注释的公开流水线，均可通过校验。Demo 入口不受影响。
 
 ---
 
 ## 快速开始
 
-BotGate CLI 只保留运维入口：`init` / `serve` / `validate` / `client`。身份 Token 管理在 [HBots](../hbots/README.md) 的 `hbots token`；交互式 Demo 与 TUI 在 `hbots demo`。
+BotGate 作为库被 HBots 装配。对外唯一二进制是 `hbots`。身份 Token 管理在 [HBots](../hbots/README.md) 的 `hbots token`；交互式 Demo 与 TUI 在 `hbots demo`。
 
 ```bash
 # 在仓库根目录
 make test && make build
-./.bin/botgate --help
-./.bin/botgate validate -c botgate/host/workspace
+./.bin/hbots --help
 # 或直接运行 make validate
 ```
 
@@ -235,6 +210,6 @@ go run ./cmd/hbots demo client me --as bot
 
 ## 演进路线（Roadmap）
 
-* **Phase 1 (v0.1 MVP)**：极简微内核 Core + Starlark 确定性编排 + `go-workflows` 持久化运行时 + 9 个内置基础设施插件（`auth`/`env`/`http`/`kv`/`work`/`cron`/`channel`/`notify`/`githubflow`）+ HTTP API / CLI。
+* **Phase 1 (v0.1 MVP)**：极简微内核 Core + Starlark 确定性编排 + `go-workflows` 持久化运行时 + 9 个内置基础设施插件（`auth`/`env`/`http`/`kv`/`work`/`cron`/`channel`/`notify`/`githubflow`）+ HTTP API。生产 CLI 由 HBots 提供。
 * **Phase 2 (生态与控制面)**：MCP Server 封装、Webhook 双向签名与重试、数据库/Git 版 `PipelineStore`、团队 RBAC 与控制面。
 * **Phase 3 (企业级 2B)**：对接企业 OAuth2/OIDC 与 Vault/1Password、企业 IM/工单连接器、异构算力池 Runner（Docker / KVM）。

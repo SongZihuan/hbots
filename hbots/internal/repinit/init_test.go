@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/botgate/host"
 	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	wscfg "github.com/SongZihuan/hbots/hbots/internal/workspace"
 )
 
 func TestParseRepoRejectsInvalidFormat(t *testing.T) {
@@ -48,10 +48,10 @@ func TestRunPinsRepoIssuesTokensAndValidatesWorkspace(t *testing.T) {
 			t.Fatalf("%s still has template repo identity:\n%s", name, src)
 		}
 	}
-	if err := host.Validate(workspace); err != nil {
+	if err := wscfg.Validate(workspace); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	store, err := host.OpenTokenStore(workspace)
+	store, err := wscfg.OpenTokenStore(workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestRunPinsRepoIssuesTokensAndValidatesWorkspace(t *testing.T) {
 	if strings.Contains(string(raw), "GITHUB_TOKEN") || strings.Contains(out.String(), res.ApproverToken) {
 		t.Fatalf("client config or summary leaked secrets:\nfile=%s\nout=%s", raw, out.String())
 	}
-	if !strings.Contains(out.String(), res.BotToken) || !strings.Contains(out.String(), "GITHUB_TOKEN") || !strings.Contains(out.String(), "botgate serve") {
+	if !strings.Contains(out.String(), res.BotToken) || !strings.Contains(out.String(), "GITHUB_TOKEN") || !strings.Contains(out.String(), "hbots serve") {
 		t.Fatalf("summary missing bot token or next-step hint:\n%s", out.String())
 	}
 	cfgRaw, _ := os.ReadFile(filepath.Join(workspace, "config.yaml"))
@@ -138,7 +138,7 @@ func TestRunRollsBackTokensWhenClientConfigSaveFails(t *testing.T) {
 	if _, err := Run(context.Background(), Options{Repo: "acme/widgets", Workspace: workspace, ConfigPath: badCfg, Stdout: ioDiscard()}); err == nil {
 		t.Fatal("expected save failure")
 	}
-	store, err := host.OpenTokenStore(workspace)
+	store, err := wscfg.OpenTokenStore(workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestRunIgnoresBotgateEnvWhenCheckingExistingTokens(t *testing.T) {
 func TestRunUsesConfiguredPipelinesDir(t *testing.T) {
 	root := t.TempDir()
 	workspace := filepath.Join(root, "ws")
-	if _, err := host.InitWorkspace(context.Background(), workspace); err != nil {
+	if _, err := wscfg.Init(context.Background(), workspace); err != nil {
 		t.Fatal(err)
 	}
 	custom := filepath.Join(workspace, "custom-pipelines")
@@ -276,10 +276,10 @@ func TestRunSyncsLocalGatewayURLToListenAddr(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("init: %v", err)
 			}
-			if err := host.Validate(workspace); err != nil {
+			if err := wscfg.Validate(workspace); err != nil {
 				t.Fatalf("validate: %v", err)
 			}
-			cfg, err := host.LoadConfig(filepath.Join(workspace, "config.yaml"), nil)
+			cfg, err := wscfg.LoadConfig(filepath.Join(workspace, "config.yaml"), nil)
 			if err != nil {
 				t.Fatalf("parse config.yaml: %v", err)
 			}

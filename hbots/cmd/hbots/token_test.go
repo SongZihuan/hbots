@@ -7,12 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/botgate/host"
+	"github.com/SongZihuan/hbots/hbots/internal/workspace"
 )
 
 func TestTokenIssueListRevokeDelete(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ws")
-	if _, err := host.InitWorkspace(context.Background(), dir); err != nil {
+	if _, err := workspace.Init(context.Background(), dir); err != nil {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(dir, "config.yaml")
@@ -65,7 +65,7 @@ func TestTokenIssueListRevokeDelete(t *testing.T) {
 
 func TestTokenIssueViaStoreFlag(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ws")
-	if _, err := host.InitWorkspace(context.Background(), dir); err != nil {
+	if _, err := workspace.Init(context.Background(), dir); err != nil {
 		t.Fatal(err)
 	}
 	store := filepath.Join(dir, "data", "auth.db")

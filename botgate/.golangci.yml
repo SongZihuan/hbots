@@ -43,7 +43,7 @@ linters:
             - "**/internal/**/*.go"
           deny:
             - pkg: "github.com/SongZihuan/hbots/botgate/plugins"
-              desc: "仅允许 internal/pluginhost 装配 plugins/，app/engine/supervisor/server/config 等子系统禁止依赖 plugins/"
+              desc: "仅允许 internal/pluginhost 装配 plugins/，app/engine/supervisor/server 等子系统禁止依赖 plugins/"
 
         # 规则 5：禁止 internal/pluginhost 直接依赖具体插件子包（只能导入 botgate/plugins 目录包）
         no_internal_pluginhost_import_subplugins:
@@ -81,10 +81,9 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/server/"
               desc: "internal/app 应通过 internal/server 统一入口装配协议服务，禁止直接依赖 internal/server/* 子包"
 
-        # 规则 9：禁止除 cmd / host / internal/validate / tests 之外的包导入 internal/validate
-        no_non_cmd_import_validate:
+        # 规则 9：禁止除 host / internal/validate / tests 之外的包导入 internal/validate
+        no_non_host_import_validate:
           files:
-            - "!**/cmd/**/*.go"
             - "!**/host/*.go"
             - "!**/host/**/*.go"
             - "!**/internal/validate/*.go"
@@ -94,7 +93,7 @@ linters:
             - "**/*.go"
           deny:
             - pkg: "github.com/SongZihuan/hbots/botgate/internal/validate"
-              desc: "仅允许 cmd/（及 validate 自身与 tests/）依赖 internal/validate，主干包禁止反向依赖 validate"
+              desc: "仅允许 host/（及 validate 自身与 tests/）依赖 internal/validate，主干包禁止反向依赖 validate"
 
         # 规则 10：禁止 internal/validate 依赖运行时子系统或 CLI 框架（保持只读静态校验边界）
         no_validate_import_runtime:

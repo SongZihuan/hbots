@@ -26,7 +26,7 @@ func TestClientHealthPrintsJSON(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	out, err := runCLI(t, "client", "health", "--url", srv.URL)
+	out, err := execute(t, "client", "health", "--url", srv.URL)
 	if err != nil {
 		t.Fatalf("health: %v\n%s", err, out)
 	}
@@ -53,13 +53,13 @@ func TestClientQueryAndCommandUseHTTPAPI(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	queryOut, err := runCLI(t, "client", "query", "pipeline.list", "--url", srv.URL, "--token", testClientToken, "--input", `{"limit":2}`)
+	queryOut, err := execute(t, "client", "query", "pipeline.list", "--url", srv.URL, "--token", testClientToken, "--input", `{"limit":2}`)
 	if err != nil {
 		t.Fatalf("query: %v\n%s", err, queryOut)
 	}
 	assertJSONEq(t, queryOut, `{"output":{"ok":true}}`)
 
-	cmdOut, err := runCLI(t, "client", "command", "notify.send", "--url", srv.URL, "--token", testClientToken, "--input", `{"to":"ops"}`)
+	cmdOut, err := execute(t, "client", "command", "notify.send", "--url", srv.URL, "--token", testClientToken, "--input", `{"to":"ops"}`)
 	if err != nil {
 		t.Fatalf("command: %v\n%s", err, cmdOut)
 	}
@@ -106,7 +106,7 @@ func TestClientQueryReadsInputFileAndEnv(t *testing.T) {
 	t.Setenv("BOTGATE_URL", srv.URL)
 	t.Setenv("BOTGATE_TOKEN", testClientToken)
 
-	out, err := runCLI(t, "client", "query", "auth.me", "--input-file", path)
+	out, err := execute(t, "client", "query", "auth.me", "--input-file", path)
 	if err != nil {
 		t.Fatalf("query --input-file: %v\n%s", err, out)
 	}
@@ -119,7 +119,7 @@ func TestClientQueryAndCommandRequireToken(t *testing.T) {
 		{"client", "query", "auth.me"},
 		{"client", "command", "notify.send"},
 	} {
-		out, err := runCLI(t, args...)
+		out, err := execute(t, args...)
 		if err == nil {
 			t.Fatalf("%v should fail without token, got:\n%s", args, out)
 		}
@@ -134,7 +134,7 @@ func TestClientQueryAndCommandRequireToken(t *testing.T) {
 
 func TestClientBlankTokenFlagDoesNotFallBackToEnv(t *testing.T) {
 	t.Setenv("BOTGATE_TOKEN", testClientToken)
-	out, err := runCLI(t, "client", "query", "auth.me", "--token", "  ")
+	out, err := execute(t, "client", "query", "auth.me", "--token", "  ")
 	if err == nil {
 		t.Fatalf("blank --token should fail closed, got:\n%s", out)
 	}
@@ -154,7 +154,7 @@ func TestClientNon2xxExitsWithErrorWithoutLeakingToken(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	out, err := runCLI(t, "client", "query", "auth.me", "--url", srv.URL, "--token", testClientToken)
+	out, err := execute(t, "client", "query", "auth.me", "--url", srv.URL, "--token", testClientToken)
 	if err == nil {
 		t.Fatalf("expected non-2xx failure, got:\n%s", out)
 	}
@@ -173,7 +173,7 @@ func TestClientNon2xxExitsWithErrorWithoutLeakingToken(t *testing.T) {
 func TestClientRejectsInvalidAndConflictingInput(t *testing.T) {
 	t.Setenv("BOTGATE_TOKEN", testClientToken)
 	for _, raw := range []string{`["not-an-object"]`, `null`} {
-		out, err := runCLI(t, "client", "query", "auth.me", "--input", raw)
+		out, err := execute(t, "client", "query", "auth.me", "--input", raw)
 		if err == nil {
 			t.Fatalf("input %s should fail, got:\n%s", raw, out)
 		}
@@ -186,14 +186,14 @@ func TestClientRejectsInvalidAndConflictingInput(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"a":1}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err := runCLI(t, "client", "command", "notify.send", "--input", `{"a":1}`, "--input-file", path)
+	out, err := execute(t, "client", "command", "notify.send", "--input", `{"a":1}`, "--input-file", path)
 	if err == nil || !strings.Contains(err.Error(), "not both") {
 		t.Fatalf("expected conflict error, err=%v out=%s", err, out)
 	}
 }
 
 func TestClientHelpOmitsHumanConfigAndTUI(t *testing.T) {
-	out, err := runCLI(t, "client", "--help")
+	out, err := execute(t, "client", "--help")
 	if err != nil {
 		t.Fatalf("client --help: %v\n%s", err, out)
 	}
@@ -211,7 +211,7 @@ func TestClientHelpDoesNotLeakEnvToken(t *testing.T) {
 		{"client", "query", "--help"},
 		{"client", "command", "--help"},
 	} {
-		out, err := runCLI(t, args...)
+		out, err := execute(t, args...)
 		if err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, out)
 		}
@@ -227,7 +227,7 @@ func TestClientEmptyBodyPrintsJSONObject(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	out, err := runCLI(t, "client", "health", "--url", srv.URL)
+	out, err := execute(t, "client", "health", "--url", srv.URL)
 	if err != nil {
 		t.Fatalf("health: %v\n%s", err, out)
 	}

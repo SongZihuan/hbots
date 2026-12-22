@@ -90,8 +90,8 @@
 
 ### 1. 核心中枢
 
-- [Botgate](./botgate/README.md): 作为 Bot 与人类协作的工作流中枢，保持极简微内核，提供确定性流水线编排、持久化挂起与唤醒、零密钥带外执行与可扩展的身份/审批/审计边界。生产入口为 `botgate init` / `serve` / `validate` / `client`；默认鉴权守卫由外置 `botgate validate` 静态检查承担，Core 继续零鉴权。对称 Token 的签发、列表、吊销与删除由 `hbots token` 管理，不进入 BotGate 顶层 CLI。
-- [HBots](./hbots/README.md): 面向人类的 CLI / TUI 入口。提供 `hbots init`、`hbots token`（本地 auth 存储上的对称 Token 管理）、`~/.hbots/` 人类客户端配置、`hbots tui` 审批收件箱、`hbots demo` 与原有交互式 TUI。网关进程与静态校验仍由 BotGate 的 `serve` / `validate` / `client` 承担。
+- [Botgate](./botgate/README.md): 作为 Bot 与人类协作的工作流中枢，保持极简微内核，提供确定性流水线编排、持久化挂起与唤醒、零密钥带外执行与可扩展的身份/审批/审计边界。它是纯 Go 嵌入式库，不读取配置文件或环境变量，也不提供独立用户 CLI。默认鉴权守卫由外置静态检查承担，Core 继续零鉴权。
+- [HBots](./hbots/README.md): 面向人类的 CLI / TUI 入口，也是仓库对外唯一二进制。提供 `hbots init`、`hbots serve`、`hbots validate`、`hbots client`、`hbots token`（本地 auth 存储上的对称 Token 管理）、`~/.hbots/` 人类客户端配置、`hbots tui` 审批收件箱、`hbots demo` 与原有交互式 TUI。配置文件、环境变量与工作区模板的读取和装配全部归 HBots。
 
 ### 2. 外部系统连接器插件（Connector Plugins）
 
