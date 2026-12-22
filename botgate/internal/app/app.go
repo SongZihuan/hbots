@@ -128,7 +128,7 @@ func Build(cfg Config) (*App, error) {
 		return nil, err
 	}
 
-	loaded, err := pluginhost.DefaultRegistry().Load(cfg.Plugins)
+	loaded, err := pluginhost.LoadBuiltins(cfg.Plugins)
 	if err != nil {
 		return nil, err
 	}

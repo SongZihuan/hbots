@@ -86,15 +86,15 @@ type notifyConsumerPlugin struct {
 
 func (p *notifyConsumerPlugin) SetNotifier(n plugin.Notifier) { p.got = n }
 
-func TestMountWiresSharedNotifier(t *testing.T) {
+func TestMountDoesNotWireSharedNotifier(t *testing.T) {
 	provider := &notifyProviderPlugin{stubPlugin: stubPlugin{name: "notify"}}
 	consumer := &notifyConsumerPlugin{stubPlugin: stubPlugin{name: "githubflow"}}
 	reg := NewRegistrar(Targets{})
 	if err := reg.Mount(provider, consumer); err != nil {
 		t.Fatal(err)
 	}
-	if consumer.got == nil {
-		t.Fatal("expected githubflow to receive shared notifier")
+	if consumer.got != nil {
+		t.Fatal("pluginhost Mount must not implicitly wire notifiers")
 	}
 }
 

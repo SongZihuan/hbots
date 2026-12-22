@@ -19,6 +19,17 @@ func DefaultRegistry() *Registry {
 	return reg
 }
 
+// LoadBuiltins instantiates enabled catalog plugins and then asks the plugins
+// catalog to bind cross-plugin contracts. Mount itself stays free of business wiring.
+func LoadBuiltins(specs map[string]Spec) ([]plugin.Plugin, error) {
+	loaded, err := DefaultRegistry().Load(specs)
+	if err != nil {
+		return nil, err
+	}
+	plugins.Assemble(loaded)
+	return loaded, nil
+}
+
 func decodePayload(raw map[string]any, target any) error {
 	return config.DecodeInto(raw, target)
 }

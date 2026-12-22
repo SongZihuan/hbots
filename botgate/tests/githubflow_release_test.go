@@ -134,6 +134,7 @@ func bootReleaseLoopTimeout(t *testing.T, gh *releaseGitHub, pollTimeout time.Du
 		PollInterval: 25 * time.Millisecond, PollTimeout: pollTimeout, ApproverTarget: "human-approver",
 	}, srv.Client())
 	notifyB := notifybinding.NewWithConfig(notifybinding.Config{DBPath: filepath.Join(tmp, "custom-notify.db"), Adapter: "local"})
+	ghB.SetNotifier(notifyB)
 	inst, cleanup := bootTestInstance(t, engine.Config{DBPath: dbPath, WorkflowsDBPath: filepath.Join(tmp, "workflows.db"), PipelinesDir: pipeDir}, authB, envbinding.New(""), ghB, notifyB)
 	return &engineGate{t: t, gate: inst.Gate, tmp: tmp}, func() {
 		cleanup()
