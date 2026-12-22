@@ -1,7 +1,9 @@
 package http_test
 
 import (
+	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,12 +41,12 @@ func TestRejectPlainHTTPAndMissingHost(t *testing.T) {
 	t.Parallel()
 
 	client := newClient(t, outhttp.Config{}, nil)
-	if _, err := client.Do(context.Background(), outhttp.Request{URL: "http://example.com/v1"}); err == nil {
+	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: "http://example.com/v1"}); err == nil {
 		t.Fatal("expected plain HTTP to be rejected")
 	} else if !strings.Contains(err.Error(), "https") {
 		t.Fatalf("plain HTTP error = %v", err)
 	}
-	if _, err := client.Do(context.Background(), outhttp.Request{URL: "https:///no-host"}); err == nil {
+	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: "https:///no-host"}); err == nil {
 		t.Fatal("expected URL without host to be rejected")
 	}
 }
@@ -106,6 +108,7 @@ func TestWhitelistHostAndPath(t *testing.T) {
 	}, resolver)
 
 	if _, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1/ok",
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	}); err != nil {
@@ -114,6 +117,7 @@ func TestWhitelistHostAndPath(t *testing.T) {
 
 	resolver.calls.Store(0)
 	if _, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
 		URL:           srv.URL + "/admin",
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	}); err == nil {
@@ -126,6 +130,7 @@ func TestWhitelistHostAndPath(t *testing.T) {
 	other := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(other.Close)
 	if _, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
 		URL:           other.URL + "/v1/ok",
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	}); err == nil {
@@ -136,6 +141,7 @@ func TestWhitelistHostAndPath(t *testing.T) {
 	}
 
 	if _, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1/../admin",
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	}); err == nil {
@@ -157,7 +163,7 @@ func TestSameHostRedirectAllowedCrossHostBlocked(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	client := newTLSClient(t, srv, outhttp.Config{}, nil)
-	resp, err := client.Do(context.Background(), outhttp.Request{URL: srv.URL + "/from"})
+	resp, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: srv.URL + "/from"})
 	if err != nil {
 		t.Fatalf("same-host HTTPS redirect: %v", err)
 	}
@@ -176,7 +182,7 @@ func TestSameHostRedirectAllowedCrossHostBlocked(t *testing.T) {
 	t.Cleanup(cross.Close)
 
 	crossClient := newTLSClient(t, cross, outhttp.Config{}, nil)
-	if _, err := crossClient.Do(context.Background(), outhttp.Request{URL: cross.URL + "/jump"}); err == nil {
+	if _, err := crossClient.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: cross.URL + "/jump"}); err == nil {
 		t.Fatal("expected cross-host redirect to be blocked")
 	} else if !strings.Contains(err.Error(), "different host") {
 		t.Fatalf("cross-host error = %v", err)
@@ -200,6 +206,7 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 	}, resolver)
 
 	resp, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1?access_token={{secret:api_token}}",
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	})
@@ -220,6 +227,7 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 	}, resolver)
 	failClient.Transport = errTransport{msg: "dial failed for token " + token}
 	_, err = failClient.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
 		URL:           srv.URL + "/v1",
 		SecretHeaders: map[string]string{"Authorization": "api_token"},
 	})
@@ -232,6 +240,72 @@ func TestRedactSecretInErrorAndBody(t *testing.T) {
 	if !strings.Contains(err.Error(), "<redacted:api_token>") {
 		t.Fatalf("error missing redaction: %v", err)
 	}
+
+	failClient.Transport = errTransport{err: context.Canceled}
+	_, err = failClient.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
+		URL:           srv.URL + "/v1",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected wrapped cancellation, got %v", err)
+	}
+}
+
+func TestIPv6BracketHostAllowed(t *testing.T) {
+	t.Parallel()
+
+	client := newClient(t, outhttp.Config{
+		Timeout: time.Millisecond,
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{"[::1]"}},
+		},
+	}, &mapResolver{values: map[string]string{"api_token": "tok"}})
+	_, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
+		URL:           "https://[::1]/v1",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	})
+	if err == nil {
+		t.Fatal("expected dial failure against unused IPv6 port")
+	}
+	if strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("bracketed IPv6 host should match whitelist: %v", err)
+	}
+}
+
+func TestURLSecretEscapedAndGzipRedacted(t *testing.T) {
+	t.Parallel()
+
+	const token = "a&b=c"
+	var sawQuery atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawQuery.Store(r.URL.Query().Get("access_token"))
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write([]byte("echo:" + token + strings.Repeat("x", 32)))
+		_ = gz.Close()
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{
+		MaxResponseBytes: 16,
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}},
+		},
+	}, &mapResolver{values: map[string]string{"api_token": token}})
+
+	_, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1?access_token={{secret:api_token}}",
+		Header: map[string]string{"Accept-Encoding": "gzip"},
+	})
+	if err == nil {
+		t.Fatal("expected decompressed body to exceed max_response_bytes")
+	}
+	if got, _ := sawQuery.Load().(string); got != token {
+		t.Fatalf("query token = %q, want escaped secret preserved", got)
+	}
 }
 
 func TestMaxResponseBytes(t *testing.T) {
@@ -243,7 +317,7 @@ func TestMaxResponseBytes(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	client := newTLSClient(t, srv, outhttp.Config{MaxResponseBytes: 4}, nil)
-	if _, err := client.Do(context.Background(), outhttp.Request{URL: srv.URL + "/"}); err == nil {
+	if _, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: srv.URL + "/"}); err == nil {
 		t.Fatal("expected oversized response to fail")
 	}
 }
@@ -272,9 +346,15 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
-type errTransport struct{ msg string }
+type errTransport struct {
+	msg string
+	err error
+}
 
 func (e errTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	if e.err != nil {
+		return nil, e.err
+	}
 	return nil, errString(e.msg)
 }
 
