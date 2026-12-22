@@ -91,7 +91,7 @@ func prepareStoreFile(path string) error {
 		_ = f.Close()
 	} else if !os.IsExist(err) {
 		return err
-	} else if info, statErr := os.Stat(path); statErr != nil || !info.Mode().IsRegular() {
+	} else if info, statErr := os.Stat(path); statErr != nil || info.IsDir() {
 		return fmt.Errorf("db_path is not a file")
 	}
 	return os.Chmod(path, 0o600)
