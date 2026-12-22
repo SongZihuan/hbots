@@ -355,6 +355,53 @@ func TestRedirectLoopCapped(t *testing.T) {
 	}
 }
 
+func TestNilSecretResolverReturnsError(t *testing.T) {
+	t.Parallel()
+
+	client := newClient(t, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{"api.example.com"}, PathPrefixes: []string{"/v1"}},
+		},
+	}, nil)
+	_, err := client.Do(context.Background(), outhttp.Request{
+		Method:        http.MethodGet,
+		URL:           "https://api.example.com/v1/resource",
+		SecretHeaders: map[string]string{"Authorization": "api_token"},
+	})
+	if err == nil {
+		t.Fatal("expected nil secret resolver to return an error")
+	}
+	if !strings.Contains(err.Error(), "secret resolver is required") {
+		t.Fatalf("nil resolver error = %v", err)
+	}
+}
+
+func TestInjectedURLRechecksPathGuard(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "should-not-reach")
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
+		},
+	}, &mapResolver{values: map[string]string{"api_token": "../outside"}})
+
+	_, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1/{{secret:api_token}}",
+	})
+	if err == nil {
+		t.Fatal("expected injected path to fail the destination guard")
+	}
+	if !strings.Contains(err.Error(), "parent directory") && !strings.Contains(err.Error(), "not allowed for path") {
+		t.Fatalf("injected path error = %v", err)
+	}
+}
+
 func TestMaxResponseBytes(t *testing.T) {
 	t.Parallel()
 

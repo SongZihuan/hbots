@@ -1,4 +1,3 @@
-// Package http is the controlled outbound HTTPS subsystem.
 package http
 
 import (
@@ -15,7 +14,7 @@ import (
 	stdhttp "net/http"
 )
 
-const defaultTimeout, defaultMaxResponseBytes = 30 * time.Second, 1 << 20
+const defaultMaxResponseBytes = 1 << 20
 
 type SecretRule struct {
 	Hosts        []string
@@ -75,9 +74,6 @@ func New(cfg Config, secrets SecretResolver) (*Client, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Timeout == 0 {
-		cfg.Timeout = defaultTimeout
-	}
 	if cfg.MaxResponseBytes == 0 {
 		cfg.MaxResponseBytes = defaultMaxResponseBytes
 	}
@@ -117,7 +113,11 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := parseHTTPS(finalURL); err != nil {
+	parsed, err := parseHTTPS(finalURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.guard(names, parsed); err != nil {
 		return nil, err
 	}
 	req, err := stdhttp.NewRequestWithContext(ctx, in.Method, finalURL, bytes.NewReader(in.Body))
@@ -162,6 +162,9 @@ func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
 }
 
 func (c *Client) release(ctx context.Context, names map[string]struct{}, released map[string]string) error {
+	if len(names) > 0 && c.secrets == nil {
+		return fmt.Errorf("secret resolver is required")
+	}
 	for name := range names {
 		value, err := c.secrets.Get(ctx, name)
 		if err != nil {
@@ -265,9 +268,7 @@ func redact(s string, released map[string]string) string {
 			continue
 		}
 		token := "<redacted:" + name + ">"
-		for _, form := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
-			s = strings.ReplaceAll(s, form, token)
-		}
+		s = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, value, token), url.QueryEscape(value), token), url.PathEscape(value), token)
 	}
 	return s
 }
