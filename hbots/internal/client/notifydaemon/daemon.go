@@ -79,8 +79,9 @@ func (n *StderrNotifier) Notify(_ context.Context, title, body string) error {
 
 // StateStore persists notified entry IDs atomically with 0600 permissions.
 type StateStore struct {
-	path string
-	seen map[string]time.Time
+	path    string
+	seen    map[string]time.Time
+	pending map[string]time.Time
 }
 
 func DefaultStatePath() (string, error) {
@@ -91,32 +92,38 @@ func DefaultStatePath() (string, error) {
 	return filepath.Join(home, ".hbots", "notify-daemon-state.json"), nil
 }
 
-func LoadState(path string) (*StateStore, error) {
-	store := &StateStore{path: path, seen: map[string]time.Time{}}
+func readStateFile(path string) (map[string]time.Time, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return store, nil
+			return map[string]time.Time{}, nil
 		}
 		return nil, err
 	}
-	if err := json.Unmarshal(raw, &store.seen); err != nil {
+	seen := map[string]time.Time{}
+	if err := json.Unmarshal(raw, &seen); err != nil {
 		return nil, err
 	}
-	if store.seen == nil {
-		store.seen = map[string]time.Time{}
+	if seen == nil {
+		seen = map[string]time.Time{}
 	}
-	return store, nil
+	return seen, nil
 }
-func (s *StateStore) Has(id string) bool            { _, ok := s.seen[id]; return ok }
-func (s *StateStore) Mark(id string, now time.Time) { s.seen[id] = now.UTC() }
 
-func (s *StateStore) Save() error {
-	raw, err := json.MarshalIndent(s.seen, "", "  ")
-	if err != nil {
-		return err
+func mergeSeen(disk, pending map[string]time.Time) map[string]time.Time {
+	merged := make(map[string]time.Time, len(disk)+len(pending))
+	for id, ts := range disk {
+		merged[id] = ts
 	}
-	dir := filepath.Dir(s.path)
+	for id, ts := range pending {
+		if _, ok := merged[id]; !ok {
+			merged[id] = ts
+		}
+	}
+	return merged
+}
+
+func ensureStateDir(dir string) error {
 	_, statErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, stateDirMode); err != nil {
 		return err
@@ -125,6 +132,74 @@ func (s *StateStore) Save() error {
 		if err := os.Chmod(dir, stateDirMode); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func LoadState(path string) (*StateStore, error) {
+	seen, err := readStateFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return &StateStore{
+		path:    path,
+		seen:    seen,
+		pending: map[string]time.Time{},
+	}, nil
+}
+
+func (s *StateStore) lockPath() string { return s.path + ".lock" }
+func (s *StateStore) Dirty() bool      { return len(s.pending) > 0 }
+func (s *StateStore) Has(id string) bool {
+	_, ok := s.seen[id]
+	return ok
+}
+
+func (s *StateStore) Mark(id string, now time.Time) {
+	if s.seen == nil {
+		s.seen = map[string]time.Time{}
+	}
+	if s.pending == nil {
+		s.pending = map[string]time.Time{}
+	}
+	ts := now.UTC()
+	s.seen[id] = ts
+	s.pending[id] = ts
+}
+
+func (s *StateStore) reloadLocked() error {
+	diskSeen, err := readStateFile(s.path)
+	if err != nil {
+		return err
+	}
+	s.seen = mergeSeen(diskSeen, s.pending)
+	return nil
+}
+
+func (s *StateStore) Save() error { return s.saveWithContext(context.Background()) }
+
+func (s *StateStore) saveWithContext(ctx context.Context) error {
+	lock, err := acquireFileLock(ctx, s.lockPath(), defaultLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock() }()
+	return s.saveLocked()
+}
+
+func (s *StateStore) saveLocked() error {
+	diskSeen, err := readStateFile(s.path)
+	if err != nil {
+		return err
+	}
+	merged := mergeSeen(diskSeen, s.pending)
+	raw, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	if err := ensureStateDir(dir); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".notify-state-*.tmp")
 	if err != nil {
@@ -144,7 +219,12 @@ func (s *StateStore) Save() error {
 	if err == nil {
 		err = os.Chmod(s.path, stateFileMode)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	s.seen = merged
+	clear(s.pending)
+	return nil
 }
 
 func Run(ctx context.Context, opts Options) error {
@@ -181,7 +261,7 @@ func Run(ctx context.Context, opts Options) error {
 	poll := func() error {
 		if err := pollOnce(ctx, opts.Puller, opts.Notifier, store, opts.Stderr); err != nil && ctx.Err() == nil {
 			if !opts.Once {
-				_, _ = fmt.Fprintf(opts.Stderr, "notify-daemon: 拉取 Inbox 失败: %v\n", err)
+				_, _ = fmt.Fprintf(opts.Stderr, "notify-daemon: %v\n", err)
 			}
 			return err
 		}
@@ -201,14 +281,38 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 }
+
 func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store *StateStore, stderr io.Writer) error {
 	inbox, err := puller.PullInbox(ctx)
 	if err != nil {
-		return err
+		if ctx.Err() == nil && store.Dirty() {
+			_ = store.saveWithContext(ctx)
+		}
+		return fmt.Errorf("拉取 Inbox 失败: %w", err)
 	}
 	if inbox.Warning != "" {
 		_, _ = fmt.Fprintf(stderr, "notify-daemon: 警告: %s\n", inbox.Warning)
 	}
+	if len(inbox.Tickets) == 0 && !store.Dirty() {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	lock, err := acquireFileLock(ctx, store.lockPath(), defaultLockTimeout)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("获取去重状态锁失败: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	if err := store.reloadLocked(); err != nil {
+		return fmt.Errorf("加载去重状态失败: %w", err)
+	}
+
+	var saveErr error
 	for _, t := range inbox.Tickets {
 		if ctx.Err() != nil {
 			return nil
@@ -226,9 +330,19 @@ func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store 
 			continue
 		}
 		store.Mark(id, time.Now())
-		if err := store.Save(); err != nil {
-			_, _ = fmt.Fprintf(stderr, "notify-daemon: 保存去重状态失败: %v\n", err)
+		if err := store.saveLocked(); err != nil {
+			saveErr = err
+		} else {
+			saveErr = nil
 		}
+	}
+	if store.Dirty() && saveErr == nil {
+		if err := store.saveLocked(); err != nil {
+			saveErr = err
+		}
+	}
+	if saveErr != nil {
+		return fmt.Errorf("保存去重状态失败: %w", saveErr)
 	}
 	return nil
 }
