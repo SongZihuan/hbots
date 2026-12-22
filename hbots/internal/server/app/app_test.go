@@ -107,6 +107,9 @@ func TestLifecycleStartStopClosesStores(t *testing.T) {
 	if err := app.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
+	if app.Gate() != nil || app.Kernel() != nil {
+		t.Fatal("stopped app still exposed kernel")
+	}
 	if err := app.Stop(context.Background()); err != nil {
 		t.Fatalf("idempotent Stop: %v", err)
 	}
@@ -175,7 +178,7 @@ func TestDefaultCronRunnerInvokesQueryPipelines(t *testing.T) {
 		Name:      "poll",
 		Interval:  time.Hour,
 		Immediate: true,
-		Payload:   map[string]any{"pipeline": "secret-ref", "kind": "query"},
+		Payload:   map[string]any{"pipeline": "secret-ref"},
 	}}
 	writeSecretPipeline(t, cfg.Kernel.PipelinesDir)
 

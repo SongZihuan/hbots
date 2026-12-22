@@ -71,11 +71,13 @@ func New(cfg Config) (*App, error) {
 			if strings.TrimSpace(name) == "" {
 				return fmt.Errorf("cron job %q missing payload.pipeline", job.Name)
 			}
-			req := gate.ExecuteRequest{PipelineName: name, Inputs: job.Payload}
-			if kind, _ := job.Payload["kind"].(string); kind == string(gate.KindQuery) {
-				_, err := kernel.Gate().Query(ctx, req)
-				return err
+			inputs := make(map[string]any, len(job.Payload))
+			for key, value := range job.Payload {
+				if key != "pipeline" {
+					inputs[key] = value
+				}
 			}
+			req := gate.ExecuteRequest{PipelineName: name, Inputs: inputs}
 			_, err := kernel.Gate().Command(ctx, req)
 			if errors.Is(err, gate.ErrInvalidKind) {
 				_, err = kernel.Gate().Query(ctx, req)
@@ -123,7 +125,7 @@ func (a *App) Stop(context.Context) error {
 	a.stopped = true
 	kernel := a.kernel
 	cronSched, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
-	a.cron, a.ticket, a.notify, a.secrets, a.auth, a.gateway, a.http = nil, nil, nil, nil, nil, nil, nil
+	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth, a.gateway, a.http = nil, nil, nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
 	var err error
 	if kernel != nil {
@@ -166,7 +168,7 @@ func (a *App) locked() func() {
 
 func (a *App) Gate() gate.Gate {
 	defer a.locked()()
-	if a == nil || a.kernel == nil {
+	if a == nil || a.stopped || a.kernel == nil {
 		return nil
 	}
 	return a.kernel.Gate()
