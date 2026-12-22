@@ -2,7 +2,12 @@ module github.com/SongZihuan/hbots/ticket
 
 go 1.27.5
 
-require modernc.org/sqlite v1.64.0
+require (
+	github.com/SongZihuan/hbots/contract v0.0.0
+	modernc.org/sqlite v1.64.0
+)
+
+replace github.com/SongZihuan/hbots/contract => ../contract
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
