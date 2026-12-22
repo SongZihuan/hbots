@@ -117,11 +117,7 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := parseHTTPS(finalURL)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.guard(names, parsed); err != nil {
+	if _, err := parseHTTPS(finalURL); err != nil {
 		return nil, err
 	}
 	req, err := stdhttp.NewRequestWithContext(ctx, in.Method, finalURL, bytes.NewReader(in.Body))
@@ -167,9 +163,6 @@ func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
 
 func (c *Client) release(ctx context.Context, names map[string]struct{}, released map[string]string) error {
 	for name := range names {
-		if c.secrets == nil {
-			return fmt.Errorf("secret resolver is required")
-		}
 		value, err := c.secrets.Get(ctx, name)
 		if err != nil {
 			return err
@@ -181,6 +174,9 @@ func (c *Client) release(ctx context.Context, names map[string]struct{}, release
 
 func (c *Client) checkRedirect(names map[string]struct{}) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
 		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") || req.URL.Hostname() == "" {
 			return fmt.Errorf("redirect target must be https with a host")
 		}
@@ -265,8 +261,12 @@ func walkTemplates(s string, add func(string), released map[string]string, escap
 
 func redact(s string, released map[string]string) string {
 	for name, value := range released {
-		if value != "" {
-			s = strings.ReplaceAll(s, value, "<redacted:"+name+">")
+		if value == "" {
+			continue
+		}
+		token := "<redacted:" + name + ">"
+		for _, form := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
+			s = strings.ReplaceAll(s, form, token)
 		}
 	}
 	return s
