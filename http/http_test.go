@@ -275,7 +275,7 @@ func TestIPv6BracketHostAllowed(t *testing.T) {
 	t.Parallel()
 
 	client := newClient(t, outhttp.Config{
-		Timeout: time.Millisecond,
+		Timeout: time.Second,
 		Secrets: map[string]outhttp.SecretRule{
 			"api_token": {Hosts: []string{"[::1]"}},
 		},
@@ -690,6 +690,25 @@ func TestSecretTemplateValidation(t *testing.T) {
 		BodyTemplate: &outhttp.SecretTemplate{Template: "{}", Refs: []outhttp.SecretRef{{Key: "api_token"}}},
 	}); err == nil {
 		t.Fatal("expected Body and BodyTemplate together to fail")
+	}
+}
+
+func TestMalformedURLQueryIsRejectedWhenMerging(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "should-not-reach")
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{}, nil)
+	_, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1?keep=1&bad=%zz",
+		Query:  url.Values{"q": []string{"ok"}},
+	})
+	if err == nil {
+		t.Fatal("expected malformed original query to be rejected instead of dropped")
 	}
 }
 

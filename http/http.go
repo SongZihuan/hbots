@@ -504,7 +504,10 @@ func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTempl
 	if err != nil {
 		return "", err
 	}
-	merged := target.Query()
+	merged, err := url.ParseQuery(target.RawQuery)
+	if err != nil {
+		return "", err
+	}
 	for key, values := range query {
 		for _, value := range values {
 			merged.Add(key, value)
