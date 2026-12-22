@@ -187,6 +187,49 @@ func TestCronExpressionLocationAndTimezone(t *testing.T) {
 	}
 }
 
+func TestImmediateClaimsBeforeFirstIntervalTick(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.db")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+	sched, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{{Name: "boot", Interval: 40 * time.Millisecond, Immediate: true}},
+		Runner: func(ctx context.Context, _ cron.JobSpec) error {
+			if runs.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("immediate job did not start")
+	}
+	if st := jobStatus(sched, "boot"); st.SkipCount != 0 || runs.Load() != 1 {
+		t.Fatalf("immediate start raced first tick: runs=%d status=%#v", runs.Load(), st)
+	}
+	close(release)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
 func TestOverlapSkipKeepsConcurrencyAtMostOne(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cron.db")
 	var inflight, maxInflight, runs atomic.Int32
