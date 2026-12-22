@@ -207,6 +207,76 @@ func leak() (string, bool) { return LookupEnv("SECRET_STORE") }
 	assertFindingContains(t, findings, "os.LookupEnv")
 }
 
+func TestCheckEnvReadsRejectsDotImportValueReferences(t *testing.T) {
+	root := t.TempDir()
+	writePeerSkeleton(t, root, "auth", `package auth
+
+import . "os"
+
+func leak() {
+	fn := Getenv
+	_ = fn
+}
+`)
+	findings, err := scanEnvReads("github.com/SongZihuan/hbots/auth", filepath.Join(root, "auth"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFindingContains(t, findings, "os.Getenv")
+
+	writePeerSkeleton(t, root, "secret", `package secret
+
+import . "os"
+
+func use(func(string) (string, bool)) {}
+
+func leak() { use(LookupEnv) }
+`)
+	findings, err = scanEnvReads("github.com/SongZihuan/hbots/secret", filepath.Join(root, "secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFindingContains(t, findings, "os.LookupEnv")
+
+	writePeerSkeleton(t, root, "http", `package http
+
+import . "os"
+
+func leak() []string { return (Environ)() }
+`)
+	findings, err = scanEnvReads("github.com/SongZihuan/hbots/http", filepath.Join(root, "http"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFindingContains(t, findings, "os.Environ")
+}
+
+func TestCheckEnvReadsIgnoresDotImportMemberAndFieldNames(t *testing.T) {
+	root := t.TempDir()
+	writePeerSkeleton(t, root, "notify", `package notify
+
+import . "os"
+
+type box struct {
+	Getenv string
+}
+
+func (b box) LookupEnv() string { return b.Getenv }
+
+func leak(b box) string {
+	_ = map[string]string{}
+	return b.LookupEnv() + box{Getenv: "ok"}.Getenv
+}
+`)
+	findings, err := scanEnvReads("github.com/SongZihuan/hbots/notify", filepath.Join(root, "notify"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected member and field names to be ignored, got %v", findings)
+	}
+}
+
 func assertFindingContains(t *testing.T, findings []Finding, needle string) {
 	t.Helper()
 	if len(findings) == 0 {
