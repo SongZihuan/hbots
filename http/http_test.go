@@ -483,6 +483,14 @@ func TestSSRFBlocksNonPublicAddresses(t *testing.T) {
 		"https://192.168.1.1/",
 		"https://169.254.169.254/",
 		"https://0.0.0.0/",
+		"https://0.1.2.3/",
+		"https://100.64.0.1/",
+		"https://100.100.100.200/",
+		"https://192.0.0.1/",
+		"https://198.18.0.1/",
+		"https://240.0.0.1/",
+		"https://255.255.255.255/",
+		"https://[64:ff9b::808:808]/",
 		"https://224.0.0.1/",
 	} {
 		_, err := client.Do(context.Background(), outhttp.Request{Method: http.MethodGet, URL: raw})
@@ -492,6 +500,72 @@ func TestSSRFBlocksNonPublicAddresses(t *testing.T) {
 		if !strings.Contains(err.Error(), "blocked non-public address") {
 			t.Fatalf("%s: error = %v", raw, err)
 		}
+	}
+}
+
+func TestPathSecretUsesPathEscape(t *testing.T) {
+	t.Parallel()
+
+	const token = "a b"
+	var sawPath atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawPath.Store(r.URL.EscapedPath() + "|" + r.URL.Path)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"api_token": {Hosts: []string{hostOf(srv)}, PathPrefixes: []string{"/v1"}},
+		},
+	}, &mapResolver{values: map[string]string{"api_token": token}})
+
+	if _, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1/{{secret:api_token}}",
+	}); err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	if got, _ := sawPath.Load().(string); got != "/v1/a%20b|/v1/a b" {
+		t.Fatalf("path = %q, want PathEscape space", got)
+	}
+}
+
+func TestJSONAndOverlappingSecretsRedacted(t *testing.T) {
+	t.Parallel()
+
+	const short = "tok"
+	const long = `tok-"<secret>"`
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"short":"tok","long":"tok-\"\u003csecret\u003e\""}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newTLSClient(t, srv, outhttp.Config{
+		SecretRules: map[string]outhttp.SecretRule{
+			"short": {Hosts: []string{hostOf(srv)}},
+			"long":  {Hosts: []string{hostOf(srv)}},
+		},
+	}, &mapResolver{values: map[string]string{"short": short, "long": long}})
+
+	resp, err := client.Do(context.Background(), outhttp.Request{
+		Method: http.MethodGet,
+		URL:    srv.URL + "/v1",
+		Header: http.Header{
+			"X-Short": []string{"{{secret:short}}"},
+			"X-Long":  []string{"{{secret:long}}"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	body := string(resp.Body)
+	if strings.Contains(body, short) || strings.Contains(body, long) || strings.Contains(body, `tok-\"\u003csecret\u003e\"`) || strings.Contains(body, "-\"<secret>\"") {
+		t.Fatalf("response leaked secret forms: %q", body)
+	}
+	if !strings.Contains(body, "<redacted:short>") || !strings.Contains(body, "<redacted:long>") {
+		t.Fatalf("response missing redaction: %q", body)
 	}
 }
 

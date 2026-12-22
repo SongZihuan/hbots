@@ -3,16 +3,33 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
 	stdhttp "net/http"
 )
+
+var blockedNets = []*net.IPNet{
+	mustCIDR("0.0.0.0/8"),
+	mustCIDR("100.64.0.0/10"),
+	mustCIDR("192.0.0.0/24"),
+	mustCIDR("192.0.2.0/24"),
+	mustCIDR("198.18.0.0/15"),
+	mustCIDR("198.51.100.0/24"),
+	mustCIDR("203.0.113.0/24"),
+	mustCIDR("240.0.0.0/4"),
+	mustCIDR("64:ff9b::/96"),
+	mustCIDR("64:ff9b:1::/48"),
+	mustCIDR("2001:db8::/32"),
+}
 
 const (
 	defaultTimeout          = 30 * time.Second
@@ -75,6 +92,7 @@ type Client struct {
 	cfg       Config
 	secrets   SecretResolver
 	Transport stdhttp.RoundTripper
+	safe      stdhttp.RoundTripper
 }
 
 func New(cfg Config, secrets SecretResolver) (*Client, error) {
@@ -87,7 +105,7 @@ func New(cfg Config, secrets SecretResolver) (*Client, error) {
 	if cfg.MaxResponseBytes == 0 {
 		cfg.MaxResponseBytes = defaultMaxResponseBytes
 	}
-	return &Client{cfg: cfg, secrets: secrets}, nil
+	return &Client{cfg: cfg, secrets: secrets, safe: publicTransport()}, nil
 }
 
 func (c *Client) Do(ctx context.Context, in Request) (*Response, error) {
@@ -164,6 +182,9 @@ func (c *Client) roundTripper() stdhttp.RoundTripper {
 	if c.Transport != nil {
 		return c.Transport
 	}
+	if c.safe != nil {
+		return c.safe
+	}
 	return publicTransport()
 }
 
@@ -173,6 +194,7 @@ func publicTransport() stdhttp.RoundTripper {
 		return stdhttp.DefaultTransport
 	}
 	transport := base.Clone()
+	transport.Proxy = nil
 	transport.DialContext = safeDialContext
 	return transport
 }
@@ -210,10 +232,32 @@ func blockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	unmapped := net.IP(addr.AsSlice())
+	if unmapped.Equal(net.IPv4bcast) {
+		return true
+	}
+	for _, network := range blockedNets {
+		if network.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
+}
+
+func mustCIDR(raw string) *net.IPNet {
+	_, network, err := net.ParseCIDR(raw)
+	if err != nil {
+		panic(err)
+	}
+	return network
 }
 
 func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
@@ -289,22 +333,22 @@ func collectSecrets(in Request) map[string]struct{} {
 	for _, name := range in.SecretHeaders {
 		add(name)
 	}
-	_, _ = walkTemplates(in.URL, add, nil, false)
+	_, _ = walkTemplates(in.URL, add, nil, nil)
 	for _, values := range in.Header {
 		for _, value := range values {
-			_, _ = walkTemplates(value, add, nil, false)
+			_, _ = walkTemplates(value, add, nil, nil)
 		}
 	}
 	for _, values := range in.Query {
 		for _, value := range values {
-			_, _ = walkTemplates(value, add, nil, false)
+			_, _ = walkTemplates(value, add, nil, nil)
 		}
 	}
 	return seen
 }
 
 func inject(in Request, released map[string]string) (string, stdhttp.Header, error) {
-	finalURL, err := walkTemplates(in.URL, nil, released, true)
+	finalURL, err := injectURL(in.URL, released)
 	if err != nil {
 		return "", nil, err
 	}
@@ -315,7 +359,7 @@ func inject(in Request, released map[string]string) (string, stdhttp.Header, err
 	header := make(stdhttp.Header, len(in.Header)+len(in.SecretHeaders))
 	for key, values := range in.Header {
 		for _, value := range values {
-			resolved, err := walkTemplates(value, nil, released, false)
+			resolved, err := walkTemplates(value, nil, released, nil)
 			if err != nil {
 				return "", nil, err
 			}
@@ -339,7 +383,7 @@ func applyQuery(raw string, query url.Values, released map[string]string) (strin
 	merged := target.Query()
 	for key, values := range query {
 		for _, value := range values {
-			resolved, err := walkTemplates(value, nil, released, false)
+			resolved, err := walkTemplates(value, nil, released, nil)
 			if err != nil {
 				return "", err
 			}
@@ -350,7 +394,28 @@ func applyQuery(raw string, query url.Values, released map[string]string) (strin
 	return target.String(), nil
 }
 
-func walkTemplates(s string, add func(string), released map[string]string, escapeURL bool) (string, error) {
+func injectURL(raw string, released map[string]string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	beforeFrag, frag, hasFrag := strings.Cut(raw, "#")
+	pathPart, queryPart, hasQuery := strings.Cut(beforeFrag, "?")
+	pathPart, err := walkTemplates(pathPart, nil, released, url.PathEscape)
+	if err != nil {
+		return "", err
+	}
+	if hasQuery {
+		queryPart, err = walkTemplates(queryPart, nil, released, url.QueryEscape)
+		if err != nil {
+			return "", err
+		}
+		pathPart += "?" + queryPart
+	}
+	if hasFrag {
+		pathPart += "#" + frag
+	}
+	return pathPart, nil
+}
+
+func walkTemplates(s string, add func(string), released map[string]string, escape func(string) string) (string, error) {
 	var b strings.Builder
 	for {
 		before, rest, found := strings.Cut(s, "{{secret:")
@@ -366,8 +431,8 @@ func walkTemplates(s string, add func(string), released map[string]string, escap
 		name := strings.TrimSpace(rawName)
 		if add != nil {
 			add(name)
-		} else if escapeURL {
-			b.WriteString(url.QueryEscape(released[name]))
+		} else if escape != nil {
+			b.WriteString(escape(released[name]))
 		} else {
 			b.WriteString(released[name])
 		}
@@ -376,14 +441,55 @@ func walkTemplates(s string, add func(string), released map[string]string, escap
 }
 
 func redact(s string, released map[string]string) string {
+	type candidate struct {
+		form  string
+		token string
+	}
+	cands := make([]candidate, 0, len(released)*4)
 	for name, value := range released {
 		if value == "" {
 			continue
 		}
 		token := "<redacted:" + name + ">"
-		s = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, value, token), url.QueryEscape(value), token), url.PathEscape(value), token)
+		for _, form := range secretForms(value) {
+			cands = append(cands, candidate{form: form, token: token})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if len(cands[i].form) != len(cands[j].form) {
+			return len(cands[i].form) > len(cands[j].form)
+		}
+		return cands[i].form < cands[j].form
+	})
+	for _, cand := range cands {
+		s = strings.ReplaceAll(s, cand.form, cand.token)
 	}
 	return s
+}
+
+func secretForms(value string) []string {
+	forms := []string{value, url.QueryEscape(value), url.PathEscape(value), jsonEscape(value)}
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(forms))
+	for _, form := range forms {
+		if form == "" {
+			continue
+		}
+		if _, ok := seen[form]; ok {
+			continue
+		}
+		seen[form] = struct{}{}
+		out = append(out, form)
+	}
+	return out
+}
+
+func jsonEscape(value string) string {
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw) < 2 {
+		return value
+	}
+	return string(raw[1 : len(raw)-1])
 }
 
 func redactHeader(header stdhttp.Header, released map[string]string) stdhttp.Header {
