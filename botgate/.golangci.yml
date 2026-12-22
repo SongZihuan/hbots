@@ -150,3 +150,5 @@ linters:
               desc: "botgate 禁止导入配置加载或 CLI 解析库"
             - pkg: "github.com/ilyakaznacheev/cleanenv"
               desc: "botgate 禁止导入配置加载或 CLI 解析库"
+  exclusions:
+    generated: disable
