@@ -31,7 +31,21 @@ func TestConfigValidate(t *testing.T) {
 		t.Fatal("expected blank job name to fail Validate")
 	}
 	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Interval: 0}}}).Validate(); err == nil {
-		t.Fatal("expected non-positive interval to fail Validate")
+		t.Fatal("expected empty schedule and non-positive interval to fail Validate")
+	}
+	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "not a cron"}}}).Validate(); err == nil {
+		t.Fatal("expected invalid schedule to fail Validate")
+	}
+	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "CRON_TZ=Not/AZone 0 9 * * *"}}}).Validate(); err == nil {
+		t.Fatal("expected invalid CRON_TZ to fail Validate")
+	}
+	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: "@every 0s"}}}).Validate(); err == nil {
+		t.Fatal("expected non-positive @every duration to fail Validate")
+	}
+	for _, schedule := range []string{"0 9 * * *", "@hourly", "@every 5m", "CRON_TZ=UTC 0 9 * * *", "CRON_TZ=Asia/Tokyo @hourly"} {
+		if err := (cron.Config{DBPath: "./data/cron.db", Jobs: []cron.JobSpec{{Name: "poll", Schedule: schedule}}}).Validate(); err != nil {
+			t.Fatalf("schedule %q Validate: %v", schedule, err)
+		}
 	}
 	dup := []cron.JobSpec{{Name: "poll", Interval: time.Second}, {Name: "poll", Interval: time.Second}}
 	if err := (cron.Config{DBPath: "./data/cron.db", Jobs: dup}).Validate(); err == nil {
@@ -77,6 +91,93 @@ func TestImmediateAndIntervalTrigger(t *testing.T) {
 	}
 	if immediateHits.Load() != 1 {
 		t.Fatalf("immediate hits = %d, want 1", immediateHits.Load())
+	}
+}
+
+func TestEveryScheduleAndIntervalCompatibility(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.db")
+	var everyHits, intervalHits, preferredHits atomic.Int32
+	sched, err := cron.New(cron.Config{
+		DBPath:   path,
+		Location: time.UTC,
+		Jobs: []cron.JobSpec{
+			{Name: "every", Schedule: "@every 1s"},
+			{Name: "interval", Interval: 25 * time.Millisecond},
+			{Name: "prefer", Schedule: "@every 1s", Interval: time.Hour},
+		},
+		Runner: func(_ context.Context, job cron.JobSpec) error {
+			switch job.Name {
+			case "every":
+				everyHits.Add(1)
+			case "interval":
+				intervalHits.Add(1)
+			case "prefer":
+				preferredHits.Add(1)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return everyHits.Load() >= 2 && intervalHits.Load() >= 2 && preferredHits.Load() >= 2
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+func TestCronExpressionLocationAndTimezone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.db")
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	sched, err := cron.New(cron.Config{
+		DBPath:   path,
+		Location: tokyo,
+		Jobs: []cron.JobSpec{
+			{Name: "daily", Schedule: "0 9 * * *"},
+			{Name: "hourly", Schedule: "@hourly"},
+			{Name: "tokyo", Schedule: "CRON_TZ=Asia/Tokyo 0 9 * * *"},
+		},
+		Runner: func(context.Context, cron.JobSpec) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	for _, name := range []string{"daily", "hourly", "tokyo"} {
+		var schedule, next string
+		if err := db.QueryRow(`SELECT schedule, next_run FROM jobs WHERE name = ?`, name).Scan(&schedule, &next); err != nil {
+			t.Fatalf("query %s: %v", name, err)
+		}
+		if schedule == "" || next == "" {
+			t.Fatalf("%s schedule=%q next_run=%q", name, schedule, next)
+		}
 	}
 }
 

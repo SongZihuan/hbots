@@ -2,7 +2,10 @@ module github.com/SongZihuan/hbots/cron
 
 go 1.27.5
 
-require modernc.org/sqlite v1.64.0
+require (
+	github.com/robfig/cron/v3 v3.0.1
+	modernc.org/sqlite v1.64.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
