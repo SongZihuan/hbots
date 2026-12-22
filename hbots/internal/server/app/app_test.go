@@ -48,6 +48,19 @@ func TestSecretNamespaceIsolationAndHTTPBridge(t *testing.T) {
 	if _, err := app.bridge.Get(context.Background(), "secret", "missing"); err == nil {
 		t.Fatal("expected missing secret to fail")
 	}
+	if !app.HasSecret("secret", "token") || app.HasSecret("secret", "missing") {
+		t.Fatal("HasSecret did not follow namespaced keys")
+	}
+	listed := app.ListSecrets()
+	if len(listed) != 2 {
+		t.Fatalf("ListSecrets = %#v", listed)
+	}
+	if err := app.DeleteSecret("op", "token"); err != nil {
+		t.Fatalf("DeleteSecret: %v", err)
+	}
+	if app.HasSecret("op", "token") {
+		t.Fatal("deleted namespaced secret still present")
+	}
 }
 
 func TestLifecycleStartStopClosesStores(t *testing.T) {
@@ -153,6 +166,48 @@ func validConfig(t *testing.T, dir string) Config {
 		Ticket:           ticket.Config{DBPath: filepath.Join(dir, "ticket.db")},
 		Cron:             cron.Config{DBPath: filepath.Join(dir, "cron.db")},
 	}
+}
+
+func TestDefaultCronRunnerInvokesQueryPipelines(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Cron.Jobs = []cron.JobSpec{{
+		Name:      "poll",
+		Interval:  time.Hour,
+		Immediate: true,
+		Payload:   map[string]any{"pipeline": "secret-ref", "kind": "query"},
+	}}
+	writeSecretPipeline(t, cfg.Kernel.PipelinesDir)
+
+	app, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Stop(context.Background()) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- app.Start(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, st := range app.Cron().Status() {
+			if st.Name == "poll" && !st.LastFinish.IsZero() {
+				if st.LastError != "" {
+					cancel()
+					t.Fatalf("query cron failed: %s", st.LastError)
+				}
+				cancel()
+				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+					t.Fatalf("Start: %v", err)
+				}
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	t.Fatal("cron query job did not finish")
 }
 
 func writeSecretPipeline(t *testing.T, dir string) {
