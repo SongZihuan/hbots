@@ -44,7 +44,7 @@ type SecretRule struct {
 type Config struct {
 	Timeout          time.Duration
 	MaxResponseBytes int64
-	SecretRules      map[string]SecretRule
+	Secrets          map[string]SecretRule
 }
 
 func (c Config) Validate() error {
@@ -54,7 +54,7 @@ func (c Config) Validate() error {
 	if c.MaxResponseBytes < 0 {
 		return fmt.Errorf("max_response_bytes must be >= 0, got %d", c.MaxResponseBytes)
 	}
-	for name, rule := range c.SecretRules {
+	for name, rule := range c.Secrets {
 		if strings.TrimSpace(name) == "" || len(rule.Hosts) == 0 {
 			return fmt.Errorf("secret rule %q requires a name and hosts", name)
 		}
@@ -67,17 +67,68 @@ func (c Config) Validate() error {
 	return nil
 }
 
+type SecretRef struct {
+	Namespace string
+	Key       string
+}
+
+func (s SecretRef) String() string {
+	if s.Namespace != "" {
+		return "<secret:" + s.Namespace + "." + s.Key + ">"
+	}
+	return "<secret:" + s.Key + ">"
+}
+
+func (s SecretRef) CanonicalName() string {
+	if s.Namespace != "" {
+		return s.Namespace + "." + s.Key
+	}
+	return s.Key
+}
+
+type SecretTemplate struct {
+	Template string
+	Refs     []SecretRef
+}
+
+func (t SecretTemplate) String() string {
+	out := t.Template
+	for _, ref := range t.Refs {
+		out = strings.Replace(out, "{}", ref.String(), 1)
+	}
+	return out
+}
+
+func RefTemplate(ref SecretRef) SecretTemplate {
+	return SecretTemplate{Template: "{}", Refs: []SecretRef{ref}}
+}
+
+func (t SecretTemplate) validate() error {
+	if strings.Count(t.Template, "{}") != len(t.Refs) {
+		return fmt.Errorf("secret template placeholder count must match refs")
+	}
+	for _, ref := range t.Refs {
+		if strings.TrimSpace(ref.Key) == "" {
+			return fmt.Errorf("secret ref key is required")
+		}
+	}
+	return nil
+}
+
 type SecretResolver interface {
-	Get(ctx context.Context, key string) (string, error)
+	Resolve(ctx context.Context, ref SecretRef) (string, error)
 }
 
 type Request struct {
 	Method           string
 	URL              string
+	URLTemplate      *SecretTemplate
 	Query            url.Values
+	SecretQuery      map[string]SecretTemplate
 	Header           stdhttp.Header
-	SecretHeaders    map[string]string
+	SecretHeaders    map[string]SecretTemplate
 	Body             []byte
+	BodyTemplate     *SecretTemplate
 	Timeout          time.Duration
 	DisableRedirects bool
 }
@@ -129,18 +180,32 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if in.Timeout < 0 {
 		return nil, fmt.Errorf("timeout must be >= 0, got %s", in.Timeout)
 	}
-	target, err := parseHTTPS(in.URL)
+	if in.Body != nil && in.BodyTemplate != nil {
+		return nil, fmt.Errorf("body and body template cannot both be set")
+	}
+	rawURL, urlTpl, err := requestURL(in)
 	if err != nil {
 		return nil, err
 	}
-	names := collectSecrets(in)
-	if err := c.guard(names, target); err != nil {
+	refs, err := collectRefs(in)
+	if err != nil {
 		return nil, err
 	}
-	if err := c.release(ctx, names, released); err != nil {
+	staticRaw := rawURL
+	if urlTpl != nil {
+		staticRaw = strings.ReplaceAll(urlTpl.Template, "{}", "x")
+	}
+	target, err := parseHTTPS(staticRaw)
+	if err != nil {
 		return nil, err
 	}
-	finalURL, header, err := inject(in, released)
+	if err := c.guard(refs, target); err != nil {
+		return nil, err
+	}
+	if err := c.release(ctx, refs, released); err != nil {
+		return nil, err
+	}
+	finalURL, header, body, err := inject(in, rawURL, urlTpl, released)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +213,7 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.guard(names, parsed); err != nil {
+	if err := c.guard(refs, parsed); err != nil {
 		return nil, err
 	}
 	timeout := c.cfg.Timeout
@@ -157,13 +222,13 @@ func (c *Client) do(ctx context.Context, in Request, released map[string]string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := stdhttp.NewRequestWithContext(ctx, in.Method, finalURL, bytes.NewReader(in.Body))
+	req, err := stdhttp.NewRequestWithContext(ctx, in.Method, finalURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header = header
 	req.Header.Del("Accept-Encoding")
-	res, err := (&stdhttp.Client{Timeout: timeout, Transport: c.roundTripper(), CheckRedirect: c.checkRedirect(names, in.DisableRedirects)}).Do(req)
+	res, err := (&stdhttp.Client{Timeout: timeout, Transport: c.roundTripper(), CheckRedirect: c.checkRedirect(refs, in.DisableRedirects)}).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -260,13 +325,13 @@ func mustCIDR(raw string) *net.IPNet {
 	return network
 }
 
-func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
+func (c *Client) guard(refs map[string]SecretRef, target *url.URL) error {
 	reqPath, err := cleanPath(target.EscapedPath())
 	if err != nil {
 		return err
 	}
-	for name := range names {
-		rule, ok := c.cfg.SecretRules[name]
+	for name := range refs {
+		rule, ok := c.cfg.Secrets[name]
 		if !ok {
 			return fmt.Errorf("secret %q is not bound to a destination rule", name)
 		}
@@ -280,12 +345,12 @@ func (c *Client) guard(names map[string]struct{}, target *url.URL) error {
 	return nil
 }
 
-func (c *Client) release(ctx context.Context, names map[string]struct{}, released map[string]string) error {
-	if len(names) > 0 && c.secrets == nil {
+func (c *Client) release(ctx context.Context, refs map[string]SecretRef, released map[string]string) error {
+	if len(refs) > 0 && c.secrets == nil {
 		return fmt.Errorf("secret resolver is required")
 	}
-	for name := range names {
-		value, err := c.secrets.Get(ctx, name)
+	for name, ref := range refs {
+		value, err := c.secrets.Resolve(ctx, ref)
 		if err != nil {
 			return err
 		}
@@ -294,7 +359,7 @@ func (c *Client) release(ctx context.Context, names map[string]struct{}, release
 	return nil
 }
 
-func (c *Client) checkRedirect(names map[string]struct{}, disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
+func (c *Client) checkRedirect(refs map[string]SecretRef, disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
 		if disable {
 			return stdhttp.ErrUseLastResponse
@@ -308,7 +373,7 @@ func (c *Client) checkRedirect(names map[string]struct{}, disable bool) func(*st
 		if !sameOrigin(via[0].URL, req.URL) {
 			return fmt.Errorf("redirect to different host is not allowed")
 		}
-		return c.guard(names, req.URL)
+		return c.guard(refs, req.URL)
 	}
 }
 
@@ -323,57 +388,116 @@ func parseHTTPS(raw string) (*url.URL, error) {
 	return target, nil
 }
 
-func collectSecrets(in Request) map[string]struct{} {
-	seen := map[string]struct{}{}
-	add := func(name string) {
-		if name = strings.TrimSpace(name); name != "" {
-			seen[name] = struct{}{}
+func requestURL(in Request) (string, *SecretTemplate, error) {
+	if strings.TrimSpace(in.URL) != "" && in.URLTemplate != nil {
+		return "", nil, fmt.Errorf("url and url template cannot both be set")
+	}
+	if in.URLTemplate != nil {
+		if err := in.URLTemplate.validate(); err != nil {
+			return "", nil, err
 		}
-	}
-	for _, name := range in.SecretHeaders {
-		add(name)
-	}
-	_, _ = walkTemplates(in.URL, add, nil, nil)
-	for _, values := range in.Header {
-		for _, value := range values {
-			_, _ = walkTemplates(value, add, nil, nil)
+		if err := rejectPlaceholderAuthority(in.URLTemplate.Template); err != nil {
+			return "", nil, err
 		}
+		return in.URLTemplate.Template, in.URLTemplate, nil
 	}
-	for _, values := range in.Query {
-		for _, value := range values {
-			_, _ = walkTemplates(value, add, nil, nil)
-		}
+	if strings.TrimSpace(in.URL) == "" {
+		return "", nil, fmt.Errorf("url is required")
 	}
-	return seen
+	return in.URL, nil, nil
 }
 
-func inject(in Request, released map[string]string) (string, stdhttp.Header, error) {
-	finalURL, err := injectURL(in.URL, released)
-	if err != nil {
-		return "", nil, err
-	}
-	finalURL, err = applyQuery(finalURL, in.Query, released)
-	if err != nil {
-		return "", nil, err
-	}
-	header := make(stdhttp.Header, len(in.Header)+len(in.SecretHeaders))
-	for key, values := range in.Header {
-		for _, value := range values {
-			resolved, err := walkTemplates(value, nil, released, nil)
-			if err != nil {
-				return "", nil, err
-			}
-			header.Add(key, resolved)
+func rejectPlaceholderAuthority(raw string) error {
+	rest := strings.TrimSpace(raw)
+	if i := strings.Index(rest, "://"); i >= 0 {
+		if strings.Contains(rest[:i], "{}") {
+			return fmt.Errorf("secret placeholder is not allowed in scheme, userinfo, host, or port")
 		}
+		rest = rest[i+3:]
 	}
-	for key, name := range in.SecretHeaders {
-		header.Set(key, released[strings.TrimSpace(name)])
+	authority, _, _ := strings.Cut(rest, "/")
+	authority, _, _ = strings.Cut(authority, "?")
+	authority, _, _ = strings.Cut(authority, "#")
+	if strings.Contains(authority, "{}") {
+		return fmt.Errorf("secret placeholder is not allowed in scheme, userinfo, host, or port")
 	}
-	return finalURL, header, nil
+	return nil
 }
 
-func applyQuery(raw string, query url.Values, released map[string]string) (string, error) {
-	if len(query) == 0 {
+func collectRefs(in Request) (map[string]SecretRef, error) {
+	refs := map[string]SecretRef{}
+	add := func(tpl SecretTemplate) error {
+		if err := tpl.validate(); err != nil {
+			return err
+		}
+		for _, ref := range tpl.Refs {
+			refs[ref.CanonicalName()] = ref
+		}
+		return nil
+	}
+	if in.URLTemplate != nil {
+		if err := add(*in.URLTemplate); err != nil {
+			return nil, err
+		}
+	}
+	for _, tpl := range in.SecretQuery {
+		if err := add(tpl); err != nil {
+			return nil, err
+		}
+	}
+	for _, tpl := range in.SecretHeaders {
+		if err := add(tpl); err != nil {
+			return nil, err
+		}
+	}
+	if in.BodyTemplate != nil {
+		if err := add(*in.BodyTemplate); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
+func inject(in Request, rawURL string, urlTpl *SecretTemplate, released map[string]string) (string, stdhttp.Header, []byte, error) {
+	finalURL := rawURL
+	if urlTpl != nil {
+		rendered, err := renderURL(*urlTpl, released)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		finalURL = rendered
+	}
+	finalURL, err := applyQuery(finalURL, in.Query, in.SecretQuery, released)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	header := in.Header.Clone()
+	if header == nil {
+		header = make(stdhttp.Header)
+	}
+	for key, tpl := range in.SecretHeaders {
+		value, err := render(tpl, released, nil)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if strings.ContainsAny(value, "\r\n") {
+			return "", nil, nil, fmt.Errorf("secret header %q contains CR or LF", key)
+		}
+		header.Set(key, value)
+	}
+	body := in.Body
+	if in.BodyTemplate != nil {
+		rendered, err := render(*in.BodyTemplate, released, nil)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		body = []byte(rendered)
+	}
+	return finalURL, header, body, nil
+}
+
+func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTemplate, released map[string]string) (string, error) {
+	if len(query) == 0 && len(secretQuery) == 0 {
 		return raw, nil
 	}
 	target, err := url.Parse(raw)
@@ -383,61 +507,69 @@ func applyQuery(raw string, query url.Values, released map[string]string) (strin
 	merged := target.Query()
 	for key, values := range query {
 		for _, value := range values {
-			resolved, err := walkTemplates(value, nil, released, nil)
-			if err != nil {
-				return "", err
-			}
-			merged.Add(key, resolved)
+			merged.Add(key, value)
 		}
+	}
+	for key, tpl := range secretQuery {
+		value, err := render(tpl, released, nil)
+		if err != nil {
+			return "", err
+		}
+		merged.Add(key, value)
 	}
 	target.RawQuery = merged.Encode()
 	return target.String(), nil
 }
 
-func injectURL(raw string, released map[string]string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	beforeFrag, frag, hasFrag := strings.Cut(raw, "#")
-	pathPart, queryPart, hasQuery := strings.Cut(beforeFrag, "?")
-	pathPart, err := walkTemplates(pathPart, nil, released, url.PathEscape)
-	if err != nil {
-		return "", err
-	}
-	if hasQuery {
-		queryPart, err = walkTemplates(queryPart, nil, released, url.QueryEscape)
-		if err != nil {
-			return "", err
-		}
-		pathPart += "?" + queryPart
-	}
-	if hasFrag {
-		pathPart += "#" + frag
-	}
-	return pathPart, nil
-}
-
-func walkTemplates(s string, add func(string), released map[string]string, escape func(string) string) (string, error) {
+func renderURL(tpl SecretTemplate, released map[string]string) (string, error) {
 	var b strings.Builder
+	inQuery := false
+	refi := 0
+	rest := tpl.Template
 	for {
-		before, rest, found := strings.Cut(s, "{{secret:")
-		if !found {
-			b.WriteString(s)
-			return b.String(), nil
+		before, after, found := strings.Cut(rest, "{}")
+		if strings.Contains(before, "?") {
+			inQuery = true
 		}
 		b.WriteString(before)
-		rawName, after, found := strings.Cut(rest, "}}")
 		if !found {
-			return "", fmt.Errorf("unterminated secret template")
+			return b.String(), nil
 		}
-		name := strings.TrimSpace(rawName)
-		if add != nil {
-			add(name)
-		} else if escape != nil {
-			b.WriteString(escape(released[name]))
+		if refi >= len(tpl.Refs) {
+			return "", fmt.Errorf("secret template placeholder count must match refs")
+		}
+		value := released[tpl.Refs[refi].CanonicalName()]
+		if inQuery {
+			b.WriteString(url.QueryEscape(value))
 		} else {
-			b.WriteString(released[name])
+			b.WriteString(url.PathEscape(value))
 		}
-		s = after
+		refi++
+		rest = after
 	}
+}
+
+func render(tpl SecretTemplate, released map[string]string, escape func(string) string) (string, error) {
+	if err := tpl.validate(); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	rest := tpl.Template
+	for _, ref := range tpl.Refs {
+		before, after, found := strings.Cut(rest, "{}")
+		if !found {
+			return "", fmt.Errorf("secret template placeholder count must match refs")
+		}
+		b.WriteString(before)
+		value := released[ref.CanonicalName()]
+		if escape != nil {
+			value = escape(value)
+		}
+		b.WriteString(value)
+		rest = after
+	}
+	b.WriteString(rest)
+	return b.String(), nil
 }
 
 func redact(s string, released map[string]string) string {
