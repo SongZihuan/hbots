@@ -8,8 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/repinit"
+	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
@@ -40,7 +40,7 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 		}
-		return botgate.Serve(cmd.Context(), cfg)
+		return gateway.Serve(cmd.Context(), cfg)
 	}}
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "Config file or workspace directory")
 	cmd.Flags().StringArrayVar(&setList, "set", nil, "Override config key=value (repeatable)")
