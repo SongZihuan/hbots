@@ -14,3 +14,5 @@ linters:
           allow:
             - $gostd
             - github.com/SongZihuan/hbots/contract
+  exclusions:
+    generated: disable
