@@ -1,6 +1,6 @@
 //go:build unix
 
-package notifydaemon
+package daemon
 
 import (
 	"errors"

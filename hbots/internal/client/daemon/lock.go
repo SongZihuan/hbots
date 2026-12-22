@@ -1,4 +1,4 @@
-package notifydaemon
+package daemon
 
 import (
 	"context"

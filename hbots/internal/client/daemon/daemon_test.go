@@ -1,4 +1,4 @@
-package notifydaemon
+package daemon
 
 import (
 	"bytes"
@@ -74,7 +74,7 @@ func (p *fakePuller) callCount() int {
 func TestOnceAndDedupAcrossRestartWith0600State(t *testing.T) {
 	t.Parallel()
 	stateDir := filepath.Join(t.TempDir(), ".hbots")
-	statePath := filepath.Join(stateDir, "notify-daemon-state.json")
+	statePath := filepath.Join(stateDir, "daemon-state.json")
 
 	tickets := []gateway.Ticket{
 		{MessageID: "msg-1", FlowID: "flow-1", Repo: "acme/app", PRNumber: 10, Title: "add feature", Status: "pending", ChecksSummary: "passed"},
@@ -126,7 +126,7 @@ func TestOnceAndDedupAcrossRestartWith0600State(t *testing.T) {
 		t.Fatalf("readdir state dir: %v", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".notify-state-") {
+		if strings.HasPrefix(e.Name(), ".daemon-state-") {
 			t.Fatalf("stale temp file left behind: %s", e.Name())
 		}
 	}
