@@ -1,20 +1,26 @@
 BIN_DIR := $(CURDIR)/.bin
 HBOTS_BIN := $(BIN_DIR)/hbots
+SUBSYSTEMS := auth secret http notify ticket cron
 
-.PHONY: all build build-hbots \
-	test test-botgate test-hbots \
-	lint lint-botgate lint-hbots \
+.PHONY: all build build-hbots build-subsystems \
+	test test-botgate test-hbots test-subsystems test-depguard \
+	lint lint-botgate lint-hbots lint-subsystems lint-depguard \
 	validate check sync clean
 
 all: build
 
-build: build-hbots
+build: build-hbots build-subsystems
 
 build-hbots:
 	@mkdir -p "$(BIN_DIR)"
 	cd hbots && go build -o "$(HBOTS_BIN)" ./cmd/hbots
 
-test: test-botgate test-hbots
+build-subsystems:
+	@for module in $(SUBSYSTEMS); do \
+		(cd $$module && go build ./...) || exit 1; \
+	done
+
+test: test-botgate test-hbots test-subsystems test-depguard
 
 test-botgate:
 	cd botgate && go test ./...
@@ -22,13 +28,29 @@ test-botgate:
 test-hbots:
 	cd hbots && go test ./...
 
-lint: lint-botgate lint-hbots
+test-subsystems:
+	@for module in $(SUBSYSTEMS); do \
+		(cd $$module && go test ./...) || exit 1; \
+	done
+
+test-depguard:
+	cd tools/depguard && go test ./...
+
+lint: lint-botgate lint-hbots lint-subsystems lint-depguard
 
 lint-botgate:
 	cd botgate && golangci-lint run
 
 lint-hbots:
 	cd hbots && golangci-lint run
+
+lint-subsystems:
+	@for module in $(SUBSYSTEMS); do \
+		(cd $$module && golangci-lint run) || exit 1; \
+	done
+
+lint-depguard:
+	cd tools/depguard && golangci-lint run
 
 validate:
 	cd hbots && go run ./cmd/hbots validate -c internal/server/workspace/templates

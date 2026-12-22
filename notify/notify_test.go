@@ -1,0 +1,21 @@
+package notify_test
+
+import (
+	"testing"
+
+	"github.com/SongZihuan/hbots/notify"
+)
+
+func TestConfigValidate(t *testing.T) {
+	t.Parallel()
+
+	if err := (notify.Config{}).Validate(); err == nil {
+		t.Fatal("expected empty Config to fail Validate")
+	}
+	if err := (notify.Config{DBPath: "   "}).Validate(); err == nil {
+		t.Fatal("expected blank db_path to fail Validate")
+	}
+	if err := (notify.Config{DBPath: "./data/notify.db"}).Validate(); err != nil {
+		t.Fatalf("valid Config.Validate: %v", err)
+	}
+}

@@ -34,6 +34,13 @@ jobs:
           cache-dependency-path: |
             botgate/go.sum
             hbots/go.sum
+            auth/go.mod
+            secret/go.mod
+            http/go.mod
+            notify/go.mod
+            ticket/go.mod
+            cron/go.mod
+            tools/depguard/go.mod
       - name: 检查 Go 工作区同步
         run: |
           if [ ! -f go.work.sum ]; then
@@ -83,6 +90,49 @@ jobs:
       - name: 测试 hbots 构建
         working-directory: hbots
         run: go build ./...
+      - name: 运行平级子系统代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: auth
+      - name: 运行 secret 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: secret
+      - name: 运行 http 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: http
+      - name: 运行 notify 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: notify
+      - name: 运行 ticket 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: ticket
+      - name: 运行 cron 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: cron
+      - name: 运行平级子系统测试与构建
+        run: |
+          for module in auth secret http notify ticket cron; do
+            (cd "$module" && go test ./... && go build ./...)
+          done
+      - name: 运行依赖守卫代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: tools/depguard
+      - name: 运行零耦合依赖守卫
+        working-directory: tools/depguard
+        run: go test ./...
       - name: 复查 Go 工作区同步
         run: |
           if [ ! -f go.work.sum ]; then

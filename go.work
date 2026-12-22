@@ -1,5 +1,19 @@
 go 1.27.5
 
+use ./auth
+
 use ./botgate
 
+use ./cron
+
 use ./hbots
+
+use ./http
+
+use ./notify
+
+use ./secret
+
+use ./ticket
+
+use ./tools/depguard
