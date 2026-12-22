@@ -12,6 +12,7 @@ import (
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+	"github.com/SongZihuan/hbots/contract"
 )
 
 func TestConfigValidateRequiresPaths(t *testing.T) {
@@ -233,6 +234,52 @@ func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
 	if !plugin.released.Load() {
 		t.Fatal("expected plugin resource released after Close")
 	}
+}
+
+func TestWithPluginAcceptsContractPlugin(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+	if err := os.WriteFile(filepath.Join(cfg.PipelinesDir, "contract-step.star"), []byte(`pipeline(name = "contract-step", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.contract.ping()
+`), 0o644); err != nil {
+		t.Fatalf("write contract-step: %v", err)
+	}
+
+	inst, err := botgate.New(cfg, botgate.WithPlugin(contractPingPlugin{}))
+	if err != nil {
+		t.Fatalf("New with contract.Plugin: %v", err)
+	}
+	defer func() { _ = inst.Close() }()
+
+	got, err := inst.Gate().Query(context.Background(), gate.ExecuteRequest{PipelineName: "contract-step"})
+	if err != nil {
+		t.Fatalf("Query contract-step: %v", err)
+	}
+	if got.Output["ok"] != true {
+		t.Fatalf("expected contract step output, got %#v", got.Output)
+	}
+}
+
+type contractPingPlugin struct{}
+
+func (contractPingPlugin) Name() string { return "contract-ping" }
+
+func (contractPingPlugin) Register(r contract.Registrar) error {
+	r.RegisterStep(contractPingStep{})
+	return nil
+}
+
+type contractPingStep struct{}
+
+func (contractPingStep) Type() string { return "contract.ping" }
+func (contractPingStep) Capabilities() contract.StepCapabilities {
+	return contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}
+}
+func (contractPingStep) Execute(context.Context, contract.StepSpec, *contract.StepState) (map[string]any, error) {
+	return map[string]any{"ok": true}, nil
 }
 
 func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {

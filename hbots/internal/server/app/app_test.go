@@ -1,4 +1,4 @@
-package app
+package app_test
 
 import (
 	"bytes"
@@ -9,219 +9,237 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/auth"
-	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
-	"github.com/SongZihuan/hbots/cron"
-	outhttp "github.com/SongZihuan/hbots/http"
-	"github.com/SongZihuan/hbots/notify"
-	"github.com/SongZihuan/hbots/secret"
-	"github.com/SongZihuan/hbots/ticket"
+	"github.com/SongZihuan/hbots/contract"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/httpclient"
 )
 
-func TestNewRejectsInvalidConfig(t *testing.T) {
-	t.Parallel()
-	if _, err := New(Config{}); err == nil {
-		t.Fatal("expected empty Config to fail")
-	}
-}
-
-func TestSecretNamespaceIsolationAndHTTPBridge(t *testing.T) {
-	app := mustApp(t, nil)
-	t.Cleanup(func() { _ = app.Stop(context.Background()) })
-
-	if err := app.SetSecret("secret", "token", "alpha"); err != nil {
-		t.Fatalf("SetSecret secret: %v", err)
-	}
-	if err := app.SetSecret("op", "token", "bravo"); err != nil {
-		t.Fatalf("SetSecret op: %v", err)
-	}
-
-	got, err := app.bridge.Get(context.Background(), "secret", "token")
-	if err != nil || got != "alpha" {
-		t.Fatalf("secret.token = %q, %v", got, err)
-	}
-	got, err = app.bridge.Resolve(context.Background(), outhttp.SecretRef{Namespace: "op", Key: "token"})
-	if err != nil || got != "bravo" {
-		t.Fatalf("op.token = %q, %v", got, err)
-	}
-	if _, err := app.bridge.Get(context.Background(), "secret", "missing"); err == nil {
-		t.Fatal("expected missing secret to fail")
-	}
-	if !app.HasSecret("secret", "token") || app.HasSecret("secret", "missing") {
-		t.Fatal("HasSecret did not follow namespaced keys")
-	}
-	listed := app.ListSecrets()
-	if len(listed) != 2 {
-		t.Fatalf("ListSecrets = %#v", listed)
-	}
-	if err := app.DeleteSecret("op", "token"); err != nil {
-		t.Fatalf("DeleteSecret: %v", err)
-	}
-	if app.HasSecret("op", "token") {
-		t.Fatal("deleted namespaced secret still present")
-	}
-}
-
-func TestLifecycleStartStopClosesStores(t *testing.T) {
+func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
 	dir := t.TempDir()
-	cfg := validConfig(t, dir)
-	writeSecretPipeline(t, cfg.Kernel.PipelinesDir)
+	writeKeys(t, dir)
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("workspace: .\nkernel:\n  pipelines_dir: ./pipelines\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Kernel.DBPath != filepath.Join(dir, "data", "botgate.db") {
+		t.Fatalf("db_path = %q", cfg.Kernel.DBPath)
+	}
+	if len(cfg.Auth.SignKey) == 0 || len(cfg.Secret.MasterKey) != 32 || len(cfg.Secret.PrivateKey) != 32 {
+		t.Fatal("expected key files to be injected as bytes")
+	}
+}
 
-	app, err := New(cfg)
+func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
+	cfg := testConfig(t)
+	writePipelines(t, cfg.Kernel.PipelinesDir)
+	hosted, err := app.New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	out, err := app.Gate().Query(context.Background(), gate.ExecuteRequest{PipelineName: "secret-ref"})
+	admin, err := hosted.Auth().InitFirstAdmin("admin")
 	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if out.Output["ref"] != "<secret:secret.token>" {
-		t.Fatalf("expected opaque secret handle, got %#v", out.Output)
-	}
-
-	if _, err := app.Auth().InitFirstAdmin("admin"); err != nil {
 		t.Fatalf("InitFirstAdmin: %v", err)
 	}
-	if _, err := app.Tickets().Create("admin", "review", map[string]any{"n": 1}); err != nil {
-		t.Fatalf("Create ticket: %v", err)
+	token, _, err := hosted.Auth().IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
 	}
-	if err := app.Notify().Notify(context.Background(), "user:admin", "ping", map[string]any{"ok": true}); err != nil {
-		t.Fatalf("Notify: %v", err)
+	if err := hosted.Secrets().Set("api_token", "plain-secret"); err != nil {
+		t.Fatalf("Set secret: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- app.Start(ctx) }()
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Start: %v", err)
+	go func() { done <- hosted.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Start: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after cancel")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Start did not return after cancel")
-	}
-	if err := app.Stop(context.Background()); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if app.Gate() != nil || app.Kernel() != nil {
-		t.Fatal("stopped app still exposed kernel")
-	}
-	if err := app.Stop(context.Background()); err != nil {
-		t.Fatalf("idempotent Stop: %v", err)
-	}
+		if err := hosted.Stop(context.Background()); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+		if hosted.Gate() != nil || hosted.Kernel() != nil {
+			t.Error("expected accessors to hide the kernel after Stop")
+		}
+	})
 
-	reopened, err := New(cfg)
+	waitQuery(t, hosted, "cron.status", nil, nil)
+
+	got, err := hosted.Gate().Query(context.Background(), gate.ExecuteRequest{
+		PipelineName: "auth.me",
+		Secrets:      map[string]string{"token": token},
+	})
 	if err != nil {
-		t.Fatalf("reopen after Stop: %v", err)
+		t.Fatalf("auth.me: %v", err)
 	}
-	t.Cleanup(func() { _ = reopened.Stop(context.Background()) })
-}
+	if got.Output["id"] != admin.ID {
+		t.Fatalf("auth.me = %#v", got.Output)
+	}
 
-func TestHTTPClientUsesNamespacedResolver(t *testing.T) {
-	app := mustApp(t, nil)
-	t.Cleanup(func() { _ = app.Stop(context.Background()) })
-	if app.HTTP() == nil {
-		t.Fatal("expected assembled HTTP client")
-	}
-	if err := app.SetSecret("secret", "token", "alpha"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := app.bridge.Resolve(context.Background(), outhttp.SecretRef{Namespace: "secret", Key: "token"})
-	if err != nil || got != "alpha" {
-		t.Fatalf("Resolve = %q, %v", got, err)
-	}
-}
-
-func mustApp(t *testing.T, mutate func(*Config)) *App {
-	t.Helper()
-	cfg := validConfig(t, t.TempDir())
-	if mutate != nil {
-		mutate(&cfg)
-	}
-	app, err := New(cfg)
+	secretOut, err := hosted.Gate().Query(context.Background(), gate.ExecuteRequest{PipelineName: "secret.ref"})
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatalf("secret.ref: %v", err)
 	}
-	return app
-}
+	if secretOut.Output["ref"] != "<secret:secret.api_token>" {
+		t.Fatalf("secret ref = %#v", secretOut.Output)
+	}
+	plain, err := hosted.Secrets().Resolver().Get(context.Background(), "api_token")
+	if err != nil || plain != "plain-secret" {
+		t.Fatalf("Resolver = %q, %v", plain, err)
+	}
 
-func validConfig(t *testing.T, dir string) Config {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "pipelines"), 0o755); err != nil {
-		t.Fatal(err)
+	created, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{
+		PipelineName: "ticket.create",
+		Inputs:       map[string]any{"approver_role": "admin", "summary": "ship"},
+	})
+	if err != nil {
+		t.Fatalf("ticket.create: %v", err)
 	}
-	return Config{
-		Kernel: botgate.Config{
-			DBPath:          filepath.Join(dir, "botgate.db"),
-			WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
-			PipelinesDir:    filepath.Join(dir, "pipelines"),
+	if created.Output["status"] != "pending" {
+		t.Fatalf("ticket = %#v", created.Output)
+	}
+
+	sent, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{
+		PipelineName: "notify.send",
+		Inputs:       map[string]any{"to": admin.ID, "kind": "notice"},
+	})
+	if err != nil {
+		t.Fatalf("notify.send: %v", err)
+	}
+	if sent.Output["ok"] != true {
+		t.Fatalf("notify = %#v", sent.Output)
+	}
+
+	resp, err := hosted.HTTP().Do(context.Background(), httpclient.Request{
+		Method: "GET",
+		URL:    "https://example.com/",
+		SecretHeaders: map[string]contract.SecretTemplate{
+			"X-Token": httpclient.RefTemplate(contract.SecretRef{Namespace: "secret", Key: "api_token"}),
 		},
-		Auth:             auth.Config{DBPath: filepath.Join(dir, "auth.db")},
-		SignKey:          bytes.Repeat([]byte{1}, 32),
-		Secret:           secret.Config{DBPath: filepath.Join(dir, "secret.db"), MasterKey: bytes.Repeat([]byte{2}, 32), PrivateKey: bytes.Repeat([]byte{3}, 32)},
-		SecretNamespaces: []string{"secret", "op"},
-		HTTP:             outhttp.Config{Timeout: time.Second, MaxResponseBytes: 1 << 20},
-		Notify:           notify.Config{DBPath: filepath.Join(dir, "notify.db")},
-		Ticket:           ticket.Config{DBPath: filepath.Join(dir, "ticket.db")},
-		Cron:             cron.Config{DBPath: filepath.Join(dir, "cron.db")},
+	})
+	if err != nil {
+		t.Fatalf("httpclient secret release: %v", err)
+	}
+	if resp.StatusCode == 0 {
+		t.Fatal("expected HTTP response after secret release")
+	}
+
+	httpOut, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{PipelineName: "http.request"})
+	if err != nil {
+		t.Fatalf("http.request: %v", err)
+	}
+	if httpOut.Output["status"] == nil {
+		t.Fatalf("http.request = %#v", httpOut.Output)
 	}
 }
 
-func TestDefaultCronRunnerInvokesQueryPipelines(t *testing.T) {
-	dir := t.TempDir()
-	cfg := validConfig(t, dir)
-	cfg.Cron.Jobs = []cron.JobSpec{{
-		Name:      "poll",
-		Interval:  time.Hour,
-		Immediate: true,
-		Payload:   map[string]any{"pipeline": "secret-ref"},
-	}}
-	writeSecretPipeline(t, cfg.Kernel.PipelinesDir)
-
-	app, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Stop(context.Background()) })
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- app.Start(ctx) }()
-
-	deadline := time.Now().Add(3 * time.Second)
+func waitQuery(t *testing.T, hosted *app.App, name string, inputs map[string]any, secrets map[string]string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last error
 	for time.Now().Before(deadline) {
-		for _, st := range app.Cron().Status() {
-			if st.Name == "poll" && !st.LastFinish.IsZero() {
-				if st.LastError != "" {
-					cancel()
-					t.Fatalf("query cron failed: %s", st.LastError)
-				}
-				cancel()
-				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-					t.Fatalf("Start: %v", err)
-				}
+		if g := hosted.Gate(); g != nil {
+			_, last = g.Query(context.Background(), gate.ExecuteRequest{PipelineName: name, Inputs: inputs, Secrets: secrets})
+			if last == nil {
 				return
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	cancel()
-	t.Fatal("cron query job did not finish")
+	t.Fatalf("query %s: %v", name, last)
 }
 
-func writeSecretPipeline(t *testing.T, dir string) {
+func testConfig(t *testing.T) app.Config {
 	t.Helper()
-	src := `pipeline(name = "secret-ref", kind = "query", mode = "sync")
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pipelines"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return app.Config{
+		Kernel: app.KernelConfig{
+			DBPath:          filepath.Join(dir, "botgate.db"),
+			WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+			PipelinesDir:    filepath.Join(dir, "pipelines"),
+		},
+		Auth:   app.AuthConfig{DBPath: filepath.Join(dir, "auth.db"), SignKey: bytes.Repeat([]byte("s"), 32)},
+		Secret: app.SecretConfig{DBPath: filepath.Join(dir, "secret.db"), Namespace: "secret", MasterKey: bytes.Repeat([]byte("m"), 32), PrivateKey: bytes.Repeat([]byte("p"), 32)},
+		Ticket: app.TicketConfig{DBPath: filepath.Join(dir, "ticket.db")},
+		Notify: app.NotifyConfig{DBPath: filepath.Join(dir, "notify.db")},
+		Cron:   app.CronConfig{DBPath: filepath.Join(dir, "cron.db")},
+		HTTP: app.HTTPConfig{Secrets: map[string]app.HTTPSecretRule{
+			"secret.api_token": {Hosts: []string{"example.com"}},
+		}},
+	}
+}
+
+func writeKeys(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, fill := range map[string]byte{"auth.sign": 's', "secret.master": 'm', "secret.private": 'p'} {
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), bytes.Repeat([]byte{fill}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writePipelines(t *testing.T, dir string) {
+	t.Helper()
+	files := map[string]string{
+		"cron.status.star": `pipeline(name = "cron.status", kind = "query", mode = "sync")
 def guard(ctx, inputs, env):
     return True
 def run(ctx, inputs, env):
-    return {"ref": str(ctx.secret("secret", "token"))}
-`
-	if err := os.WriteFile(filepath.Join(dir, "secret-ref.star"), []byte(src), 0o644); err != nil {
-		t.Fatal(err)
+    return env.cron.status()
+`,
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"secret.ref.star": `pipeline(name = "secret.ref", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"ref": str(ctx.secret("secret", "api_token"))}
+`,
+		"ticket.create.star": `pipeline(name = "ticket.create", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.ticket.create(approver_role = inputs["approver_role"], summary = inputs["summary"])
+`,
+		"notify.send.star": `pipeline(name = "notify.send", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.notify.send(to = inputs["to"], kind = inputs["kind"])
+`,
+		"http.request.star": `pipeline(name = "http.request", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.http.request(method = "GET", url = "https://example.com/")
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
