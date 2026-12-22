@@ -78,6 +78,13 @@ func TestNewPluginExecutesRequestWithSecretHandle(t *testing.T) {
 	if got, _ := sawBody.Load().(string); got != `{"n":1}` {
 		t.Fatalf("posted body = %q", got)
 	}
+	if _, err := bodyReg.steps["http.request"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"method": http.MethodPost,
+		"url":    bodySrv.URL + "/v1/resource",
+		"body":   map[string]any{"token": contract.SecretRef{Key: "api_token"}.ToMarker()},
+	}}, nil); err == nil {
+		t.Fatal("expected nested secret handle in body to be rejected")
+	}
 }
 
 func TestNewPluginRejectsNilService(t *testing.T) {

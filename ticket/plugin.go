@@ -2,6 +2,7 @@ package ticket
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -88,14 +89,18 @@ func verifiedActor(ctx context.Context, state *contract.StepState) (string, []st
 	roles := []string{}
 	if state.Vars != nil {
 		if raw, err := state.Vars.Get(ctx, "runner", "actor_roles"); err == nil {
-			for _, role := range strings.Split(raw, ",") {
-				if role = strings.TrimSpace(role); role != "" {
-					roles = append(roles, role)
-				}
-			}
+			roles = decodeRoles(raw)
 		}
 	}
 	return strings.TrimSpace(actor), roles
+}
+
+func decodeRoles(raw string) []string {
+	var roles []string
+	if json.Unmarshal([]byte(raw), &roles) != nil {
+		return nil
+	}
+	return roles
 }
 
 func cfg(spec contract.StepSpec, state *contract.StepState, key string) string {

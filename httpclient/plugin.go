@@ -77,6 +77,9 @@ func requestFrom(cfg map[string]any) (Request, error) {
 		} else if s, ok := raw.(string); ok {
 			req.Body = []byte(s)
 		} else {
+			if containsSecretHandle(raw) {
+				return Request{}, fmt.Errorf("structured body cannot contain nested secret handles")
+			}
 			body, err := json.Marshal(raw)
 			if err != nil {
 				return Request{}, err
@@ -175,6 +178,32 @@ func asQuery(v any) url.Values {
 		out.Set(key, fmt.Sprint(raw))
 	}
 	return out
+}
+
+func containsSecretHandle(v any) bool {
+	switch val := v.(type) {
+	case contract.SecretRef, contract.SecretTemplate:
+		return true
+	case map[string]any:
+		if _, ok := val[contract.SecretMarkerKey]; ok {
+			return true
+		}
+		if _, ok := val[contract.SecretTplMarkerKey]; ok {
+			return true
+		}
+		for _, item := range val {
+			if containsSecretHandle(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if containsSecretHandle(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func asHeader(v any) http.Header {

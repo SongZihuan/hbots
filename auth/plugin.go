@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -42,16 +43,30 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	if s.typ == "auth.me" {
 		return map[string]any{"id": user.ID, "name": user.Name, "status": user.Status, "roles": user.Roles}, nil
 	}
-	if role, _ := spec.Config["role"].(string); strings.TrimSpace(role) != "" && !slices.Contains(user.Roles, strings.TrimSpace(role)) {
-		return nil, fmt.Errorf("identity %q lacks role %q", user.ID, role)
+	if spec.Config != nil {
+		if role, _ := spec.Config["role"].(string); strings.TrimSpace(role) != "" && !slices.Contains(user.Roles, strings.TrimSpace(role)) {
+			return nil, fmt.Errorf("identity %q lacks role %q", user.ID, role)
+		}
 	}
-	if allowed := allowedOf(spec.Config["allowed"]); len(allowed) > 0 && !identityAllowed(user, allowed) {
-		return nil, fmt.Errorf("identity %q is not in allowed list", user.ID)
+	if spec.Config != nil {
+		if raw, present := spec.Config["allowed"]; present && raw != nil {
+			allowed, err := allowedOf(raw)
+			if err != nil {
+				return nil, err
+			}
+			if !identityAllowed(user, allowed) {
+				return nil, fmt.Errorf("identity %q is not in allowed list", user.ID)
+			}
+		}
 	}
 	if state != nil && state.SetRunVar != nil {
+		roles, err := json.Marshal(user.Roles)
+		if err != nil {
+			return nil, err
+		}
 		state.SetRunVar("actor_id", user.ID)
 		state.SetRunVar("actor_name", user.Name)
-		state.SetRunVar("actor_roles", strings.Join(user.Roles, ","))
+		state.SetRunVar("actor_roles", string(roles))
 	}
 	return map[string]any{"ok": true, "id": user.ID, "name": user.Name, "roles": user.Roles}, nil
 }
@@ -80,26 +95,43 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	return s.svc.VerifyToken(token)
 }
 
-func allowedOf(v any) []string {
-	switch items := v.(type) {
+func allowedOf(v any) ([]string, error) {
+	var items []any
+	switch raw := v.(type) {
 	case []string:
-		return items
-	case []any:
-		out := make([]string, 0, len(items))
-		for _, item := range items {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if item = strings.TrimSpace(item); item == "" {
+				return nil, fmt.Errorf("allowed entries must be non-empty strings")
 			}
+			out = append(out, item)
 		}
-		return out
+		if len(out) == 0 {
+			return nil, fmt.Errorf("allowed must be a non-empty list")
+		}
+		return out, nil
+	case []any:
+		items = raw
+	default:
+		return nil, fmt.Errorf("allowed must be a list of strings")
 	}
-	return nil
+	if len(items) == 0 {
+		return nil, fmt.Errorf("allowed must be a non-empty list")
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("allowed entries must be non-empty strings")
+		}
+		out = append(out, strings.TrimSpace(s))
+	}
+	return out, nil
 }
 
 func identityAllowed(user *User, allowed []string) bool {
 	for _, item := range allowed {
-		item = strings.TrimSpace(item)
-		if item == "*" || item == user.ID {
+		if item == "*" || item == user.ID || item == user.Name {
 			return true
 		}
 		if role, ok := strings.CutPrefix(item, "role:"); ok && slices.Contains(user.Roles, strings.TrimSpace(role)) {
