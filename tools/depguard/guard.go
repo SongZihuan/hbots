@@ -3,6 +3,10 @@
 // The six peer subsystems (auth, secret, http, notify, ticket, cron) must not
 // import each other, botgate, or hbots. Those subsystems and botgate must not
 // import configuration loaders or CLI parsers. Only hbots may wire modules together.
+//
+// contract is the shared zero-dependency contract module. It may import only
+// the Go standard library. botgate, hbots, and the six peer subsystems may
+// import contract; contract must not import any of them.
 package depguard
 
 import (
@@ -21,6 +25,8 @@ const (
 	BotgateModule = "github.com/SongZihuan/hbots/botgate"
 	// HbotsModule is the assembly-layer module path.
 	HbotsModule = "github.com/SongZihuan/hbots/hbots"
+	// ContractModule is the shared zero-dependency contract module path.
+	ContractModule = "github.com/SongZihuan/hbots/contract"
 )
 
 // PeerModules are the six independent business subsystem module paths.
@@ -119,6 +125,13 @@ func importViolation(module, imported string) string {
 		return ""
 	}
 
+	if module == ContractModule {
+		if isStandardLibrary(imported) || matchesModule(imported, ContractModule) {
+			return ""
+		}
+		return fmt.Sprintf("contract must import only the Go standard library, got %q", imported)
+	}
+
 	if isPeerModule(module) {
 		if isPeerModule(imported) && modulePath(imported) != module {
 			return fmt.Sprintf("peer subsystem must not import sibling %q", imported)
@@ -176,7 +189,21 @@ func modulePath(importPath string) string {
 	if matchesModule(importPath, HbotsModule) {
 		return HbotsModule
 	}
+	if matchesModule(importPath, ContractModule) {
+		return ContractModule
+	}
 	return importPath
+}
+
+func isStandardLibrary(importPath string) bool {
+	if importPath == "C" {
+		return true
+	}
+	if importPath == "" || strings.HasPrefix(importPath, ".") {
+		return false
+	}
+	elem, _, _ := strings.Cut(importPath, "/")
+	return elem != "" && !strings.Contains(elem, ".")
 }
 
 func forbiddenConfigLib(importPath string) string {
@@ -191,7 +218,7 @@ func forbiddenConfigLib(importPath string) string {
 // ScanWorkspace parses Go imports and go.mod requires under the repository root.
 func ScanWorkspace(root string) ([]PackageImports, []ModuleRequires, error) {
 	modules := append([]string{}, PeerModules...)
-	modules = append(modules, BotgateModule, HbotsModule)
+	modules = append(modules, BotgateModule, HbotsModule, ContractModule)
 
 	var pkgs []PackageImports
 	var mods []ModuleRequires
@@ -218,6 +245,8 @@ func moduleDir(module string) string {
 		return "botgate"
 	case HbotsModule:
 		return "hbots"
+	case ContractModule:
+		return "contract"
 	default:
 		return strings.TrimPrefix(module, "github.com/SongZihuan/hbots/")
 	}

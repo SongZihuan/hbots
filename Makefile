@@ -2,31 +2,37 @@ BIN_DIR := $(CURDIR)/.bin
 HBOTS_BIN := $(BIN_DIR)/hbots
 SUBSYSTEMS := auth secret http notify ticket cron
 
-.PHONY: all build build-hbots build-subsystems \
-	test test-botgate test-hbots test-subsystems test-depguard \
-	lint lint-botgate lint-hbots lint-subsystems lint-depguard \
+.PHONY: all build build-hbots build-contract build-subsystems \
+	test test-botgate test-hbots test-contract test-subsystems test-depguard \
+	lint lint-botgate lint-hbots lint-contract lint-subsystems lint-depguard \
 	validate check sync clean
 
 all: build
 
-build: build-hbots build-subsystems
+build: build-hbots build-contract build-subsystems
 
 build-hbots:
 	@mkdir -p "$(BIN_DIR)"
 	cd hbots && go build -o "$(HBOTS_BIN)" ./cmd/hbots
+
+build-contract:
+	cd contract && go build ./...
 
 build-subsystems:
 	@for module in $(SUBSYSTEMS); do \
 		(cd $$module && go build ./...) || exit 1; \
 	done
 
-test: test-botgate test-hbots test-subsystems test-depguard
+test: test-botgate test-hbots test-contract test-subsystems test-depguard
 
 test-botgate:
 	cd botgate && go test ./...
 
 test-hbots:
 	cd hbots && go test ./...
+
+test-contract:
+	cd contract && go test ./...
 
 test-subsystems:
 	@for module in $(SUBSYSTEMS); do \
@@ -36,13 +42,16 @@ test-subsystems:
 test-depguard:
 	cd tools/depguard && go test ./...
 
-lint: lint-botgate lint-hbots lint-subsystems lint-depguard
+lint: lint-botgate lint-hbots lint-contract lint-subsystems lint-depguard
 
 lint-botgate:
 	cd botgate && golangci-lint run
 
 lint-hbots:
 	cd hbots && golangci-lint run
+
+lint-contract:
+	cd contract && golangci-lint run
 
 lint-subsystems:
 	@for module in $(SUBSYSTEMS); do \

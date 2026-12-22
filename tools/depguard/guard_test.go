@@ -11,9 +11,10 @@ func TestCheckImportsAllowsCleanGraph(t *testing.T) {
 	t.Parallel()
 
 	findings := CheckImports([]PackageImports{
-		{Module: PeerModules[0], ImportPath: PeerModules[0], Imports: []string{"fmt", "strings"}},
-		{Module: BotgateModule, ImportPath: BotgateModule, Imports: []string{"fmt", "github.com/SongZihuan/hbots/botgate/pkg/gate"}},
-		{Module: HbotsModule, ImportPath: HbotsModule, Imports: []string{BotgateModule, PeerModules[0], "github.com/spf13/cobra"}},
+		{Module: PeerModules[0], ImportPath: PeerModules[0], Imports: []string{"fmt", "strings", ContractModule}},
+		{Module: BotgateModule, ImportPath: BotgateModule, Imports: []string{"fmt", "github.com/SongZihuan/hbots/botgate/pkg/gate", ContractModule}},
+		{Module: HbotsModule, ImportPath: HbotsModule, Imports: []string{BotgateModule, PeerModules[0], ContractModule, "github.com/spf13/cobra"}},
+		{Module: ContractModule, ImportPath: ContractModule, Imports: []string{"context", "fmt", "strings"}},
 	})
 	if len(findings) != 0 {
 		t.Fatalf("expected clean graph, got %v", findings)
@@ -73,6 +74,54 @@ func TestCheckImportsRejectsBotgateConfigLibrary(t *testing.T) {
 		Imports:    []string{"github.com/spf13/cobra"},
 	}})
 	assertFindingContains(t, findings, "botgate must not import config/CLI library")
+}
+
+func TestCheckImportsAllowsConsumersToImportContract(t *testing.T) {
+	t.Parallel()
+
+	findings := CheckImports([]PackageImports{
+		{Module: "github.com/SongZihuan/hbots/http", ImportPath: "github.com/SongZihuan/hbots/http", Imports: []string{ContractModule}},
+		{Module: BotgateModule, ImportPath: BotgateModule, Imports: []string{ContractModule}},
+		{Module: HbotsModule, ImportPath: HbotsModule, Imports: []string{ContractModule}},
+	})
+	if len(findings) != 0 {
+		t.Fatalf("expected contract imports to be allowed, got %v", findings)
+	}
+}
+
+func TestCheckImportsRejectsContractThirdPartyImport(t *testing.T) {
+	t.Parallel()
+
+	findings := CheckImports([]PackageImports{{
+		Module:     ContractModule,
+		ImportPath: ContractModule,
+		Imports:    []string{"github.com/google/uuid"},
+	}})
+	assertFindingContains(t, findings, "only the Go standard library")
+}
+
+func TestCheckImportsRejectsContractImportingRepoModules(t *testing.T) {
+	t.Parallel()
+
+	findings := CheckImports([]PackageImports{
+		{Module: ContractModule, ImportPath: ContractModule, Imports: []string{BotgateModule}},
+		{Module: ContractModule, ImportPath: ContractModule, Imports: []string{"github.com/SongZihuan/hbots/secret"}},
+		{Module: ContractModule, ImportPath: ContractModule, Imports: []string{HbotsModule}},
+	})
+	if len(findings) != 3 {
+		t.Fatalf("expected 3 findings, got %v", findings)
+	}
+	assertFindingContains(t, findings, "only the Go standard library")
+}
+
+func TestCheckRequiresRejectsContractRequire(t *testing.T) {
+	t.Parallel()
+
+	findings := CheckRequires([]ModuleRequires{{
+		Module:   ContractModule,
+		Requires: []string{"golang.org/x/sys"},
+	}})
+	assertFindingContains(t, findings, "only the Go standard library")
 }
 
 func TestCheckImportsRejectsBotgateWiringPeer(t *testing.T) {
@@ -157,12 +206,33 @@ import "github.com/SongZihuan/hbots/secret"
 	}
 	writeModuleSkeleton(t, root, "botgate", "github.com/SongZihuan/hbots/botgate", "package botgate\n")
 	writeModuleSkeleton(t, root, "hbots", "github.com/SongZihuan/hbots/hbots", "package hbots\n")
+	writeModuleSkeleton(t, root, "contract", ContractModule, "package contract\n")
 
 	pkgs, _, err := ScanWorkspace(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertFindingContains(t, CheckImports(pkgs), "must not import sibling")
+}
+
+func TestScanDetectsContractNonStdlibImport(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.work"), "go 1.27.5\n")
+	for _, name := range []string{"auth", "secret", "http", "notify", "ticket", "cron"} {
+		writePeerSkeleton(t, root, name, "package "+name+"\n")
+	}
+	writeModuleSkeleton(t, root, "botgate", BotgateModule, "package botgate\n")
+	writeModuleSkeleton(t, root, "hbots", HbotsModule, "package hbots\n")
+	writeModuleSkeleton(t, root, "contract", ContractModule, `package contract
+
+import "github.com/google/uuid"
+`)
+
+	pkgs, _, err := ScanWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFindingContains(t, CheckImports(pkgs), "only the Go standard library")
 }
 
 func TestCheckEnvReadsRejectsGetenv(t *testing.T) {
