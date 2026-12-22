@@ -11,7 +11,7 @@ import (
 
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/repinit"
-	"github.com/SongZihuan/hbots/hbots/internal/workspace"
+	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
 func newTokenCmd() *cobra.Command {

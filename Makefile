@@ -31,7 +31,7 @@ lint-hbots:
 	cd hbots && golangci-lint run
 
 validate:
-	cd hbots && go run ./cmd/hbots validate -c internal/workspace/files/workspace
+	cd hbots && go run ./cmd/hbots validate -c internal/server/workspace/templates
 
 check: lint test validate build
 

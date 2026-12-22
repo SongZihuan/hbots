@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
-	wscfg "github.com/SongZihuan/hbots/hbots/internal/workspace"
+	wscfg "github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
 func TestParseRepoRejectsInvalidFormat(t *testing.T) {

@@ -160,7 +160,7 @@ BotGate 是纯 Go 嵌入式微内核库，不提供面向最终用户的独立 C
 
 生产工作区初始化、配置加载、静态校验、网关进程与 HTTP 客户端由 [HBots](../hbots/README.md) 提供：`hbots init`、`hbots serve`、`hbots validate`、`hbots client`。身份 Token 的签发、列表、吊销与删除使用 `hbots token`。
 
-仓库内生产工作区模板位于 `hbots/internal/workspace/files/workspace/`，可供本地与 CI 执行 `hbots validate -c internal/workspace/files/workspace`。`hbots init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
+仓库内生产工作区模板位于 `hbots/internal/server/workspace/templates/`，可供本地与 CI 执行 `hbots validate -c internal/server/workspace/templates`。`hbots init` 会把同一套模板写入生产工作区。Notify 插件的配置、Steps 与流水线示例见 [`plugins/notify/README.md`](plugins/notify/README.md)。GitHubFlow 插件见 [`plugins/githubflow/README.md`](plugins/githubflow/README.md)。
 
 ### 默认鉴权守卫（`hbots validate` / CI）
 

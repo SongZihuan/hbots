@@ -14,12 +14,12 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/host"
+	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	channelsvc "github.com/SongZihuan/hbots/botgate/pkg/services/channel"
 	webhooksvc "github.com/SongZihuan/hbots/botgate/pkg/services/webhook"
-	"github.com/SongZihuan/hbots/hbots/internal/workspace"
+	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
 //go:embed resource/config.yaml
@@ -174,7 +174,7 @@ func Init(ctx context.Context, dir string, setOverrides []string) (InitSummary, 
 		return InitSummary{}, err
 	}
 
-	appSummary, err := host.Init(ctx, cfg)
+	appSummary, err := botgate.Init(ctx, cfg)
 	if err != nil {
 		return InitSummary{}, err
 	}
@@ -217,7 +217,7 @@ func Serve(ctx context.Context, dir, configFile, gatewayAddr string, setOverride
 		return err
 	}
 
-	a, err := host.Build(cfg)
+	a, err := botgate.Build(cfg)
 	if err != nil {
 		return err
 	}
@@ -290,7 +290,7 @@ func Serve(ctx context.Context, dir, configFile, gatewayAddr string, setOverride
 	return a.Run(ctx)
 }
 
-func resolveAuthDBPath(cfg host.Config, fallback string) string {
+func resolveAuthDBPath(cfg botgate.ServerConfig, fallback string) string {
 	spec := cfg.PluginSpecOf("auth")
 	if spec.Config != nil {
 		if raw, ok := spec.Config["db_path"].(string); ok && strings.TrimSpace(raw) != "" {
@@ -314,7 +314,7 @@ func listenAddrToBaseURL(addr string) string {
 	return "http://" + a
 }
 
-func seedAuth(ctx context.Context, cfg host.Config, fallbackDBPath string) (string, error) {
+func seedAuth(ctx context.Context, cfg botgate.ServerConfig, fallbackDBPath string) (string, error) {
 	spec := cfg.PluginSpecOf("auth")
 	if !spec.IsEnabled() {
 		return "", nil

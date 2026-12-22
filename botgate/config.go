@@ -9,12 +9,12 @@ import (
 // Config is the pure Go embedding configuration for the BotGate kernel.
 // Callers parse files and environment themselves and pass the result into New.
 type Config struct {
-	DBPath          string
-	WorkflowsDBPath string
-	PipelinesDir    string
-	PipelineStore   gate.PipelineStore
-	CallLimits      gate.CallLimits
-	WorkerName      string
+	DBPath          string             `koanf:"db_path" json:"db_path" yaml:"db_path"`
+	WorkflowsDBPath string             `koanf:"workflows_db_path" json:"workflows_db_path" yaml:"workflows_db_path"`
+	PipelinesDir    string             `koanf:"pipelines_dir" json:"pipelines_dir" yaml:"pipelines_dir"`
+	PipelineStore   gate.PipelineStore `koanf:"-" json:"-" yaml:"-"`
+	CallLimits      gate.CallLimits    `koanf:"call_limits" json:"call_limits" yaml:"call_limits"`
+	WorkerName      string             `koanf:"worker_name" json:"worker_name" yaml:"worker_name"`
 }
 
 // Validate checks kernel configuration invariants.

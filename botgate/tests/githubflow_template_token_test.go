@@ -18,7 +18,7 @@ import (
 )
 
 func TestWorkspaceGitHubFlowQueryTemplatesPassToken(t *testing.T) {
-	assertGitHubFlowQueryTemplatePassesToken(t, filepath.Join("..", "..", "hbots", "internal", "workspace", "files", "workspace", "pipelines"))
+	assertGitHubFlowQueryTemplatePassesToken(t, filepath.Join("..", "..", "hbots", "internal", "server", "workspace", "templates", "pipelines"))
 }
 
 func TestDemoGitHubFlowQueryTemplatesPassToken(t *testing.T) {
