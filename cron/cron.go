@@ -2,8 +2,7 @@
 //
 // Callers populate Config in process. This package does not read configuration
 // files or environment variables, and it does not import botgate, hbots, or
-// sibling subsystems. After ctx is cancelled, Run stops timers, waits for
-// in-flight jobs, and returns nil.
+// sibling subsystems. After ctx is cancelled, Run waits for in-flight jobs and returns nil.
 package cron
 
 import (
@@ -31,7 +30,6 @@ type JobSpec struct {
 // Runner executes one job trigger. EventSink is the same callback shape.
 type Runner func(ctx context.Context, job JobSpec) error
 
-// EventSink adapts an event publisher to the scheduler callback.
 type EventSink = Runner
 
 // Config is the pure Go configuration for the cron subsystem.
@@ -64,7 +62,6 @@ type jobRuntime struct {
 	done    chan struct{}
 }
 
-// Scheduler owns job timers, overlap guards, and persisted status.
 type Scheduler struct {
 	path      string
 	syncEvery time.Duration
@@ -161,9 +158,6 @@ func (s *Scheduler) Run(ctx context.Context) error {
 }
 
 func (s *Scheduler) loop(ctx context.Context, job *jobRuntime) {
-	if ctx.Err() != nil {
-		return
-	}
 	if job.spec.Immediate {
 		s.tryStart(ctx, job)
 	}
@@ -175,10 +169,6 @@ func (s *Scheduler) loop(ctx context.Context, job *jobRuntime) {
 			s.waitIdle(job)
 			return
 		case <-ticker.C:
-			if ctx.Err() != nil {
-				s.waitIdle(job)
-				return
-			}
 			s.tryStart(ctx, job)
 		}
 	}
@@ -198,10 +188,11 @@ func (s *Scheduler) syncLoop(ctx context.Context) {
 }
 
 func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
+	s.mu.Lock()
 	if ctx.Err() != nil {
+		s.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
 	if job.running {
 		job.status.SkipCount++
 		s.mu.Unlock()
@@ -213,20 +204,30 @@ func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
 	done, spec := job.done, job.spec
 	s.mu.Unlock()
 	_ = s.persist()
+	if ctx.Err() != nil {
+		s.mu.Lock()
+		job.running, job.status.Running = false, false
+		s.mu.Unlock()
+		close(done)
+		return
+	}
 	go s.invoke(ctx, job, spec, done)
 }
 
 func (s *Scheduler) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, done chan struct{}) {
 	defer close(done)
 	err := s.call(ctx, spec)
-	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	interrupted := err != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+	if interrupted {
 		err = nil
 	}
 	s.mu.Lock()
 	job.status.LastFinish = time.Now().UTC()
-	job.status.LastError = ""
-	if err != nil {
-		job.status.LastError = summarize(err)
+	if !interrupted {
+		job.status.LastError = ""
+		if err != nil {
+			job.status.LastError = summarize(err)
+		}
 	}
 	s.mu.Unlock()
 	if err != nil && s.onError != nil {
@@ -245,6 +246,19 @@ func (s *Scheduler) call(ctx context.Context, spec JobSpec) (err error) {
 		}
 	}()
 	return s.run(ctx, cloneJob(spec))
+}
+
+func cloneJob(job JobSpec) JobSpec {
+	job.Name = strings.TrimSpace(job.Name)
+	if job.Payload == nil {
+		return job
+	}
+	payload := make(map[string]any, len(job.Payload))
+	for k, v := range job.Payload {
+		payload[k] = v
+	}
+	job.Payload = payload
+	return job
 }
 
 func (s *Scheduler) waitIdle(job *jobRuntime) {
@@ -268,25 +282,12 @@ func (s *Scheduler) persist() error {
 	return saveState(s.path, state)
 }
 
-func cloneJob(job JobSpec) JobSpec {
-	job.Name = strings.TrimSpace(job.Name)
-	if job.Payload == nil {
-		return job
-	}
-	payload := make(map[string]any, len(job.Payload))
-	for k, v := range job.Payload {
-		payload[k] = v
-	}
-	job.Payload = payload
-	return job
-}
-
 func summarize(err error) string {
-	if msg := err.Error(); len(msg) > maxErrorLen {
+	msg := err.Error()
+	if len(msg) > maxErrorLen {
 		return msg[:maxErrorLen]
-	} else {
-		return msg
 	}
+	return msg
 }
 
 func loadState(path string) (diskState, error) {
