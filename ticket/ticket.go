@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,15 +18,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const (
-	StatusPending  = "pending"
-	StatusApproved = "approved"
-	StatusRejected = "rejected"
-	storeFileMode  = 0o600
-	eventApproved  = "ticket.approved"
-	eventRejected  = "ticket.rejected"
+	StatusPending, StatusApproved, StatusRejected = "pending", "approved", "rejected"
+	eventApproved, eventRejected, timeLayout      = "ticket.approved", "ticket.rejected", time.RFC3339Nano
+	selectTicket                                  = `SELECT id, approver_role, summary, snapshot, status, decided_by, decision_note, created_at, updated_at FROM tickets`
 )
 
 // Config is the pure Go configuration for the ticket subsystem.
@@ -47,39 +47,48 @@ type EventSink interface {
 
 // Ticket is a generic approval record. ID and Snapshot are immutable after create.
 type Ticket struct {
-	ID           string         `json:"id"`
-	ApproverRole string         `json:"approver_role"`
-	Summary      string         `json:"summary"`
-	Snapshot     map[string]any `json:"snapshot"`
-	Status       string         `json:"status"`
-	DecidedBy    string         `json:"decided_by"`
-	DecisionNote string         `json:"decision_note"`
-	CreatedAt    time.Time      `json:"created_at"`
-	UpdatedAt    time.Time      `json:"updated_at"`
+	ID, ApproverRole, Summary, Status, DecidedBy, DecisionNote string
+	Snapshot                                                   map[string]any
+	CreatedAt, UpdatedAt                                       time.Time
 }
 
-type diskState struct {
-	Tickets []Ticket `json:"tickets"`
-}
-
-// Service stores tickets in an atomic JSON file and emits decision events.
+// Service stores tickets in SQLite and emits decision events.
 type Service struct {
-	path   string
+	db     *sql.DB
 	events EventSink
-	mu     sync.RWMutex
-	state  diskState
+	mu     sync.Mutex
 }
 
-// Open loads or creates the ticket store at cfg.DBPath.
+// Open opens or creates the SQLite ticket store at cfg.DBPath.
 func Open(cfg Config, events EventSink) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	state, err := loadState(cfg.DBPath)
+	path := strings.TrimSpace(cfg.DBPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}
-	return &Service{path: cfg.DBPath, events: events, state: state}, nil
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, approver_role TEXT NOT NULL, summary TEXT NOT NULL, snapshot TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL, decision_note TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, name TEXT NOT NULL, actor_id TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(ticket_id) REFERENCES tickets(id));`)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_ = os.Chmod(path, 0o600)
+	return &Service{db: db, events: events}, nil
+}
+
+// Close releases the SQLite handle.
+func (s *Service) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
 }
 
 // Create records a pending ticket with an isolated copy of snapshot.
@@ -95,16 +104,24 @@ func (s *Service) Create(approverRole, summary string, snapshot map[string]any) 
 	if err != nil {
 		return nil, fmt.Errorf("snapshot is not serializable")
 	}
-	now := time.Now().UTC()
-	item := Ticket{
-		ID: id, ApproverRole: approverRole, Summary: strings.TrimSpace(summary),
-		Snapshot: snap, Status: StatusPending, CreatedAt: now, UpdatedAt: now,
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot is not serializable")
 	}
+	now := time.Now().UTC()
+	item := Ticket{ID: id, ApproverRole: approverRole, Summary: strings.TrimSpace(summary), Snapshot: snap, Status: StatusPending, CreatedAt: now, UpdatedAt: now}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := cloneState(s.state)
-	next.Tickets = append(next.Tickets, item)
-	if err := s.commitLocked(next); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(`INSERT INTO tickets(id, approver_role, summary, snapshot, status, decided_by, decision_note, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		item.ID, item.ApproverRole, item.Summary, string(raw), item.Status, "", "", now.Format(timeLayout), now.Format(timeLayout)); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	out := cloneTicket(item)
@@ -113,32 +130,38 @@ func (s *Service) Create(approverRole, summary string, snapshot map[string]any) 
 
 // Get returns a copy of the ticket identified by id.
 func (s *Service) Get(id string) (*Ticket, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	i := s.indexLocked(id)
-	if i < 0 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, err := scanTicket(s.db.QueryRow(selectTicket+` WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("ticket not found")
 	}
-	out := cloneTicket(s.state.Tickets[i])
+	if err != nil {
+		return nil, err
+	}
+	out := cloneTicket(item)
 	return &out, nil
 }
 
 // List returns tickets filtered by status and/or approver role. Empty filters match all.
 func (s *Service) List(status, approverRole string) ([]Ticket, error) {
 	status, approverRole = strings.TrimSpace(status), strings.TrimSpace(approverRole)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]Ticket, 0, len(s.state.Tickets))
-	for _, item := range s.state.Tickets {
-		if status != "" && item.Status != status {
-			continue
-		}
-		if approverRole != "" && item.ApproverRole != approverRole {
-			continue
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(selectTicket+` WHERE (? = '' OR status = ?) AND (? = '' OR approver_role = ?) ORDER BY created_at, id`, status, status, approverRole, approverRole)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]Ticket, 0)
+	for rows.Next() {
+		item, err := scanTicket(rows)
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, cloneTicket(item))
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // Approve marks a pending ticket approved and publishes ticket.approved.
@@ -156,32 +179,46 @@ func (s *Service) decide(ctx context.Context, ticketID, actorID string, actorRol
 		return nil, fmt.Errorf("actor_id is required")
 	}
 	s.mu.Lock()
-	i := s.indexLocked(ticketID)
-	if i < 0 {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("ticket not found")
-	}
-	current := s.state.Tickets[i]
-	if current.Status != StatusPending {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("ticket is not pending")
-	}
-	if !hasRole(actorRoles, current.ApproverRole) {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("actor role does not match approver_role")
-	}
-	nextItem := cloneTicket(current)
-	nextItem.Status = status
-	nextItem.DecidedBy = actorID
-	nextItem.DecisionNote = note
-	nextItem.UpdatedAt = time.Now().UTC()
-	next := cloneState(s.state)
-	next.Tickets[i] = nextItem
-	if err := s.commitLocked(next); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
-	out := cloneTicket(nextItem)
+	abort := func(err error) (*Ticket, error) {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return nil, err
+	}
+	item, err := scanTicket(tx.QueryRow(selectTicket+` WHERE id = ?`, ticketID))
+	if err == sql.ErrNoRows {
+		return abort(fmt.Errorf("ticket not found"))
+	}
+	if err != nil {
+		return abort(err)
+	}
+	if item.Status != StatusPending {
+		return abort(fmt.Errorf("ticket is not pending"))
+	}
+	if !hasRole(actorRoles, item.ApproverRole) {
+		return abort(fmt.Errorf("actor role does not match approver_role"))
+	}
+	now := time.Now().UTC()
+	res, err := tx.Exec(`UPDATE tickets SET status=?, decided_by=?, decision_note=?, updated_at=? WHERE id=? AND status=?`, status, actorID, note, now.Format(timeLayout), ticketID, StatusPending)
+	if err != nil {
+		return abort(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return abort(fmt.Errorf("ticket is not pending"))
+	}
+	if _, err := tx.Exec(`INSERT INTO ticket_events(ticket_id, name, actor_id, note, created_at) VALUES(?,?,?,?,?)`, ticketID, event, actorID, note, now.Format(timeLayout)); err != nil {
+		return abort(err)
+	}
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	item.Status, item.DecidedBy, item.DecisionNote, item.UpdatedAt = status, actorID, note, now
+	out := cloneTicket(item)
 	s.mu.Unlock()
 	if s.events != nil {
 		if err := s.events.Publish(ctx, event, out.ID, eventPayload(out)); err != nil {
@@ -191,21 +228,25 @@ func (s *Service) decide(ctx context.Context, ticketID, actorID string, actorRol
 	return &out, nil
 }
 
-func (s *Service) commitLocked(next diskState) error {
-	if err := saveState(s.path, next); err != nil {
-		return err
-	}
-	s.state = next
-	return nil
-}
+type rowScanner interface{ Scan(dest ...any) error }
 
-func (s *Service) indexLocked(id string) int {
-	for i, item := range s.state.Tickets {
-		if item.ID == id {
-			return i
-		}
+func scanTicket(row rowScanner) (Ticket, error) {
+	var item Ticket
+	var snap, created, updated string
+	if err := row.Scan(&item.ID, &item.ApproverRole, &item.Summary, &snap, &item.Status, &item.DecidedBy, &item.DecisionNote, &created, &updated); err != nil {
+		return Ticket{}, err
 	}
-	return -1
+	decoded, err := decodeMap([]byte(snap))
+	if err != nil {
+		return Ticket{}, err
+	}
+	item.Snapshot = decoded
+	item.CreatedAt, err = time.Parse(timeLayout, created)
+	if err != nil {
+		return Ticket{}, err
+	}
+	item.UpdatedAt, err = time.Parse(timeLayout, updated)
+	return item, err
 }
 
 func hasRole(roles []string, want string) bool {
@@ -219,27 +260,10 @@ func hasRole(roles []string, want string) bool {
 }
 
 func eventPayload(item Ticket) map[string]any {
-	return map[string]any{
-		"ticket_id":     item.ID,
-		"status":        item.Status,
-		"decided_by":    item.DecidedBy,
-		"decision_note": item.DecisionNote,
-		"snapshot":      mustCloneMap(item.Snapshot),
-	}
+	return map[string]any{"ticket_id": item.ID, "status": item.Status, "decided_by": item.DecidedBy, "decision_note": item.DecisionNote, "snapshot": mustCloneMap(item.Snapshot)}
 }
 
-func cloneTicket(item Ticket) Ticket {
-	item.Snapshot = mustCloneMap(item.Snapshot)
-	return item
-}
-
-func cloneState(state diskState) diskState {
-	out := diskState{Tickets: make([]Ticket, len(state.Tickets))}
-	for i, item := range state.Tickets {
-		out.Tickets[i] = cloneTicket(item)
-	}
-	return out
-}
+func cloneTicket(item Ticket) Ticket { item.Snapshot = mustCloneMap(item.Snapshot); return item }
 
 func cloneMap(in map[string]any) (map[string]any, error) {
 	if in == nil {
@@ -277,46 +301,4 @@ func randomHex(n int) (string, error) {
 	buf := make([]byte, n)
 	_, err := rand.Read(buf)
 	return hex.EncodeToString(buf), err
-}
-
-func loadState(path string) (diskState, error) {
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return diskState{Tickets: []Ticket{}}, nil
-	}
-	if err != nil {
-		return diskState{}, err
-	}
-	var state diskState
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&state); err != nil {
-		return diskState{}, err
-	}
-	if state.Tickets == nil {
-		state.Tickets = []Ticket{}
-	}
-	return state, nil
-}
-
-func saveState(path string, state diskState) error {
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, storeFileMode); err != nil {
-		return err
-	}
-	err = os.Chmod(tmp, storeFileMode)
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
-	}
-	return err
 }
