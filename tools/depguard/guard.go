@@ -381,6 +381,7 @@ func scanEnvReads(module, dir string) ([]Finding, error) {
 				Detail: fmt.Sprintf("peer subsystem must not read environment via os.%s", name),
 			})
 		}
+		skip := skippedEnvIdents(file)
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.SelectorExpr:
@@ -388,11 +389,14 @@ func scanEnvReads(module, dir string) ([]Finding, error) {
 				if ok && osNames[ident.Name] && isEnvRead(node.Sel.Name) {
 					record(node.Sel.Name)
 				}
-			case *ast.CallExpr:
-				ident, ok := node.Fun.(*ast.Ident)
-				if ok && dotImported && isEnvRead(ident.Name) {
-					record(ident.Name)
+			case *ast.Ident:
+				if !dotImported || !isEnvRead(node.Name) {
+					return true
 				}
+				if _, ignored := skip[node]; ignored {
+					return true
+				}
+				record(node.Name)
 			}
 			return true
 		})
@@ -430,6 +434,54 @@ func isEnvRead(name string) bool {
 	default:
 		return false
 	}
+}
+
+// skippedEnvIdents marks identifier nodes that are declarations, selector
+// members, or composite-literal keys. Dot-import checks ignore those so
+// x.Getenv and struct fields named Getenv are not treated as os.Getenv.
+func skippedEnvIdents(file *ast.File) map[*ast.Ident]struct{} {
+	skip := map[*ast.Ident]struct{}{}
+	mark := func(idents ...*ast.Ident) {
+		for _, ident := range idents {
+			if ident != nil {
+				skip[ident] = struct{}{}
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			mark(node.Sel)
+		case *ast.KeyValueExpr:
+			if ident, ok := node.Key.(*ast.Ident); ok {
+				mark(ident)
+			}
+		case *ast.FuncDecl:
+			mark(node.Name)
+		case *ast.Field:
+			mark(node.Names...)
+		case *ast.ValueSpec:
+			mark(node.Names...)
+		case *ast.TypeSpec:
+			mark(node.Name)
+		case *ast.AssignStmt:
+			if node.Tok == token.DEFINE {
+				for _, lhs := range node.Lhs {
+					if ident, ok := lhs.(*ast.Ident); ok {
+						mark(ident)
+					}
+				}
+			}
+		case *ast.LabeledStmt:
+			mark(node.Label)
+		case *ast.BranchStmt:
+			mark(node.Label)
+		case *ast.ImportSpec:
+			mark(node.Name)
+		}
+		return true
+	})
+	return skip
 }
 
 // FindRoot walks upward from start until go.work is found.
