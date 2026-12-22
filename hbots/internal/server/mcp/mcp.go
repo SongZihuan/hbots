@@ -13,16 +13,22 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 )
 
-const protocolVersion = "2025-11-25"
+const (
+	protocolVersion = "2025-11-25"
+	sessionTTL      = 30 * time.Minute
+	maxSessions     = 256
+)
 
 var (
 	allowedRE = regexp.MustCompile(`allowed\s*=\s*\[([^\]]*)\]`)
-	roleRE    = regexp.MustCompile(`(?:^|[^\w])role\s*=\s*"([^"]+)"`)
-	quotedRE  = regexp.MustCompile(`"([^"]+)"`)
+	roleRE    = regexp.MustCompile(`(?:^|[^\w])role\s*=\s*["']([^"']+)["']`)
+	quotedRE  = regexp.MustCompile(`["']([^"']+)["']`)
+	guardDef  = regexp.MustCompile(`(?m)^def (guard[\w]*)\(`)
 )
 
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
@@ -30,12 +36,12 @@ type Handler struct {
 	gate         gate.Gate
 	pipelinesDir string
 	mu           sync.Mutex
-	sessions     map[string]struct{}
+	sessions     map[string]time.Time
 }
 
 // New returns an MCP handler that forwards tools to g and discovers pipelines in dir.
 func New(g gate.Gate, pipelinesDir string) *Handler {
-	return &Handler{gate: g, pipelinesDir: pipelinesDir, sessions: map[string]struct{}{}}
+	return &Handler{gate: g, pipelinesDir: pipelinesDir, sessions: map[string]time.Time{}}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +102,8 @@ func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[strin
 		_, _ = rand.Read(b[:])
 		sid := hex.EncodeToString(b[:])
 		h.mu.Lock()
-		h.sessions[sid] = struct{}{}
+		h.pruneSessionsLocked(time.Now())
+		h.sessions[sid] = time.Now()
 		h.mu.Unlock()
 		w.Header().Set("MCP-Session-Id", sid)
 	}
@@ -193,12 +200,7 @@ func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[strin
 		if name == "" {
 			continue
 		}
-		if kind == string(gate.KindQuery) {
-			_, qerr := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: name, Inputs: map[string]any{}, Secrets: secrets})
-			if errors.Is(qerr, gate.ErrUnauthorized) || errors.Is(qerr, gate.ErrForbidden) {
-				continue
-			}
-		} else if !h.commandVisible(name, file, id, roles) {
+		if !h.pipelineVisible(name, file, id, roles) {
 			continue
 		}
 		out[name] = kind
@@ -206,15 +208,15 @@ func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[strin
 	return out, nil
 }
 
-func (h *Handler) commandVisible(name, file, id string, roles []string) bool {
+func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	if file == "" {
 		file = name + ".star"
 	}
 	raw, err := os.ReadFile(filepath.Join(h.pipelinesDir, filepath.Base(file)))
 	if err != nil {
-		return true
+		return false
 	}
-	src := string(raw)
+	src := guardSource(string(raw))
 	if m := roleRE.FindStringSubmatch(src); len(m) == 2 && !contains(roles, m[1]) {
 		return false
 	}
@@ -222,7 +224,11 @@ func (h *Handler) commandVisible(name, file, id string, roles []string) bool {
 	if len(m) != 2 {
 		return true
 	}
-	for _, item := range quotedRE.FindAllStringSubmatch(m[1], -1) {
+	names := quotedRE.FindAllStringSubmatch(m[1], -1)
+	if len(names) == 0 {
+		return false
+	}
+	for _, item := range names {
 		if item[1] == "*" || item[1] == id {
 			return true
 		}
@@ -231,6 +237,23 @@ func (h *Handler) commandVisible(name, file, id string, roles []string) bool {
 		}
 	}
 	return false
+}
+
+func guardSource(src string) string {
+	idxs := guardDef.FindAllStringIndex(src, -1)
+	if len(idxs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, idx := range idxs {
+		rest := src[idx[0]:]
+		if next := strings.Index(rest[1:], "\ndef "); next >= 0 {
+			rest = rest[:next+1]
+		}
+		b.WriteString(rest)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func toolSchema(name string, visible map[string]string, kind gate.PipelineKind) map[string]any {
@@ -246,8 +269,31 @@ func toolSchema(name string, visible map[string]string, kind gate.PipelineKind) 
 func (h *Handler) knownSession(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, ok := h.sessions[id]
-	return id != "" && ok
+	seen, ok := h.sessions[id]
+	if id == "" || !ok || time.Since(seen) > sessionTTL {
+		delete(h.sessions, id)
+		return false
+	}
+	h.sessions[id] = time.Now()
+	return true
+}
+
+func (h *Handler) pruneSessionsLocked(now time.Time) {
+	for id, seen := range h.sessions {
+		if now.Sub(seen) > sessionTTL {
+			delete(h.sessions, id)
+		}
+	}
+	for len(h.sessions) >= maxSessions {
+		var oldest string
+		var oldestAt time.Time
+		for id, seen := range h.sessions {
+			if oldest == "" || seen.Before(oldestAt) {
+				oldest, oldestAt = id, seen
+			}
+		}
+		delete(h.sessions, oldest)
+	}
 }
 
 func (h *Handler) dropSession(w http.ResponseWriter, r *http.Request) {
