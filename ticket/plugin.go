@@ -51,11 +51,10 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 		}
 		return map[string]any{"tickets": out}, err
 	default:
-		actor := cfg(spec, state, "actor_id")
-		if actor == "" && state != nil && state.Run != nil {
-			actor = state.Run.ActorID
+		actor, roles := verifiedActor(ctx, state)
+		if actor == "" {
+			return nil, fmt.Errorf("authenticated actor is required")
 		}
-		roles := rolesOf(first(spec, state, "actor_roles"))
 		id, note := cfg(spec, state, "id"), cfg(spec, state, "note")
 		var item *Ticket
 		var err error
@@ -75,18 +74,28 @@ func ticketOut(item *Ticket) map[string]any {
 	return map[string]any{"id": item.ID, "status": item.Status, "approver_role": item.ApproverRole, "summary": item.Summary, "snapshot": item.Snapshot, "decided_by": item.DecidedBy}
 }
 
-func rolesOf(v any) []string {
-	if items, ok := v.([]string); ok {
-		return items
+func verifiedActor(ctx context.Context, state *contract.StepState) (string, []string) {
+	if state == nil {
+		return "", nil
 	}
-	raw, _ := v.([]any)
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
+	actor := ""
+	if state.Vars != nil {
+		actor, _ = state.Vars.Get(ctx, "runner", "actor_id")
+	}
+	if actor == "" && state.Run != nil {
+		actor = strings.TrimSpace(state.Run.ActorID)
+	}
+	roles := []string{}
+	if state.Vars != nil {
+		if raw, err := state.Vars.Get(ctx, "runner", "actor_roles"); err == nil {
+			for _, role := range strings.Split(raw, ",") {
+				if role = strings.TrimSpace(role); role != "" {
+					roles = append(roles, role)
+				}
+			}
 		}
 	}
-	return out
+	return strings.TrimSpace(actor), roles
 }
 
 func cfg(spec contract.StepSpec, state *contract.StepState, key string) string {

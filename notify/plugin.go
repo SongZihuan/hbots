@@ -49,20 +49,60 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 		}
 		return map[string]any{"ok": true, "to": to, "kind": kind}, nil
 	}
-	if to == "" && state != nil && state.Run != nil {
-		to = state.Run.ActorID
+	actor, roles := verifiedActor(ctx, state)
+	if actor == "" {
+		return nil, fmt.Errorf("authenticated actor is required")
 	}
-	q := ListQuery{}
-	if role, ok := strings.CutPrefix(to, "role:"); ok {
-		q.Role = role
-	} else {
-		q.UserID = strings.TrimPrefix(to, "user:")
+	q := ListQuery{UserID: actor}
+	if to != "" {
+		if role, ok := strings.CutPrefix(to, "role:"); ok {
+			if !contains(roles, role) {
+				return nil, fmt.Errorf("actor %q cannot pull role inbox %q", actor, role)
+			}
+			q = ListQuery{Role: role}
+		} else if id := strings.TrimPrefix(to, "user:"); id != actor {
+			return nil, fmt.Errorf("actor %q cannot pull inbox %q", actor, to)
+		}
 	}
 	items, err := s.svc.List(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"messages": items}, nil
+}
+
+func verifiedActor(ctx context.Context, state *contract.StepState) (string, []string) {
+	if state == nil {
+		return "", nil
+	}
+	actor := ""
+	if state.Vars != nil {
+		actor, _ = state.Vars.Get(ctx, "runner", "actor_id")
+	}
+	if actor == "" && state.Run != nil {
+		actor = state.Run.ActorID
+	}
+	var roles []string
+	if state.Vars != nil {
+		if raw, err := state.Vars.Get(ctx, "runner", "actor_roles"); err == nil {
+			for _, role := range strings.Split(raw, ",") {
+				if role = strings.TrimSpace(role); role != "" {
+					roles = append(roles, role)
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(actor), roles
+}
+
+func contains(items []string, want string) bool {
+	want = strings.TrimSpace(want)
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
 }
 
 func cfg(spec contract.StepSpec, state *contract.StepState, key string) string {
