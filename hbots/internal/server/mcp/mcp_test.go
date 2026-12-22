@@ -76,4 +76,11 @@ def run(ctx, inputs, env):
 	if !h.pipelineVisible("seq", "seq.star", "lead", []string{"admin", "ops-approver"}) {
 		t.Fatal("identity matching every sequential check should see the pipeline")
 	}
+	msg := "def guard(ctx, inputs, env):\n    env.auth.verify(role = \"admin\")\n    env.auth.verify(allowed = [\"role:ops-approver\"])\n    ctx.assert(True, \"if admin else bot\")\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "msg.star"), []byte(msg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if h.pipelineVisible("msg", "msg.star", "admin", []string{"admin"}) {
+		t.Fatal("message text must not turn sequential checks into alternatives")
+	}
 }
