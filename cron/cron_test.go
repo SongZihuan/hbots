@@ -303,6 +303,44 @@ func TestCancelledContextDoesNotStartJobs(t *testing.T) {
 	}
 }
 
+func TestShutdownCancelKeepsPriorFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.json")
+	var runs atomic.Int32
+	started := make(chan struct{})
+	sched, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{{Name: "poll", Interval: 20 * time.Millisecond, Immediate: true}},
+		Runner: func(ctx context.Context, _ cron.JobSpec) error {
+			n := runs.Add(1)
+			if n == 1 {
+				return errors.New("boom")
+			}
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second run did not start")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if st := jobStatus(sched, "poll"); st.LastError != "boom" {
+		t.Fatalf("prior failure cleared: %#v", st)
+	}
+}
+
 func TestRunWaitsForErrorCallbackCleanup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cron.json")
 	started := make(chan struct{})
