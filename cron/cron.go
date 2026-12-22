@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	cronv3 "github.com/robfig/cron/v3"
 	_ "modernc.org/sqlite"
 )
 
@@ -24,6 +25,7 @@ const storeFileMode, maxErrorLen = 0o600, 256
 
 type JobSpec struct {
 	Name      string
+	Schedule  string
 	Interval  time.Duration
 	Immediate bool
 	Payload   map[string]any
@@ -37,6 +39,7 @@ type EventSink = Runner
 type Config struct {
 	DBPath       string
 	SyncInterval time.Duration
+	Location     *time.Location
 	Jobs         []JobSpec
 	Runner       Runner
 	OnError      func(JobSpec, error)
@@ -51,16 +54,22 @@ type JobStatus struct {
 	Running     bool      `json:"-"`
 }
 
+type intervalSchedule time.Duration
+
+func (d intervalSchedule) Next(t time.Time) time.Time { return t.Add(time.Duration(d)) }
+
 type jobRuntime struct {
-	spec    JobSpec
-	status  JobStatus
-	running bool
-	done    chan struct{}
+	spec     JobSpec
+	schedule cronv3.Schedule
+	status   JobStatus
+	running  bool
+	done     chan struct{}
 }
 
 type Scheduler struct {
 	db        *sql.DB
 	syncEvery time.Duration
+	loc       *time.Location
 	run       Runner
 	onError   func(JobSpec, error)
 	mu        sync.Mutex
@@ -82,8 +91,8 @@ func (c Config) Validate() error {
 		if name == "" {
 			return fmt.Errorf("job name is required")
 		}
-		if job.Interval <= 0 {
-			return fmt.Errorf("job %q interval must be > 0, got %s", name, job.Interval)
+		if _, err := parseJobSchedule(job, time.Local); err != nil {
+			return err
 		}
 		if _, dup := seen[name]; dup {
 			return fmt.Errorf("duplicate job name %q", name)
@@ -105,7 +114,11 @@ func New(cfg Config) (*Scheduler, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Scheduler{db: db, syncEvery: cfg.SyncInterval, run: cfg.Runner, onError: cfg.OnError}
+	loc := cfg.Location
+	if loc == nil {
+		loc = time.Local
+	}
+	s := &Scheduler{db: db, syncEvery: cfg.SyncInterval, loc: loc, run: cfg.Runner, onError: cfg.OnError}
 	if err := s.syncJobs(cfg.Jobs); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -138,7 +151,7 @@ func (s *Scheduler) Status() []JobStatus {
 	return out
 }
 
-// Run starts job timers until ctx is cancelled, then waits for in-flight jobs and returns nil.
+// Run starts the cron engine until ctx is cancelled, then waits for in-flight jobs and returns nil.
 func (s *Scheduler) Run(ctx context.Context) error {
 	s.mu.Lock()
 	if s.started {
@@ -149,35 +162,35 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.started = false; s.mu.Unlock() }()
 
-	var wg sync.WaitGroup
-	for _, job := range s.jobs {
-		wg.Add(1)
-		go func(j *jobRuntime) { defer wg.Done(); s.loop(ctx, j) }(job)
+	if ctx.Err() != nil {
+		return nil
 	}
+	engine := cronv3.New(cronv3.WithLocation(s.loc), cronv3.WithLogger(cronv3.DiscardLogger))
+	for _, job := range s.jobs {
+		j := job
+		engine.Schedule(j.schedule, cronv3.FuncJob(func() { s.tryStart(ctx, j) }))
+	}
+	for _, job := range s.jobs {
+		if job.spec.Immediate {
+			s.tryStart(ctx, job)
+		}
+	}
+	engine.Start()
+
+	var wg sync.WaitGroup
 	if s.syncEvery > 0 {
 		wg.Add(1)
 		go func() { defer wg.Done(); s.syncLoop(ctx) }()
 	}
+	<-ctx.Done()
+	stopped := engine.Stop()
+	for _, job := range s.jobs {
+		s.waitIdle(job)
+	}
+	<-stopped.Done()
 	wg.Wait()
 	_ = s.persist()
 	return nil
-}
-
-func (s *Scheduler) loop(ctx context.Context, job *jobRuntime) {
-	if job.spec.Immediate {
-		s.tryStart(ctx, job)
-	}
-	ticker := time.NewTicker(job.spec.Interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			s.waitIdle(job)
-			return
-		case <-ticker.C:
-			s.tryStart(ctx, job)
-		}
-	}
 }
 
 func (s *Scheduler) syncLoop(ctx context.Context) {
@@ -258,6 +271,7 @@ func (s *Scheduler) call(ctx context.Context, spec JobSpec) (err error) {
 
 func cloneJob(job JobSpec) JobSpec {
 	job.Name = strings.TrimSpace(job.Name)
+	job.Schedule = strings.TrimSpace(job.Schedule)
 	if job.Payload == nil {
 		return job
 	}
@@ -326,12 +340,16 @@ func openDB(path string) (*sql.DB, error) {
 	for _, p := range []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA busy_timeout=5000;",
-		`CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, interval_ns INTEGER NOT NULL, immediate INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '{}', last_run TEXT NOT NULL DEFAULT '', last_finish TEXT NOT NULL DEFAULT '', next_run TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', skip_count INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, interval_ns INTEGER NOT NULL, schedule TEXT NOT NULL DEFAULT '', immediate INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '{}', last_run TEXT NOT NULL DEFAULT '', last_finish TEXT NOT NULL DEFAULT '', next_run TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', skip_count INTEGER NOT NULL DEFAULT 0)`,
 	} {
 		if _, err := db.Exec(p); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
+	}
+	if _, err := db.Exec(`ALTER TABLE jobs ADD COLUMN schedule TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		_ = db.Close()
+		return nil, err
 	}
 	if err := chmodStore(path); err != nil {
 		_ = db.Close()
@@ -356,16 +374,21 @@ func (s *Scheduler) syncJobs(jobs []JobSpec) error {
 	}
 	for _, job := range jobs {
 		spec := cloneJob(job)
+		sched, err := parseJobSchedule(spec, s.loc)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		st := JobStatus{Name: spec.Name}
 		var lastRun, lastFinish string
-		err := tx.QueryRow(`SELECT last_run, last_finish, last_error, skip_count FROM jobs WHERE name=?`, spec.Name).
+		err = tx.QueryRow(`SELECT last_run, last_finish, last_error, skip_count FROM jobs WHERE name=?`, spec.Name).
 			Scan(&lastRun, &lastFinish, &st.LastError, &st.SkipCount)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			_ = tx.Rollback()
 			return err
 		}
 		st.LastTrigger, st.LastFinish = parseTime(lastRun), parseTime(lastFinish)
-		rt := &jobRuntime{spec: spec, status: st}
+		rt := &jobRuntime{spec: spec, schedule: sched, status: st}
 		payload, err := json.Marshal(spec.Payload)
 		if err != nil {
 			_ = tx.Rollback()
@@ -375,9 +398,9 @@ func (s *Scheduler) syncJobs(jobs []JobSpec) error {
 		if spec.Immediate {
 			imm = 1
 		}
-		if _, err := tx.Exec(`INSERT INTO jobs (name, interval_ns, immediate, payload, last_run, last_finish, next_run, last_error, skip_count) VALUES (?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(name) DO UPDATE SET interval_ns=excluded.interval_ns, immediate=excluded.immediate, payload=excluded.payload`,
-			spec.Name, int64(spec.Interval), imm, string(payload), fmtTime(st.LastTrigger), fmtTime(st.LastFinish), nextRun(rt), st.LastError, st.SkipCount); err != nil {
+		if _, err := tx.Exec(`INSERT INTO jobs (name, interval_ns, schedule, immediate, payload, last_run, last_finish, next_run, last_error, skip_count) VALUES (?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(name) DO UPDATE SET interval_ns=excluded.interval_ns, schedule=excluded.schedule, immediate=excluded.immediate, payload=excluded.payload`,
+			spec.Name, int64(spec.Interval), spec.Schedule, imm, string(payload), fmtTime(st.LastTrigger), fmtTime(st.LastFinish), nextRun(rt), st.LastError, st.SkipCount); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -386,12 +409,60 @@ func (s *Scheduler) syncJobs(jobs []JobSpec) error {
 	return tx.Commit()
 }
 
-func nextRun(job *jobRuntime) string {
-	base := job.status.LastTrigger
-	if base.IsZero() {
-		base = time.Now().UTC()
+func parseJobSchedule(job JobSpec, loc *time.Location) (cronv3.Schedule, error) {
+	name := strings.TrimSpace(job.Name)
+	spec := strings.TrimSpace(job.Schedule)
+	if spec == "" {
+		if job.Interval <= 0 {
+			return nil, fmt.Errorf("job %q needs schedule or interval > 0, got %s", name, job.Interval)
+		}
+		return intervalSchedule(job.Interval), nil
 	}
-	return fmtTime(base.Add(job.spec.Interval))
+	if err := checkEvery(spec); err != nil {
+		return nil, fmt.Errorf("job %q schedule: %w", name, err)
+	}
+	sched, err := cronv3.ParseStandard(spec)
+	if err != nil {
+		return nil, fmt.Errorf("job %q schedule: %w", name, err)
+	}
+	if ss, ok := sched.(*cronv3.SpecSchedule); ok && !hasExplicitTZ(spec) {
+		ss.Location = loc
+	}
+	return sched, nil
+}
+
+func hasExplicitTZ(spec string) bool {
+	return strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=")
+}
+
+func checkEvery(spec string) error {
+	body := spec
+	if hasExplicitTZ(spec) {
+		i := strings.IndexByte(spec, ' ')
+		if i < 0 {
+			return nil
+		}
+		body = strings.TrimSpace(spec[i:])
+	}
+	const prefix = "@every "
+	if !strings.HasPrefix(body, prefix) {
+		return nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(body[len(prefix):]))
+	if err != nil {
+		return err
+	}
+	if d <= 0 {
+		return fmt.Errorf("@every duration must be > 0")
+	}
+	return nil
+}
+
+func nextRun(job *jobRuntime) string {
+	if job.schedule == nil {
+		return ""
+	}
+	return fmtTime(job.schedule.Next(time.Now()))
 }
 
 func fmtTime(t time.Time) string {
