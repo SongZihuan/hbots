@@ -128,16 +128,17 @@ func TestInboxReloadRestoresState(t *testing.T) {
 	if err := svc.MarkRead(ctx, "alice", items[0].Seq); err != nil {
 		t.Fatalf("MarkRead: %v", err)
 	}
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatalf("Stat %s: %v", name, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s perm = %o, want 0600", name, info.Mode().Perm())
+		}
+	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("Stat: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
 	}
 
 	reloaded, err := notify.Open(notify.Config{DBPath: path})
