@@ -386,6 +386,23 @@ func assertOwnerOnly(t *testing.T, path string) {
 	}
 }
 
+func TestOpenRejectsDirectoryWithoutChangingMode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ticket.db")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := ticket.Open(ticket.Config{DBPath: dir}, nil); err == nil {
+		t.Fatal("expected Open on a directory to fail")
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("directory mode changed to %o", info.Mode().Perm())
+	}
+}
+
 func TestReopenKeepsLiveStoreUsable(t *testing.T) {
 	svc, path := openService(t, nil)
 	created, err := svc.Create("ops", "live reopen", map[string]any{"head_sha": "abc"})
