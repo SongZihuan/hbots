@@ -131,6 +131,28 @@ func Builtins() []BuiltinEntry {
 	}
 }
 
+// Assemble applies catalog-level cross-plugin bindings after plugins are loaded.
+// PluginHost itself does not inspect or wire business contracts.
+func Assemble(loaded []plugin.Plugin) {
+	var notifier plugin.Notifier
+	for _, p := range loaded {
+		if provider, ok := p.(plugin.NotifierProvider); ok && provider != nil {
+			if n := provider.Notifier(); n != nil {
+				notifier = n
+				break
+			}
+		}
+	}
+	if notifier == nil {
+		return
+	}
+	for _, p := range loaded {
+		if consumer, ok := p.(plugin.NotifierConsumer); ok && consumer != nil {
+			consumer.SetNotifier(notifier)
+		}
+	}
+}
+
 func decodeAndValidate[T any](raw map[string]any, decode DecodeFunc, defaults T, validate func(T) error) (T, error) {
 	out := defaults
 	if raw != nil && decode != nil {
