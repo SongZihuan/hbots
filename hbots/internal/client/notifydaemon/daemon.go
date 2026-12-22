@@ -1,0 +1,259 @@
+// Package notifydaemon implements a zero-dependency local Inbox polling daemon
+// that triggers OS notifications with persistent 0600 deduplication state.
+package notifydaemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
+)
+
+const (
+	DefaultInterval = 15 * time.Second
+	stateDirMode    = 0o700
+	stateFileMode   = 0o600
+)
+
+type InboxPuller interface {
+	PullInbox(context.Context) (gateway.Inbox, error)
+}
+type Notifier interface {
+	Notify(ctx context.Context, title, body string) error
+}
+type Options struct {
+	Puller    InboxPuller
+	Notifier  Notifier
+	StatePath string
+	Interval  time.Duration
+	Once      bool
+	Stderr    io.Writer
+}
+
+func DefaultNotifier(stderr io.Writer) Notifier {
+	if runtime.GOOS == "darwin" {
+		return &OSAScriptNotifier{}
+	}
+	return &StderrNotifier{Writer: stderr}
+}
+
+// OSAScriptArgs passes title and body strictly via argv, never into script text.
+func OSAScriptArgs(title, body string) []string {
+	return []string{"-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", strings.ReplaceAll(title, "\x00", ""), strings.ReplaceAll(body, "\x00", "")}
+}
+
+type OSAScriptNotifier struct {
+	run func(ctx context.Context, name string, args ...string) error
+}
+
+func (n *OSAScriptNotifier) Notify(ctx context.Context, title, body string) error {
+	args := OSAScriptArgs(title, body)
+	if n.run != nil {
+		return n.run(ctx, "osascript", args...)
+	}
+	if out, err := exec.CommandContext(ctx, "osascript", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("osascript: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+type StderrNotifier struct{ Writer io.Writer }
+
+func (n *StderrNotifier) Notify(_ context.Context, title, body string) error {
+	w := n.Writer
+	if w == nil {
+		w = os.Stderr
+	}
+	_, err := fmt.Fprintf(w, "[hbots notify] %s: %s\n", strings.ReplaceAll(title, "\x00", ""), strings.ReplaceAll(body, "\x00", ""))
+	return err
+}
+
+// StateStore persists notified entry IDs atomically with 0600 permissions.
+type StateStore struct {
+	path string
+	seen map[string]time.Time
+}
+
+func DefaultStatePath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".hbots", "notify-daemon-state.json"), nil
+}
+
+func LoadState(path string) (*StateStore, error) {
+	store := &StateStore{path: path, seen: map[string]time.Time{}}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return store, nil
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &store.seen); err != nil {
+		return nil, err
+	}
+	if store.seen == nil {
+		store.seen = map[string]time.Time{}
+	}
+	return store, nil
+}
+func (s *StateStore) Has(id string) bool            { _, ok := s.seen[id]; return ok }
+func (s *StateStore) Mark(id string, now time.Time) { s.seen[id] = now.UTC() }
+
+func (s *StateStore) Save() error {
+	raw, err := json.MarshalIndent(s.seen, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	_, statErr := os.Stat(dir)
+	if err := os.MkdirAll(dir, stateDirMode); err != nil {
+		return err
+	}
+	if errors.Is(statErr, os.ErrNotExist) || filepath.Base(dir) == ".hbots" {
+		if err := os.Chmod(dir, stateDirMode); err != nil {
+			return err
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".notify-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err = tmp.Chmod(stateFileMode); err == nil {
+		_, err = tmp.Write(append(raw, '\n'))
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(name, s.path)
+	}
+	if err == nil {
+		err = os.Chmod(s.path, stateFileMode)
+	}
+	return err
+}
+
+func Run(ctx context.Context, opts Options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Puller == nil {
+		return fmt.Errorf("缺少 Inbox 拉取器")
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = os.Stderr
+	}
+	if opts.Notifier == nil {
+		opts.Notifier = DefaultNotifier(opts.Stderr)
+	}
+	if opts.Interval == 0 {
+		opts.Interval = DefaultInterval
+	} else if opts.Interval < 0 {
+		return fmt.Errorf("轮询间隔必须大于 0")
+	}
+	if opts.StatePath = strings.TrimSpace(opts.StatePath); opts.StatePath == "" {
+		var err error
+		if opts.StatePath, err = DefaultStatePath(); err != nil {
+			return err
+		}
+	}
+	store, err := LoadState(opts.StatePath)
+	if err != nil {
+		return fmt.Errorf("加载去重状态失败: %w", err)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	poll := func() error {
+		if err := pollOnce(ctx, opts.Puller, opts.Notifier, store, opts.Stderr); err != nil && ctx.Err() == nil {
+			if !opts.Once {
+				_, _ = fmt.Fprintf(opts.Stderr, "notify-daemon: 拉取 Inbox 失败: %v\n", err)
+			}
+			return err
+		}
+		return nil
+	}
+	if err := poll(); opts.Once {
+		return err
+	}
+	ticker := time.NewTicker(opts.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			_ = poll()
+		}
+	}
+}
+func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store *StateStore, stderr io.Writer) error {
+	inbox, err := puller.PullInbox(ctx)
+	if err != nil {
+		return err
+	}
+	if inbox.Warning != "" {
+		_, _ = fmt.Fprintf(stderr, "notify-daemon: 警告: %s\n", inbox.Warning)
+	}
+	for _, t := range inbox.Tickets {
+		if ctx.Err() != nil {
+			return nil
+		}
+		id := ticketID(t)
+		if id == "" || store.Has(id) {
+			continue
+		}
+		title, body := FormatNotification(t)
+		if err := notifier.Notify(ctx, title, body); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			_, _ = fmt.Fprintf(stderr, "notify-daemon: 发送通知失败 (%s): %v\n", id, err)
+			continue
+		}
+		store.Mark(id, time.Now())
+		if err := store.Save(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "notify-daemon: 保存去重状态失败: %v\n", err)
+		}
+	}
+	return nil
+}
+
+func FormatNotification(t gateway.Ticket) (string, string) {
+	title := "HBots 待审批工单"
+	if t.Repo != "" && t.PRNumber > 0 {
+		title = fmt.Sprintf("HBots 审批：%s #%d", t.Repo, t.PRNumber)
+	} else if t.Repo != "" {
+		title = fmt.Sprintf("HBots 审批：%s", t.Repo)
+	}
+	parts := make([]string, 0, 3)
+	for _, s := range []string{t.Title, t.Status, t.ChecksSummary} {
+		if s = strings.TrimSpace(s); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 {
+		return title, ticketID(t)
+	}
+	return title, strings.Join(parts, " · ")
+}
+func ticketID(t gateway.Ticket) string {
+	if id := strings.TrimSpace(t.MessageID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(t.FlowID)
+}
