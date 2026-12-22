@@ -1,6 +1,16 @@
 package secret_test
 
 import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/SongZihuan/hbots/secret"
@@ -18,4 +28,231 @@ func TestConfigValidate(t *testing.T) {
 	if err := (secret.Config{StorePath: "./data/secrets"}).Validate(); err != nil {
 		t.Fatalf("valid Config.Validate: %v", err)
 	}
+	if err := (secret.Config{StorePath: "s", MasterKey: []byte("short")}).Validate(); err == nil {
+		t.Fatal("expected short master_key to fail Validate")
+	}
+	if err := (secret.Config{StorePath: "s", PrivateKey: []byte("short")}).Validate(); err == nil {
+		t.Fatal("expected short private_key to fail Validate")
+	}
+}
+
+func TestSealRoundTripAndTamper(t *testing.T) {
+	t.Parallel()
+
+	store := openStore(t, secret.Config{})
+	plain := "ghp_live_token_value"
+	sealed, err := secret.Seal(store.PublicKey(), plain)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if bytes.Contains(sealed, []byte(plain)) {
+		t.Fatal("sealed payload contains plaintext")
+	}
+	if err := store.SetSealed("github_token", sealed); err != nil {
+		t.Fatalf("SetSealed: %v", err)
+	}
+	got, err := store.Resolver().Get(context.Background(), "github_token")
+	if err != nil {
+		t.Fatalf("Resolver.Get: %v", err)
+	}
+	if got != plain {
+		t.Fatalf("got %q, want %q", got, plain)
+	}
+
+	if _, err := secret.Seal([]byte("too-short"), plain); err == nil {
+		t.Fatal("expected Seal to reject a short public key")
+	}
+	other, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong, err := secret.Seal(other.PublicKey().Bytes(), plain)
+	if err != nil {
+		t.Fatalf("Seal with other key: %v", err)
+	}
+	if err := store.SetSealed("github_token", wrong); err == nil {
+		t.Fatal("expected SetSealed to reject ciphertext sealed to another public key")
+	}
+
+	tampered := append([]byte(nil), sealed...)
+	tampered[len(tampered)-1] ^= 0xff
+	if err := store.SetSealed("github_token", tampered); err == nil {
+		t.Fatal("expected SetSealed to reject tampered ciphertext")
+	}
+}
+
+func TestEncryptedPersistReloadAndNoPlaintextOnDisk(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	cfg := secret.Config{StorePath: path}
+	store, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	secretValue := "plain-secret-should-not-hit-disk"
+	if err := store.Set("api_key", secretValue); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if bytes.Contains(raw, []byte(secretValue)) {
+		t.Fatalf("store file contains plaintext: %s", raw)
+	}
+	if !json.Valid(raw) {
+		t.Fatalf("store file is not JSON: %s", raw)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
+	}
+
+	reloaded, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatalf("reload Open: %v", err)
+	}
+	if !reloaded.Has("api_key") {
+		t.Fatal("expected reloaded store to retain api_key")
+	}
+	got, err := reloaded.Resolver().Get(context.Background(), "api_key")
+	if err != nil {
+		t.Fatalf("reloaded Get: %v", err)
+	}
+	if got != secretValue {
+		t.Fatalf("reloaded value = %q", got)
+	}
+}
+
+func TestInjectedKeysReload(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	master := bytes.Repeat([]byte{0x11}, 32)
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := secret.Config{StorePath: path, MasterKey: master, PrivateKey: priv.Bytes()}
+	store, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := store.Set("db", "injected-secret"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	reloaded, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	got, err := reloaded.Resolver().Get(context.Background(), "db")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got != "injected-secret" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestWriteOnlyManagementAndHandleRedaction(t *testing.T) {
+	t.Parallel()
+
+	store := openStore(t, secret.Config{})
+	if err := store.Set("bot_token", "super-secret"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if !store.Has("bot_token") {
+		t.Fatal("Has should report bot_token")
+	}
+	if names := store.ListNames(); len(names) != 1 || names[0] != "bot_token" {
+		t.Fatalf("ListNames = %v", names)
+	}
+
+	storeType := reflect.TypeOf(store)
+	if _, ok := storeType.MethodByName("Get"); ok {
+		t.Fatal("Store must not expose a management Get method")
+	}
+
+	h := store.Handle("bot_token")
+	want := "<secret:bot_token>"
+	if h.String() != want {
+		t.Fatalf("String = %q", h.String())
+	}
+	if h.GoString() != want {
+		t.Fatalf("GoString = %q", h.GoString())
+	}
+	if fmt.Sprintf("%s %#v", h, h) != want+" "+want {
+		t.Fatalf("fmt leaked handle: %s %#v", h, h)
+	}
+	js, err := json.Marshal(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded string
+	if err := json.Unmarshal(js, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded != want {
+		t.Fatalf("MarshalJSON = %s", js)
+	}
+	text, err := h.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(text) != want {
+		t.Fatalf("MarshalText = %s", text)
+	}
+	if strings.Contains(h.String()+string(js)+string(text), "super-secret") {
+		t.Fatal("handle serialization leaked plaintext")
+	}
+
+	if err := store.Delete("bot_token"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if store.Has("bot_token") {
+		t.Fatal("Has should be false after Delete")
+	}
+}
+
+func TestResolverSecretLookupSignature(t *testing.T) {
+	t.Parallel()
+
+	store := openStore(t, secret.Config{})
+	if err := store.Set("hook", "resolver-secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	var lookup interface {
+		Get(ctx context.Context, key string) (string, error)
+	} = store.Resolver()
+	got, err := lookup.Get(context.Background(), "hook")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got != "resolver-secret" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := lookup.Get(context.Background(), "missing"); err == nil {
+		t.Fatal("expected missing secret to fail")
+	}
+}
+
+func openStore(t *testing.T, cfg secret.Config) *secret.Store {
+	t.Helper()
+	if cfg.StorePath == "" {
+		cfg.StorePath = filepath.Join(t.TempDir(), "secrets.json")
+	}
+	store, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return store
 }
