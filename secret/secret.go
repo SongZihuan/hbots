@@ -59,11 +59,13 @@ func Open(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	path := strings.TrimSpace(cfg.StorePath)
-	master, err := loadOrCreateKey(cfg.MasterKey, path+".master")
+	_, storeErr := os.Stat(path)
+	mustHaveKeys := storeErr == nil
+	master, err := loadOrCreateKey(cfg.MasterKey, path+".master", mustHaveKeys)
 	if err != nil {
 		return nil, err
 	}
-	privBytes, err := loadOrCreateKey(cfg.PrivateKey, path+".x25519")
+	privBytes, err := loadOrCreateKey(cfg.PrivateKey, path+".x25519", mustHaveKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +256,9 @@ func gcmOpen(key, nonce, ciphertext, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(nonce) != gcm.NonceSize() {
+		return nil, fmt.Errorf("invalid nonce size")
+	}
 	return gcm.Open(nil, nonce, ciphertext, aad)
 }
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -263,12 +268,19 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	}
 	return cipher.NewGCM(block)
 }
-func loadOrCreateKey(injected []byte, path string) ([]byte, error) {
+func loadOrCreateKey(injected []byte, path string, mustExist bool) ([]byte, error) {
 	if len(injected) == keySize {
 		return append([]byte(nil), injected...), nil
 	}
-	raw, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if err == nil {
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("key file permissions too open")
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 		if len(raw) != keySize {
 			return nil, fmt.Errorf("invalid key file")
 		}
@@ -276,6 +288,9 @@ func loadOrCreateKey(injected []byte, path string) ([]byte, error) {
 	}
 	if !os.IsNotExist(err) {
 		return nil, err
+	}
+	if mustExist {
+		return nil, fmt.Errorf("missing key file")
 	}
 	key := make([]byte, keySize)
 	if _, err := rand.Read(key); err != nil {
