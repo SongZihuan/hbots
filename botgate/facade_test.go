@@ -107,6 +107,94 @@ func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
 	}
 }
 
+func TestCloseDuringRunStopsBackgroundBeforeEngineShutdown(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	plugin := &lifecyclePlugin{name: "life-run"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plugin))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- inst.Run(ctx) }()
+
+	waitUntil(t, plugin.started.Load, "plugin background did not start")
+
+	if err := inst.Close(); err != nil {
+		t.Fatalf("Close during Run: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after Close")
+	}
+	if !plugin.released.Load() {
+		t.Fatal("expected plugin resource to be released after Close during Run")
+	}
+	if err := inst.Close(); err != nil {
+		t.Fatalf("idempotent Close: %v", err)
+	}
+}
+
+func TestCloseWithoutRunReleasesPluginResources(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	plugin := &lifecyclePlugin{name: "life-idle"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plugin))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !plugin.opened.Load() {
+		t.Fatal("expected plugin to open resources during Register")
+	}
+	if plugin.released.Load() {
+		t.Fatal("plugin resource released before Close")
+	}
+
+	if err := inst.Close(); err != nil {
+		t.Fatalf("Close without Run: %v", err)
+	}
+	if !plugin.released.Load() {
+		t.Fatal("expected Close without Run to release plugin resources")
+	}
+}
+
+func TestAdaptBackgroundNilDoesNotPanicOnRun(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	inst, err := botgate.New(cfg, botgate.WithPlugin(nilAdaptPlugin{}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- inst.Run(ctx) }()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	if err := inst.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
@@ -143,6 +231,35 @@ func (stdlibSecret) Get(context.Context, string) (string, error) {
 	return "super-secret", nil
 }
 
+type lifecyclePlugin struct {
+	name     string
+	opened   atomic.Bool
+	started  atomic.Bool
+	released atomic.Bool
+}
+
+func (p *lifecyclePlugin) Name() string { return p.name }
+
+func (p *lifecyclePlugin) Register(r plugin.Registrar) error {
+	p.opened.Store(true)
+	r.AddBackground(p.name+"-lifecycle", func(ctx context.Context, _ plugin.Host) error {
+		p.started.Store(true)
+		<-ctx.Done()
+		p.released.Store(true)
+		return nil
+	})
+	return nil
+}
+
+type nilAdaptPlugin struct{}
+
+func (nilAdaptPlugin) Name() string { return "nil-adapt" }
+
+func (nilAdaptPlugin) Register(r plugin.Registrar) error {
+	r.AddBackground("nil-adapt", plugin.AdaptBackground(nil))
+	return nil
+}
+
 type stdlibPlugin struct{}
 
 func (stdlibPlugin) Name() string { return "stdlib-plugin" }
@@ -163,6 +280,17 @@ func validConfig(t *testing.T) botgate.Config {
 		DBPath:          filepath.Join(dir, "botgate.db"),
 		WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
 		PipelinesDir:    filepath.Join(dir, "pipelines"),
+	}
+}
+
+func waitUntil(t *testing.T, ready func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal(msg)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

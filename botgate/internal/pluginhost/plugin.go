@@ -87,9 +87,10 @@ func (r *Registrar) RegisterSecretProvider(namespace string, p plugin.ValueProvi
 }
 
 func (r *Registrar) AddBackground(name string, fn func(ctx context.Context, host plugin.Host) error) {
-	if r.targets.OnBackground != nil {
-		r.targets.OnBackground(name, fn)
+	if fn == nil || r.targets.OnBackground == nil {
+		return
 	}
+	r.targets.OnBackground(name, fn)
 }
 
 // Mount registers all supplied Plugins in order, rejecting duplicate plugin names.
