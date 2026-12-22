@@ -3,8 +3,8 @@ HBOTS_BIN := $(BIN_DIR)/hbots
 SUBSYSTEMS := auth secret httpclient notify ticket cron
 
 .PHONY: all build build-hbots build-contract build-subsystems \
-	test test-botgate test-hbots test-contract test-subsystems test-depguard \
-	lint lint-botgate lint-hbots lint-contract lint-subsystems lint-depguard \
+	test test-botgate test-hbots test-contract test-subsystems \
+	lint lint-botgate lint-hbots lint-contract lint-subsystems \
 	validate check sync clean
 
 all: build
@@ -23,7 +23,7 @@ build-subsystems:
 		(cd $$module && go build ./...) || exit 1; \
 	done
 
-test: test-botgate test-hbots test-contract test-subsystems test-depguard
+test: test-botgate test-hbots test-contract test-subsystems
 
 test-botgate:
 	cd botgate && go test ./...
@@ -39,10 +39,7 @@ test-subsystems:
 		(cd $$module && go test ./...) || exit 1; \
 	done
 
-test-depguard:
-	cd tools/depguard && go test ./...
-
-lint: lint-botgate lint-hbots lint-contract lint-subsystems lint-depguard
+lint: lint-botgate lint-hbots lint-contract lint-subsystems
 
 lint-botgate:
 	cd botgate && golangci-lint run
@@ -57,9 +54,6 @@ lint-subsystems:
 	@for module in $(SUBSYSTEMS); do \
 		(cd $$module && golangci-lint run) || exit 1; \
 	done
-
-lint-depguard:
-	cd tools/depguard && golangci-lint run
 
 validate:
 	cd hbots && go run ./cmd/hbots validate -c internal/server/workspace/templates

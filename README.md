@@ -95,7 +95,7 @@
 
 ### 1.1 平级业务子系统
 
-以下 6 个目录是互相独立的 Go 模块。它们只接受调用方填好的纯 Go `Config`（带 `Validate()`），不读配置文件、不读环境变量，也不引入配置加载或 CLI 解析库。子系统之间禁止互相 import，也禁止反向依赖 `botgate` 或 `hbots`。仓库用 `tools/depguard` 在 `make check` 与 CI 中强制这些边界。
+以下 6 个目录是互相独立的 Go 模块。它们只接受调用方填好的纯 Go `Config`（带 `Validate()`），不读配置文件、不读环境变量，也不引入配置加载或 CLI 解析库。子系统之间禁止互相 import，也禁止反向依赖 `botgate` 或 `hbots`。仓库用各模块 `.golangci.yml` 中的 `depguard` 与 `forbidigo` 在 `make lint` 与 CI 中强制这些边界。
 
 - `auth/`: 统一 Human / Bot 身份与角色模型，并提供网关验票换签与不可变请求指纹。
 - `secret/`: 加密密钥存储与不透明句柄提供器。调用方注入 32 字节 `MasterKey` 与 `PrivateKey`，密文落在 SQLite（`DBPath`），本包不读写或自动生成密钥 sidecar 文件。
