@@ -17,15 +17,15 @@ func TestInboxListAndDetailShowAntiSpoofFields(t *testing.T) {
 	m = applyInit(t, m)
 
 	view := m.View()
-	for _, want := range []string{"acme/app", "#12", "ship it", "pending"} {
+	for _, want := range []string{"待审工单", "acme/app", "#12", "ship it", "pending", "详情", "abc123", "+10/-2", "3 files", "passed", "squash", "https://github.com/acme/app/pull/12", "flow-1"} {
 		if !strings.Contains(view, want) {
-			t.Fatalf("list missing %q:\n%s", want, view)
+			t.Fatalf("workbench missing %q:\n%s", want, view)
 		}
 	}
 
 	m = sendKey(t, m, tea.KeyEnter)
 	detail := m.View()
-	for _, want := range []string{"acme/app", "ship it", "https://github.com/acme/app/pull/12", "abc123", "+10/-2", "3 files", "passed", "squash"} {
+	for _, want := range []string{"锁定快照 head_sha: abc123", "检查: passed"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("detail missing %q:\n%s", want, detail)
 		}
@@ -37,6 +37,13 @@ func TestApproveRefreshesInbox(t *testing.T) {
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = sendKey(t, m, tea.KeyRunes, 'a')
+	if api.approved != "" {
+		t.Fatalf("approve must wait for confirmation, approved=%q", api.approved)
+	}
+	if !strings.Contains(m.View(), "确认批准") {
+		t.Fatalf("expected approve confirmation:\n%s", m.View())
+	}
+	m = sendKey(t, m, tea.KeyEnter)
 	if api.approved != "flow-1" {
 		t.Fatalf("approved=%q", api.approved)
 	}
@@ -92,7 +99,7 @@ func TestRefreshFailureClampsSelectionAfterDroppingLastTicket(t *testing.T) {
 	m = applyInit(t, m)
 	m.selected = 1
 	api.pullErr = errString("gateway down")
-	m = sendKey(t, m, tea.KeyRunes, 'a')
+	m = confirmApprove(t, m)
 	if m.selected < 0 || m.selected >= len(m.tickets) {
 		t.Fatalf("selected=%d tickets=%d", m.selected, len(m.tickets))
 	}
@@ -107,7 +114,7 @@ func TestRefreshFailureKeepsSuccessfulAction(t *testing.T) {
 	api.pullErr = nil
 	m = applyInit(t, m)
 	api.pullErr = errString("gateway down")
-	m = sendKey(t, m, tea.KeyRunes, 'a')
+	m = confirmApprove(t, m)
 	view := m.View()
 	if !strings.Contains(view, "已批准") || !strings.Contains(view, "刷新列表失败") || !strings.Contains(view, "gateway down") {
 		t.Fatalf("missing success+refresh failure:\n%s", view)
@@ -126,7 +133,7 @@ func TestInterruptedApprovalStaysActionable(t *testing.T) {
 	if !strings.Contains(m.View(), "[approved]") {
 		t.Fatalf("approved ticket missing:\n%s", m.View())
 	}
-	m = sendKey(t, m, tea.KeyRunes, 'a')
+	m = confirmApprove(t, m)
 	if api.approved != "flow-1" {
 		t.Fatalf("retry approve=%q", api.approved)
 	}
@@ -139,10 +146,52 @@ func TestActionErrorIsShown(t *testing.T) {
 	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, approveErr: errString("guard denied")}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
-	m = sendKey(t, m, tea.KeyRunes, 'a')
+	m = confirmApprove(t, m)
 	if !strings.Contains(m.View(), "guard denied") {
 		t.Fatalf("missing error:\n%s", m.View())
 	}
+}
+
+func TestApproveCancelDoesNotSendCommand(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	m = sendKey(t, m, tea.KeyEsc)
+	if api.approved != "" {
+		t.Fatalf("cancelled approve still sent: %q", api.approved)
+	}
+	if strings.Contains(m.View(), "确认批准") {
+		t.Fatalf("confirmation should close after Esc:\n%s", m.View())
+	}
+}
+
+func TestPullErrorIsShown(t *testing.T) {
+	api := &fakeAPI{pullErr: errString("inbox unavailable")}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	if !strings.Contains(m.View(), "inbox unavailable") {
+		t.Fatalf("missing pull error:\n%s", m.View())
+	}
+}
+
+func TestDetailShowsFlowMetadataAfterRefresh(t *testing.T) {
+	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
+	m = applyInit(t, m)
+	m = sendKey(t, m, tea.KeyEnter)
+	view := m.View()
+	for _, want := range []string{"申请人: bot-1", "模式: release", "锁定快照 head_sha: abc123"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("metadata missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func confirmApprove(t *testing.T, m inboxModel) inboxModel {
+	t.Helper()
+	m = sendKey(t, m, tea.KeyRunes, 'a')
+	return sendKey(t, m, tea.KeyEnter)
 }
 
 func sampleTicket() gateway.Ticket {
@@ -177,7 +226,7 @@ func (f *fakeAPI) PullInbox(context.Context) (gateway.Inbox, error) {
 }
 
 func (f *fakeAPI) GetFlow(_ context.Context, flowID string) (gateway.Flow, error) {
-	return gateway.Flow{FlowID: flowID, Status: "pending"}, nil
+	return gateway.Flow{FlowID: flowID, Status: "pending", HeadSHA: "abc123", MergeMethod: "squash", Owner: "acme", Repo: "app", PRNumber: 12, Requester: "bot-1", Mode: "release"}, nil
 }
 
 func (f *fakeAPI) Approve(_ context.Context, flowID, _ string) (gateway.Flow, error) {

@@ -27,7 +27,7 @@ func newTUICmd() *cobra.Command {
 	var configPath, gatewayURL string
 	cmd := &cobra.Command{
 		Use:   "tui",
-		Short: "Open the human approval inbox against BotGate HTTP API",
+		Short: "Open the human approval workbench against BotGate HTTP API",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := requireInteractiveTTY(); err != nil {
 				return err

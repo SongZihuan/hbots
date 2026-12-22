@@ -19,11 +19,12 @@ const (
 
 type Ticket struct {
 	MessageID, FlowID, Repo, Title, HTMLURL, LockedHeadSHA, MergeMethod, Status, ChecksSummary string
+	Requester, Approver, Mode                                                                  string
 	PRNumber, ChangedFiles, Additions, Deletions                                               int
 }
 type Flow struct {
-	FlowID, Status, Reason, HeadSHA, MergeMethod, Owner, Repo string
-	PRNumber                                                  int
+	FlowID, Status, Reason, HeadSHA, MergeMethod, Owner, Repo, Requester, Approver, Mode string
+	PRNumber                                                                             int
 }
 type Inbox struct {
 	Tickets []Ticket
@@ -92,7 +93,7 @@ func (c *Client) PullInbox(ctx context.Context) (Inbox, error) {
 			warns = append(warns, fmt.Sprintf("%s 通知与权威工单不一致，已丢弃", flowID))
 			continue
 		}
-		ticket = applyFlow(ticket, flow)
+		ticket = ApplyFlow(ticket, flow)
 		if actionable(ticket.Status) {
 			kept = append(kept, ticket)
 		}
@@ -165,7 +166,7 @@ func (c *Client) flow(ctx context.Context, command bool, pipeline, id, reason st
 	if err != nil {
 		return Flow{}, err
 	}
-	flow := Flow{FlowID: asString(out["flow_id"]), Status: asString(out["status"]), Reason: asString(out["reason"]), HeadSHA: asString(out["head_sha"]), MergeMethod: asString(out["merge_method"]), Owner: asString(out["owner"]), Repo: asString(out["repo"]), PRNumber: asInt(out["pr_number"])}
+	flow := Flow{FlowID: asString(out["flow_id"]), Status: asString(out["status"]), Reason: asString(out["reason"]), HeadSHA: asString(out["head_sha"]), MergeMethod: asString(out["merge_method"]), Owner: asString(out["owner"]), Repo: asString(out["repo"]), Requester: asString(out["requester"]), Approver: asString(out["approver"]), Mode: asString(out["mode"]), PRNumber: asInt(out["pr_number"])}
 	if flow.FlowID == "" {
 		flow.FlowID = id
 	}
@@ -234,14 +235,34 @@ func ticketMatchesFlow(ticket Ticket, flow Flow) bool {
 	return true
 }
 
-func applyFlow(ticket Ticket, flow Flow) Ticket {
-	ticket.FlowID = flow.FlowID
-	ticket.Status = flow.Status
-	ticket.LockedHeadSHA = flow.HeadSHA
-	ticket.MergeMethod = flow.MergeMethod
-	ticket.PRNumber = flow.PRNumber
+// ApplyFlow overlays authoritative githubflow.get fields onto a notify ticket.
+func ApplyFlow(ticket Ticket, flow Flow) Ticket {
+	if flow.FlowID != "" {
+		ticket.FlowID = flow.FlowID
+	}
+	if flow.Status != "" {
+		ticket.Status = flow.Status
+	}
+	if flow.HeadSHA != "" {
+		ticket.LockedHeadSHA = flow.HeadSHA
+	}
+	if flow.MergeMethod != "" {
+		ticket.MergeMethod = flow.MergeMethod
+	}
+	if flow.PRNumber != 0 {
+		ticket.PRNumber = flow.PRNumber
+	}
 	if full := flow.FullName(); full != "" {
 		ticket.Repo = full
+	}
+	if flow.Requester != "" {
+		ticket.Requester = flow.Requester
+	}
+	if flow.Approver != "" {
+		ticket.Approver = flow.Approver
+	}
+	if flow.Mode != "" {
+		ticket.Mode = flow.Mode
 	}
 	return ticket
 }
@@ -261,12 +282,36 @@ func formatChecks(v any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
-	if m, ok := v.(map[string]any); ok {
-		if s := asString(m["verdict"]); s != "" {
-			return s
+	m, ok := v.(map[string]any)
+	if !ok {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if s := asString(m["verdict"]); s != "" {
+		parts = append(parts, s)
+	}
+	if n := asInt(m["check_count"]); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d checks", n))
+	}
+	if fails := failureNames(m["failures"]); fails != "" {
+		parts = append(parts, "失败: "+fails)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func failureNames(v any) string {
+	raw, _ := json.Marshal(v)
+	var items []map[string]any
+	if json.Unmarshal(raw, &items) != nil {
+		return ""
+	}
+	names := make([]string, 0, len(items))
+	for _, item := range items {
+		if name := asString(item["name"]); name != "" {
+			names = append(names, name)
 		}
 	}
-	return ""
+	return strings.Join(names, ",")
 }
 func asString(v any) string { s, _ := v.(string); return s }
 func asInt(v any) int {

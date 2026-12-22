@@ -52,13 +52,13 @@ func TestPullTicketsParsesAntiSpoofPayloadAndLiveStatus(t *testing.T) {
 				"flow_id": "flow-1", "repo": "acme/app", "pr_number": 12, "title": "ship it",
 				"html_url": "https://github.com/acme/app/pull/12", "locked_head_sha": "abc123",
 				"changed_files": 3, "additions": 10, "deletions": 2, "merge_method": "squash",
-				"checks_summary": map[string]any{"verdict": "passed", "passed": true},
+				"checks_summary": map[string]any{"verdict": "passed", "passed": true, "check_count": 4, "failures": []any{}},
 			},
 		}, {
 			"id": "msg-2", "kind": "wakeup", "payload": map[string]any{"event": "ignore"},
 		}},
 		flows: map[string]map[string]any{
-			"flow-1": {"flow_id": "flow-1", "status": "pending", "owner": "acme", "repo": "app", "head_sha": "abc123", "pr_number": 12, "merge_method": "squash"},
+			"flow-1": {"flow_id": "flow-1", "status": "pending", "owner": "acme", "repo": "app", "head_sha": "abc123", "pr_number": 12, "merge_method": "squash", "requester": "bot-1", "mode": "release"},
 		},
 	})
 	defer srv.Close()
@@ -81,8 +81,22 @@ func TestPullTicketsParsesAntiSpoofPayloadAndLiveStatus(t *testing.T) {
 	if got.HTMLURL == "" || got.LockedHeadSHA != "abc123" || got.ChangedFiles != 3 || got.Additions != 10 || got.Deletions != 2 {
 		t.Fatalf("anti-spoof fields: %+v", got)
 	}
-	if got.MergeMethod != "squash" || got.Status != "pending" || !strings.Contains(got.ChecksSummary, "passed") {
+	if got.MergeMethod != "squash" || got.Status != "pending" || !strings.Contains(got.ChecksSummary, "passed") || !strings.Contains(got.ChecksSummary, "4 checks") {
 		t.Fatalf("status/checks: %+v", got)
+	}
+	if got.Requester != "bot-1" || got.Mode != "release" {
+		t.Fatalf("flow metadata: %+v", got)
+	}
+}
+
+func TestFormatChecksIncludesFailures(t *testing.T) {
+	got := formatChecks(map[string]any{
+		"verdict":     "failed",
+		"check_count": 3,
+		"failures":    []any{map[string]any{"name": "lint"}, map[string]any{"name": "unit"}},
+	})
+	if got != "failed · 3 checks · 失败: lint,unit" {
+		t.Fatalf("checks summary=%q", got)
 	}
 }
 
