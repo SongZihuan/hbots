@@ -10,8 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,9 +18,6 @@ import (
 	"time"
 )
 
-const storeFileMode = 0o600
-
-// Config is the pure Go configuration for the notify subsystem.
 type Config struct {
 	DBPath         string
 	Webhooks       []WebhookConfig
@@ -102,7 +97,7 @@ func Open(cfg Config) (*Service, error) {
 	timeout := cmp.Or(cfg.WebhookTimeout, 10*time.Second)
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	return &Service{path: cfg.DBPath, client: client, timeout: timeout, hooks: append([]WebhookConfig(nil), cfg.Webhooks...), resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, state: state, wake: make(chan struct{}, 1)}, nil
 }
@@ -112,13 +107,7 @@ func (s *Service) Notify(ctx context.Context, to, kind string, payload map[strin
 }
 
 func (s *Service) Send(ctx context.Context, msg Message) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	to, kind := strings.TrimSpace(msg.To), strings.TrimSpace(msg.Kind)
-	if to == "" || kind == "" {
-		return fmt.Errorf("to and kind are required")
-	}
 	users, role, roleInbox, err := s.route(ctx, to)
 	if err != nil {
 		return err
@@ -127,7 +116,7 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 	if err := s.commit(func(st *diskState) error {
 		add := func(userID, itemRole string) {
 			st.NextSeq++
-			item := Item{Seq: st.NextSeq, To: to, UserID: userID, Role: itemRole, Kind: kind, Payload: maps.Clone(msg.Payload)}
+			item := Item{Seq: st.NextSeq, To: to, UserID: userID, Role: itemRole, Kind: kind, Payload: clonePayload(msg.Payload)}
 			st.Items = append(st.Items, item)
 			stored = append(stored, item)
 		}
@@ -160,7 +149,7 @@ func (s *Service) List(_ context.Context, q ListQuery) ([]Item, error) {
 	out := make([]Item, 0)
 	for _, item := range s.state.Items {
 		if item.Seq > q.SinceSeq && (q.UserID == "" || item.UserID == q.UserID) && (q.Role == "" || item.Role == q.Role) {
-			item.Payload = maps.Clone(item.Payload)
+			item.Payload = clonePayload(item.Payload)
 			out = append(out, item)
 		}
 	}
@@ -185,25 +174,29 @@ func (s *Service) MarkRead(_ context.Context, to string, seqs ...int64) error {
 
 func (s *Service) Run(ctx context.Context) error {
 	for {
+		s.drain(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-s.wake:
-			for ctx.Err() == nil {
-				s.mu.Lock()
-				if len(s.queue) == 0 {
-					s.mu.Unlock()
-					break
-				}
-				item := s.queue[0]
-				s.queue = s.queue[1:]
-				s.mu.Unlock()
-				body, _ := json.Marshal(item)
-				for _, hook := range s.hooks {
-					if err := s.post(ctx, hook.URL, body); err != nil && s.onFail != nil {
-						s.onFail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
-					}
-				}
+		}
+	}
+}
+
+func (s *Service) drain(ctx context.Context) {
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		if len(s.queue) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		item := s.queue[0]
+		s.queue = s.queue[1:]
+		s.mu.Unlock()
+		body, _ := json.Marshal(item)
+		for _, hook := range s.hooks {
+			if err := s.post(ctx, hook.URL, body); err != nil && s.onFail != nil {
+				s.onFail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
 			}
 		}
 	}
@@ -221,7 +214,6 @@ func (s *Service) post(ctx context.Context, rawURL string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("webhook status %d", resp.StatusCode)
@@ -231,13 +223,18 @@ func (s *Service) post(ctx context.Context, rawURL string, body []byte) error {
 
 func (s *Service) route(ctx context.Context, to string) ([]string, string, bool, error) {
 	if id, ok := strings.CutPrefix(to, "user:"); ok {
-		return []string{strings.TrimSpace(id)}, "", false, nil
+		if id = strings.TrimSpace(id); id == "" {
+			return nil, "", false, fmt.Errorf("user id is required")
+		}
+		return []string{id}, "", false, nil
 	}
 	role, ok := strings.CutPrefix(to, "role:")
 	if !ok {
 		return []string{to}, "", false, nil
 	}
-	role = strings.TrimSpace(role)
+	if role = strings.TrimSpace(role); role == "" {
+		return nil, "", false, fmt.Errorf("role is required")
+	}
 	if s.resolve == nil {
 		return nil, role, true, nil
 	}
@@ -263,7 +260,11 @@ func (s *Service) commit(mutate func(*diskState) error) error {
 }
 
 func owns(item Item, to string) bool {
-	return item.To == to || item.UserID == to || (item.Role != "" && item.Role == to)
+	to = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(to, "user:"), "role:"))
+	if item.UserID != "" {
+		return item.UserID == to
+	}
+	return to != "" && (item.Role == to || item.To == to || item.To == "role:"+to)
 }
 
 func checkState(st diskState) error {
@@ -278,11 +279,13 @@ func checkState(st diskState) error {
 }
 
 func cloneState(st diskState) diskState {
-	out := diskState{NextSeq: st.NextSeq, Items: make([]Item, len(st.Items))}
-	for i, item := range st.Items {
-		item.Payload = maps.Clone(item.Payload)
-		out.Items[i] = item
-	}
+	return diskState{NextSeq: st.NextSeq, Items: append([]Item(nil), st.Items...)}
+}
+
+func clonePayload(in map[string]any) map[string]any {
+	raw, _ := json.Marshal(in)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
 	return out
 }
 
@@ -294,9 +297,6 @@ func loadState(path string) (diskState, error) {
 	var state diskState
 	if err == nil {
 		err = json.Unmarshal(raw, &state)
-	}
-	if err == nil {
-		err = checkState(state)
 	}
 	return state, err
 }
@@ -310,10 +310,10 @@ func saveState(path string, state diskState) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, storeFileMode); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	err = os.Chmod(tmp, storeFileMode)
+	err = os.Chmod(tmp, 0o600)
 	if err == nil {
 		err = os.Rename(tmp, path)
 	}
