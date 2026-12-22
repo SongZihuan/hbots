@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -353,6 +354,95 @@ func TestWebhookRedirectIsFailure(t *testing.T) {
 	defer mu.Unlock()
 	if len(callbacks) != 1 {
 		t.Fatalf("expected redirect to fail delivery, callbacks=%#v", callbacks)
+	}
+}
+
+func TestSendAndListPropagatePayloadCloneErrors(t *testing.T) {
+	svc, path := openNotify(t, notify.Config{})
+	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": math.NaN()}); err == nil {
+		t.Fatal("expected unencodable payload to fail Send")
+	}
+	items, err := svc.List(context.Background(), notify.ListQuery{UserID: "alice"})
+	if err != nil || len(items) != 0 {
+		t.Fatalf("failed Send must not store inbox items: %#v err=%v", items, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"next_seq":1,"items":[{"seq":1,"to":"alice","user_id":"alice","kind":"ping","payload":{"n":1}}]}`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	reloaded, err := notify.Open(notify.Config{DBPath: path})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	got, err := reloaded.List(context.Background(), notify.ListQuery{UserID: "alice"})
+	if err != nil || len(got) != 1 || got[0].Payload["n"] != float64(1) {
+		t.Fatalf("List valid payload: %#v err=%v", got, err)
+	}
+}
+
+func TestMarkReadKeepsUserAndRoleNamespaces(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{})
+	ctx := context.Background()
+	if err := svc.Notify(ctx, "ops", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify user ops: %v", err)
+	}
+	if err := svc.Notify(ctx, "role:ops", "alert", map[string]any{"n": 2}); err != nil {
+		t.Fatalf("Notify role ops: %v", err)
+	}
+	userItems, err := svc.List(ctx, notify.ListQuery{UserID: "ops"})
+	if err != nil || len(userItems) != 1 {
+		t.Fatalf("user inbox: %#v err=%v", userItems, err)
+	}
+	roleItems, err := svc.List(ctx, notify.ListQuery{Role: "ops"})
+	if err != nil || len(roleItems) != 1 {
+		t.Fatalf("role inbox: %#v err=%v", roleItems, err)
+	}
+	if err := svc.MarkRead(ctx, "role:ops", userItems[0].Seq, roleItems[0].Seq); err != nil {
+		t.Fatalf("MarkRead role:ops: %v", err)
+	}
+	userItems, _ = svc.List(ctx, notify.ListQuery{UserID: "ops"})
+	roleItems, _ = svc.List(ctx, notify.ListQuery{Role: "ops"})
+	if userItems[0].Read {
+		t.Fatal("role:ops must not mark user ops read")
+	}
+	if !roleItems[0].Read {
+		t.Fatal("role:ops should mark role inbox read")
+	}
+	if err := svc.MarkRead(ctx, "user:ops", userItems[0].Seq, roleItems[0].Seq); err != nil {
+		t.Fatalf("MarkRead user:ops: %v", err)
+	}
+	userItems, _ = svc.List(ctx, notify.ListQuery{UserID: "ops"})
+	if !userItems[0].Read {
+		t.Fatal("user:ops should mark user ops read")
+	}
+}
+
+func TestMarkReadRolePrefixedUserID(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{})
+	ctx := context.Background()
+	if err := svc.Notify(ctx, "user:role:lead", "ping", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	items, err := svc.List(ctx, notify.ListQuery{UserID: "role:lead"})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("List: %#v err=%v", items, err)
+	}
+	if err := svc.MarkRead(ctx, "user:role:lead", items[0].Seq); err != nil {
+		t.Fatalf("MarkRead: %v", err)
+	}
+	items, _ = svc.List(ctx, notify.ListQuery{UserID: "role:lead"})
+	if len(items) != 1 || !items[0].Read {
+		t.Fatalf("role-prefixed user id was not marked read: %#v", items)
+	}
+}
+
+func TestOpenRejectsCorruptInboxSeq(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "notify.json")
+	raw := []byte(`{"next_seq":1,"items":[{"seq":2,"to":"alice","user_id":"alice","kind":"ping"}]}`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := notify.Open(notify.Config{DBPath: path}); err == nil {
+		t.Fatal("expected corrupt inbox seq to fail Open")
 	}
 }
 

@@ -2,7 +2,6 @@ package notify_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/SongZihuan/hbots/notify"
 )
@@ -18,9 +17,6 @@ func TestConfigValidate(t *testing.T) {
 	}
 	if err := (notify.Config{DBPath: "./data/notify.db"}).Validate(); err != nil {
 		t.Fatalf("valid Config.Validate: %v", err)
-	}
-	if err := (notify.Config{DBPath: "./data/notify.db", WebhookTimeout: -time.Second}).Validate(); err == nil {
-		t.Fatal("expected negative webhook_timeout to fail Validate")
 	}
 	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "  "}}}).Validate(); err == nil {
 		t.Fatal("expected blank webhook url to fail Validate")

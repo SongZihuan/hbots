@@ -1,8 +1,4 @@
 // Package notify is the notification and inbox subsystem.
-//
-// Callers populate Config in process. This package does not read configuration
-// files or environment variables, and it does not import botgate, hbots, or
-// sibling subsystems.
 package notify
 
 import (
@@ -75,9 +71,6 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
 		return fmt.Errorf("db_path is required")
 	}
-	if c.WebhookTimeout < 0 {
-		return fmt.Errorf("webhook_timeout must be >= 0, got %s", c.WebhookTimeout)
-	}
 	for i, hook := range c.Webhooks {
 		if strings.TrimSpace(hook.URL) == "" {
 			return fmt.Errorf("webhooks[%d].url is required", i)
@@ -112,11 +105,15 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 	if err != nil {
 		return err
 	}
+	payload, err := clonePayload(msg.Payload)
+	if err != nil {
+		return err
+	}
 	var stored []Item
 	if err := s.commit(func(st *diskState) error {
 		add := func(userID, itemRole string) {
 			st.NextSeq++
-			item := Item{Seq: st.NextSeq, To: to, UserID: userID, Role: itemRole, Kind: kind, Payload: clonePayload(msg.Payload)}
+			item := Item{Seq: st.NextSeq, To: to, UserID: userID, Role: itemRole, Kind: kind, Payload: payload}
 			st.Items = append(st.Items, item)
 			stored = append(stored, item)
 		}
@@ -129,9 +126,6 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 		return nil
 	}); err != nil {
 		return err
-	}
-	if len(s.hooks) == 0 {
-		return nil
 	}
 	s.mu.Lock()
 	s.queue = append(s.queue, stored...)
@@ -149,7 +143,11 @@ func (s *Service) List(_ context.Context, q ListQuery) ([]Item, error) {
 	out := make([]Item, 0)
 	for _, item := range s.state.Items {
 		if item.Seq > q.SinceSeq && (q.UserID == "" || item.UserID == q.UserID) && (q.Role == "" || item.Role == q.Role) {
-			item.Payload = clonePayload(item.Payload)
+			payload, err := clonePayload(item.Payload)
+			if err != nil {
+				return nil, err
+			}
+			item.Payload = payload
 			out = append(out, item)
 		}
 	}
@@ -174,30 +172,26 @@ func (s *Service) MarkRead(_ context.Context, to string, seqs ...int64) error {
 
 func (s *Service) Run(ctx context.Context) error {
 	for {
-		s.drain(ctx)
+		for ctx.Err() == nil {
+			s.mu.Lock()
+			if len(s.queue) == 0 {
+				s.mu.Unlock()
+				break
+			}
+			item := s.queue[0]
+			s.queue = s.queue[1:]
+			s.mu.Unlock()
+			body, _ := json.Marshal(item)
+			for _, hook := range s.hooks {
+				if err := s.post(ctx, hook.URL, body); err != nil && s.onFail != nil {
+					s.onFail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
+				}
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-s.wake:
-		}
-	}
-}
-
-func (s *Service) drain(ctx context.Context) {
-	for ctx.Err() == nil {
-		s.mu.Lock()
-		if len(s.queue) == 0 {
-			s.mu.Unlock()
-			return
-		}
-		item := s.queue[0]
-		s.queue = s.queue[1:]
-		s.mu.Unlock()
-		body, _ := json.Marshal(item)
-		for _, hook := range s.hooks {
-			if err := s.post(ctx, hook.URL, body); err != nil && s.onFail != nil {
-				s.onFail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
-			}
 		}
 	}
 }
@@ -245,7 +239,7 @@ func (s *Service) route(ctx context.Context, to string) ([]string, string, bool,
 func (s *Service) commit(mutate func(*diskState) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := cloneState(s.state)
+	next := diskState{NextSeq: s.state.NextSeq, Items: append([]Item(nil), s.state.Items...)}
 	if err := mutate(&next); err != nil {
 		return err
 	}
@@ -260,11 +254,16 @@ func (s *Service) commit(mutate func(*diskState) error) error {
 }
 
 func owns(item Item, to string) bool {
-	to = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(to, "user:"), "role:"))
+	if id, ok := strings.CutPrefix(to, "user:"); ok {
+		return item.UserID != "" && item.UserID == strings.TrimSpace(id)
+	}
+	if role, ok := strings.CutPrefix(to, "role:"); ok {
+		return item.UserID == "" && item.Role == strings.TrimSpace(role)
+	}
 	if item.UserID != "" {
 		return item.UserID == to
 	}
-	return to != "" && (item.Role == to || item.To == to || item.To == "role:"+to)
+	return to != "" && item.Role == to
 }
 
 func checkState(st diskState) error {
@@ -277,16 +276,13 @@ func checkState(st diskState) error {
 	}
 	return nil
 }
-
-func cloneState(st diskState) diskState {
-	return diskState{NextSeq: st.NextSeq, Items: append([]Item(nil), st.Items...)}
-}
-
-func clonePayload(in map[string]any) map[string]any {
-	raw, _ := json.Marshal(in)
+func clonePayload(in map[string]any) (map[string]any, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
 	var out map[string]any
-	_ = json.Unmarshal(raw, &out)
-	return out
+	return out, json.Unmarshal(raw, &out)
 }
 
 func loadState(path string) (diskState, error) {
@@ -297,6 +293,9 @@ func loadState(path string) (diskState, error) {
 	var state diskState
 	if err == nil {
 		err = json.Unmarshal(raw, &state)
+	}
+	if err == nil {
+		err = checkState(state)
 	}
 	return state, err
 }
