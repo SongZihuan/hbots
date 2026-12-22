@@ -11,14 +11,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 )
 
 func TestOpenReadsHumanConfigAndIgnoresGitHubToken(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "ghp_should_never_be_read")
 	dir := filepath.Join(t.TempDir(), ".hbots")
 	path := filepath.Join(dir, "config.yaml")
-	if err := clientcfg.Save(path, clientcfg.Config{GatewayURL: "http://127.0.0.1:9", AccessToken: "bg_human"}); err != nil {
+	if err := config.Save(path, config.Config{GatewayURL: "http://127.0.0.1:9", AccessToken: "bg_human"}); err != nil {
 		t.Fatal(err)
 	}
 	c, err := Open(path, "")
@@ -36,7 +36,7 @@ func TestOpenReadsHumanConfigAndIgnoresGitHubToken(t *testing.T) {
 func TestOpenRejectsMissingAccessToken(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), ".hbots")
 	path := filepath.Join(dir, "config.yaml")
-	if err := clientcfg.Save(path, clientcfg.Config{GatewayURL: "http://127.0.0.1:8080"}); err != nil {
+	if err := config.Save(path, config.Config{GatewayURL: "http://127.0.0.1:8080"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(path, ""); err == nil {

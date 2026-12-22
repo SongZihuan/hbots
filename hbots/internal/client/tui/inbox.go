@@ -8,7 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/SongZihuan/hbots/hbots/internal/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
 )
 
 type API interface {

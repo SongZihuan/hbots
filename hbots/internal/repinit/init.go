@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
-	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
@@ -62,9 +62,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	gateway := strings.TrimSpace(opts.GatewayURL)
 	if gateway == "" {
-		gateway = clientcfg.DefaultGatewayURL
+		gateway = config.DefaultGatewayURL
 	}
-	cfgPath, err := clientcfg.ResolvePath(opts.ConfigPath)
+	cfgPath, err := config.ResolvePath(opts.ConfigPath)
 	if err != nil {
 		return Result{}, err
 	}
@@ -100,7 +100,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := clientcfg.Save(cfgPath, clientcfg.Config{GatewayURL: gateway, AccessToken: approverToken, Profile: approverSubject, Subject: approverSubject}); err != nil {
+	if err := config.Save(cfgPath, config.Config{GatewayURL: gateway, AccessToken: approverToken, Profile: approverSubject, Subject: approverSubject}); err != nil {
 		rollbackIssued(ctx, store, issued)
 		return Result{}, err
 	}

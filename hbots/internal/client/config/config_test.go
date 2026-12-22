@@ -1,4 +1,4 @@
-package clientcfg
+package config
 
 import (
 	"os"

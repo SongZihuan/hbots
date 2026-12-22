@@ -1,4 +1,5 @@
-// Package gateway is the human-side BotGate HTTP client. It never opens server databases.
+// Package gateway is the human-side BotGate HTTP client. It never opens server databases
+// and talks to the gateway only through the public HTTP API.
 package gateway
 
 import (
@@ -8,9 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
-	"github.com/SongZihuan/hbots/botgate/pkg/gate"
-	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 )
 
 const (
@@ -31,22 +30,22 @@ type Inbox struct {
 	Warning string
 }
 type Client struct {
-	api   *httpapi.Client
+	api   *httpClient
 	token string
 	url   string
 }
 
 func New(gatewayURL, token string) *Client {
-	return &Client{api: httpapi.New(httpapi.Config{BaseURL: gatewayURL, Token: token, Timeout: 2 * time.Minute}), token: token, url: gatewayURL}
+	return &Client{api: newHTTPClient(gatewayURL, token, 2*time.Minute), token: token, url: gatewayURL}
 }
 func (c *Client) GatewayURL() string { return c.url }
 
 func Open(configPath, gatewayURL string) (*Client, error) {
-	path, err := clientcfg.ResolvePath(configPath)
+	path, err := config.ResolvePath(configPath)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := clientcfg.Load(path)
+	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +173,7 @@ func (c *Client) flow(ctx context.Context, command bool, pipeline, id, reason st
 }
 
 func (c *Client) exec(ctx context.Context, command bool, pipeline string, inputs map[string]any) (map[string]any, error) {
-	var resp *httpapi.Response
+	var resp *httpResponse
 	var err error
 	if command {
 		resp, err = c.api.Command(ctx, pipeline, inputs)
@@ -184,7 +183,7 @@ func (c *Client) exec(ctx context.Context, command bool, pipeline string, inputs
 	if err != nil {
 		return nil, err
 	}
-	var res gate.ExecuteResult
+	var res executeResult
 	if err := resp.Decode(&res); err != nil {
 		return nil, err
 	}
