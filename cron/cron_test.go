@@ -274,6 +274,85 @@ func TestRunCancelGracefulShutdown(t *testing.T) {
 	default:
 		t.Fatal("running job was not waited out")
 	}
+	if st := jobStatus(sched, "hold"); st.LastError != "" {
+		t.Fatalf("cancellation recorded as failure: %q", st.LastError)
+	}
+}
+
+func TestCancelledContextDoesNotStartJobs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.json")
+	var hits atomic.Int32
+	sched, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{{Name: "boot", Interval: time.Hour, Immediate: true}},
+		Runner: func(context.Context, cron.JobSpec) error {
+			hits.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sched.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("started %d jobs after cancel", hits.Load())
+	}
+}
+
+func TestRunWaitsForErrorCallbackCleanup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.json")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	sched, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{{Name: "hold", Interval: time.Hour, Immediate: true}},
+		Runner: func(ctx context.Context, _ cron.JobSpec) error {
+			close(started)
+			<-ctx.Done()
+			return errors.New("stopped")
+		},
+		OnError: func(cron.JobSpec, error) {
+			close(entered)
+			<-release
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("job did not start")
+	}
+	cancel()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnError was not called")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned before cleanup finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cleanup")
+	}
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, ok func() bool) {
