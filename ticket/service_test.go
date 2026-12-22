@@ -44,11 +44,12 @@ func (s *recordingSink) snapshot() []recordedEvent {
 
 func openService(t *testing.T, sink ticket.EventSink) (*ticket.Service, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "ticket.json")
+	path := filepath.Join(t.TempDir(), "ticket.db")
 	svc, err := ticket.Open(ticket.Config{DBPath: path}, sink)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = svc.Close() })
 	return svc, path
 }
 
@@ -217,10 +218,14 @@ func TestReloadRestoresTickets(t *testing.T) {
 		t.Fatalf("expected 0600, got %o", info.Mode().Perm())
 	}
 
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	reloaded, err := ticket.Open(ticket.Config{DBPath: path}, nil)
 	if err != nil {
 		t.Fatalf("reload Open: %v", err)
 	}
+	t.Cleanup(func() { _ = reloaded.Close() })
 	got, err := reloaded.Get(created.ID)
 	if err != nil {
 		t.Fatalf("Get after reload: %v", err)
@@ -322,27 +327,29 @@ func numberString(v any) string {
 	}
 }
 
-func TestFailedPersistKeepsMemoryState(t *testing.T) {
+func TestClosedStoreRejectsWrites(t *testing.T) {
 	svc, path := openService(t, nil)
 	created, err := svc.Create("ops", "rotate key", map[string]any{"head_sha": "abc"})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatalf("Mkdir: %v", err)
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	if _, err := svc.Approve(context.Background(), created.ID, "alice", []string{"ops"}, "ok"); err == nil {
-		t.Fatal("expected persist failure")
+		t.Fatal("expected approve after Close to fail")
 	}
-	got, err := svc.Get(created.ID)
+	reloaded, err := ticket.Open(ticket.Config{DBPath: path}, nil)
+	if err != nil {
+		t.Fatalf("reload Open: %v", err)
+	}
+	t.Cleanup(func() { _ = reloaded.Close() })
+	got, err := reloaded.Get(created.ID)
 	if err != nil {
 		t.Fatalf("Get after failed persist: %v", err)
 	}
 	if got.Status != ticket.StatusPending || got.DecidedBy != "" {
-		t.Fatalf("failed persist mutated memory: %#v", got)
+		t.Fatalf("failed persist mutated stored ticket: %#v", got)
 	}
 }
 
