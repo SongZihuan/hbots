@@ -71,7 +71,15 @@ func New(cfg Config) (*App, error) {
 			if strings.TrimSpace(name) == "" {
 				return fmt.Errorf("cron job %q missing payload.pipeline", job.Name)
 			}
-			_, err := kernel.Gate().Command(ctx, gate.ExecuteRequest{PipelineName: name, Inputs: job.Payload})
+			req := gate.ExecuteRequest{PipelineName: name, Inputs: job.Payload}
+			if kind, _ := job.Payload["kind"].(string); kind == string(gate.KindQuery) {
+				_, err := kernel.Gate().Query(ctx, req)
+				return err
+			}
+			_, err := kernel.Gate().Command(ctx, req)
+			if errors.Is(err, gate.ErrInvalidKind) {
+				_, err = kernel.Gate().Query(ctx, req)
+			}
 			return err
 		}
 	}
@@ -114,54 +122,160 @@ func (a *App) Stop(context.Context) error {
 	}
 	a.stopped = true
 	kernel := a.kernel
+	cronSched, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
+	a.cron, a.ticket, a.notify, a.secrets, a.auth, a.gateway, a.http = nil, nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
 	var err error
 	if kernel != nil {
 		err = kernel.Close()
 	}
-	return errors.Join(err, a.closeStores())
+	return errors.Join(err, closeOpened(cronSched, tickets, inbox, store, users))
 }
 
 func (a *App) closeStores() error {
+	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
+}
+
+func closeOpened(cronSched *cron.Scheduler, tickets *ticket.Service, inbox *notify.Service, store *secret.Store, users *auth.Service) error {
 	var errs []error
-	if a.cron != nil {
-		errs = append(errs, a.cron.Close())
+	if cronSched != nil {
+		errs = append(errs, cronSched.Close())
 	}
-	if a.ticket != nil {
-		errs = append(errs, a.ticket.Close())
+	if tickets != nil {
+		errs = append(errs, tickets.Close())
 	}
-	if a.notify != nil {
-		errs = append(errs, a.notify.Close())
+	if inbox != nil {
+		errs = append(errs, inbox.Close())
 	}
-	if a.secrets != nil {
-		errs = append(errs, a.secrets.Close())
+	if store != nil {
+		errs = append(errs, store.Close())
 	}
-	if a.auth != nil {
-		errs = append(errs, a.auth.Close())
+	if users != nil {
+		errs = append(errs, users.Close())
 	}
-	a.cron, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil
 	return errors.Join(errs...)
 }
 
+func (a *App) locked() func() {
+	if a == nil {
+		return func() {}
+	}
+	a.mu.Lock()
+	return a.mu.Unlock
+}
+
 func (a *App) Gate() gate.Gate {
+	defer a.locked()()
 	if a == nil || a.kernel == nil {
 		return nil
 	}
 	return a.kernel.Gate()
 }
 
-func (a *App) Auth() *auth.Service       { return a.auth }
-func (a *App) Gateway() *auth.Gateway    { return a.gateway }
-func (a *App) Secrets() *secret.Store    { return a.secrets }
-func (a *App) HTTP() *outhttp.Client     { return a.http }
-func (a *App) Notify() *notify.Service   { return a.notify }
-func (a *App) Tickets() *ticket.Service  { return a.ticket }
-func (a *App) Cron() *cron.Scheduler     { return a.cron }
-func (a *App) Kernel() *botgate.Instance { return a.kernel }
+func (a *App) Auth() *auth.Service {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.auth
+}
+func (a *App) Gateway() *auth.Gateway {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.gateway
+}
+func (a *App) Secrets() *secret.Store {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.secrets
+}
+func (a *App) HTTP() *outhttp.Client {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.http
+}
+func (a *App) Notify() *notify.Service {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.notify
+}
+func (a *App) Tickets() *ticket.Service {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.ticket
+}
+func (a *App) Cron() *cron.Scheduler {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.cron
+}
+func (a *App) Kernel() *botgate.Instance {
+	defer a.locked()()
+	if a == nil {
+		return nil
+	}
+	return a.kernel
+}
 
 func (a *App) SetSecret(namespace, key, value string) error {
+	if a == nil {
+		return fmt.Errorf("secret key is required")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.secrets == nil || strings.TrimSpace(key) == "" {
 		return fmt.Errorf("secret key is required")
 	}
 	return a.secrets.Set(storeName(namespace, key), value)
+}
+
+func (a *App) DeleteSecret(namespace, key string) error {
+	if a == nil {
+		return fmt.Errorf("secret key is required")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.secrets == nil || strings.TrimSpace(key) == "" {
+		return fmt.Errorf("secret key is required")
+	}
+	return a.secrets.Delete(storeName(namespace, key))
+}
+
+func (a *App) HasSecret(namespace, key string) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.secrets != nil && a.secrets.Has(storeName(namespace, key))
+}
+
+func (a *App) ListSecrets() [][2]string {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.secrets == nil {
+		return nil
+	}
+	out := make([][2]string, 0)
+	for _, name := range a.secrets.ListNames() {
+		if ns, key, ok := parseStoreName(name); ok {
+			out = append(out, [2]string{ns, key})
+		}
+	}
+	return out
 }

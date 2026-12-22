@@ -24,6 +24,14 @@ func storeName(ns, key string) string {
 	return string(raw)
 }
 
+func parseStoreName(name string) (string, string, bool) {
+	var pair [2]string
+	if json.Unmarshal([]byte(name), &pair) != nil || strings.TrimSpace(pair[1]) == "" {
+		return "", "", false
+	}
+	return pair[0], pair[1], true
+}
+
 func (b secretBridge) Get(ctx context.Context, ns, key string) (string, error) {
 	if b.store == nil || strings.TrimSpace(key) == "" {
 		return "", fmt.Errorf("secret key is required")
