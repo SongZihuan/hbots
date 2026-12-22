@@ -504,13 +504,10 @@ func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTempl
 	if err != nil {
 		return "", err
 	}
-	merged, err := url.ParseQuery(target.RawQuery)
-	if err != nil {
-		return "", err
-	}
+	extra := make(url.Values, len(query)+len(secretQuery))
 	for key, values := range query {
 		for _, value := range values {
-			merged.Add(key, value)
+			extra.Add(key, value)
 		}
 	}
 	for key, tpl := range secretQuery {
@@ -518,9 +515,17 @@ func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTempl
 		if err != nil {
 			return "", err
 		}
-		merged.Add(key, value)
+		extra.Add(key, value)
 	}
-	target.RawQuery = merged.Encode()
+	encoded := extra.Encode()
+	if encoded == "" {
+		return raw, nil
+	}
+	if target.RawQuery == "" {
+		target.RawQuery = encoded
+	} else {
+		target.RawQuery += "&" + encoded
+	}
 	return target.String(), nil
 }
 
