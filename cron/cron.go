@@ -7,6 +7,7 @@ package cron
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const storeFileMode, maxErrorLen = 0o600, 256
@@ -48,10 +51,6 @@ type JobStatus struct {
 	Running     bool      `json:"-"`
 }
 
-type diskState struct {
-	Jobs map[string]JobStatus `json:"jobs"`
-}
-
 type jobRuntime struct {
 	spec    JobSpec
 	status  JobStatus
@@ -60,7 +59,7 @@ type jobRuntime struct {
 }
 
 type Scheduler struct {
-	path      string
+	db        *sql.DB
 	syncEvery time.Duration
 	run       Runner
 	onError   func(JobSpec, error)
@@ -102,18 +101,28 @@ func New(cfg Config) (*Scheduler, error) {
 	if len(cfg.Jobs) > 0 && cfg.Runner == nil {
 		return nil, fmt.Errorf("runner is required")
 	}
-	state, err := loadState(cfg.DBPath)
+	db, err := openDB(cfg.DBPath)
 	if err != nil {
 		return nil, err
 	}
-	s := &Scheduler{path: cfg.DBPath, syncEvery: cfg.SyncInterval, run: cfg.Runner, onError: cfg.OnError}
-	for _, job := range cfg.Jobs {
-		spec := cloneJob(job)
-		st := state.Jobs[spec.Name]
-		st.Name, st.Running = spec.Name, false
-		s.jobs = append(s.jobs, &jobRuntime{spec: spec, status: st})
+	s := &Scheduler{db: db, syncEvery: cfg.SyncInterval, run: cfg.Runner, onError: cfg.OnError}
+	if err := s.syncJobs(cfg.Jobs); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	return s, nil
+}
+
+// Close releases the SQLite handle.
+func (s *Scheduler) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
 }
 
 // Status returns a snapshot of every configured job.
@@ -272,56 +281,107 @@ func (s *Scheduler) waitIdle(job *jobRuntime) {
 func (s *Scheduler) persist() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := diskState{Jobs: make(map[string]JobStatus, len(s.jobs))}
-	for _, job := range s.jobs {
-		st := job.status
-		st.Running = false
-		state.Jobs[job.spec.Name] = st
+	if s.db == nil {
+		return fmt.Errorf("cron store is closed")
 	}
-	return saveState(s.path, state)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, job := range s.jobs {
+		if _, err := tx.Exec(`UPDATE jobs SET last_run=?, last_finish=?, next_run=?, last_error=?, skip_count=? WHERE name=?`,
+			fmtTime(job.status.LastTrigger), fmtTime(job.status.LastFinish), nextRun(job), job.status.LastError, job.status.SkipCount, job.spec.Name); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func summarize(err error) string {
-	msg := err.Error()
-	if len(msg) > maxErrorLen {
+	if msg := err.Error(); len(msg) > maxErrorLen {
 		return msg[:maxErrorLen]
+	} else {
+		return msg
 	}
-	return msg
 }
 
-func loadState(path string) (diskState, error) {
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return diskState{Jobs: map[string]JobStatus{}}, nil
-	}
-	var state diskState
-	if err == nil {
-		err = json.Unmarshal(raw, &state)
-	}
-	if state.Jobs == nil {
-		state.Jobs = map[string]JobStatus{}
-	}
-	return state, err
-}
-
-func saveState(path string, state diskState) error {
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
+func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+		return nil, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, storeFileMode); err != nil {
-		return err
-	}
-	err = os.Chmod(tmp, storeFileMode)
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
-		_ = os.Remove(tmp)
+		return nil, err
 	}
-	return err
+	db.SetMaxOpenConns(1)
+	for _, p := range []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA busy_timeout=5000;",
+		`CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, interval_ns INTEGER NOT NULL, immediate INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '{}', last_run TEXT NOT NULL DEFAULT '', last_finish TEXT NOT NULL DEFAULT '', next_run TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', skip_count INTEGER NOT NULL DEFAULT 0)`,
+	} {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	_ = os.Chmod(path, storeFileMode)
+	return db, nil
+}
+
+func (s *Scheduler) syncJobs(jobs []JobSpec) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		spec := cloneJob(job)
+		st := JobStatus{Name: spec.Name}
+		var lastRun, lastFinish string
+		err := tx.QueryRow(`SELECT last_run, last_finish, last_error, skip_count FROM jobs WHERE name=?`, spec.Name).
+			Scan(&lastRun, &lastFinish, &st.LastError, &st.SkipCount)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			return err
+		}
+		st.LastTrigger, st.LastFinish = parseTime(lastRun), parseTime(lastFinish)
+		rt := &jobRuntime{spec: spec, status: st}
+		payload, err := json.Marshal(spec.Payload)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		imm := 0
+		if spec.Immediate {
+			imm = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO jobs (name, interval_ns, immediate, payload, last_run, last_finish, next_run, last_error, skip_count) VALUES (?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(name) DO UPDATE SET interval_ns=excluded.interval_ns, immediate=excluded.immediate, payload=excluded.payload`,
+			spec.Name, int64(spec.Interval), imm, string(payload), fmtTime(st.LastTrigger), fmtTime(st.LastFinish), nextRun(rt), st.LastError, st.SkipCount); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		s.jobs = append(s.jobs, rt)
+	}
+	return tx.Commit()
+}
+
+func nextRun(job *jobRuntime) string {
+	base := job.status.LastTrigger
+	if base.IsZero() {
+		base = time.Now().UTC()
+	}
+	return fmtTime(base.Add(job.spec.Interval))
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(v string) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, v)
+	return t
 }

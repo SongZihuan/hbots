@@ -2,7 +2,7 @@ package cron_test
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/cron"
+	_ "modernc.org/sqlite"
 )
 
 func TestConfigValidate(t *testing.T) {
@@ -39,7 +40,7 @@ func TestConfigValidate(t *testing.T) {
 }
 
 func TestImmediateAndIntervalTrigger(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	var immediateHits, delayedHits atomic.Int32
 	sched, err := cron.New(cron.Config{
 		DBPath: path,
@@ -63,6 +64,7 @@ func TestImmediateAndIntervalTrigger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -79,7 +81,7 @@ func TestImmediateAndIntervalTrigger(t *testing.T) {
 }
 
 func TestOverlapSkipKeepsConcurrencyAtMostOne(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	var inflight, maxInflight, runs atomic.Int32
 	release := make(chan struct{})
 	sched, err := cron.New(cron.Config{
@@ -105,6 +107,7 @@ func TestOverlapSkipKeepsConcurrencyAtMostOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -128,7 +131,7 @@ func TestOverlapSkipKeepsConcurrencyAtMostOne(t *testing.T) {
 }
 
 func TestJobErrorIsolation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	var badHits, goodHits atomic.Int32
 	var mu sync.Mutex
 	var seen []string
@@ -155,6 +158,7 @@ func TestJobErrorIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -180,7 +184,7 @@ func TestJobErrorIsolation(t *testing.T) {
 }
 
 func TestStatusPersistAndReload(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	sched, err := cron.New(cron.Config{
 		DBPath: path,
 		Jobs:   []cron.JobSpec{{Name: "poll", Interval: time.Hour, Immediate: true}},
@@ -189,6 +193,7 @@ func TestStatusPersistAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -209,6 +214,9 @@ func TestStatusPersistAndReload(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
 	}
+	if err := sched.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
 	reloaded, err := cron.New(cron.Config{
 		DBPath: path,
@@ -218,23 +226,28 @@ func TestStatusPersistAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload New: %v", err)
 	}
+	t.Cleanup(func() { _ = reloaded.Close() })
 	st := jobStatus(reloaded, "poll")
 	if st.LastTrigger.IsZero() || st.LastFinish.IsZero() || st.LastError == "" {
 		t.Fatalf("reloaded status = %#v", st)
 	}
 
-	raw, err := os.ReadFile(path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var disk map[string]any
-	if err := json.Unmarshal(raw, &disk); err != nil {
-		t.Fatalf("state json: %v", err)
+	defer func() { _ = db.Close() }()
+	var lastRun, lastError string
+	if err := db.QueryRow(`SELECT last_run, last_error FROM jobs WHERE name = ?`, "poll").Scan(&lastRun, &lastError); err != nil {
+		t.Fatalf("query jobs: %v", err)
+	}
+	if lastRun == "" || lastError == "" {
+		t.Fatalf("sqlite row last_run=%q last_error=%q", lastRun, lastError)
 	}
 }
 
 func TestRunCancelGracefulShutdown(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	started := make(chan struct{})
 	finished := make(chan struct{})
 	sched, err := cron.New(cron.Config{
@@ -250,6 +263,7 @@ func TestRunCancelGracefulShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -280,7 +294,7 @@ func TestRunCancelGracefulShutdown(t *testing.T) {
 }
 
 func TestCancelledContextDoesNotStartJobs(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	var hits atomic.Int32
 	sched, err := cron.New(cron.Config{
 		DBPath: path,
@@ -293,6 +307,7 @@ func TestCancelledContextDoesNotStartJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := sched.Run(ctx); err != nil {
@@ -304,7 +319,7 @@ func TestCancelledContextDoesNotStartJobs(t *testing.T) {
 }
 
 func TestShutdownCancelKeepsPriorFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	var runs atomic.Int32
 	started := make(chan struct{})
 	sched, err := cron.New(cron.Config{
@@ -323,6 +338,7 @@ func TestShutdownCancelKeepsPriorFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -342,7 +358,7 @@ func TestShutdownCancelKeepsPriorFailure(t *testing.T) {
 }
 
 func TestRunWaitsForErrorCallbackCleanup(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cron.json")
+	path := filepath.Join(t.TempDir(), "cron.db")
 	started := make(chan struct{})
 	release := make(chan struct{})
 	entered := make(chan struct{})
@@ -362,6 +378,7 @@ func TestRunWaitsForErrorCallbackCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	t.Cleanup(func() { _ = sched.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
