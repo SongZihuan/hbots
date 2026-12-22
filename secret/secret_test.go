@@ -293,6 +293,26 @@ func TestOpenRejectsWorldReadableKeyFile(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsStoreStatErrorWithoutCreatingKeys(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(blocker, "secrets.json")
+	if _, err := secret.Open(secret.Config{StorePath: path}); err == nil {
+		t.Fatal("expected Open to fail when StorePath parent is a file")
+	}
+	if _, err := os.Stat(path + ".master"); err == nil {
+		t.Fatal("master sidecar should not be created")
+	}
+	if _, err := os.Stat(path + ".x25519"); err == nil {
+		t.Fatal("private key sidecar should not be created")
+	}
+}
+
 func TestOpenRejectsMissingPrivateKeySidecar(t *testing.T) {
 	t.Parallel()
 
