@@ -372,29 +372,64 @@ func scanEnvReads(module, dir string) ([]Finding, error) {
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
+		osNames, dotImported := osImportNames(file)
+		rel, _ := filepath.Rel(dir, path)
+		record := func(name string) {
+			findings = append(findings, Finding{
+				Module: module,
+				File:   filepath.ToSlash(rel),
+				Detail: fmt.Sprintf("peer subsystem must not read environment via os.%s", name),
+			})
+		}
 		ast.Inspect(file, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			ident, ok := sel.X.(*ast.Ident)
-			if !ok || ident.Name != "os" {
-				return true
-			}
-			switch sel.Sel.Name {
-			case "Getenv", "LookupEnv", "Environ":
-				rel, _ := filepath.Rel(dir, path)
-				findings = append(findings, Finding{
-					Module: module,
-					File:   filepath.ToSlash(rel),
-					Detail: fmt.Sprintf("peer subsystem must not read environment via os.%s", sel.Sel.Name),
-				})
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				ident, ok := node.X.(*ast.Ident)
+				if ok && osNames[ident.Name] && isEnvRead(node.Sel.Name) {
+					record(node.Sel.Name)
+				}
+			case *ast.CallExpr:
+				ident, ok := node.Fun.(*ast.Ident)
+				if ok && dotImported && isEnvRead(ident.Name) {
+					record(ident.Name)
+				}
 			}
 			return true
 		})
 		return nil
 	})
 	return findings, err
+}
+
+func osImportNames(file *ast.File) (map[string]bool, bool) {
+	names := map[string]bool{}
+	dotImported := false
+	for _, spec := range file.Imports {
+		if strings.Trim(spec.Path.Value, `"`) != "os" {
+			continue
+		}
+		if spec.Name == nil {
+			names["os"] = true
+			continue
+		}
+		switch spec.Name.Name {
+		case "_":
+		case ".":
+			dotImported = true
+		default:
+			names[spec.Name.Name] = true
+		}
+	}
+	return names, dotImported
+}
+
+func isEnvRead(name string) bool {
+	switch name {
+	case "Getenv", "LookupEnv", "Environ":
+		return true
+	default:
+		return false
+	}
 }
 
 // FindRoot walks upward from start until go.work is found.
