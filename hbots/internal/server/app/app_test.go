@@ -13,6 +13,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/httpclient"
+	"github.com/SongZihuan/hbots/notify"
 )
 
 func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
@@ -31,6 +32,84 @@ func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
 	}
 	if len(cfg.Auth.SignKey) == 0 || len(cfg.Secret.MasterKey) != 32 || len(cfg.Secret.PrivateKey) != 32 {
 		t.Fatal("expected key files to be injected as bytes")
+	}
+}
+
+func TestNewResolvesRelativeWorkspaceOnce(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	site := filepath.Join(dir, "site")
+	writeKeys(t, site)
+	if err := os.MkdirAll(filepath.Join(site, "pipelines"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := app.DefaultConfig()
+	cfg.Workspace = "site"
+	hosted, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	if _, err := os.Stat(filepath.Join(site, "data", "auth.db")); err != nil {
+		t.Fatalf("expected store under workspace once: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(site, "site", "data", "auth.db")); err == nil {
+		t.Fatal("relative workspace was joined twice")
+	}
+}
+
+func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Workspace = ""
+	cfg.Secret.Namespace = ""
+	hosted, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	if err := hosted.Secrets().Set("api_token", "plain-secret"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := hosted.HTTP().Do(context.Background(), httpclient.Request{
+		Method: "GET",
+		URL:    "https://example.com/",
+		SecretHeaders: map[string]contract.SecretTemplate{
+			"X-Token": httpclient.RefTemplate(contract.SecretRef{Namespace: "secret", Key: "api_token"}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("default secret namespace: %v", err)
+	}
+	if resp.StatusCode == 0 {
+		t.Fatal("expected HTTP response")
+	}
+}
+
+func TestTicketDecisionDoesNotNotifyTicketID(t *testing.T) {
+	cfg := testConfig(t)
+	writePipelines(t, cfg.Kernel.PipelinesDir)
+	hosted, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	admin, err := hosted.Auth().InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := hosted.Tickets().Create("admin", "ship", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hosted.Tickets().Approve(context.Background(), item.ID, admin.ID, []string{"admin"}, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := hosted.Notify().List(context.Background(), notify.ListQuery{UserID: item.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("ticket id inbox = %#v", got)
 	}
 }
 
