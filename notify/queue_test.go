@@ -7,10 +7,15 @@ import (
 )
 
 func TestSendWithoutWebhooksDoesNotQueue(t *testing.T) {
-	svc, err := Open(Config{DBPath: filepath.Join(t.TempDir(), "notify.json")})
+	svc, err := Open(Config{DBPath: filepath.Join(t.TempDir(), "notify.db")})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := svc.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
 	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
