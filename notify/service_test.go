@@ -563,6 +563,52 @@ func TestWebhookSignsStandardHeaders(t *testing.T) {
 	}
 }
 
+func TestWebhookMaxRetriesCountsRetries(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	var mu sync.Mutex
+	var callbacks []notify.WebhookFailure
+	svc, _ := openNotify(t, notify.Config{
+		Webhooks:                    []notify.WebhookConfig{{URL: srv.URL}},
+		WebhookMaxRetries:           1,
+		WebhookRetryInitialInterval: time.Millisecond,
+		OnWebhookError: func(f notify.WebhookFailure) {
+			mu.Lock()
+			callbacks = append(callbacks, f)
+			mu.Unlock()
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	if err := svc.Notify(context.Background(), "alice", "ping", nil); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(callbacks)
+		mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("WebhookMaxRetries=1 hits = %d, want 2", hits.Load())
+	}
+}
+
 func TestWebhookRetriesTransientFailureThenSucceeds(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

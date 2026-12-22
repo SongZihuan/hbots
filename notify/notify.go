@@ -62,7 +62,7 @@ type Service struct {
 	db           *sql.DB
 	client       *http.Client
 	timeout      time.Duration
-	maxTries     uint
+	maxRetries   uint
 	retryInitial time.Duration
 	hooks        []WebhookConfig
 	resolve      RoleResolver
@@ -117,7 +117,7 @@ func Open(cfg Config) (*Service, error) {
 		hook.Headers = maps.Clone(hook.Headers)
 		hooks[i] = hook
 	}
-	return &Service{db: db, client: client, timeout: timeout, maxTries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
+	return &Service{db: db, client: client, timeout: timeout, maxRetries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
 }
 
 func (s *Service) Close() error {
@@ -253,7 +253,7 @@ func (s *Service) post(ctx context.Context, hook WebhookConfig, item Item, body 
 			return struct{}{}, backoff.Permanent(err)
 		}
 		return struct{}{}, err
-	}, backoff.WithBackOff(bo), backoff.WithMaxTries(s.maxTries), backoff.WithMaxElapsedTime(0))
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(s.maxRetries+1), backoff.WithMaxElapsedTime(0))
 	return err
 }
 
