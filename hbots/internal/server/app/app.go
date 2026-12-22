@@ -100,17 +100,18 @@ func New(cfg Config) (*App, error) {
 }
 
 func (a *App) Start(ctx context.Context) error {
-	if a == nil || a.kernel == nil {
+	if a == nil {
 		return fmt.Errorf("app is nil")
 	}
 	a.mu.Lock()
-	if a.stopped || a.started {
+	if a.stopped || a.started || a.kernel == nil {
 		a.mu.Unlock()
 		return fmt.Errorf("app is not startable")
 	}
 	a.started = true
+	kernel := a.kernel
 	a.mu.Unlock()
-	return a.kernel.Run(ctx)
+	return kernel.Run(ctx)
 }
 
 func (a *App) Stop(context.Context) error {
