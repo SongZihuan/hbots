@@ -83,4 +83,11 @@ def run(ctx, inputs, env):
 	if h.pipelineVisible("msg", "msg.star", "admin", []string{"admin"}) {
 		t.Fatal("message text must not turn sequential checks into alternatives")
 	}
+	inline := "def guard(ctx, inputs, env):\n    env.auth.verify(allowed = [\"role:admin\"]) if True else env.auth.verify(allowed = [\"role:bot\"])\n    return True\n"
+	if err := os.WriteFile(filepath.Join(dir, "inline.star"), []byte(inline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !h.pipelineVisible("inline", "inline.star", "bot", []string{"bot"}) {
+		t.Fatal("inline conditional alternatives should keep a matching caller visible")
+	}
 }
