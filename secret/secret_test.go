@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -242,6 +243,76 @@ func TestResolverSecretLookupSignature(t *testing.T) {
 	}
 	if _, err := lookup.Get(context.Background(), "missing"); err == nil {
 		t.Fatal("expected missing secret to fail")
+	}
+}
+
+func TestReloadRejectsMalformedNonce(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	cfg := secret.Config{StorePath: path}
+	if _, err := secret.Open(cfg); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	raw, err := json.Marshal(map[string]string{
+		"n": base64.StdEncoding.EncodeToString([]byte("short")),
+		"c": base64.StdEncoding.EncodeToString([]byte("ciphertext-bytes!!")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.Fatalf("Open panicked on malformed nonce: %v", rec)
+		}
+	}()
+	if _, err := secret.Open(cfg); err == nil {
+		t.Fatal("expected malformed nonce to fail Open")
+	}
+}
+
+func TestOpenRejectsWorldReadableKeyFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	cfg := secret.Config{StorePath: path}
+	if _, err := secret.Open(cfg); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := os.Chmod(path+".master", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secret.Open(cfg); err == nil {
+		t.Fatal("expected world-readable master key to fail Open")
+	}
+}
+
+func TestOpenRejectsMissingPrivateKeySidecar(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	cfg := secret.Config{StorePath: path}
+	store, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	before := append([]byte(nil), store.PublicKey()...)
+	if err := os.Remove(path + ".x25519"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := secret.Open(cfg)
+	if err == nil {
+		t.Fatal("expected missing private key sidecar to fail Open")
+	}
+	if reopened != nil && !bytes.Equal(reopened.PublicKey(), before) {
+		t.Fatal("Open rotated the public key after the private key sidecar went missing")
 	}
 }
 
