@@ -30,6 +30,7 @@ var (
 	quotedRE  = regexp.MustCompile(`["']([^"']+)["']`)
 	guardDef  = regexp.MustCompile(`(?m)^def\s+(guard[\w]*)\s*\(`)
 	nextDefRE = regexp.MustCompile(`(?m)^def\s+`)
+	branchRE  = regexp.MustCompile(`(?m)^\s*(if|elif)\b|^\s*else\s*:`)
 )
 
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
@@ -237,7 +238,7 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 	if src == "" {
 		return false
 	}
-	branched := strings.Contains(src, "if ") || strings.Contains(src, "elif ") || strings.Contains(src, "else:")
+	branched := branchRE.MatchString(stripStrings(src))
 	constrained, anyMatch, allMatch := false, false, true
 	check := func(ok bool) {
 		constrained = true
@@ -275,6 +276,29 @@ func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
 		return anyMatch
 	}
 	return allMatch
+}
+
+func stripStrings(src string) string {
+	var b strings.Builder
+	quote := byte(0)
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			if c == '\n' {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func stripComments(src string) string {
