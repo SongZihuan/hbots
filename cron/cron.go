@@ -9,6 +9,7 @@ package cron
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -160,6 +161,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 }
 
 func (s *Scheduler) loop(ctx context.Context, job *jobRuntime) {
+	if ctx.Err() != nil {
+		return
+	}
 	if job.spec.Immediate {
 		s.tryStart(ctx, job)
 	}
@@ -171,6 +175,10 @@ func (s *Scheduler) loop(ctx context.Context, job *jobRuntime) {
 			s.waitIdle(job)
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				s.waitIdle(job)
+				return
+			}
 			s.tryStart(ctx, job)
 		}
 	}
@@ -190,6 +198,9 @@ func (s *Scheduler) syncLoop(ctx context.Context) {
 }
 
 func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
+	if ctx.Err() != nil {
+		return
+	}
 	s.mu.Lock()
 	if job.running {
 		job.status.SkipCount++
@@ -208,8 +219,11 @@ func (s *Scheduler) tryStart(ctx context.Context, job *jobRuntime) {
 func (s *Scheduler) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, done chan struct{}) {
 	defer close(done)
 	err := s.call(ctx, spec)
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		err = nil
+	}
 	s.mu.Lock()
-	job.running, job.status.Running, job.status.LastFinish = false, false, time.Now().UTC()
+	job.status.LastFinish = time.Now().UTC()
 	job.status.LastError = ""
 	if err != nil {
 		job.status.LastError = summarize(err)
@@ -219,6 +233,9 @@ func (s *Scheduler) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, d
 		func() { defer func() { _ = recover() }(); s.onError(spec, err) }()
 	}
 	_ = s.persist()
+	s.mu.Lock()
+	job.running, job.status.Running = false, false
+	s.mu.Unlock()
 }
 
 func (s *Scheduler) call(ctx context.Context, spec JobSpec) (err error) {
@@ -232,9 +249,9 @@ func (s *Scheduler) call(ctx context.Context, spec JobSpec) (err error) {
 
 func (s *Scheduler) waitIdle(job *jobRuntime) {
 	s.mu.Lock()
-	done, running := job.done, job.running
+	done := job.done
 	s.mu.Unlock()
-	if running && done != nil {
+	if done != nil {
 		<-done
 	}
 }
