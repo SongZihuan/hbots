@@ -38,6 +38,17 @@ func TestAbsFromConfigKeepsMemorySentinel(t *testing.T) {
 	}
 }
 
+func TestValidateIgnoresBotgateEnvOverrides(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ws")
+	if _, err := Init(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOTGATE_ENGINE__PIPELINES_DIR", filepath.Join(dir, "missing-pipelines"))
+	if err := Validate(dir); err != nil {
+		t.Fatalf("validate should read config.yaml only: %v", err)
+	}
+}
+
 func TestLoadConfigRejectsInvalidYAML(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.yaml")
