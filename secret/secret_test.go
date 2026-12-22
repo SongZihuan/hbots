@@ -20,21 +20,60 @@ import (
 func TestConfigValidate(t *testing.T) {
 	t.Parallel()
 
+	master, priv := testKeys(t)
 	if err := (secret.Config{}).Validate(); err == nil {
 		t.Fatal("expected empty Config to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "   "}).Validate(); err == nil {
+	if err := (secret.Config{StorePath: "   ", MasterKey: master, PrivateKey: priv}).Validate(); err == nil {
 		t.Fatal("expected blank store_path to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "./data/secrets"}).Validate(); err != nil {
-		t.Fatalf("valid Config.Validate: %v", err)
+	if err := (secret.Config{StorePath: "./data/secrets"}).Validate(); err == nil {
+		t.Fatal("expected missing master_key and private_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", MasterKey: []byte("short")}).Validate(); err == nil {
+	if err := (secret.Config{StorePath: "s", PrivateKey: priv}).Validate(); err == nil {
+		t.Fatal("expected missing master_key to fail Validate")
+	}
+	if err := (secret.Config{StorePath: "s", MasterKey: master}).Validate(); err == nil {
+		t.Fatal("expected missing private_key to fail Validate")
+	}
+	if err := (secret.Config{StorePath: "s", MasterKey: []byte("short"), PrivateKey: priv}).Validate(); err == nil {
 		t.Fatal("expected short master_key to fail Validate")
 	}
-	if err := (secret.Config{StorePath: "s", PrivateKey: []byte("short")}).Validate(); err == nil {
+	if err := (secret.Config{StorePath: "s", MasterKey: master, PrivateKey: []byte("short")}).Validate(); err == nil {
 		t.Fatal("expected short private_key to fail Validate")
 	}
+	if err := (secret.Config{StorePath: "s", MasterKey: append(master, 0x00), PrivateKey: priv}).Validate(); err == nil {
+		t.Fatal("expected oversized master_key to fail Validate")
+	}
+	if err := (secret.Config{StorePath: "s", MasterKey: master, PrivateKey: append(priv, 0x00)}).Validate(); err == nil {
+		t.Fatal("expected oversized private_key to fail Validate")
+	}
+	if err := (secret.Config{StorePath: "./data/secrets", MasterKey: master, PrivateKey: priv}).Validate(); err != nil {
+		t.Fatalf("valid Config.Validate: %v", err)
+	}
+}
+
+func TestOpenRequiresInjectedKeys(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	if _, err := secret.Open(secret.Config{StorePath: path}); err == nil {
+		t.Fatal("expected Open to fail without injected keys")
+	}
+	assertNoKeySidecars(t, path)
+}
+
+func TestOpenDoesNotWriteKeySidecars(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secrets.json")
+	cfg := validConfig(t, path)
+	if _, err := secret.Open(cfg); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	assertNoKeySidecars(t, path)
 }
 
 func TestSealRoundTripAndTamper(t *testing.T) {
@@ -87,7 +126,7 @@ func TestEncryptedPersistReloadAndNoPlaintextOnDisk(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secrets.json")
-	cfg := secret.Config{StorePath: path}
+	cfg := validConfig(t, path)
 	store, err := secret.Open(cfg)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -114,6 +153,7 @@ func TestEncryptedPersistReloadAndNoPlaintextOnDisk(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
 	}
+	assertNoKeySidecars(t, path)
 
 	reloaded, err := secret.Open(cfg)
 	if err != nil {
@@ -136,12 +176,7 @@ func TestInjectedKeysReload(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secrets.json")
-	master := bytes.Repeat([]byte{0x11}, 32)
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := secret.Config{StorePath: path, MasterKey: master, PrivateKey: priv.Bytes()}
+	cfg := validConfig(t, path)
 	store, err := secret.Open(cfg)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -161,6 +196,7 @@ func TestInjectedKeysReload(t *testing.T) {
 	if got != "injected-secret" {
 		t.Fatalf("got %q", got)
 	}
+	assertNoKeySidecars(t, path)
 }
 
 func TestWriteOnlyManagementAndHandleRedaction(t *testing.T) {
@@ -251,7 +287,7 @@ func TestReloadRejectsMalformedNonce(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secrets.json")
-	cfg := secret.Config{StorePath: path}
+	cfg := validConfig(t, path)
 	if _, err := secret.Open(cfg); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -276,23 +312,6 @@ func TestReloadRejectsMalformedNonce(t *testing.T) {
 	}
 }
 
-func TestOpenRejectsWorldReadableKeyFile(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
-	cfg := secret.Config{StorePath: path}
-	if _, err := secret.Open(cfg); err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	if err := os.Chmod(path+".master", 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := secret.Open(cfg); err == nil {
-		t.Fatal("expected world-readable master key to fail Open")
-	}
-}
-
 func TestOpenRejectsStoreStatErrorWithoutCreatingKeys(t *testing.T) {
 	t.Parallel()
 
@@ -302,38 +321,10 @@ func TestOpenRejectsStoreStatErrorWithoutCreatingKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(blocker, "secrets.json")
-	if _, err := secret.Open(secret.Config{StorePath: path}); err == nil {
+	if _, err := secret.Open(validConfig(t, path)); err == nil {
 		t.Fatal("expected Open to fail when StorePath parent is a file")
 	}
-	if _, err := os.Stat(path + ".master"); err == nil {
-		t.Fatal("master sidecar should not be created")
-	}
-	if _, err := os.Stat(path + ".x25519"); err == nil {
-		t.Fatal("private key sidecar should not be created")
-	}
-}
-
-func TestOpenRejectsMissingPrivateKeySidecar(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.json")
-	cfg := secret.Config{StorePath: path}
-	store, err := secret.Open(cfg)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	before := append([]byte(nil), store.PublicKey()...)
-	if err := os.Remove(path + ".x25519"); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := secret.Open(cfg)
-	if err == nil {
-		t.Fatal("expected missing private key sidecar to fail Open")
-	}
-	if reopened != nil && !bytes.Equal(reopened.PublicKey(), before) {
-		t.Fatal("Open rotated the public key after the private key sidecar went missing")
-	}
+	assertNoKeySidecars(t, path)
 }
 
 func openStore(t *testing.T, cfg secret.Config) *secret.Store {
@@ -341,9 +332,43 @@ func openStore(t *testing.T, cfg secret.Config) *secret.Store {
 	if cfg.StorePath == "" {
 		cfg.StorePath = filepath.Join(t.TempDir(), "secrets.json")
 	}
+	if len(cfg.MasterKey) == 0 || len(cfg.PrivateKey) == 0 {
+		master, priv := testKeys(t)
+		if len(cfg.MasterKey) == 0 {
+			cfg.MasterKey = master
+		}
+		if len(cfg.PrivateKey) == 0 {
+			cfg.PrivateKey = priv
+		}
+	}
 	store, err := secret.Open(cfg)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	return store
+}
+
+func validConfig(t *testing.T, path string) secret.Config {
+	t.Helper()
+	master, priv := testKeys(t)
+	return secret.Config{StorePath: path, MasterKey: master, PrivateKey: priv}
+}
+
+func testKeys(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Repeat([]byte{0x11}, 32), priv.Bytes()
+}
+
+func assertNoKeySidecars(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path + ".master"); err == nil {
+		t.Fatal("master sidecar should not be created")
+	}
+	if _, err := os.Stat(path + ".x25519"); err == nil {
+		t.Fatal("private key sidecar should not be created")
+	}
 }

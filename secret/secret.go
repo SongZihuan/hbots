@@ -1,7 +1,8 @@
 // Package secret is the encrypted secret store and opaque handle provider.
 //
-// Callers populate Config in process. This package does not read configuration
-// files or environment variables, and it does not import botgate, hbots, or
+// Callers populate Config in process, including the required 32-byte MasterKey
+// and PrivateKey. This package does not read configuration files, environment
+// variables, or key sidecar files, and it does not import botgate, hbots, or
 // sibling subsystems.
 package secret
 
@@ -15,7 +16,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +27,8 @@ import (
 const keySize, nonceSize, filePerm = 32, 12, 0o600
 
 // Config is the pure Go configuration for the secret subsystem.
+// MasterKey and PrivateKey are required 32-byte values injected by the caller.
+// This package does not read, write, or generate key sidecar files.
 type Config struct {
 	StorePath  string
 	MasterKey  []byte
@@ -38,10 +40,10 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.StorePath) == "" {
 		return fmt.Errorf("store_path is required")
 	}
-	if n := len(c.MasterKey); n != 0 && n != keySize {
+	if len(c.MasterKey) != keySize {
 		return fmt.Errorf("master_key must be %d bytes", keySize)
 	}
-	if n := len(c.PrivateKey); n != 0 && n != keySize {
+	if len(c.PrivateKey) != keySize {
 		return fmt.Errorf("private_key must be %d bytes", keySize)
 	}
 	return nil
@@ -60,24 +62,16 @@ func Open(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	path := strings.TrimSpace(cfg.StorePath)
-	_, storeErr := os.Stat(path)
-	if storeErr != nil && !errors.Is(storeErr, os.ErrNotExist) {
-		return nil, storeErr
-	}
-	mustHaveKeys := storeErr == nil
-	master, err := loadOrCreateKey(cfg.MasterKey, path+".master", mustHaveKeys)
+	priv, err := ecdh.X25519().NewPrivateKey(append([]byte(nil), cfg.PrivateKey...))
 	if err != nil {
 		return nil, err
 	}
-	privBytes, err := loadOrCreateKey(cfg.PrivateKey, path+".x25519", mustHaveKeys)
-	if err != nil {
-		return nil, err
+	s := &Store{
+		path:   path,
+		master: append([]byte(nil), cfg.MasterKey...),
+		priv:   priv,
+		items:  map[string]string{},
 	}
-	priv, err := ecdh.X25519().NewPrivateKey(privBytes)
-	if err != nil {
-		return nil, err
-	}
-	s := &Store{path: path, master: master, priv: priv, items: map[string]string{}}
 	return s, s.reload()
 }
 func (s *Store) PublicKey() []byte { return append([]byte(nil), s.priv.PublicKey().Bytes()...) }
@@ -271,36 +265,6 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
-}
-func loadOrCreateKey(injected []byte, path string, mustExist bool) ([]byte, error) {
-	if len(injected) == keySize {
-		return append([]byte(nil), injected...), nil
-	}
-	info, err := os.Stat(path)
-	if err == nil {
-		if info.Mode().Perm()&0o077 != 0 {
-			return nil, fmt.Errorf("key file permissions too open")
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, err
-		}
-		if len(raw) != keySize {
-			return nil, fmt.Errorf("invalid key file")
-		}
-		return raw, nil
-	}
-	if !os.IsNotExist(err) {
-		return nil, err
-	}
-	if mustExist {
-		return nil, fmt.Errorf("missing key file")
-	}
-	key := make([]byte, keySize)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
-	return key, writeFile(path, key)
 }
 func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
