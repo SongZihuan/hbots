@@ -3,7 +3,13 @@ module github.com/SongZihuan/hbots/hbots
 go 1.27.5
 
 require (
+	github.com/SongZihuan/hbots/auth v0.0.0
 	github.com/SongZihuan/hbots/botgate v0.0.0
+	github.com/SongZihuan/hbots/cron v0.0.0
+	github.com/SongZihuan/hbots/http v0.0.0
+	github.com/SongZihuan/hbots/notify v0.0.0
+	github.com/SongZihuan/hbots/secret v0.0.0
+	github.com/SongZihuan/hbots/ticket v0.0.0
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
@@ -22,9 +28,21 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 )
 
+replace github.com/SongZihuan/hbots/auth => ../auth
+
 replace github.com/SongZihuan/hbots/botgate => ../botgate
 
 replace github.com/SongZihuan/hbots/contract => ../contract
+
+replace github.com/SongZihuan/hbots/cron => ../cron
+
+replace github.com/SongZihuan/hbots/http => ../http
+
+replace github.com/SongZihuan/hbots/notify => ../notify
+
+replace github.com/SongZihuan/hbots/secret => ../secret
+
+replace github.com/SongZihuan/hbots/ticket => ../ticket
 
 require (
 	github.com/SongZihuan/hbots/contract v0.0.0 // indirect
@@ -32,6 +50,7 @@ require (
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
 	github.com/benbjohnson/clock v1.3.0 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
+	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/charmbracelet/colorprofile v0.4.1 // indirect
 	github.com/charmbracelet/x/ansi v0.11.6 // indirect
 	github.com/charmbracelet/x/cellbuf v0.0.15 // indirect
@@ -68,6 +87,7 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/robfig/cron/v3 v3.0.1 // indirect
+	github.com/standard-webhooks/standard-webhooks/libraries v1.4.2 // indirect
 	github.com/stretchr/objx v0.5.2 // indirect
 	github.com/stretchr/testify v1.10.0 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
