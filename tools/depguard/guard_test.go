@@ -180,6 +180,33 @@ func leak() string { return os.Getenv("AUTH_DB") }
 	assertFindingContains(t, findings, "os.Getenv")
 }
 
+func TestCheckEnvReadsRejectsAliasedAndDotImports(t *testing.T) {
+	root := t.TempDir()
+	writePeerSkeleton(t, root, "auth", `package auth
+
+import stdos "os"
+
+func leak() string { return stdos.Getenv("AUTH_DB") }
+`)
+	findings, err := scanEnvReads("github.com/SongZihuan/hbots/auth", filepath.Join(root, "auth"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFindingContains(t, findings, "os.Getenv")
+
+	writePeerSkeleton(t, root, "secret", `package secret
+
+import . "os"
+
+func leak() (string, bool) { return LookupEnv("SECRET_STORE") }
+`)
+	findings, err = scanEnvReads("github.com/SongZihuan/hbots/secret", filepath.Join(root, "secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFindingContains(t, findings, "os.LookupEnv")
+}
+
 func assertFindingContains(t *testing.T, findings []Finding, needle string) {
 	t.Helper()
 	if len(findings) == 0 {
