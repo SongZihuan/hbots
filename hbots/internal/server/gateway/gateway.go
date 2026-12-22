@@ -38,7 +38,11 @@ func Serve(ctx context.Context, cfg botgate.ServerConfig) error {
 	go func() { errCh <- hosted.Run(runCtx) }()
 	if err := waitHealthz(runCtx, "http://"+internal); err != nil {
 		cancel()
-		return errors.Join(err, <-errCh)
+		runErr := <-errCh
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
+		return errors.Join(err, runErr)
 	}
 
 	target, _ := url.Parse("http://" + internal)
