@@ -38,9 +38,10 @@ type NotifySink interface {
 }
 
 // AdaptBackground converts a stdlib loop into the plugin Registrar background callback.
+// A nil loop becomes a no-op callback so Registrar wrappers cannot panic at runtime.
 func AdaptBackground(fn BackgroundLoop) func(ctx context.Context, host Host) error {
 	if fn == nil {
-		return nil
+		return func(context.Context, Host) error { return nil }
 	}
 	return func(ctx context.Context, _ Host) error {
 		return fn(ctx)

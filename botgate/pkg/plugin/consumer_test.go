@@ -7,6 +7,18 @@ import (
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 )
 
+func TestAdaptBackgroundNilIsSafeNoop(t *testing.T) {
+	t.Parallel()
+
+	adapted := plugin.AdaptBackground(nil)
+	if adapted == nil {
+		t.Fatal("AdaptBackground(nil) returned a nil callback")
+	}
+	if err := adapted(context.Background(), nil); err != nil {
+		t.Fatalf("AdaptBackground(nil) noop: %v", err)
+	}
+}
+
 func TestStdlibConsumerInterfacesAreImplicit(t *testing.T) {
 	t.Parallel()
 

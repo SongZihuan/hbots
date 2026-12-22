@@ -86,6 +86,19 @@ type notifyConsumerPlugin struct {
 
 func (p *notifyConsumerPlugin) SetNotifier(n plugin.Notifier) { p.got = n }
 
+func TestRegistrarAddBackgroundIgnoresNil(t *testing.T) {
+	called := false
+	reg := NewRegistrar(Targets{
+		OnBackground: func(string, func(context.Context, plugin.Host) error) {
+			called = true
+		},
+	})
+	reg.AddBackground("nil-task", nil)
+	if called {
+		t.Fatal("nil background callback must not be registered")
+	}
+}
+
 func TestMountDoesNotWireSharedNotifier(t *testing.T) {
 	provider := &notifyProviderPlugin{stubPlugin: stubPlugin{name: "notify"}}
 	consumer := &notifyConsumerPlugin{stubPlugin: stubPlugin{name: "githubflow"}}
