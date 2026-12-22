@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/internal/app"
-	"github.com/SongZihuan/hbots/botgate/internal/config"
 	"github.com/SongZihuan/hbots/botgate/internal/engine"
+	"github.com/SongZihuan/hbots/botgate/internal/pluginhost"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 	authbinding "github.com/SongZihuan/hbots/botgate/plugins/auth"
@@ -1084,69 +1084,29 @@ func waitForInboxCount(t *testing.T, g gate.Gate, secrets map[string]string, wan
 	t.Fatalf("timed out waiting for %d inbox messages", want)
 }
 
-func TestAppBuildFromLayeredConfig(t *testing.T) {
+func TestAppBuildFromTypedConfig(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	pipeDir := filepath.Join(tmp, "pipelines")
 	writeTestPipelines(t, pipeDir)
 
-	cfgFile := filepath.Join(tmp, "botgate.yaml")
-	yamlContent := "engine:\n" +
-		"  db_path: " + filepath.Join(tmp, "botgate.db") + "\n" +
-		"  workflows_db_path: " + filepath.Join(tmp, "workflows.db") + "\n" +
-		"  pipelines_dir: " + pipeDir + "\n" +
-		"  call_limits:\n" +
-		"    max_depth: 5\n" +
-		"server:\n" +
-		"  http:\n" +
-		"    addr: \"127.0.0.1:0\"\n" +
-		"plugins:\n" +
-		"  auth:\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "auth.db") + "\n" +
-		"  kv:\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "kv.db") + "\n" +
-		"  work:\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "works.db") + "\n" +
-		"  channel:\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "inbox.db") + "\n" +
-		"  notify:\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "notify.db") + "\n" +
-		"  githubflow:\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "githubflow.db") + "\n" +
-		"  cron:\n" +
-		"    enabled: true\n" +
-		"    config:\n" +
-		"      db_path: " + filepath.Join(tmp, "cron.db") + "\n" +
-		"      sync_interval: 2s\n" +
-		"  env:\n" +
-		"    config:\n" +
-		"      prefix: \"DEMO_\"\n"
-	if err := os.WriteFile(cfgFile, []byte(yamlContent), 0o600); err != nil {
-		t.Fatalf("write config yaml: %v", err)
-	}
-
-	// Disable cron via --set envelope override, and override worker_name.
-	cfg, err := config.Load(app.DefaultConfig(),
-		config.WithFile(cfgFile),
-		config.WithSetOverrides([]string{
-			"engine.worker_name=custom-worker",
-			"plugins.cron.enabled=false",
-		}),
-	)
-	if err != nil {
-		t.Fatalf("config.Load failed: %v", err)
-	}
-	if cfg.Engine.WorkerName != "custom-worker" {
-		t.Fatalf("expected worker_name=custom-worker, got %q", cfg.Engine.WorkerName)
-	}
-	if cfg.PluginSpecOf("cron").IsEnabled() {
-		t.Fatalf("expected cron plugin to be disabled via --set")
+	disabled := false
+	cfg := app.DefaultConfig()
+	cfg.Engine.DBPath = filepath.Join(tmp, "botgate.db")
+	cfg.Engine.WorkflowsDBPath = filepath.Join(tmp, "workflows.db")
+	cfg.Engine.PipelinesDir = pipeDir
+	cfg.Engine.CallLimits.MaxDepth = 5
+	cfg.Engine.WorkerName = "custom-worker"
+	cfg.Server.HTTP.Addr = "127.0.0.1:0"
+	cfg.Plugins = map[string]pluginhost.Spec{
+		"auth":       {Config: map[string]any{"db_path": filepath.Join(tmp, "auth.db")}},
+		"kv":         {Config: map[string]any{"db_path": filepath.Join(tmp, "kv.db")}},
+		"work":       {Config: map[string]any{"db_path": filepath.Join(tmp, "works.db")}},
+		"channel":    {Config: map[string]any{"db_path": filepath.Join(tmp, "inbox.db")}},
+		"notify":     {Config: map[string]any{"db_path": filepath.Join(tmp, "notify.db")}},
+		"githubflow": {Config: map[string]any{"db_path": filepath.Join(tmp, "githubflow.db")}},
+		"cron":       {Enabled: &disabled, Config: map[string]any{"db_path": filepath.Join(tmp, "cron.db"), "sync_interval": "2s"}},
+		"env":        {Config: map[string]any{"prefix": "DEMO_"}},
 	}
 
 	summary, err := app.Init(ctx, cfg)
@@ -1157,7 +1117,6 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		t.Fatalf("expected explicit engine.db_path, got %q", summary.DBPath)
 	}
 
-	// Seed auth identities explicitly (app.Init stays demo-agnostic).
 	authSeeder := authbinding.New(filepath.Join(tmp, "auth.db"))
 	if err := authSeeder.SeedDefaults(ctx); err != nil {
 		t.Fatalf("auth seed failed: %v", err)
@@ -1179,7 +1138,6 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		_ = a.Close()
 	}()
 
-	// Verify HTTP handler is wired cleanly via app.Server.HTTP.
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 	a.Server.HTTP.Handler().ServeHTTP(rec, req)
@@ -1187,7 +1145,6 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		t.Fatalf("expected 200 from /healthz, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Verify seeded auth + built-in pipelines work through app.Gate.
 	res, err := a.Gate.Query(ctx, gate.ExecuteRequest{
 		PipelineName: "auth.me",
 		Secrets:      botSecrets,
@@ -1200,25 +1157,17 @@ func TestAppBuildFromLayeredConfig(t *testing.T) {
 		t.Fatalf("expected identity.id=sales-bot, got %#v", res.Output)
 	}
 
-	// Verify plugin-level self-validation rejects invalid plugin payload (e.g. negative cron sync_interval).
-	badCfg, err := config.Load(app.DefaultConfig(),
-		config.WithFile(cfgFile),
-		config.WithSetOverrides([]string{"plugins.cron.config.sync_interval=-1s"}),
-	)
-	if err != nil {
-		t.Fatalf("load badCfg failed: %v", err)
+	badCfg := cfg
+	badCfg.Plugins = map[string]pluginhost.Spec{
+		"cron": {Config: map[string]any{"db_path": filepath.Join(tmp, "cron.db"), "sync_interval": "-1s"}},
 	}
 	if _, err := app.Build(badCfg); err == nil || !strings.Contains(err.Error(), `plugin "cron"`) {
 		t.Fatalf("expected cron plugin validation error, got %v", err)
 	}
 
-	// Verify unknown plugin name in config fails fast.
-	unknownCfg, err := config.Load(app.DefaultConfig(),
-		config.WithFile(cfgFile),
-		config.WithSetOverrides([]string{"plugins.nonexistent.enabled=true"}),
-	)
-	if err != nil {
-		t.Fatalf("load unknownCfg failed: %v", err)
+	unknownCfg := cfg
+	unknownCfg.Plugins = map[string]pluginhost.Spec{
+		"nonexistent": {},
 	}
 	if _, err := app.Build(unknownCfg); err == nil || !strings.Contains(err.Error(), "nonexistent") {
 		t.Fatalf("expected unknown plugin error, got %v", err)

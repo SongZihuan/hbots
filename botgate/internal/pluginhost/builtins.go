@@ -1,7 +1,6 @@
 package pluginhost
 
 import (
-	"github.com/SongZihuan/hbots/botgate/internal/config"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 	"github.com/SongZihuan/hbots/botgate/plugins"
 )
@@ -31,5 +30,5 @@ func LoadBuiltins(specs map[string]Spec) ([]plugin.Plugin, error) {
 }
 
 func decodePayload(raw map[string]any, target any) error {
-	return config.DecodeInto(raw, target)
+	return DecodeInto(raw, target)
 }

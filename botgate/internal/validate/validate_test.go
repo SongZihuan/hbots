@@ -10,68 +10,38 @@ import (
 )
 
 func TestCheckAcceptsValidWorkspace(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), map[string]string{
+	dir := writeWorkspace(t, map[string]string{
 		"auth.me.star": validQuery("auth.me", `env.auth.verify(token = ctx.secret("runner", "token"))`),
 	})
-	report := validate.Check(validate.Options{Path: dir})
+	report := checkPipelinesDir(dir, nil)
 	if report.Failed() {
 		t.Fatalf("expected valid workspace to pass, got %v", report.Error())
 	}
 }
 
-func TestCheckRejectsMissingConfig(t *testing.T) {
-	dir := t.TempDir()
-	report := validate.Check(validate.Options{Path: dir})
-	if !report.Failed() {
-		t.Fatal("expected missing config.yaml to fail")
-	}
-	if !hasCode(report, "config.missing") {
-		t.Fatalf("expected config.missing, got %v", report.Error())
-	}
-}
-
-func TestCheckRejectsInvalidConfigYAML(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("engine: [\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	report := validate.Check(validate.Options{Path: dir})
-	if !report.Failed() || !hasCode(report, "config.invalid") {
-		t.Fatalf("expected invalid yaml to fail, got %v", report.Error())
-	}
-}
-
-func TestCheckRejectsMissingRequiredFields(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("engine:\n  db_path: ./data/botgate.db\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	report := validate.Check(validate.Options{Path: dir})
-	if !report.Failed() {
-		t.Fatal("expected missing required fields to fail")
-	}
-	msg := report.Error().Error()
-	if !strings.Contains(msg, "engine.pipelines_dir") || !strings.Contains(msg, "engine.workflows_db_path") {
-		t.Fatalf("expected missing required fields in error, got %v", msg)
+func TestCheckRejectsMissingPipelinesDir(t *testing.T) {
+	report := validate.Check(validate.Options{})
+	if !report.Failed() || !hasCode(report, "config.required") {
+		t.Fatalf("expected missing pipelines_dir to fail, got %v", report.Error())
 	}
 }
 
 func TestCheckRejectsUnreadablePipelinesDir(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), nil)
+	dir := writeWorkspace(t, nil)
 	if err := os.RemoveAll(filepath.Join(dir, "pipelines")); err != nil {
 		t.Fatal(err)
 	}
-	report := validate.Check(validate.Options{Path: filepath.Join(dir, "config.yaml")})
+	report := checkPipelinesDir(dir, nil)
 	if !report.Failed() || !hasCode(report, "path.unreadable") {
 		t.Fatalf("expected missing pipelines dir to fail, got %v", report.Error())
 	}
 }
 
 func TestCheckRejectsStarSyntaxError(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), map[string]string{
+	dir := writeWorkspace(t, map[string]string{
 		"broken.star": "pipeline(name = \"broken\", kind = \"query\"\ndef guard(ctx, inputs):\n    return True\n",
 	})
-	report := validate.Check(validate.Options{Path: dir})
+	report := checkPipelinesDir(dir, nil)
 	if !report.Failed() || !hasCode(report, "star.syntax") {
 		t.Fatalf("expected syntax error, got %v", report.Error())
 	}
@@ -114,8 +84,8 @@ def run(ctx, inputs, env):
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := writeWorkspace(t, validConfig(), map[string]string{"bad.star": tc.src})
-			report := validate.Check(validate.Options{Path: dir})
+			dir := writeWorkspace(t, map[string]string{"bad.star": tc.src})
+			report := checkPipelinesDir(dir, nil)
 			if !report.Failed() || !hasCode(report, "star.pipeline") {
 				t.Fatalf("expected illegal pipeline metadata to fail, got %v", report.Error())
 			}
@@ -124,10 +94,10 @@ def run(ctx, inputs, env):
 }
 
 func TestCheckRejectsUnregisteredStep(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), map[string]string{
+	dir := writeWorkspace(t, map[string]string{
 		"badstep.star": validQuery("bad-step", `env.not_a_plugin.do()`),
 	})
-	report := validate.Check(validate.Options{Path: dir})
+	report := checkPipelinesDir(dir, nil)
 	if !report.Failed() || !hasCode(report, "star.step") {
 		t.Fatalf("expected unknown step to fail, got %v", report.Error())
 	}
@@ -137,22 +107,24 @@ func TestCheckRejectsUnregisteredStep(t *testing.T) {
 }
 
 func TestCheckHonorsDisabledPluginSteps(t *testing.T) {
-	cfg := validConfig() + "plugins:\n  auth:\n    enabled: false\n"
-	dir := writeWorkspace(t, cfg, map[string]string{
+	disabled := false
+	dir := writeWorkspace(t, map[string]string{
 		"secure.star": validQuery("secure-pipe", `env.auth.verify(token = ctx.secret("runner", "token"))`),
 	})
-	report := validate.Check(validate.Options{Path: dir})
+	report := checkPipelinesDir(dir, map[string]validate.PluginSpec{
+		"auth": {Enabled: &disabled},
+	})
 	if !report.Failed() || !hasCode(report, "star.step") {
 		t.Fatalf("expected disabled auth.verify to fail, got %v", report.Error())
 	}
 }
 
 func TestCheckRunsExtraRules(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), map[string]string{
+	dir := writeWorkspace(t, map[string]string{
 		"auth.me.star": validQuery("auth.me", `env.auth.verify(token = ctx.secret("runner", "token"))`),
 	})
 	rule := stubRule{}
-	report := validate.Check(validate.Options{Path: dir, Rules: []validate.Rule{rule}})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines"), Rules: []validate.Rule{rule}})
 	if !report.Failed() || !hasCode(report, "custom.demo") {
 		t.Fatalf("expected extra rule to run, got %v", report.Error())
 	}
@@ -169,14 +141,6 @@ func TestReportWarningDoesNotFail(t *testing.T) {
 	}
 }
 
-func validConfig() string {
-	return `engine:
-  db_path: ./data/botgate.db
-  workflows_db_path: ./data/workflows.db
-  pipelines_dir: ./pipelines
-`
-}
-
 func validQuery(name, guardBody string) string {
 	return `pipeline(name = "` + name + `", kind = "query")
 def guard(ctx, inputs, env):
@@ -187,13 +151,10 @@ def run(ctx, inputs, env):
 `
 }
 
-func writeWorkspace(t *testing.T, cfg string, stars map[string]string) string {
+func writeWorkspace(t *testing.T, stars map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "pipelines"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for name, src := range stars {
@@ -202,6 +163,10 @@ func writeWorkspace(t *testing.T, cfg string, stars map[string]string) string {
 		}
 	}
 	return dir
+}
+
+func checkPipelinesDir(dir string, plugins map[string]validate.PluginSpec) validate.Report {
+	return validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines"), Plugins: plugins})
 }
 
 type stubRule struct{}

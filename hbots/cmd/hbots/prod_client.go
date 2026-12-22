@@ -18,9 +18,9 @@ type prodClientFlags struct {
 	Timeout time.Duration
 }
 
-func newClientCmd() *cobra.Command {
+func newProdClientCmd() *cobra.Command {
 	flags := &prodClientFlags{
-		URL:     envOr("BOTGATE_URL", httpapi.DefaultBaseURL),
+		URL:     envOrTrim("BOTGATE_URL", httpapi.DefaultBaseURL),
 		Timeout: httpapi.DefaultTimeout,
 	}
 	cmd := &cobra.Command{
@@ -163,7 +163,7 @@ func redactSecret(s, secret string) string {
 	return strings.ReplaceAll(s, secret, "<redacted>")
 }
 
-func envOr(key, fallback string) string {
+func envOrTrim(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
 	}

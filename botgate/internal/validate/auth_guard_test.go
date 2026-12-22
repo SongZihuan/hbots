@@ -13,20 +13,20 @@ import (
 )
 
 func TestAuthGuardAllowsVerifyInGuard(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), map[string]string{
+	dir := writeWorkspace(t, map[string]string{
 		"secure.star": validQuery("secure-pipe", `env.auth.verify(token = ctx.secret("runner", "token"))`),
 	})
-	report := validate.Check(validate.Options{Path: dir})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if report.Failed() {
 		t.Fatalf("expected env.auth.verify in guard to pass, got %v", report.Error())
 	}
 }
 
 func TestAuthGuardAllowsEnvCallVerify(t *testing.T) {
-	dir := writeWorkspace(t, validConfig(), map[string]string{
+	dir := writeWorkspace(t, map[string]string{
 		"secure.star": validQuery("secure-pipe", `env.call("auth.verify", token = ctx.secret("runner", "token"))`),
 	})
-	report := validate.Check(validate.Options{Path: dir})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if report.Failed() {
 		t.Fatalf("expected env.call(\"auth.verify\") in guard to pass, got %v", report.Error())
 	}
@@ -39,8 +39,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"open.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"open.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected missing auth.verify to fail, got %v", report.Error())
 	}
@@ -64,8 +64,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"public.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"public.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if report.Failed() {
 		t.Fatalf("expected exact exemption comment to pass, got %v", report.Error())
 	}
@@ -79,8 +79,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"fake.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"fake.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected string-literal exemption text not to waive the rule, got %v", report.Error())
 	}
@@ -95,8 +95,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"noted.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"noted.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected unrelated comments not to waive the rule, got %v", report.Error())
 	}
@@ -110,8 +110,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"dead.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"dead.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected verify after return to fail, got %v", report.Error())
 	}
@@ -125,8 +125,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"lambda.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"lambda.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected unused lambda auth.verify to fail, got %v", report.Error())
 	}
@@ -141,8 +141,8 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"nested.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"nested.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if report.Failed() && hasCode(report, "star.syntax") {
 		t.Skip("nested def is rejected by Starlark parser")
 	}
@@ -159,8 +159,8 @@ def run(ctx, inputs, env):
     env.auth.verify(token = ctx.secret("runner", "token"))
     return env.sys.list_pipelines()
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"late.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"late.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected verify only in run to fail, got %v", report.Error())
 	}
@@ -211,8 +211,8 @@ def guard_request(ctx, inputs, env):
 def run_request(ctx, inputs, env):
     return {"ok": True}
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"named.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"named.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if report.Failed() {
 		t.Fatalf("expected guard_* with auth.verify to pass, got %v", report.Error())
 	}
@@ -230,8 +230,8 @@ def guard_deploy(ctx, inputs, env):
 def run_deploy(ctx, inputs, env):
     return {"ok": True}
 `
-	dir := writeWorkspace(t, validConfig(), map[string]string{"staged.star": src})
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, map[string]string{"staged.star": src})
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if !report.Failed() || !hasCode(report, "star.auth_guard") {
 		t.Fatalf("expected second guard without verify to fail, got %v", report.Error())
 	}
@@ -261,8 +261,8 @@ func TestAuthGuardAcceptsDemoPipelines(t *testing.T) {
 	if len(stars) == 0 {
 		t.Fatal("expected demo pipelines")
 	}
-	dir := writeWorkspace(t, validConfig(), stars)
-	report := validate.Check(validate.Options{Path: dir})
+	dir := writeWorkspace(t, stars)
+	report := validate.Check(validate.Options{PipelinesDir: filepath.Join(dir, "pipelines")})
 	if report.Failed() {
 		t.Fatalf("expected demo pipelines to pass default auth guard, got %v", report.Error())
 	}

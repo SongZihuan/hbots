@@ -42,8 +42,7 @@ const (
 )
 
 var (
-	hbotsBin   string
-	botgateBin string
+	hbotsBin string
 )
 
 func TestMain(m *testing.M) {
@@ -58,15 +57,9 @@ func TestMain(m *testing.M) {
 	defer func() { _ = os.RemoveAll(tmp) }()
 
 	hbotsRoot := hbotsModuleRoot()
-	repoRoot := filepath.Dir(hbotsRoot)
 	hbotsBin = filepath.Join(tmp, "hbots")
-	botgateBin = filepath.Join(tmp, "botgate")
 	if err := buildModuleBin(hbotsRoot, "./cmd/hbots", hbotsBin); err != nil {
 		fmt.Fprintf(os.Stderr, "build hbots: %v\n", err)
-		return
-	}
-	if err := buildModuleBin(filepath.Join(repoRoot, "botgate"), "./cmd/botgate", botgateBin); err != nil {
-		fmt.Fprintf(os.Stderr, "build botgate: %v\n", err)
 		return
 	}
 	code = m.Run()
@@ -395,7 +388,7 @@ type botgateProc struct {
 func startBotgate(t *testing.T, workspace string, logBuf *syncBuffer) *botgateProc {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, botgateBin, "serve", "-c", workspace)
+	cmd := exec.CommandContext(ctx, hbotsBin, "serve", "-c", workspace)
 	cmd.Env = append(os.Environ(), "GITHUB_TOKEN="+e2eGitHubToken, "GOWORK=off")
 	cmd.Stdout = logBuf
 	cmd.Stderr = logBuf
@@ -459,11 +452,11 @@ func (h *harness) botgateClientCommand(t *testing.T, pipeline string, inputs map
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(botgateBin, "client", "command", pipeline, "--url", h.gatewayURL, "--token", h.botToken, "--input", string(raw))
+	cmd := exec.Command(hbotsBin, "client", "command", pipeline, "--url", h.gatewayURL, "--token", h.botToken, "--input", string(raw))
 	cmd.Env = append(os.Environ(), "GOWORK=off", "BOTGATE_TOKEN="+h.botToken)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("botgate client command %s: %v\n%s\n%s", pipeline, err, out, h.gateLog.String())
+		t.Fatalf("hbots client command %s: %v\n%s\n%s", pipeline, err, out, h.gateLog.String())
 	}
 	var res gate.ExecuteResult
 	if err := json.Unmarshal(bytes.TrimSpace(out), &res); err != nil {

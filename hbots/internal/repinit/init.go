@@ -14,9 +14,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/SongZihuan/hbots/botgate/host"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/clientcfg"
+	"github.com/SongZihuan/hbots/hbots/internal/workspace"
 )
 
 const (
@@ -56,9 +56,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	workspace := host.ResolveWorkspace(opts.Workspace)
+	wsDir := workspace.ResolveWorkspace(opts.Workspace)
 	if strings.TrimSpace(opts.Workspace) == "" {
-		workspace = host.ResolveWorkspace(DefaultWorkspace)
+		wsDir = workspace.ResolveWorkspace(DefaultWorkspace)
 	}
 	gateway := strings.TrimSpace(opts.GatewayURL)
 	if gateway == "" {
@@ -68,14 +68,14 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := refuseExistingWorkspaceIdentities(ctx, workspace); err != nil {
+	if err := refuseExistingWorkspaceIdentities(ctx, wsDir); err != nil {
 		return Result{}, err
 	}
-	wsCfg, err := host.InitWorkspace(ctx, workspace)
+	wsCfg, err := workspace.Init(ctx, wsDir)
 	if err != nil {
 		return Result{}, err
 	}
-	workspace = filepath.Dir(wsCfg)
+	wsDir = filepath.Dir(wsCfg)
 	store, pipeDir, err := openWorkspaceState(wsCfg)
 	if err != nil {
 		return Result{}, err
@@ -89,7 +89,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if err := ensureLocalNotify(wsCfg, pipeDir, gateway); err != nil {
 		return Result{}, err
 	}
-	if err := host.Validate(workspace); err != nil {
+	if err := workspace.Validate(wsDir); err != nil {
 		return Result{}, err
 	}
 	out := opts.Stdout
@@ -104,11 +104,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		rollbackIssued(ctx, store, issued)
 		return Result{}, err
 	}
-	_, _ = fmt.Fprintf(out, "已完成新仓初始化：%s/%s\n  工作区: %s\n  人类配置: %s\n  网关: %s\n", owner, name, workspace, cfgPath, gateway)
+	_, _ = fmt.Fprintf(out, "已完成新仓初始化：%s/%s\n  工作区: %s\n  人类配置: %s\n  网关: %s\n", owner, name, wsDir, cfgPath, gateway)
 	_, _ = fmt.Fprintf(out, "Bot Token（仅显示一次，请立即保存）：\n%s\n", botToken)
 	_, _ = fmt.Fprintf(out, "审批人 Token 已写入人类客户端配置（0600），不会再次完整打印。\n")
-	_, _ = fmt.Fprintf(out, "下一步请在服务端终端导出 GitHub 带外密钥并启动网关：\n  export GITHUB_TOKEN=...\n  botgate serve -c %s --validate\n", wsCfg)
-	return Result{Workspace: workspace, ConfigPath: cfgPath, BotToken: botToken, ApproverToken: approverToken}, nil
+	_, _ = fmt.Fprintf(out, "下一步请在服务端终端导出 GitHub 带外密钥并启动网关：\n  export GITHUB_TOKEN=...\n  hbots serve -c %s --validate\n", wsCfg)
+	return Result{Workspace: wsDir, ConfigPath: cfgPath, BotToken: botToken, ApproverToken: approverToken}, nil
 }
 
 func pinGitHubFlow(dir, owner, name string) error {
@@ -242,7 +242,7 @@ func openWorkspaceState(cfgPath string) (*authsvc.TokenStore, string, error) {
 			authDB = rawDB
 		}
 	}
-	authDB = host.AbsFromConfig(cfgPath, authDB)
+	authDB = workspace.AbsFromConfig(cfgPath, authDB)
 	if authDB == "" || authDB == ":memory:" {
 		return nil, "", fmt.Errorf("token 命令需要文件型 plugins.auth.config.db_path")
 	}
@@ -251,7 +251,7 @@ func openWorkspaceState(cfgPath string) (*authsvc.TokenStore, string, error) {
 		pipeDir = "./pipelines"
 	}
 	store, err := authsvc.OpenTokenStore(filepath.Join(filepath.Dir(authDB), "tokens.json"))
-	return store, host.AbsFromConfig(cfgPath, pipeDir), err
+	return store, workspace.AbsFromConfig(cfgPath, pipeDir), err
 }
 
 func refuseExistingIdentities(ctx context.Context, store *authsvc.TokenStore) error {

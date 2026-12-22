@@ -1,13 +1,13 @@
 package app
 
 import (
-	"github.com/SongZihuan/hbots/botgate/internal/config"
 	"github.com/SongZihuan/hbots/botgate/internal/engine"
 	"github.com/SongZihuan/hbots/botgate/internal/pluginhost"
 	"github.com/SongZihuan/hbots/botgate/internal/server"
 )
 
 // Config is the strongly-typed root configuration for the BotGate server application.
+// Callers populate this struct themselves; the kernel does not read files or environment variables.
 type Config struct {
 	Engine  engine.Config              `koanf:"engine" json:"engine" yaml:"engine"`
 	Server  server.Config              `koanf:"server" json:"server" yaml:"server"`
@@ -40,20 +40,4 @@ func (c Config) PluginSpecOf(name string) pluginhost.Spec {
 		return pluginhost.Spec{}
 	}
 	return c.Plugins[name]
-}
-
-// LoadConfig loads and validates the four-layer server Config:
-// defaults -> config file -> env (BOTGATE_*) -> CLI --set overrides.
-func LoadConfig(configFile string, setOverrides []string) (Config, error) {
-	cfg, err := config.Load(DefaultConfig(),
-		config.WithFile(configFile),
-		config.WithSetOverrides(setOverrides),
-	)
-	if err != nil {
-		return Config{}, err
-	}
-	if err := cfg.Validate(); err != nil {
-		return Config{}, err
-	}
-	return cfg, nil
 }

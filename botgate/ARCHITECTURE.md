@@ -24,14 +24,14 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
    * `kind="command"` 必须显式声明 `mode="sync"` 或 `mode="async"`：同步命令原地返回 `200 OK`，异步命令交由持久化 `Runtime`（`go-workflows`）托管并返回 `202 Accepted` 与 `run_id`，跨进程重启毫秒级无损恢复。
    * 运行时按 `(kind, mode)` 对 `ctx` 与 `env` 做能力裁剪：同步模式不提供 `ctx.sleep`/`ctx.wait_event`；各插件通过 `StepCapabilities` 声明读写属性与同步/异步支持范围，未授权的 Step 既不暴露在 `env` 中也无法被调用。
 6. **六边形架构（Ports & Adapters）**
-   所有存储（`PipelineStore`、`Store`）、外部设施连接器（`Plugin`）、后台托管（`supervisor`）与协议服务壳（`internal/server` / `internal/server/httpapi`）全部外置解耦，由 `internal/app` 纯装配为单二进制零依赖程序。
+   所有存储（`PipelineStore`、`Store`）、外部设施连接器（`Plugin`）、后台托管（`supervisor`）与协议服务壳（`internal/server` / `internal/server/httpapi`）全部外置解耦，由调用方（当前为 HBots）完成配置加载后交给 `internal/app` 装配。
 
 ---
 
 ## 2. 系统架构与包边界
 
 ```text
-  [HTTP API / CLI]     [plugins/cron]     [Webhook Ingress]     [MCP / 企业消息网关]
+  [HTTP API / HBots]   [plugins/cron]     [Webhook Ingress]     [MCP / 企业消息网关]
          \                   |                   /                     /
           +------------------+------------------+---------------------+
                              |  标准入方向：gate.Gate (Command / Query)
@@ -73,16 +73,16 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `pkg/plugin/` (`plugin`) | **插件开发 SDK** | 定义插件与扩展能力契约：`Plugin`、`Registrar`、`Host`、`StepExecutor`、`StepState`、二维 `StepCapabilities`、`ValueProvider`/`ValueResolver`、不透明密文句柄 `SecretRef`/`SecretTemplate`/`ResolveSecrets`，以及供下游子系统隐式满足的纯标准库消费端接口（`SecretLookup`、`BackgroundLoop`、`EventSink`/`EventHandler`、`NotifySink`）。 | **仅依赖 `pkg/gate`** |
 | `pkg/client/httpapi/` (`httpapi`) | **HTTP 客户端 SDK** | 面向核心协议 `/v1/command`、`/v1/query`、`/healthz` 的标准 HTTP 客户端，供下游项目、Webhook 网关与 CLI 复用。 | **仅依赖标准库** |
 | `pkg/services/{auth,channel,notify,githubflow,webhook}/` | **独立外围基础设施服务** | 可独立复用或挂载的参考基础设施（`auth` 身份库、`channel` 消息落库+SSE 广播+HTTP/SSE 客户端、`notify` 出站投递/签名/重试/回调验签、`githubflow` GitHub PR/CI/合并/发版与审批锁存储、`webhook` 外部回调转发网关），零 `pkg/plugin` 依赖；供 `plugins/*` 薄封装接入，也供 `hbots` demo 或外部宿主直接管理。 | **仅依赖标准库与 `pkg/gate`/`pkg/client/httpapi`** |
-| `host/` | **跨模块嵌入契约** | 向其他 Go 模块公开 `internal/app` 的最小装配入口（`LoadConfig` / `Init` / `Build`），避免外部模块导入 `botgate/internal`。不改变微内核零用户、零鉴权边界。 | `internal/app` |
+| `host/` | **跨模块嵌入契约** | 向其他 Go 模块公开 `internal/app` 的最小装配入口（`Init` / `Build` / `Serve`）以及流水线静态检查，避免外部模块导入 `botgate/internal`。不读取配置文件或环境变量，不改变微内核零用户、零鉴权边界。 | `internal/app` |
 | `internal/server/` (`server`) | **协议服务收口层** | 统一聚合所有对外协议服务配置（`server.Config`）与生命周期（`server.Server`），向下编排 `httpapi`（及未来 `mcp`），向上屏蔽协议细节。 | **仅依赖 `pkg/gate` 与 `internal/server/*`** |
 | `internal/server/httpapi/` (`httpapi`) | **HTTP 协议服务端** | 将 `gate.Gate` 暴露为极简核心 HTTP 服务（仅 `/v1/command`、`/v1/query`、`/healthz`）；零业务插件概念、不做业务鉴权，仅把 Header Token/签名注入 `ExecuteRequest.Secrets`（`secrets.runner`）。 | **仅依赖 `pkg/gate`**（未来与 `internal/server/mcp` 平级解耦） |
-| `internal/app/` | **应用装配宿主** | 组装 `Engine`、`Supervisor`、`pluginhost`、`server` 与四层配置加载，零具体插件子包与协议子包依赖。 | `internal/engine`、`internal/server`、`internal/pluginhost`、`internal/supervisor`、`internal/config` |
+| `internal/app/` | **应用装配宿主** | 组装 `Engine`、`Supervisor`、`pluginhost` 与 `server`，只接受调用方填好的纯 Go `Config`，零具体插件子包与协议子包依赖。 | `internal/engine`、`internal/server`、`internal/pluginhost`、`internal/supervisor` |
 | `internal/engine/` | **引擎装配入口** | `Init`/`New` 组装最小可用引擎，**零插件包依赖**。 | `internal/internal/*`、`pkg/gate`、`pkg/plugin` |
 | `internal/internal/core/` | **纯核心引擎** | `Engine` 实现 `gate.Gate`（仅 `Command`/`Query`、零用户概念、异步前置 `guard` 预检）；内部持有 `CallBudget`/`DeriveCall`、`Event` 路由定义与 `ProviderRegistry`（管理命名空间 `vars`/`secrets`）。 | 仅依赖 `pkg/gate`、`pkg/plugin`（编译器强隔离） |
 | `internal/internal/store/` | Core 存储适配器 | `SQLiteStore`（WAL 模式 `botgate.db`，**仅 1 张表：`runs`**）与 `FSPipelineStore`（实现 `gate.PipelineStore`，封装全部 `*.star` 磁盘读写）。 | 仅依赖 `pkg/gate`（编译器强隔离） |
 | `internal/internal/workflow/` | 异步持久化工作流执行器 | `Runner` 封装 `go-workflows` + `workflows.db`（自管 `event_watches` 索引），提供 `sleep` 与 `wait_event` 两个原子挂起原语，以及确定性子流水线调用 Activities 与跨重启配额、`vars.runner`/`secrets.runner` 透传。 | `pkg/gate`, `pkg/plugin`, `core`, `pipeline` |
 | `internal/internal/pipeline/` | 纯内存 Starlark 引擎 | 基于 `go.starlark.net` 的确定性多阶段解析与执行（严格 `guard* -> run* -> ... -> helper_*` 顺序）+ 2 个 Core 内部 `sys.*` Steps（`sys.list_pipelines` / `sys.emit_event`），**零磁盘/DB IO**。 | `pkg/gate`, `pkg/plugin`, `core`, `go.starlark.net` |
-| `internal/pluginhost/` | 插件宿主与注册表 | 实现 `plugin.Host`、`plugin.Registrar`、重复插件校验、`Mount` 及内置插件按配置加载（`Registry`）。 | 仅依赖 `pkg/gate`、`pkg/plugin`、`plugins` 目录包、`internal/config` |
+| `internal/pluginhost/` | 插件宿主与注册表 | 实现 `plugin.Host`、`plugin.Registrar`、重复插件校验、`Mount` 及内置插件按已解码配置装配（`Registry`）。 | 仅依赖 `pkg/gate`、`pkg/plugin`、`plugins` 目录包 |
 | `internal/supervisor/` | 后台协程托管层 | 托管单二进制模式下插件与服务端的后台循环与优雅退出。 | 仅标准库 |
 | `plugins/auth/` | **内置 Auth/身份插件（薄适配层）** | 封装 `pkg/services/auth`，注册 `auth.verify`/`auth.me`/`auth.update` Steps。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/auth`** |
 | `plugins/env/` | **内置 Env Provider 插件** | 注册默认 `env` 命名空间的 `VarProvider` 与 `SecretProvider`。 | **仅依赖 `pkg/plugin`** |
@@ -93,8 +93,7 @@ BotGate 是面向 AI Agent（Cloud Bot / Local Agent）与人类协同的**零�
 | `plugins/channel/` | **内置 Channel/通知插件（薄适配层）** | 封装 `pkg/services/channel`：始终先落本地 `inbox.db` 保证不丢消息，配置可选 `endpoint` 时尽力推送实时 SSE 通知；注册 `channel.send` 与 `inbox.list` Steps。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/channel`** |
 | `plugins/notify/` | **内置 Notify 连接器插件（薄适配层）** | 封装 `pkg/services/notify`：出站人审/Bot 推送、HMAC 回调验签，并用独立 `notify.db` 提供按 `actor_id` 隔离的 `notify.pull`；注册 `notify.send` / `notify.verify` / `notify.pull`。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/notify`、`pkg/services/channel`** |
 | `plugins/githubflow/` | **内置 GitHubFlow 连接器插件（薄适配层）** | 封装 `pkg/services/githubflow`：PR 防欺骗快照、Check Runs/Commit Statuses 汇总、合并前二次校验、Webhook 验签、审批锁，以及审批通过后的合并与发版；注册 `githubflow.pr` / `snapshot` / `ci` / `checks` / `verify_ready` / `get` / `accept` / `lock` / `approve` / `reject` / `execute` / `release` / `settle`，并由受管后台任务轮询放行工单。 | **仅依赖 `pkg/gate`、`pkg/plugin`、`pkg/services/githubflow`** |
-| `internal/validate/` | **外置静态校验** | 只读检查 `config.yaml`、`*.star` 语法与已启用插件 step，并用 AST 扫描 `guard*` 是否调用 `env.auth.verify`（或文件含 `# botgate:allow-unauthenticated`）。不启动 Engine，不向 Core 引入鉴权。 | `internal/config` + `internal/internal/pipeline` + `go.starlark.net/syntax` |
-| `cmd/botgate/` | **运维 CLI 入口** | 提供生产命令 `init` / `serve` / `validate` / `client`。对称 Token 管理在 `hbots token`，不进入本 CLI，也不进入 `internal/engine`。Demo 与 TUI 已迁至 `hbots`。默认鉴权守卫只存在于 `validate` / CI 静态检查层，微内核继续零鉴权。 | `internal/app` + `internal/validate` |
+| `internal/validate/` | **外置静态校验** | 只读检查已解析的流水线目录、`*.star` 语法与已启用插件 step，并用 AST 扫描 `guard*` 是否调用 `env.auth.verify`（或文件含 `# botgate:allow-unauthenticated`）。不读取配置文件，不启动 Engine，不向 Core 引入鉴权。配置加载由 HBots 完成后把结果传入。 | `internal/internal/pipeline` + `go.starlark.net/syntax` |
 | `tests/` | **端到端集成测试** | 独立于 `internal/` 之外，装配真实插件验证同步/异步流水线、重启恢复、Cron、嵌套配额与动态密文撤销。 | `internal/engine` + `plugins/*` |
 
 ---

@@ -9,9 +9,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/botgate/host"
 	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/repinit"
+	"github.com/SongZihuan/hbots/hbots/internal/workspace"
 )
 
 func newTokenCmd() *cobra.Command {
@@ -85,7 +85,7 @@ func openManagedTokenStore(storePath, configPath string) (*authsvc.TokenStore, e
 	if err != nil {
 		return nil, err
 	}
-	return host.OpenTokenStore(cfgPath)
+	return workspace.OpenTokenStore(cfgPath)
 }
 
 // tokenFileBesideAuthDB maps an auth database file, its directory, or tokens.json
@@ -145,5 +145,5 @@ func resolveWorkspaceConfig(explicit string) (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("未找到配置文件：请使用 --store 指定 auth 数据库，或使用 -c 指定，或先运行 hbots init / botgate init")
+	return "", fmt.Errorf("未找到配置文件：请使用 --store 指定 auth 数据库，或使用 -c 指定，或先运行 hbots init")
 }

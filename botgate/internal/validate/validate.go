@@ -1,4 +1,6 @@
-// Package validate is a read-only static checker for config.yaml and *.star pipelines.
+// Package validate is a read-only static checker for *.star pipelines.
+// Callers load configuration themselves and pass the resolved pipelines directory
+// plus the enabled plugin set. This package does not read config files or environment variables.
 package validate
 
 import (
@@ -11,7 +13,6 @@ import (
 
 	"go.starlark.net/syntax"
 
-	"github.com/SongZihuan/hbots/botgate/internal/config"
 	"github.com/SongZihuan/hbots/botgate/internal/internal/pipeline"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 )
@@ -94,23 +95,16 @@ func DefaultRules() []Rule {
 	return []Rule{AuthGuardRule{}}
 }
 
-// Options configures Check. Path may be a config file or a directory containing config.yaml.
+// PluginSpec is the enablement envelope used by static checks.
+type PluginSpec struct {
+	Enabled *bool
+}
+
+// Options configures Check. PipelinesDir must already be resolved by the caller.
 type Options struct {
-	Path  string
-	Rules []Rule
-}
-
-type pluginSpec struct {
-	Enabled *bool `koanf:"enabled"`
-}
-
-type fileConfig struct {
-	Engine struct {
-		DBPath          string `koanf:"db_path"`
-		WorkflowsDBPath string `koanf:"workflows_db_path"`
-		PipelinesDir    string `koanf:"pipelines_dir"`
-	} `koanf:"engine"`
-	Plugins map[string]pluginSpec `koanf:"plugins"`
+	PipelinesDir string
+	Plugins      map[string]PluginSpec
+	Rules        []Rule
 }
 
 var builtinSteps = map[string][]string{
@@ -125,59 +119,21 @@ var builtinSteps = map[string][]string{
 	"work":       {"work.create", "work.list", "work.reply"},
 }
 
-// Check loads config.yaml and statically validates referenced pipeline scripts.
+// Check statically validates pipeline scripts in PipelinesDir against enabled plugin steps.
 func Check(opts Options) Report {
 	var report Report
-	configPath, baseDir, ok := resolveConfigPath(opts.Path, &report)
-	if !ok {
+	pipeDir := strings.TrimSpace(opts.PipelinesDir)
+	if pipeDir == "" {
+		report.errorf("config.required", "", 0, "缺少必填项 engine.pipelines_dir")
 		return report
 	}
-	cfg, err := config.Load(fileConfig{}, config.WithFile(configPath), config.WithEnvPrefix(""))
-	if err != nil {
-		report.errorf("config.invalid", configPath, 0, "config.yaml 结构不合法: %v", err)
-		return report
-	}
-	for _, field := range [][2]string{{"engine.db_path", cfg.Engine.DBPath}, {"engine.workflows_db_path", cfg.Engine.WorkflowsDBPath}, {"engine.pipelines_dir", cfg.Engine.PipelinesDir}} {
-		if strings.TrimSpace(field[1]) == "" {
-			report.errorf("config.required", configPath, 0, "缺少必填项 %s", field[0])
-		}
-	}
-	steps := stepSet(cfg.Plugins, &report, configPath)
-	if strings.TrimSpace(cfg.Engine.PipelinesDir) == "" {
-		return report
-	}
-	pipeDir := cfg.Engine.PipelinesDir
-	if !filepath.IsAbs(pipeDir) {
-		pipeDir = filepath.Join(baseDir, pipeDir)
-	}
+	steps := stepSet(opts.Plugins, &report, pipeDir)
 	rules := append(DefaultRules(), opts.Rules...)
 	checkPipelines(&report, pipeDir, steps, rules)
 	return report
 }
 
-func resolveConfigPath(path string, report *Report) (string, string, bool) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		report.errorf("config.missing", "", 0, "未指定 config.yaml 路径")
-		return "", "", false
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		report.errorf("config.missing", path, 0, "无法读取配置路径: %v", err)
-		return "", "", false
-	}
-	if info.IsDir() {
-		cfg := filepath.Join(path, "config.yaml")
-		if _, err := os.Stat(cfg); err != nil {
-			report.errorf("config.missing", cfg, 0, "缺少 config.yaml")
-			return "", "", false
-		}
-		return cfg, path, true
-	}
-	return path, filepath.Dir(path), true
-}
-
-func stepSet(specs map[string]pluginSpec, report *Report, file string) map[string]struct{} {
+func stepSet(specs map[string]PluginSpec, report *Report, file string) map[string]struct{} {
 	out := map[string]struct{}{"log": {}, "sys.list_pipelines": {}, "sys.emit_event": {}}
 	var unknown []string
 	for name := range specs {
