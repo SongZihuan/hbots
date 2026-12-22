@@ -71,14 +71,14 @@ hbots client command notify.send --input '{"to":"ops","text":"hello"}'
 
 生产工作区模板位于 `internal/server/workspace/templates/`。
 
-## 审批收件箱 TUI
+## 审批工作台 TUI
 
 ```bash
 go run ./cmd/hbots tui
 go run ./cmd/hbots tui --config ~/.hbots/config.yaml --gateway-url http://127.0.0.1:8080
 ```
 
-`hbots tui` 读取人类客户端配置中的 `gateway_url` 与审批人 `access_token`，只通过 BotGate 标准 HTTP API（`/v1/query`、`/v1/command`、`/healthz`）拉取 `notify.pull` 收件箱，并用 `githubflow.get` 刷新工单状态。列表展示仓库、PR 编号、标题与当前状态；详情页展示网关侧防欺骗字段（链接、锁定 SHA、`+additions/-deletions · changed_files files`、检查结论、合并方式）。按 `a` 一键批准，按 `r` 输入驳回原因后回车确认，无需手抄 `flow_id` 或 `head_sha`。`hbots demo` 的旧 TUI 逻辑保持不变。
+`hbots tui` 读取人类客户端配置中的 `gateway_url` 与审批人 `access_token`，只通过 BotGate 标准 HTTP API（`/v1/query`、`/v1/command`、`/healthz`）拉取 `notify.pull` 收件箱，并用 `githubflow.get` 刷新工单状态。工作台同时展示待审工单列表与当前选中工单详情，详情包含网关侧防欺骗字段：链接、锁定快照 `head_sha`、`+additions/-deletions · changed_files files`、CI 检查摘要、合并方式，以及申请人/审批人等元数据。按 `a` 后需回车或 `y` 二次确认才会发送 `githubflow.approve`；按 `r` 输入驳回原因后回车确认并发送 `githubflow.reject`。无需手抄 `flow_id` 或 `head_sha`。非交互终端仍按 #48 / PR #50 返回明确报错。`hbots demo` 的旧 TUI 逻辑保持不变。
 
 ## Demo 命令
 
