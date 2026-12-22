@@ -214,6 +214,15 @@ func TestStatusPersistAndReload(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
 	}
+	for _, sidecar := range []string{path + "-wal", path + "-shm"} {
+		info, err := os.Stat(sidecar)
+		if err != nil {
+			t.Fatalf("Stat %s: %v", sidecar, err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s perm = %o, want 0600", sidecar, info.Mode().Perm())
+		}
+	}
 	if err := sched.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

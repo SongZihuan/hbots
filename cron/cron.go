@@ -310,6 +310,14 @@ func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	f, err := os.OpenFile(path, os.O_CREATE, storeFileMode)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Close()
+	if err := chmodStore(path); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -325,8 +333,20 @@ func openDB(path string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
-	_ = os.Chmod(path, storeFileMode)
+	if err := chmodStore(path); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
+}
+
+func chmodStore(path string) error {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, storeFileMode); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Scheduler) syncJobs(jobs []JobSpec) error {
