@@ -3,6 +3,8 @@ package gate
 import (
 	"errors"
 	"time"
+
+	"github.com/SongZihuan/hbots/contract"
 )
 
 // Standard sentinel errors shared across Core and all Plugins/Bindings.
@@ -18,20 +20,20 @@ var (
 )
 
 // PipelineKind distinguishes state-mutating Commands from read-only Queries.
-type PipelineKind string
+type PipelineKind = contract.PipelineKind
 
 const (
-	KindCommand PipelineKind = "command"
-	KindQuery   PipelineKind = "query"
+	KindCommand = contract.KindCommand
+	KindQuery   = contract.KindQuery
 )
 
 // ExecutionMode controls whether a pipeline runs synchronously (returns on completion)
 // or asynchronously (returns on acceptance via the durable runtime).
-type ExecutionMode string
+type ExecutionMode = contract.ExecutionMode
 
 const (
-	ModeSync  ExecutionMode = "sync"  // execute inline and return Output immediately
-	ModeAsync ExecutionMode = "async" // hand off to durable Runtime and return pending RunID
+	ModeSync  = contract.ModeSync  // execute inline and return Output immediately
+	ModeAsync = contract.ModeAsync // hand off to durable Runtime and return pending RunID
 )
 
 // StageKind distinguishes read-only Guard stages from execution Run stages.

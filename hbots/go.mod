@@ -24,7 +24,10 @@ require (
 
 replace github.com/SongZihuan/hbots/botgate => ../botgate
 
+replace github.com/SongZihuan/hbots/contract => ../contract
+
 require (
+	github.com/SongZihuan/hbots/contract v0.0.0 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
 	github.com/benbjohnson/clock v1.3.0 // indirect

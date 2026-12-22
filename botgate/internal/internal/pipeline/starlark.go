@@ -379,6 +379,9 @@ func (s *stageBridge) CallBinding(stepType string, args map[string]any, kind gat
 		kind = gate.KindQuery
 		mode = gate.ModeSync
 	}
+	if aware, ok := s.parent.(StageAware); ok {
+		aware.UseStage(s.stageName)
+	}
 	return s.parent.CallBinding(stepType, args, kind, mode)
 }
 func (s *stageBridge) Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
@@ -1082,7 +1085,7 @@ func newSyncBridge(ctx context.Context, p *gate.Pipeline, state *plugin.StepStat
 	runVars := NewRunScopedResolver(state.Vars, nil)
 	runSecrets := NewRunScopedResolver(state.Secrets, initialSecrets)
 	scopedState := *state
-	scopedState.Vars = runVars
+	scopedState.Vars = core.AttachSys(runVars, core.SysValues(runIDOf(state), p.Name, "", core.ActorIDFromState(ctx, state)))
 	scopedState.Secrets = runSecrets
 	scopedState.SetRunVar = runVars.Set
 	scopedState.SetRunSecret = runSecrets.Set
@@ -1105,16 +1108,23 @@ type syncBridge struct {
 	runSecrets *RunScopedResolver
 	registry   *Registry
 	gate       gate.Gate
+	stage      string
 }
 
-func (b *syncBridge) RunID() string {
-	if b.state.Run != nil {
-		return b.state.Run.ID
+func (b *syncBridge) UseStage(name string) { b.stage = name }
+
+func runIDOf(state *plugin.StepState) string {
+	if state != nil && state.Run != nil {
+		return state.Run.ID
 	}
 	return ""
 }
+
+func (b *syncBridge) RunID() string {
+	return runIDOf(b.state)
+}
 func (b *syncBridge) PipelineName() string             { return b.pipeline.Name }
-func (b *syncBridge) StageName() string                { return "" }
+func (b *syncBridge) StageName() string                { return b.stage }
 func (b *syncBridge) PipelineKind() gate.PipelineKind { return b.pipeline.Kind }
 func (b *syncBridge) ExecutionMode() gate.ExecutionMode {
 	return gate.ModeSync
@@ -1130,15 +1140,8 @@ func (b *syncBridge) Log(msg string) error {
 }
 
 func (b *syncBridge) GetVar(namespace, key string) (string, error) {
-	if namespace == "sys" {
-		switch key {
-		case "run_id":
-			return b.RunID(), nil
-		case "pipeline":
-			return b.PipelineName(), nil
-		case "stage":
-			return b.StageName(), nil
-		}
+	if namespace == SysNamespace {
+		return core.LookupSys(core.SysValues(b.RunID(), b.PipelineName(), b.StageName(), core.ActorIDFromState(b.ctx, b.state)), key)
 	}
 	return b.runVars.Get(b.ctx, namespace, key)
 }
@@ -1157,11 +1160,13 @@ func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind gate
 	if err != nil {
 		return nil, err
 	}
-	return exec.Execute(childCtx, gate.StepSpec{
+	step := gate.StepSpec{
 		ID:     stepType,
 		Type:   stepType,
 		Config: args,
-	}, b.state)
+	}
+	sys := core.SysValues(b.RunID(), b.PipelineName(), b.StageName(), core.ActorIDFromState(b.ctx, b.state))
+	return exec.Execute(childCtx, step, core.ScopeStepState(b.state, exec, step, sys))
 }
 
 func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {

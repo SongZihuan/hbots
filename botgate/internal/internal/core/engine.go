@@ -108,7 +108,7 @@ func (e *Engine) Command(ctx context.Context, req gate.ExecuteRequest) (*gate.Ex
 	if pipe.ShouldRunAsync() && pipe.Script != "" && e.scripts != nil {
 		preState := &plugin.StepState{
 			Inputs:  req.Inputs,
-			Vars:    e.vars,
+			Vars:    AttachSys(e.vars, SysValues("", pipe.Name, "", "")),
 			Secrets: e.secrets,
 		}
 		preRes, err := e.scripts.RunPreFlightGuards(ctx, pipe, preState, req.Secrets)
@@ -168,7 +168,7 @@ func (e *Engine) Query(ctx context.Context, req gate.ExecuteRequest) (*gate.Exec
 	state := &plugin.StepState{
 		Inputs:  req.Inputs,
 		StepOut: make(map[string]map[string]any, len(pipe.Steps)),
-		Vars:    e.vars,
+		Vars:    AttachSys(e.vars, SysValues("", pipe.Name, "", "")),
 		Secrets: e.secrets,
 	}
 	out, err := e.runInline(ctx, pipe, state, req.Secrets)
@@ -206,7 +206,7 @@ func (e *Engine) executeSyncCommand(ctx context.Context, pipe *gate.Pipeline, ru
 		Run:     run,
 		Inputs:  run.Inputs,
 		StepOut: make(map[string]map[string]any, len(pipe.Steps)),
-		Vars:    e.vars,
+		Vars:    AttachSys(e.vars, SysValues(run.ID, pipe.Name, "", run.ActorID)),
 		Secrets: e.secrets,
 	}
 
@@ -255,7 +255,8 @@ func (e *Engine) runInline(ctx context.Context, pipe *gate.Pipeline, state *plug
 		if err != nil {
 			return nil, err
 		}
-		out, err := exec.Execute(stepCtx, step, state)
+		sys := SysFromState(stepCtx, state, pipe.Name, "")
+		out, err := exec.Execute(stepCtx, step, ScopeStepState(state, exec, step, sys))
 		if err != nil {
 			return nil, err
 		}

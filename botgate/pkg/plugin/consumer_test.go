@@ -54,6 +54,11 @@ func TestStdlibConsumerInterfacesAreImplicit(t *testing.T) {
 	if err := notify.Notify(context.Background(), "ops", "work_assigned", map[string]any{"id": "w1"}); err != nil {
 		t.Fatalf("NotifySink: %v", err)
 	}
+
+	ref := plugin.SecretRef{Namespace: "env", Key: "TOKEN"}
+	if ref.Redacted() != "<secret:env.TOKEN>" {
+		t.Fatalf("aliased SecretRef.Redacted() = %q", ref.Redacted())
+	}
 }
 
 type stdlibLookup struct{}

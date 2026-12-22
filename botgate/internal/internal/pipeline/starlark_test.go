@@ -709,3 +709,59 @@ def run(ctx, inputs): return {}
 		t.Fatalf("expected empty description, got %q", withoutDesc.Description)
 	}
 }
+
+type sysCaptureStep struct {
+	got map[string]string
+}
+
+func (s *sysCaptureStep) Type() string { return "demo.sys" }
+func (s *sysCaptureStep) Capabilities() plugin.StepCapabilities {
+	return plugin.StepCapabilities{ReadOnly: true, Modes: plugin.StepBoth}
+}
+func (s *sysCaptureStep) Execute(ctx context.Context, _ gate.StepSpec, state *plugin.StepState) (map[string]any, error) {
+	s.got = map[string]string{}
+	for _, key := range []string{"run_id", "pipeline", "stage", "actor_id"} {
+		val, err := state.Vars.Get(ctx, "sys", key)
+		if err != nil {
+			return nil, err
+		}
+		s.got[key] = val
+	}
+	if _, err := state.Vars.Get(ctx, "env", "HOME"); err == nil {
+		return nil, errors.New("unbound env namespace should be rejected")
+	}
+	if _, err := state.Vars.Get(ctx, "runner", "missing"); err == nil {
+		return nil, errors.New("missing runner key should fail")
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func TestSyncStepReadsReadonlySys(t *testing.T) {
+	step := &sysCaptureStep{}
+	reg := pipeline.NewRegistry(step)
+	runner := &pipeline.SyncScriptRunner{Registry: reg}
+	p, err := pipeline.ParseStarlark("sys.star", `pipeline(name = "sys-demo", kind = "command", mode = "sync")
+def guard(ctx, inputs):
+    ctx.assert(ctx.var("sys", "pipeline") == "sys-demo", "pipeline")
+    ctx.assert(ctx.var("sys", "stage") == "guard", "stage")
+    return True
+def run(ctx, inputs, env):
+    env.demo.sys()
+    return {"stage": ctx.var("sys", "stage"), "actor": ctx.var("sys", "actor_id")}
+`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	out, err := runner.RunSync(context.Background(), p, &plugin.StepState{
+		Run: &gate.Run{ID: "run-sync", PipelineName: "sys-demo", ActorID: "bot-9"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if step.got["run_id"] != "run-sync" || step.got["pipeline"] != "sys-demo" || step.got["stage"] != "run" || step.got["actor_id"] != "bot-9" {
+		t.Fatalf("step sys = %#v", step.got)
+	}
+	if out["stage"] != "run" || out["actor"] != "bot-9" {
+		t.Fatalf("starlark sys = %#v", out)
+	}
+}

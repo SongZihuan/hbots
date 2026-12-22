@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/SongZihuan/hbots/botgate/internal/internal/core"
 	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 )
 
 // RunNamespace is the reserved namespace name for runner-owned per-run vars and secrets
 // (`vars.runner` and `secrets.runner`).
-const RunNamespace = "runner"
+const RunNamespace = core.RunNamespace
+
+// SysNamespace is the reserved read-only namespace for run metadata.
+const SysNamespace = core.SysNamespace
 
 // RunScopedResolver resolves keys from a per-run map when namespace == "runner"
 // and falls back to the global ValueResolver for all other namespaces.
@@ -65,4 +69,9 @@ func (r *RunScopedResolver) Get(ctx context.Context, namespace, key string) (str
 		return "", fmt.Errorf("value provider not configured for namespace %q", namespace)
 	}
 	return r.fallback.Get(ctx, namespace, key)
+}
+
+// StageAware lets a HostBridge record the current Starlark stage for Step sys.
+type StageAware interface {
+	UseStage(name string)
 }
