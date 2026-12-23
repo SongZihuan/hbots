@@ -41,7 +41,7 @@ func newServerCmd() *cobra.Command {
 		if foreground {
 			return host.RunForeground(c.Context(), dir, configFile)
 		}
-		if err := host.Spawn(dir, configFile); err != nil {
+		if err := host.Spawn(c.Context(), dir, configFile); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(c.OutOrStdout(), "started %s\n", dir)

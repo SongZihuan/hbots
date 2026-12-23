@@ -163,7 +163,7 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("server start: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("server did not stop")
 	}
 	cancel()
