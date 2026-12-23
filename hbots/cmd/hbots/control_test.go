@@ -118,12 +118,17 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 	go func() { done <- root.ExecuteContext(ctx) }()
 	waitHTTP(t, "http://"+addr+"/healthz")
 
-	status, err := execute(t, "server", "status", "--home", dir)
-	if err != nil {
-		t.Fatalf("server status: %v\n%s", err, status)
+	deadline := time.Now().Add(5 * time.Second)
+	var status string
+	for time.Now().Before(deadline) {
+		status, err = execute(t, "server", "status", "--home", dir)
+		if err == nil && strings.Contains(status, `"state":"running"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if !strings.Contains(status, `"state":"running"`) {
-		t.Fatalf("status = %s", status)
+		t.Fatalf("status = %s err=%v", status, err)
 	}
 
 	init := postMCP(t, "http://"+addr, adminToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})

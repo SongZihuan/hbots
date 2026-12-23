@@ -2,7 +2,10 @@
 
 package host
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
 
 const (
 	detachedProcess       = 0x00000008
@@ -11,4 +14,11 @@ const (
 
 func detachSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedProcess | createNewProcessGroup}
+}
+
+func requestServiceExit(err error) {
+	if err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
