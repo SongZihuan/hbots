@@ -195,6 +195,18 @@ func TestEncryptedPersistReloadAndNoPlaintextOnDisk(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("store perm = %o, want 0600", info.Mode().Perm())
 	}
+	for _, sidecar := range []string{path + "-wal", path + "-shm"} {
+		info, err := os.Stat(sidecar)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s perm = %o, want 0600", sidecar, info.Mode().Perm())
+		}
+	}
 	assertNoKeySidecars(t, path)
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
