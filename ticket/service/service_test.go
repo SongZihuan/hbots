@@ -1,4 +1,4 @@
-package ticket_test
+package service_test
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/ticket"
+	ticket "github.com/SongZihuan/hbots/ticket/service"
 	_ "modernc.org/sqlite"
 )
 

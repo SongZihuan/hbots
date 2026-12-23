@@ -1,4 +1,5 @@
-package ticket
+// Package plugin adapts a Provider as a BotGate approval ticket plugin.
+package plugin
 
 import (
 	"context"
@@ -9,25 +10,44 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-type plugin struct{ svc *Service }
+// Record is the plugin-owned approval ticket projection.
+type Record struct {
+	ID           string
+	Status       string
+	ApproverRole string
+	Summary      string
+	DecidedBy    string
+	Snapshot     map[string]any
+}
 
-// NewPlugin adapts Service as a contract.Plugin that exposes the ticket state machine.
-func NewPlugin(svc *Service) contract.Plugin { return &plugin{svc: svc} }
-func (p *plugin) Name() string               { return "ticket" }
+// Provider manages approval ticket lifecycle operations.
+type Provider interface {
+	Create(approverRole, summary string, snapshot map[string]any) (*Record, error)
+	Get(id string) (*Record, error)
+	List(status, approverRole string) ([]Record, error)
+	Approve(ctx context.Context, id, actorID string, actorRoles []string, note string) (*Record, error)
+	Reject(ctx context.Context, id, actorID string, actorRoles []string, note string) (*Record, error)
+}
+
+type plugin struct{ provider Provider }
+
+// New adapts Provider as a contract.Plugin that exposes the ticket state machine.
+func New(p Provider) contract.Plugin { return &plugin{provider: p} }
+func (p *plugin) Name() string       { return "ticket" }
 
 func (p *plugin) Register(r contract.Registrar) error {
-	if p.svc == nil {
-		return fmt.Errorf("ticket service is required")
+	if p.provider == nil {
+		return fmt.Errorf("ticket provider is required")
 	}
 	for _, typ := range []string{"ticket.create", "ticket.get", "ticket.list", "ticket.approve", "ticket.reject"} {
-		r.RegisterStep(step{svc: p.svc, typ: typ})
+		r.RegisterStep(step{provider: p.provider, typ: typ})
 	}
 	return nil
 }
 
 type step struct {
-	svc *Service
-	typ string
+	provider Provider
+	typ      string
 }
 
 func (s step) Type() string { return s.typ }
@@ -39,16 +59,16 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	switch s.typ {
 	case "ticket.create":
 		snap, _ := first(spec, state, "snapshot").(map[string]any)
-		item, err := s.svc.Create(cfg(spec, state, "approver_role"), cfg(spec, state, "summary"), snap)
-		return ticketOut(item), err
+		item, err := s.provider.Create(cfg(spec, state, "approver_role"), cfg(spec, state, "summary"), snap)
+		return recordOut(item), err
 	case "ticket.get":
-		item, err := s.svc.Get(cfg(spec, state, "id"))
-		return ticketOut(item), err
+		item, err := s.provider.Get(cfg(spec, state, "id"))
+		return recordOut(item), err
 	case "ticket.list":
-		items, err := s.svc.List(cfg(spec, state, "status"), cfg(spec, state, "approver_role"))
+		items, err := s.provider.List(cfg(spec, state, "status"), cfg(spec, state, "approver_role"))
 		out := make([]map[string]any, 0, len(items))
 		for i := range items {
-			out = append(out, ticketOut(&items[i]))
+			out = append(out, recordOut(&items[i]))
 		}
 		return map[string]any{"tickets": out}, err
 	default:
@@ -57,18 +77,18 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 			return nil, fmt.Errorf("authenticated actor is required")
 		}
 		id, note := cfg(spec, state, "id"), cfg(spec, state, "note")
-		var item *Ticket
+		var item *Record
 		var err error
 		if s.typ == "ticket.approve" {
-			item, err = s.svc.Approve(ctx, id, actor, roles, note)
+			item, err = s.provider.Approve(ctx, id, actor, roles, note)
 		} else {
-			item, err = s.svc.Reject(ctx, id, actor, roles, note)
+			item, err = s.provider.Reject(ctx, id, actor, roles, note)
 		}
-		return ticketOut(item), err
+		return recordOut(item), err
 	}
 }
 
-func ticketOut(item *Ticket) map[string]any {
+func recordOut(item *Record) map[string]any {
 	if item == nil {
 		return nil
 	}
