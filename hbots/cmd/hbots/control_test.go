@@ -137,6 +137,15 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 	if query.status != http.StatusOK || !strings.Contains(query.body, adminID) || strings.Contains(query.body, `"isError":true`) {
 		t.Fatalf("mcp auth.me: %s", query.body)
 	}
+	fresh, err := execute(t, "user", "issue-token", "-c", cfg, "--id", adminID)
+	if err != nil {
+		t.Fatalf("issue-token while running: %v\n%s", err, fresh)
+	}
+	freshToken := extractPlainToken(t, fresh)
+	live := postMCP(t, "http://"+addr, freshToken, "", map[string]any{"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": map[string]any{}})
+	if live.status != http.StatusOK {
+		t.Fatalf("running server missed newly issued token: %d %s", live.status, live.body)
+	}
 
 	revokedID := fieldValue(t, tokens, "id=")
 	if _, err := execute(t, "user", "revoke-token", "-c", cfg, "--id", revokedID); err != nil {
@@ -171,6 +180,26 @@ func TestValidateAssemblyRejectsBadPipelineAndMissingKey(t *testing.T) {
 	}
 	if _, err := execute(t, "validate", "-c", dir); err == nil {
 		t.Fatal("expected missing key to fail validate")
+	}
+}
+
+func TestDialAddrRewritesListenWildcards(t *testing.T) {
+	if got := dialAddr(":8080"); got != "127.0.0.1:8080" {
+		t.Fatalf("dialAddr(:8080) = %q", got)
+	}
+	if got := dialAddr("0.0.0.0:9"); got != "127.0.0.1:9" {
+		t.Fatalf("dialAddr(0.0.0.0:9) = %q", got)
+	}
+}
+
+func TestValidateAcceptsDefaultedAssemblyConfig(t *testing.T) {
+	dir, _ := writeAssemblyWorkspace(t)
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := execute(t, "validate", "-c", dir)
+	if err != nil {
+		t.Fatalf("validate defaulted assembly config: %v\n%s", err, out)
 	}
 }
 

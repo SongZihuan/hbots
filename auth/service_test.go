@@ -23,6 +23,37 @@ func openService(t *testing.T) (*auth.Service, string) {
 	return svc, path
 }
 
+func TestReloadSeesTokenChangesFromAnotherHandle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.db")
+	server, err := auth.New(auth.Config{DBPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	admin, err := server.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := auth.New(auth.Config{DBPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	plain, info, err := cli.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.VerifyToken(plain); err != nil {
+		t.Fatalf("running handle missed newly issued token: %v", err)
+	}
+	if err := cli.RevokeToken(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.VerifyToken(plain); err == nil {
+		t.Fatal("running handle still accepted revoked token")
+	}
+}
+
 func TestListUsersReturnsClonedIdentities(t *testing.T) {
 	svc, _ := openService(t)
 	admin, err := svc.InitFirstAdmin("root")

@@ -109,6 +109,9 @@ func (s *Service) Close() error {
 func (s *Service) InitFirstAdmin(name string) (*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	if len(s.state.Users) > 0 {
 		return nil, fmt.Errorf("auth store already initialized")
 	}
@@ -118,6 +121,9 @@ func (s *Service) InitFirstAdmin(name string) (*User, error) {
 func (s *Service) CreateUser(name string, roles []string) (*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	return s.createUserLocked(name, roles, len(s.state.Users) == 0)
 }
 
@@ -159,6 +165,9 @@ func (s *Service) UnfreezeUser(id string) (*User, error) {
 func (s *Service) IssueToken(userID string) (string, TokenInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return "", TokenInfo{}, err
+	}
 	i := s.userIndex(userID)
 	if i < 0 || s.state.Users[i].Status != StatusActive {
 		return "", TokenInfo{}, fmt.Errorf("user unavailable")
@@ -174,8 +183,11 @@ func (s *Service) IssueToken(userID string) (string, TokenInfo, error) {
 
 func (s *Service) VerifyToken(plain string) (*User, error) {
 	want := []byte(hashToken(plain))
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	for _, rec := range s.state.Tokens {
 		if rec.Revoked || subtle.ConstantTimeCompare([]byte(rec.Hash), want) != 1 {
 			continue
@@ -193,6 +205,9 @@ func (s *Service) VerifyToken(plain string) (*User, error) {
 func (s *Service) RevokeToken(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
 	for i := range s.state.Tokens {
 		if s.state.Tokens[i].ID == id {
 			return s.commitLocked(func() { s.state.Tokens[i].Revoked = true })
@@ -202,8 +217,11 @@ func (s *Service) RevokeToken(id string) error {
 }
 
 func (s *Service) ListTokens(userID string) ([]TokenInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	if s.userIndex(userID) < 0 {
 		return nil, fmt.Errorf("user not found")
 	}
@@ -218,8 +236,11 @@ func (s *Service) ListTokens(userID string) ([]TokenInfo, error) {
 
 // ListUsers returns a snapshot of stored identities without token material.
 func (s *Service) ListUsers() ([]User, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	out := make([]User, len(s.state.Users))
 	for i, user := range s.state.Users {
 		out[i] = cloneUser(user)
@@ -248,6 +269,9 @@ func (s *Service) createUserLocked(name string, roles []string, forceAdmin bool)
 func (s *Service) updateUser(id string, fn func(*User) error) (*User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	i := s.userIndex(id)
 	if i < 0 {
 		return nil, fmt.Errorf("user not found")
@@ -276,6 +300,18 @@ func lastActiveAdmin(s *Service, u *User) bool {
 		}
 	}
 	return n == 1
+}
+
+func (s *Service) reloadLocked() error {
+	if s.db == nil {
+		return fmt.Errorf("auth store is closed")
+	}
+	state, err := loadState(s.db)
+	if err != nil {
+		return err
+	}
+	s.state = state
+	return nil
 }
 
 func (s *Service) commitLocked(apply func()) error {

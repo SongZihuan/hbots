@@ -144,6 +144,16 @@ func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.S
 	return errors.Join(errs...)
 }
 
+// Running reports whether Start has begun and Stop has not completed.
+func (a *App) Running() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.started && !a.stopped && a.kernel != nil
+}
+
 func (a *App) Gate() gate.Gate {
 	a.mu.Lock()
 	defer a.mu.Unlock()
