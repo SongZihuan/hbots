@@ -12,6 +12,7 @@ import (
 	authsvc "github.com/SongZihuan/hbots/auth/service"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/secret"
+	secretsvc "github.com/SongZihuan/hbots/secret/service"
 )
 
 func loadAssembly(cmd *cobra.Command, configFile string) (app.Config, error) {
@@ -26,8 +27,8 @@ func openAuth(cfg app.Config) (*authsvc.Service, error) {
 	return auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
 }
 
-func openSecrets(cfg app.Config) (*secret.Service, error) {
-	return secret.New(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey})
+func openSecrets(cfg app.Config) (*secretsvc.Service, error) {
+	return secret.NewService(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey})
 }
 
 func readSecretValue(cmd *cobra.Command, valueFile string) (string, error) {
