@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/config"
@@ -47,11 +48,10 @@ func inspectPipeline(path string) (PipelineInfo, error) {
 	if err != nil {
 		return PipelineInfo{}, fmt.Errorf("脚本不可读 %s: %w", path, err)
 	}
-	file, err := (&syntax.FileOptions{}).Parse(path, string(src), 0)
-	if err != nil {
+	if _, err := (&syntax.FileOptions{}).Parse(path, string(src), 0); err != nil {
 		return PipelineInfo{}, fmt.Errorf("starlark 语法错误 %s: %w", path, err)
 	}
-	name, kind, err := pipelineDecl(file)
+	name, kind, err := pipelineDecl(path, string(src))
 	if err != nil {
 		return PipelineInfo{}, fmt.Errorf("%s: %w", path, err)
 	}
@@ -61,63 +61,27 @@ func inspectPipeline(path string) (PipelineInfo, error) {
 	return PipelineInfo{Name: name, Kind: kind, Path: path}, nil
 }
 
-func pipelineDecl(file *syntax.File) (string, string, error) {
-	for _, stmt := range file.Stmts {
-		expr, ok := stmt.(*syntax.ExprStmt)
-		if !ok {
-			continue
+func pipelineDecl(path, src string) (string, string, error) {
+	var name, kind string
+	pipelineFn := starlark.NewBuiltin("pipeline", func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		var n, k string
+		if err := starlark.UnpackArgs("pipeline", args, kwargs, "name", &n, "kind", &k, "mode?", new(string), "description?", new(string), "inputs?", new(starlark.Value), "max_depth?", new(starlark.Value), "max_calls?", new(starlark.Value)); err != nil {
+			return nil, err
 		}
-		call, ok := expr.X.(*syntax.CallExpr)
-		if !ok {
-			continue
-		}
-		ident, ok := call.Fn.(*syntax.Ident)
-		if !ok || ident.Name != "pipeline" {
-			continue
-		}
-		name, kind := "", ""
-		pos := 0
-		for _, arg := range call.Args {
-			if bin, ok := arg.(*syntax.BinaryExpr); ok && bin.Op == syntax.EQ {
-				key, _ := bin.X.(*syntax.Ident)
-				val := stringLit(bin.Y)
-				if key == nil {
-					continue
-				}
-				switch key.Name {
-				case "name":
-					name = val
-				case "kind":
-					kind = val
-				}
-				continue
-			}
-			switch pos {
-			case 0:
-				name = stringLit(arg)
-			case 1:
-				kind = stringLit(arg)
-			}
-			pos++
-		}
-		if name == "" {
-			return "", "", fmt.Errorf("缺少 pipeline name")
-		}
-		if kind != "query" && kind != "command" {
-			return "", "", fmt.Errorf("流水线类型必须是 query 或 command")
-		}
-		return name, kind, nil
+		name, kind = n, k
+		return starlark.None, nil
+	})
+	thread := &starlark.Thread{Name: "inspect:" + path, Print: func(*starlark.Thread, string) {}}
+	if _, err := starlark.ExecFileOptions(&syntax.FileOptions{}, thread, path, src, starlark.StringDict{"pipeline": pipelineFn}); err != nil {
+		return "", "", err
 	}
-	return "", "", fmt.Errorf("缺少顶层 pipeline(...) 声明")
-}
-
-func stringLit(expr syntax.Expr) string {
-	lit, ok := expr.(*syntax.Literal)
-	if !ok || lit.Token != syntax.STRING {
-		return ""
+	if name == "" {
+		return "", "", fmt.Errorf("缺少 pipeline name")
 	}
-	s, _ := lit.Value.(string)
-	return s
+	if kind != "query" && kind != "command" {
+		return "", "", fmt.Errorf("流水线类型必须是 query 或 command")
+	}
+	return name, kind, nil
 }
 
 // LooksLikeAssembly reports whether a config file uses the hbots assembly schema.

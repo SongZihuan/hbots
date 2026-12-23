@@ -28,7 +28,7 @@ func TestLooksLikeAssemblyAcceptsDefaultedConfig(t *testing.T) {
 
 func TestListPipelinesReadsPositionalDeclaration(t *testing.T) {
 	dir := t.TempDir()
-	src := "pipeline(\"echo\", \"query\")\ndef guard(ctx, inputs, env):\n    return True\ndef run(ctx, inputs, env):\n    return {}\n"
+	src := "NAME = \"echo\"\npipeline(NAME, \"query\")\ndef guard(ctx, inputs, env):\n    return True\ndef run(ctx, inputs, env):\n    return {}\n"
 	if err := os.WriteFile(filepath.Join(dir, "echo.star"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -80,6 +80,12 @@ func Open(cfg Config) (*Service, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	for _, pragma := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL"} {
+		if _, err := db.Exec(pragma); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS secrets (
 		name TEXT PRIMARY KEY,
 		nonce BLOB NOT NULL,
@@ -161,7 +167,9 @@ func (s *Service) Delete(name string) error {
 func (s *Service) ListNames() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reload()
+	if s.db != nil {
+		_ = s.reload()
+	}
 	names := make([]string, 0, len(s.items))
 	for name := range s.items {
 		names = append(names, name)
@@ -172,7 +180,9 @@ func (s *Service) ListNames() []string {
 func (s *Service) Has(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.reload()
+	if s.db != nil {
+		_ = s.reload()
+	}
 	_, ok := s.items[strings.TrimSpace(name)]
 	return ok
 }
@@ -192,8 +202,10 @@ type Resolver struct{ store *Service }
 func (r Resolver) Get(ctx context.Context, key string) (string, error) {
 	r.store.mu.Lock()
 	defer r.store.mu.Unlock()
-	if err := r.store.reload(); err != nil {
-		return "", err
+	if r.store.db != nil {
+		if err := r.store.reload(); err != nil {
+			return "", err
+		}
 	}
 	value, ok := r.store.items[strings.TrimSpace(key)]
 	if !ok {
@@ -249,6 +261,9 @@ func deriveSealKey(shared, ephPub, serverPub []byte) ([]byte, error) {
 	return hkdf.Key(sha256.New, shared, append(append([]byte(nil), ephPub...), serverPub...), "hbots/secret/seal", keySize)
 }
 func (s *Service) reload() error {
+	if s.db == nil {
+		return fmt.Errorf("secret store is closed")
+	}
 	rows, err := s.db.Query(`SELECT name, nonce, ciphertext FROM secrets`)
 	if err != nil {
 		return err
