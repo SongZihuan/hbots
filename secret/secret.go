@@ -126,6 +126,9 @@ func (s *Service) Set(name, value string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
+	if err := s.reload(); err != nil {
+		return err
+	}
 	if err := s.put(name, value); err != nil {
 		return err
 	}
@@ -146,6 +149,9 @@ func (s *Service) Delete(name string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
+	if err := s.reload(); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(`DELETE FROM secrets WHERE name = ?`, name); err != nil {
 		return err
 	}
@@ -155,6 +161,7 @@ func (s *Service) Delete(name string) error {
 func (s *Service) ListNames() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reload()
 	names := make([]string, 0, len(s.items))
 	for name := range s.items {
 		names = append(names, name)
@@ -165,6 +172,7 @@ func (s *Service) ListNames() []string {
 func (s *Service) Has(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reload()
 	_, ok := s.items[strings.TrimSpace(name)]
 	return ok
 }
@@ -184,6 +192,9 @@ type Resolver struct{ store *Service }
 func (r Resolver) Get(ctx context.Context, key string) (string, error) {
 	r.store.mu.Lock()
 	defer r.store.mu.Unlock()
+	if err := r.store.reload(); err != nil {
+		return "", err
+	}
 	value, ok := r.store.items[strings.TrimSpace(key)]
 	if !ok {
 		return "", fmt.Errorf("secret %q not found", key)

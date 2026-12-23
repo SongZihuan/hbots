@@ -25,7 +25,7 @@ func newServerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			conn, dialErr := net.DialTimeout("tcp", cfg.Server.HTTP.Addr, 300*time.Millisecond)
+			conn, dialErr := net.DialTimeout("tcp", dialAddr(cfg.Server.HTTP.Addr), 300*time.Millisecond)
 			state := "stopped"
 			if dialErr == nil {
 				state = "running"
@@ -54,4 +54,15 @@ func startAssembly(cmd *cobra.Command, configFile string) error {
 	}
 	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "starting assembly server on %s\n", cfg.Server.HTTP.Addr)
 	return gateway.ServeApp(cmd.Context(), cfg)
+}
+
+func dialAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }

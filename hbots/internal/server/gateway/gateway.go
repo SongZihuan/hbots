@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 )
@@ -82,9 +83,12 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() { errCh <- hosted.Start(runCtx) }()
-	if err := waitAppReady(runCtx, hosted); err != nil {
+	if err := waitAppReady(runCtx, hosted, errCh); err != nil {
 		cancel()
 		_ = hosted.Stop(context.Background())
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
 		return err
 	}
 	mux := http.NewServeMux()
@@ -121,13 +125,25 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 	}
 }
 
-func waitAppReady(ctx context.Context, hosted *app.App) error {
+func waitAppReady(ctx context.Context, hosted *app.App, errCh <-chan error) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("assembly kernel stopped during startup")
+		default:
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if hosted.Gate() != nil {
+		if hosted.Running() && hosted.Gate() != nil {
+			_, _ = hosted.Gate().Query(ctx, gate.ExecuteRequest{PipelineName: "pipeline.list"})
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return nil
 		}
 		time.Sleep(20 * time.Millisecond)

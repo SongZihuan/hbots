@@ -54,6 +54,34 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+func TestReloadSeesSecretChangesFromAnotherHandle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.db")
+	cfg := validConfig(t, path)
+	server, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	cli, err := secret.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	if err := cli.Set("api_token", "rotated"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := server.Resolver().Get(context.Background(), "api_token")
+	if err != nil || got != "rotated" {
+		t.Fatalf("running handle missed secret update: %q %v", got, err)
+	}
+	if err := cli.Delete("api_token"); err != nil {
+		t.Fatal(err)
+	}
+	if server.Has("api_token") {
+		t.Fatal("running handle still has deleted secret")
+	}
+}
+
 func TestOpenRequiresInjectedKeys(t *testing.T) {
 	t.Parallel()
 

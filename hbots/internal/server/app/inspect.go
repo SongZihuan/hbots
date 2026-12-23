@@ -5,16 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
 	"go.starlark.net/syntax"
-)
 
-var (
-	pipelineNameRE = regexp.MustCompile(`(?s)pipeline\s*\(.*?name\s*=\s*["']([^"']+)["']`)
-	pipelineKindRE = regexp.MustCompile(`kind\s*=\s*["']([^"']+)["']`)
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 // PipelineInfo is a loaded workspace pipeline definition.
@@ -51,28 +47,77 @@ func inspectPipeline(path string) (PipelineInfo, error) {
 	if err != nil {
 		return PipelineInfo{}, fmt.Errorf("脚本不可读 %s: %w", path, err)
 	}
-	if _, err := (&syntax.FileOptions{}).Parse(path, string(src), 0); err != nil {
+	file, err := (&syntax.FileOptions{}).Parse(path, string(src), 0)
+	if err != nil {
 		return PipelineInfo{}, fmt.Errorf("starlark 语法错误 %s: %w", path, err)
 	}
-	name, kind := "", ""
-	if m := pipelineNameRE.FindSubmatch(src); len(m) == 2 {
-		name = string(m[1])
-	}
-	if m := pipelineKindRE.FindSubmatch(src); len(m) == 2 {
-		kind = string(m[1])
-	}
-	if name == "" {
-		name = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	}
-	switch kind {
-	case "query", "command", "cmd":
-	default:
-		return PipelineInfo{}, fmt.Errorf("流水线 %s 缺少合法类型 query/cmd", path)
+	name, kind, err := pipelineDecl(file)
+	if err != nil {
+		return PipelineInfo{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if kind == "command" {
 		kind = "cmd"
 	}
 	return PipelineInfo{Name: name, Kind: kind, Path: path}, nil
+}
+
+func pipelineDecl(file *syntax.File) (string, string, error) {
+	for _, stmt := range file.Stmts {
+		expr, ok := stmt.(*syntax.ExprStmt)
+		if !ok {
+			continue
+		}
+		call, ok := expr.X.(*syntax.CallExpr)
+		if !ok {
+			continue
+		}
+		ident, ok := call.Fn.(*syntax.Ident)
+		if !ok || ident.Name != "pipeline" {
+			continue
+		}
+		name, kind := "", ""
+		pos := 0
+		for _, arg := range call.Args {
+			if bin, ok := arg.(*syntax.BinaryExpr); ok && bin.Op == syntax.EQ {
+				key, _ := bin.X.(*syntax.Ident)
+				val := stringLit(bin.Y)
+				if key == nil {
+					continue
+				}
+				switch key.Name {
+				case "name":
+					name = val
+				case "kind":
+					kind = val
+				}
+				continue
+			}
+			switch pos {
+			case 0:
+				name = stringLit(arg)
+			case 1:
+				kind = stringLit(arg)
+			}
+			pos++
+		}
+		if name == "" {
+			return "", "", fmt.Errorf("缺少 pipeline name")
+		}
+		if kind != "query" && kind != "command" {
+			return "", "", fmt.Errorf("流水线类型必须是 query 或 command")
+		}
+		return name, kind, nil
+	}
+	return "", "", fmt.Errorf("缺少顶层 pipeline(...) 声明")
+}
+
+func stringLit(expr syntax.Expr) string {
+	lit, ok := expr.(*syntax.Literal)
+	if !ok || lit.Token != syntax.STRING {
+		return ""
+	}
+	s, _ := lit.Value.(string)
+	return s
 }
 
 // LooksLikeAssembly reports whether a config file uses the hbots assembly schema.
@@ -81,12 +126,13 @@ func LooksLikeAssembly(configPath string) bool {
 	if info, err := os.Stat(configPath); err == nil && info.IsDir() {
 		cfgPath = filepath.Join(configPath, "config.yaml")
 	}
-	raw, err := os.ReadFile(cfgPath)
+	raw, err := config.Load(map[string]any{}, config.WithFile(cfgPath), config.WithEnvPrefix(""))
 	if err != nil {
 		return false
 	}
-	text := string(raw)
-	return strings.Contains(text, "\nkernel:") || strings.HasPrefix(strings.TrimSpace(text), "kernel:") || strings.Contains(text, "\nauth:") || strings.Contains(text, "master_key_file")
+	_, hasEngine := raw["engine"]
+	_, hasPlugins := raw["plugins"]
+	return !hasEngine && !hasPlugins
 }
 
 // Check validates assembly config, key files, workspace paths, and Starlark pipelines
