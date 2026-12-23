@@ -3,18 +3,20 @@ package gateway_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	authsvc "github.com/SongZihuan/hbots/botgate/pkg/services/auth"
+	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
-	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
 
 func TestMCPAndRESTCoexist(t *testing.T) {
@@ -25,8 +27,9 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = health.Body.Close() }()
-	if health.StatusCode != http.StatusOK {
-		t.Fatalf("healthz = %d", health.StatusCode)
+	healthBody, _ := io.ReadAll(health.Body)
+	if health.StatusCode != http.StatusOK || !strings.Contains(string(healthBody), `"status":"ok"`) {
+		t.Fatalf("healthz = %d %s", health.StatusCode, healthBody)
 	}
 
 	unauth := postMCP(t, base, "", "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
@@ -58,14 +61,14 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 	if !strings.Contains(adminTools, `"name":"query"`) || !strings.Contains(adminTools, `"name":"cmd"`) {
 		t.Fatalf("admin tools = %s", adminTools)
 	}
-	if !strings.Contains(adminTools, "githubflow.approve") || !strings.Contains(adminTools, "auth.me") {
-		t.Fatalf("admin should see approve and auth.me: %s", adminTools)
+	if !strings.Contains(adminTools, "admin.action") || !strings.Contains(adminTools, "auth.me") {
+		t.Fatalf("admin should see admin.action and auth.me: %s", adminTools)
 	}
 
 	botInit := postMCP(t, base, botToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
 	botTools := listTools(t, base, botToken, botInit.session)
-	if strings.Contains(botTools, "githubflow.approve") {
-		t.Fatalf("bot must not see githubflow.approve: %s", botTools)
+	if strings.Contains(botTools, "admin.action") {
+		t.Fatalf("bot must not see admin.action: %s", botTools)
 	}
 	if !strings.Contains(botTools, "auth.me") {
 		t.Fatalf("bot should see auth.me: %s", botTools)
@@ -81,32 +84,30 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 
 	denied := postMCP(t, base, botToken, botInit.session, map[string]any{
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-		"params": map[string]any{"name": "cmd", "arguments": map[string]any{"pipeline": "githubflow.approve", "inputs": map[string]any{"flow_id": "x"}}},
+		"params": map[string]any{"name": "cmd", "arguments": map[string]any{"pipeline": "admin.action"}},
 	})
 	if !strings.Contains(denied.body, `"isError":true`) {
-		t.Fatalf("bot cmd approve should fail: %s", denied.body)
+		t.Fatalf("bot cmd admin.action should fail: %s", denied.body)
 	}
 
-	cmd := postMCP(t, base, adminToken, init.session, map[string]any{
-		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-		"params": map[string]any{"name": "cmd", "arguments": map[string]any{"pipeline": "notify.send", "inputs": map[string]any{"to": "sales-bot", "kind": "notice"}}},
-	})
-	if cmd.status != http.StatusOK || strings.Contains(cmd.body, `"isError":true`) {
-		t.Fatalf("cmd notify.send: %s", cmd.body)
+	restQuery := postREST(t, base+"/v1/query", adminToken, map[string]any{"pipeline": "auth.me"})
+	if restQuery.status != http.StatusOK || !strings.Contains(restQuery.body, "admin") {
+		t.Fatalf("REST query: %d %s", restQuery.status, restQuery.body)
 	}
 
-	restBody, _ := json.Marshal(map[string]any{"pipeline": "auth.me"})
-	req, _ := http.NewRequest(http.MethodPost, base+"/v1/query", bytes.NewReader(restBody))
-	req.Header.Set("Authorization", "Bearer "+adminToken)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	restCmd := postREST(t, base+"/v1/command", adminToken, map[string]any{"pipeline": "admin.action"})
+	if restCmd.status != http.StatusOK || !strings.Contains(restCmd.body, `"ok":true`) {
+		t.Fatalf("REST command: %d %s", restCmd.status, restCmd.body)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || !bytes.Contains(raw, []byte("admin")) {
-		t.Fatalf("REST query: %d %s", resp.StatusCode, raw)
+
+	restDenied := postREST(t, base+"/v1/command", botToken, map[string]any{"pipeline": "admin.action"})
+	if restDenied.status != http.StatusForbidden {
+		t.Fatalf("REST bot command expected 403, got %d %s", restDenied.status, restDenied.body)
+	}
+
+	restBadJSON := postRaw(t, base+"/v1/query", adminToken, `{bad`)
+	if restBadJSON.status != http.StatusBadRequest {
+		t.Fatalf("REST bad json expected 400, got %d %s", restBadJSON.status, restBadJSON.body)
 	}
 
 	sse := postMCPAccept(t, base, adminToken, init.session, "text/event-stream", map[string]any{"jsonrpc": "2.0", "id": 6, "method": "ping"})
@@ -115,7 +116,7 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 	}
 }
 
-type mcpResp struct {
+type httpResp struct {
 	status      int
 	body        string
 	session     string
@@ -131,12 +132,40 @@ func listTools(t *testing.T, base, token, session string) string {
 	return got.body
 }
 
-func postMCP(t *testing.T, base, token, session string, payload map[string]any) mcpResp {
+func postREST(t *testing.T, url, token string, payload map[string]any) httpResp {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return postRaw(t, url, token, string(raw))
+}
+
+func postRaw(t *testing.T, url, token, body string) httpResp {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	return httpResp{status: resp.StatusCode, body: string(raw), contentType: resp.Header.Get("Content-Type")}
+}
+
+func postMCP(t *testing.T, base, token, session string, payload map[string]any) httpResp {
 	t.Helper()
 	return postMCPAccept(t, base, token, session, "application/json", payload)
 }
 
-func postMCPAccept(t *testing.T, base, token, session, accept string, payload map[string]any) mcpResp {
+func postMCPAccept(t *testing.T, base, token, session, accept string, payload map[string]any) httpResp {
 	t.Helper()
 	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPost, base+"/mcp", bytes.NewReader(raw))
@@ -157,32 +186,54 @@ func postMCPAccept(t *testing.T, base, token, session, accept string, payload ma
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
-	return mcpResp{status: resp.StatusCode, body: string(body), session: resp.Header.Get("MCP-Session-Id"), contentType: resp.Header.Get("Content-Type")}
+	return httpResp{status: resp.StatusCode, body: string(body), session: resp.Header.Get("MCP-Session-Id"), contentType: resp.Header.Get("Content-Type")}
 }
 
 func startGateway(t *testing.T) (string, string, string) {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "ws")
-	if _, err := workspace.Init(t.Context(), dir); err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+	for _, sub := range []string{"data", "keys", "pipelines"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cfg, err := workspace.LoadWorkspaceConfig(dir, nil)
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"auth.sign", "secret.master", "secret.private"} {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	authDB, _ := cfg.PluginSpecOf("auth").Config["db_path"].(string)
-	svc := authsvc.New(authDB)
-	if err := svc.Open(); err != nil {
-		t.Fatal(err)
+	files := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"pipeline.list.star": `pipeline(name = "pipeline.list", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`,
+		"admin.action.star": `pipeline(name = "admin.action", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    return {"ok": True}
+`,
 	}
-	adminToken, botToken := "admin-token-mcp", "bot-token-mcp"
-	if err := svc.SeedIdentities(t.Context(), []*authsvc.Identity{
-		{ID: "admin", Source: "local", ExternalID: "admin", Name: "Admin", Token: adminToken, Roles: []string{"admin", "ops-approver"}},
-		{ID: "sales-bot", Source: "local", ExternalID: "sales-bot", Name: "Sales Bot", Token: botToken, Roles: []string{"bot", "sales"}},
-	}); err != nil {
-		t.Fatal(err)
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, "pipelines", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_ = svc.Close()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -190,17 +241,51 @@ func startGateway(t *testing.T) (string, string, string) {
 	}
 	addr := ln.Addr().String()
 	_ = ln.Close()
-	cfg.Server.HTTP.Addr = addr
 
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authSvc, err := auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminUser, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authSvc.IssueToken(adminUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	botUser, err := authSvc.CreateUser("sales-bot", []string{"bot", "sales"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botToken, _, err := authSvc.IssueToken(botUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.Serve(ctx, cfg) }()
+	go func() { done <- gateway.ServeApp(ctx, cfg) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
 			if err != nil {
-				t.Errorf("gateway serve: %v", err)
+				t.Errorf("gateway ServeApp: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("gateway did not stop")
@@ -211,6 +296,7 @@ func startGateway(t *testing.T) (string, string, string) {
 	for time.Now().Before(deadline) {
 		resp, err := http.Get("http://" + addr + "/healthz")
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return "http://" + addr, adminToken, botToken

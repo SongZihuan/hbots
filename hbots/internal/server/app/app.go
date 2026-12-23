@@ -9,7 +9,6 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
-	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron"
 	"github.com/SongZihuan/hbots/httpclient"
@@ -157,13 +156,8 @@ func (a *App) Running() bool {
 	return a.started && !a.stopped && a.kernel != nil
 }
 
-func (a *App) Gate() gate.Gate {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a == nil || a.kernel == nil {
-		return nil
-	}
-	return a.kernel.Gate()
+func (a *App) Gate() *botgate.Instance {
+	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }
 
 func (a *App) Auth() *auth.Service { return lockGet(a, func() *auth.Service { return a.auth }) }
@@ -207,9 +201,9 @@ func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 			inputs[key] = value
 		}
 	}
-	req := gate.ExecuteRequest{PipelineName: name, Inputs: inputs}
+	req := botgate.ExecuteRequest{PipelineName: name, Inputs: inputs}
 	_, err := gateAPI.Command(ctx, req)
-	if errors.Is(err, gate.ErrInvalidKind) {
+	if errors.Is(err, botgate.ErrInvalidKind) {
 		_, err = gateAPI.Query(ctx, req)
 	}
 	return err

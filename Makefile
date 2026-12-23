@@ -5,7 +5,7 @@ SUBSYSTEMS := auth secret httpclient notify ticket cron
 .PHONY: all build build-hbots build-contract build-subsystems \
 	test test-botgate test-hbots test-contract test-subsystems \
 	lint lint-botgate lint-hbots lint-contract lint-subsystems \
-	validate check sync clean
+	check sync clean
 
 all: build
 
@@ -55,10 +55,7 @@ lint-subsystems:
 		(cd $$module && golangci-lint run) || exit 1; \
 	done
 
-validate:
-	cd hbots && go run ./cmd/hbots validate -c internal/server/workspace/templates
-
-check: lint test validate build
+check: lint test build
 
 sync:
 	go work sync

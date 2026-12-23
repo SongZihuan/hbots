@@ -4,12 +4,15 @@ package botgate
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 
-	"github.com/SongZihuan/hbots/botgate/internal/app"
-	"github.com/SongZihuan/hbots/botgate/internal/engine"
-	"github.com/SongZihuan/hbots/botgate/pkg/gate"
-	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
+	"github.com/SongZihuan/hbots/botgate/internal/core"
+	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
+	"github.com/SongZihuan/hbots/botgate/internal/store"
+	"github.com/SongZihuan/hbots/botgate/internal/supervisor"
+	"github.com/SongZihuan/hbots/botgate/internal/workflow"
+	"github.com/SongZihuan/hbots/contract"
 )
 
 const (
@@ -20,7 +23,10 @@ const (
 
 // Instance is an assembled BotGate kernel.
 type Instance struct {
-	app *app.App
+	store      *store.SQLiteStore
+	workflow   *workflow.Runner
+	engine     *core.Engine
+	supervisor *supervisor.Supervisor
 
 	mu                 sync.Mutex
 	state              int
@@ -43,34 +49,101 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 			opt(&o)
 		}
 	}
-	if o.err != nil {
-		return nil, o.err
-	}
-	hosted, err := app.New(engine.Config{
-		DBPath:          cfg.DBPath,
-		WorkflowsDBPath: cfg.WorkflowsDBPath,
-		PipelinesDir:    cfg.PipelinesDir,
-		PipelineStore:   cfg.PipelineStore,
-		CallLimits:      cfg.CallLimits,
-		WorkerName:      cfg.WorkerName,
-	}, o.plugins...)
+
+	st, err := store.OpenSQLite(cfg.DBPath)
 	if err != nil {
 		return nil, err
 	}
-	return &Instance{app: hosted}, nil
+
+	fsStore, err := store.OpenFSPipelineStore(cfg.PipelinesDir, pipeline.ParseStarlark)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	repo := pipeline.NewRepo(fsStore)
+
+	vars := core.NewProviderRegistry("env")
+	secrets := core.NewProviderRegistry("env")
+	sysListExec := &pipeline.SysListPipelinesExecutor{Pipelines: repo}
+	sysEmitExec := &pipeline.SysEmitEventExecutor{}
+	coreExecutors := []contract.StepExecutor{
+		&pipeline.LogExecutor{},
+		sysListExec,
+		sysEmitExec,
+	}
+	registry := pipeline.NewRegistry(coreExecutors...)
+
+	wf, err := workflow.NewRunner(cfg.WorkflowsDBPath, cfg.WorkerName, st, vars, secrets, registry)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("init durable workflow runner: %w", err)
+	}
+	sysEmitExec.Workflow = wf
+
+	scriptRunner := &pipeline.SyncScriptRunner{Registry: registry}
+	eng := core.NewEngine(core.EngineDeps{
+		Store:      st,
+		Pipelines:  repo,
+		Workflow:   wf,
+		Scripts:    scriptRunner,
+		Vars:       vars,
+		Secrets:    secrets,
+		Executors:  coreExecutors,
+		CallLimits: cfg.CallLimits,
+	})
+	scriptRunner.SetGate(eng)
+	wf.SetGate(eng)
+
+	sup := supervisor.New()
+	reg := &registrar{
+		host:    eng,
+		mounted: make(map[string]struct{}),
+		onStep: func(exec contract.StepExecutor) {
+			registry.Register(exec)
+			eng.RegisterStep(exec)
+		},
+		onVar:    vars.Register,
+		onSecret: secrets.Register,
+		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
+			sup.Add(name, func(ctx context.Context) error {
+				return fn(ctx, eng)
+			})
+		},
+	}
+
+	if err := reg.mount(o.plugins...); err != nil {
+		_ = wf.Close()
+		_ = st.Close()
+		return nil, err
+	}
+
+	return &Instance{
+		store:      st,
+		workflow:   wf,
+		engine:     eng,
+		supervisor: sup,
+	}, nil
 }
 
-// Gate returns the public inbound Command/Query contract.
-func (i *Instance) Gate() gate.Gate {
-	if i == nil || i.app == nil {
-		return nil
+// Command executes a state-mutating pipeline (sync fast-path or durable async).
+func (i *Instance) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
+	if i == nil || i.engine == nil {
+		return nil, fmt.Errorf("botgate instance is nil")
 	}
-	return i.app.Gate
+	return i.engine.Command(ctx, req)
+}
+
+// Query executes a read-only pipeline synchronously.
+func (i *Instance) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
+	if i == nil || i.engine == nil {
+		return nil, fmt.Errorf("botgate instance is nil")
+	}
+	return i.engine.Query(ctx, req)
 }
 
 // AddBackground registers a supervised loop. Registration is accepted only before Run.
 func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
-	if i == nil || i.app == nil || fn == nil {
+	if i == nil || i.supervisor == nil || fn == nil {
 		return
 	}
 	i.mu.Lock()
@@ -78,12 +151,12 @@ func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	if i.state != stateInit {
 		return
 	}
-	i.app.AddBackground(name, fn)
+	i.supervisor.Add(name, fn)
 }
 
 // Run starts the kernel and blocks until ctx is cancelled or a background task fails.
 func (i *Instance) Run(ctx context.Context) error {
-	if i == nil || i.app == nil {
+	if i == nil || i.workflow == nil || i.supervisor == nil {
 		return fmt.Errorf("botgate instance is nil")
 	}
 	i.mu.Lock()
@@ -100,13 +173,13 @@ func (i *Instance) Run(ctx context.Context) error {
 		close(done)
 	}()
 
-	if err := i.app.Engine.Start(runCtx); err != nil {
-		return err
+	if err := i.workflow.Start(runCtx); err != nil {
+		return fmt.Errorf("start workflow worker: %w", err)
 	}
 	i.mu.Lock()
 	i.backgroundsStarted = true
 	i.mu.Unlock()
-	return i.app.Supervisor.Run(runCtx)
+	return i.supervisor.Run(runCtx)
 }
 
 // Close stops any active Run, releases plugin background resources, and closes the engine.
@@ -114,7 +187,7 @@ func (i *Instance) Run(ctx context.Context) error {
 // Do not call Close from a supervised background task or request handler; cancel the
 // context passed to Run instead, following the same contract as http.Server.Shutdown.
 func (i *Instance) Close() error {
-	if i == nil || i.app == nil {
+	if i == nil {
 		return nil
 	}
 	i.closeOnce.Do(func() {
@@ -131,14 +204,82 @@ func (i *Instance) Close() error {
 		i.mu.Lock()
 		started := i.backgroundsStarted
 		i.mu.Unlock()
-		if !started && i.app.Supervisor != nil {
+		if !started && i.supervisor != nil {
 			drainCtx, stop := context.WithCancel(context.Background())
 			stop()
-			i.app.Supervisor.StartAsync(drainCtx)
+			i.supervisor.StartAsync(drainCtx)
 		}
-		i.closeErr = i.app.Close()
+		if i.supervisor != nil {
+			i.supervisor.Wait()
+		}
+		var err1, err2 error
+		if i.workflow != nil {
+			err1 = i.workflow.Close()
+		}
+		if i.store != nil {
+			err2 = i.store.Close()
+		}
+		if err1 != nil {
+			i.closeErr = err1
+		} else {
+			i.closeErr = err2
+		}
 	})
 	return i.closeErr
 }
 
-var _ plugin.BackgroundHost = (*Instance)(nil)
+type registrar struct {
+	host         contract.Host
+	mounted      map[string]struct{}
+	onStep       func(contract.StepExecutor)
+	onVar        func(namespace string, p contract.ValueProvider)
+	onSecret     func(namespace string, p contract.ValueProvider)
+	onBackground func(name string, fn func(ctx context.Context, host contract.Host) error)
+}
+
+func (r *registrar) Host() contract.Host { return r.host }
+
+func (r *registrar) RegisterStep(exec contract.StepExecutor) {
+	if r.onStep != nil {
+		r.onStep(exec)
+	}
+}
+
+func (r *registrar) RegisterVarProvider(namespace string, p contract.ValueProvider) {
+	if r.onVar != nil {
+		r.onVar(namespace, p)
+	}
+}
+
+func (r *registrar) RegisterSecretProvider(namespace string, p contract.ValueProvider) {
+	if r.onSecret != nil {
+		r.onSecret(namespace, p)
+	}
+}
+
+func (r *registrar) AddBackground(name string, fn func(ctx context.Context, host contract.Host) error) {
+	if fn == nil || r.onBackground == nil {
+		return
+	}
+	r.onBackground(name, fn)
+}
+
+func (r *registrar) mount(plugins ...contract.Plugin) error {
+	for _, p := range plugins {
+		if p == nil {
+			continue
+		}
+		name := p.Name()
+		if _, dup := r.mounted[name]; dup {
+			return fmt.Errorf("duplicate plugin %q", name)
+		}
+		if err := p.Register(r); err != nil {
+			return fmt.Errorf("register plugin %q: %w", name, err)
+		}
+		r.mounted[name] = struct{}{}
+		log.Printf("[botgate] mounted plugin %q", name)
+	}
+	return nil
+}
+
+var _ contract.BackgroundHost = (*Instance)(nil)

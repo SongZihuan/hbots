@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/botgate/pkg/client/httpapi"
+	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
 )
 
 type prodClientFlags struct {

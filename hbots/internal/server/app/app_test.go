@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/notify"
 )
@@ -69,7 +69,7 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 	if err := hosted.Secrets().Set("api_token", "plain-secret"); err != nil {
 		t.Fatal(err)
 	}
-	httpOut, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{PipelineName: "http.request"})
+	httpOut, err := hosted.Gate().Command(context.Background(), botgate.ExecuteRequest{PipelineName: "http.request"})
 	if err != nil {
 		t.Fatalf("default secret namespace: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 
 	waitQuery(t, hosted, "cron.status", nil, nil)
 
-	got, err := hosted.Gate().Query(context.Background(), gate.ExecuteRequest{
+	got, err := hosted.Gate().Query(context.Background(), botgate.ExecuteRequest{
 		PipelineName: "auth.me",
 		Secrets:      map[string]string{"token": token},
 	})
@@ -160,7 +160,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 		t.Fatalf("auth.me = %#v", got.Output)
 	}
 
-	secretOut, err := hosted.Gate().Query(context.Background(), gate.ExecuteRequest{PipelineName: "secret.ref"})
+	secretOut, err := hosted.Gate().Query(context.Background(), botgate.ExecuteRequest{PipelineName: "secret.ref"})
 	if err != nil {
 		t.Fatalf("secret.ref: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 		t.Fatalf("Resolver = %q, %v", plain, err)
 	}
 
-	created, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{
+	created, err := hosted.Gate().Command(context.Background(), botgate.ExecuteRequest{
 		PipelineName: "ticket.create",
 		Inputs:       map[string]any{"approver_role": "admin", "summary": "ship"},
 	})
@@ -183,7 +183,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 		t.Fatalf("ticket = %#v", created.Output)
 	}
 
-	sent, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{
+	sent, err := hosted.Gate().Command(context.Background(), botgate.ExecuteRequest{
 		PipelineName: "notify.send",
 		Inputs:       map[string]any{"to": admin.ID, "kind": "notice"},
 	})
@@ -194,7 +194,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 		t.Fatalf("notify = %#v", sent.Output)
 	}
 
-	httpOut, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{PipelineName: "http.request"})
+	httpOut, err := hosted.Gate().Command(context.Background(), botgate.ExecuteRequest{PipelineName: "http.request"})
 	if err != nil {
 		t.Fatalf("http.request: %v", err)
 	}
@@ -209,7 +209,7 @@ func waitQuery(t *testing.T, hosted *app.App, name string, inputs map[string]any
 	var last error
 	for time.Now().Before(deadline) {
 		if g := hosted.Gate(); g != nil {
-			_, last = g.Query(context.Background(), gate.ExecuteRequest{PipelineName: name, Inputs: inputs, Secrets: secrets})
+			_, last = g.Query(context.Background(), botgate.ExecuteRequest{PipelineName: name, Inputs: inputs, Secrets: secrets})
 			if last == nil {
 				return
 			}
