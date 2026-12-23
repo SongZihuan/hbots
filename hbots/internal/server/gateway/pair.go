@@ -63,19 +63,36 @@ type PairRedeemResponse struct {
 	RevokedOldTokens int       `json:"revoked_old_tokens,omitempty"`
 }
 type pairEntry struct {
-	hash          [sha256.Size]byte
-	expiresAt     time.Time
-	recoverUserID string
-	revokeOld     bool
+	hash           [sha256.Size]byte
+	expiresAt      time.Time
+	recoverUserID  string
+	revokeOld      bool
+	revokedOld     int
+	orphanTokenIDs []string
+}
+
+type pairToken struct {
+	ID        string
+	CreatedAt time.Time
+	Revoked   bool
+}
+
+type pairAuth interface {
+	ListUsers() ([]PairUser, error)
+	CreateUser(name string, roles []string) (PairUser, error)
+	IssueToken(userID string) (string, pairToken, error)
+	ListTokens(userID string) ([]pairToken, error)
+	RevokeToken(id string) error
 }
 
 // PairManager holds one-time pairing code digests strictly in memory.
 type PairManager struct {
-	mu      sync.Mutex
-	auth    *auth.Service
-	entries []pairEntry
-	ttl     time.Duration
-	now     func() time.Time
+	mu                     sync.Mutex
+	auth                   pairAuth
+	entries                []pairEntry
+	pendingBootstrapUserID string
+	ttl                    time.Duration
+	now                    func() time.Time
 }
 
 func NewPairManager() *PairManager {
@@ -85,10 +102,13 @@ func NewPairManager() *PairManager {
 func (p *PairManager) BindAuth(svc *auth.Service) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.auth = svc
+	p.pendingBootstrapUserID = ""
 	if svc == nil {
+		p.auth = nil
 		p.entries = nil
+		return
 	}
+	p.auth = authServiceAdapter{svc: svc}
 }
 
 func (p *PairManager) Issue(req PairIssueRequest) (PairIssueResponse, error) {
@@ -104,8 +124,8 @@ func (p *PairManager) Issue(req PairIssueRequest) (PairIssueResponse, error) {
 	}
 	res := PairIssueResponse{Mode: "bootstrap", RevokeOld: req.RevokeOld}
 	if target == "" {
-		if slices.ContainsFunc(users, isActiveAdmin) {
-			return PairIssueResponse{}, ErrPairAdminExists
+		if _, _, err := p.bootstrapTargetLocked(users); err != nil {
+			return PairIssueResponse{}, err
 		}
 	} else if u, err := resolveActiveAdmin(users, target); err != nil {
 		return PairIssueResponse{}, err
@@ -137,33 +157,25 @@ func (p *PairManager) Redeem(req PairRedeemRequest) (PairRedeemResponse, error) 
 	if p.auth == nil {
 		return PairRedeemResponse{}, ErrPairNotReady
 	}
-	entry, ok := p.consumeLocked(digest, p.now())
-	if !ok {
+	idx := p.lookupLocked(digest, p.now())
+	if idx < 0 {
 		return PairRedeemResponse{}, ErrPairInvalidCode
 	}
+	entry := &p.entries[idx]
 	users, err := p.listUsersLocked()
 	if err != nil {
 		return PairRedeemResponse{}, err
 	}
-	var target PairUser
-	if entry.recoverUserID != "" {
-		target, err = resolveActiveAdmin(users, entry.recoverUserID)
-	} else if slices.ContainsFunc(users, isActiveAdmin) {
-		err = ErrPairAdminExists
-	} else {
-		name := strings.TrimSpace(req.Name)
-		if name == "" {
-			name = "admin"
-		}
-		if u, cerr := p.auth.CreateUser(name, []string{"admin"}); cerr != nil {
-			err = cerr
-		} else {
-			target = PairUser{ID: u.ID, Name: u.Name, Status: u.Status, Roles: append([]string(nil), u.Roles...)}
-			p.entries = slices.DeleteFunc(p.entries, func(e pairEntry) bool { return e.recoverUserID == "" })
-		}
-	}
+	target, err := p.resolveRedeemTargetLocked(users, entry.recoverUserID, req.Name)
 	if err != nil {
 		return PairRedeemResponse{}, err
+	}
+	var oldTokens []pairToken
+	if entry.revokeOld {
+		oldTokens, err = p.auth.ListTokens(target.ID)
+		if err != nil {
+			return PairRedeemResponse{}, err
+		}
 	}
 	plain, info, err := p.auth.IssueToken(target.ID)
 	if err != nil {
@@ -171,39 +183,90 @@ func (p *PairManager) Redeem(req PairRedeemRequest) (PairRedeemResponse, error) 
 	}
 	revoked := 0
 	if entry.revokeOld {
-		tokens, err := p.auth.ListTokens(target.ID)
-		if err != nil {
-			return PairRedeemResponse{}, err
-		}
-		for _, tok := range tokens {
-			if !tok.Revoked && tok.ID != info.ID {
-				if err := p.auth.RevokeToken(tok.ID); err != nil {
-					return PairRedeemResponse{}, err
+		for _, tok := range oldTokens {
+			if tok.Revoked || tok.ID == info.ID {
+				continue
+			}
+			if err := p.auth.RevokeToken(tok.ID); err != nil {
+				entry.revokedOld += revoked
+				if rerr := p.auth.RevokeToken(info.ID); rerr != nil {
+					entry.orphanTokenIDs = append(entry.orphanTokenIDs, info.ID)
 				}
+				return PairRedeemResponse{}, err
+			}
+			if !slices.Contains(entry.orphanTokenIDs, tok.ID) {
 				revoked++
 			}
 		}
 	}
-	return PairRedeemResponse{User: target, Token: plain, TokenID: info.ID, CreatedAt: info.CreatedAt, RevokedOldTokens: revoked}, nil
+	totalRevoked := entry.revokedOld + revoked
+	if entry.recoverUserID == "" {
+		p.pendingBootstrapUserID = ""
+		p.entries = slices.DeleteFunc(p.entries, func(e pairEntry) bool { return e.recoverUserID == "" })
+	} else {
+		p.entries = slices.Delete(p.entries, idx, idx+1)
+	}
+	return PairRedeemResponse{User: target, Token: plain, TokenID: info.ID, CreatedAt: info.CreatedAt, RevokedOldTokens: totalRevoked}, nil
 }
 
-func (p *PairManager) consumeLocked(digest [sha256.Size]byte, now time.Time) (pairEntry, bool) {
+func (p *PairManager) lookupLocked(digest [sha256.Size]byte, now time.Time) int {
+	p.entries = slices.DeleteFunc(p.entries, func(e pairEntry) bool { return !now.Before(e.expiresAt) })
 	matched, dummy := -1, [sha256.Size]byte{}
 	if len(p.entries) == 0 {
 		_ = subtle.ConstantTimeCompare(digest[:], dummy[:])
 	}
 	for i := range p.entries {
-		if subtle.ConstantTimeCompare(p.entries[i].hash[:], digest[:]) == 1 && now.Before(p.entries[i].expiresAt) {
+		if subtle.ConstantTimeCompare(p.entries[i].hash[:], digest[:]) == 1 {
 			matched = i
 		}
 	}
-	var found pairEntry
-	if matched >= 0 {
-		found = p.entries[matched]
-		p.entries[matched].expiresAt = time.Time{}
+	return matched
+}
+
+func (p *PairManager) resolveRedeemTargetLocked(users []PairUser, recoverUserID, reqName string) (PairUser, error) {
+	if recoverUserID != "" {
+		return resolveActiveAdmin(users, recoverUserID)
 	}
-	p.entries = slices.DeleteFunc(p.entries, func(e pairEntry) bool { return !now.Before(e.expiresAt) })
-	return found, matched >= 0
+	target, reuse, err := p.bootstrapTargetLocked(users)
+	if err != nil || reuse {
+		return target, err
+	}
+	name := strings.TrimSpace(reqName)
+	if name == "" {
+		name = "admin"
+	}
+	target, err = p.auth.CreateUser(name, []string{"admin"})
+	if err != nil {
+		return PairUser{}, err
+	}
+	p.pendingBootstrapUserID = target.ID
+	return target, nil
+}
+
+func (p *PairManager) bootstrapTargetLocked(users []PairUser) (PairUser, bool, error) {
+	var only PairUser
+	activeCount := 0
+	for _, u := range users {
+		if isActiveAdmin(u) {
+			activeCount++
+			only = u
+		}
+	}
+	if activeCount == 0 {
+		p.pendingBootstrapUserID = ""
+		return PairUser{}, false, nil
+	}
+	if activeCount == 1 && p.pendingBootstrapUserID != "" && only.ID == p.pendingBootstrapUserID {
+		tokens, err := p.auth.ListTokens(only.ID)
+		if err != nil {
+			return PairUser{}, false, err
+		}
+		if len(tokens) == 0 {
+			return only, true, nil
+		}
+	}
+	p.pendingBootstrapUserID = ""
+	return PairUser{}, false, ErrPairAdminExists
 }
 
 func (p *PairManager) HandleControlIssue(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +316,13 @@ func (p *PairManager) listUsersLocked() ([]PairUser, error) {
 	if p.auth == nil {
 		return nil, ErrPairNotReady
 	}
-	raw, err := p.auth.ListUsers()
+	return p.auth.ListUsers()
+}
+
+type authServiceAdapter struct{ svc *auth.Service }
+
+func (a authServiceAdapter) ListUsers() ([]PairUser, error) {
+	raw, err := a.svc.ListUsers()
 	if err != nil {
 		return nil, err
 	}
@@ -263,6 +332,36 @@ func (p *PairManager) listUsersLocked() ([]PairUser, error) {
 	}
 	return out, nil
 }
+
+func (a authServiceAdapter) CreateUser(name string, roles []string) (PairUser, error) {
+	u, err := a.svc.CreateUser(name, roles)
+	if err != nil {
+		return PairUser{}, err
+	}
+	return PairUser{ID: u.ID, Name: u.Name, Status: u.Status, Roles: append([]string(nil), u.Roles...)}, nil
+}
+
+func (a authServiceAdapter) IssueToken(userID string) (string, pairToken, error) {
+	plain, info, err := a.svc.IssueToken(userID)
+	if err != nil {
+		return "", pairToken{}, err
+	}
+	return plain, pairToken{ID: info.ID, CreatedAt: info.CreatedAt, Revoked: info.Revoked}, nil
+}
+
+func (a authServiceAdapter) ListTokens(userID string) ([]pairToken, error) {
+	raw, err := a.svc.ListTokens(userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pairToken, len(raw))
+	for i, tok := range raw {
+		out[i] = pairToken{ID: tok.ID, CreatedAt: tok.CreatedAt, Revoked: tok.Revoked}
+	}
+	return out, nil
+}
+
+func (a authServiceAdapter) RevokeToken(id string) error { return a.svc.RevokeToken(id) }
 
 func isActiveAdmin(u PairUser) bool { return u.Status == "active" && slices.Contains(u.Roles, "admin") }
 
