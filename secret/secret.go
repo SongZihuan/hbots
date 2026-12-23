@@ -53,6 +53,7 @@ func (c Config) Validate() error {
 
 type Service struct {
 	mu     sync.Mutex
+	path   string
 	db     *sql.DB
 	master []byte
 	priv   *ecdh.PrivateKey
@@ -94,17 +95,22 @@ func Open(cfg Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := os.Chmod(path, filePerm); err != nil {
+	if err := chmodStore(path); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	s := &Service{
+		path:   path,
 		db:     db,
 		master: append([]byte(nil), cfg.MasterKey...),
 		priv:   priv,
 		items:  map[string]string{},
 	}
 	if err := s.reload(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := chmodStore(path); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -139,7 +145,7 @@ func (s *Service) Set(name, value string) error {
 		return err
 	}
 	s.items[name] = value
-	return nil
+	return chmodStore(s.path)
 }
 func (s *Service) SetSealed(name string, sealed []byte) error {
 	plain, err := unseal(s.priv, sealed)
@@ -162,7 +168,7 @@ func (s *Service) Delete(name string) error {
 		return err
 	}
 	delete(s.items, name)
-	return nil
+	return chmodStore(s.path)
 }
 func (s *Service) ListNames() []string {
 	s.mu.Lock()
@@ -305,6 +311,15 @@ func (s *Service) put(name, value string) error {
 func (s *Service) ready() error {
 	if s.db == nil {
 		return fmt.Errorf("secret store is closed")
+	}
+	return nil
+}
+
+func chmodStore(path string) error {
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(name, filePerm); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }
