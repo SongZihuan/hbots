@@ -91,3 +91,23 @@ def run(ctx, inputs, env):
 		t.Fatal("inline conditional alternatives should keep a matching caller visible")
 	}
 }
+
+func TestParseBearerTokenCaseInsensitive(t *testing.T) {
+	tests := []struct {
+		hdr  string
+		want string
+	}{
+		{"Bearer tok-1", "tok-1"},
+		{"bearer tok-2", "tok-2"},
+		{"BEARER tok-3", "tok-3"},
+		{"BeArEr\t tok-4 ", "tok-4"},
+		{"Bearer", ""},
+		{"bearer   ", ""},
+		{"Bearertok", "Bearertok"},
+	}
+	for _, tc := range tests {
+		if got := parseBearerToken(tc.hdr); got != tc.want {
+			t.Fatalf("parseBearerToken(%q) = %q, want %q", tc.hdr, got, tc.want)
+		}
+	}
+}

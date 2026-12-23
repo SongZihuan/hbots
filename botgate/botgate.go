@@ -31,6 +31,7 @@ type Instance struct {
 	mu                 sync.Mutex
 	state              int
 	backgroundsStarted bool
+	ready              chan struct{}
 	runCancel          context.CancelFunc
 	runDone            chan struct{}
 
@@ -122,6 +123,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		workflow:   wf,
 		engine:     eng,
 		supervisor: sup,
+		ready:      make(chan struct{}),
 	}, nil
 }
 
@@ -154,6 +156,18 @@ func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	i.supervisor.Add(name, fn)
 }
 
+var startWorkflow = func(w *workflow.Runner, ctx context.Context) error {
+	return w.Start(ctx)
+}
+
+// Ready returns a channel that is closed once the durable workflow worker has started.
+func (i *Instance) Ready() <-chan struct{} {
+	if i == nil {
+		return nil
+	}
+	return i.ready
+}
+
 // Run starts the kernel and blocks until ctx is cancelled or a background task fails.
 func (i *Instance) Run(ctx context.Context) error {
 	if i == nil || i.workflow == nil || i.supervisor == nil {
@@ -173,12 +187,19 @@ func (i *Instance) Run(ctx context.Context) error {
 		close(done)
 	}()
 
-	if err := i.workflow.Start(runCtx); err != nil {
+	if err := runCtx.Err(); err != nil {
+		return err
+	}
+	if err := startWorkflow(i.workflow, runCtx); err != nil {
 		return fmt.Errorf("start workflow worker: %w", err)
 	}
 	i.mu.Lock()
 	i.backgroundsStarted = true
+	ready := i.ready
 	i.mu.Unlock()
+	if ready != nil {
+		close(ready)
+	}
 	return i.supervisor.Run(runCtx)
 }
 

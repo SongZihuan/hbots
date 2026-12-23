@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 )
+
+var startApp = func(a *app.App, ctx context.Context) error {
+	return a.Start(ctx)
+}
 
 // ServeApp starts the six-subsystem assembly and publishes /healthz, /v1/command, /v1/query, and /mcp.
 func ServeApp(ctx context.Context, cfg app.Config) error {
@@ -23,7 +26,7 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- hosted.Start(runCtx) }()
+	go func() { errCh <- startApp(hosted, runCtx) }()
 	if err := waitAppReady(runCtx, hosted, errCh); err != nil {
 		cancel()
 		_ = hosted.Stop(context.Background())
@@ -72,27 +75,37 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 }
 
 func waitAppReady(ctx context.Context, hosted *app.App, errCh <-chan error) error {
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-errCh:
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("assembly kernel stopped during startup")
-		default:
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if hosted.Running() && hosted.Gate() != nil {
-			_, _ = hosted.Gate().Query(ctx, botgate.ExecuteRequest{PipelineName: "pipeline.list"})
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
+	ready := hosted.Ready()
+	if ready == nil {
+		return fmt.Errorf("assembly kernel is not initialized")
 	}
-	return fmt.Errorf("assembly kernel start timeout")
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("assembly kernel stopped during startup")
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("assembly kernel start timeout")
+	case <-ready:
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("assembly kernel stopped during startup")
+	default:
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !hosted.Running() || hosted.Gate() == nil {
+		return fmt.Errorf("assembly kernel stopped during startup")
+	}
+	return nil
 }

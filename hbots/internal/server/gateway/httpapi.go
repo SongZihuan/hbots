@@ -66,8 +66,7 @@ func newRESTHandler(g Gate) http.Handler {
 
 func extractSecrets(r *http.Request) map[string]string {
 	secrets := map[string]string{}
-	hdr := r.Header.Get("Authorization")
-	token := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer"))
+	token := parseBearerToken(r.Header.Get("Authorization"))
 	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
@@ -84,6 +83,24 @@ func extractSecrets(r *http.Request) map[string]string {
 		return nil
 	}
 	return secrets
+}
+
+func parseBearerToken(hdr string) string {
+	trimmed := strings.TrimSpace(hdr)
+	if trimmed == "" {
+		return ""
+	}
+	const prefix = "Bearer"
+	if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		rest := trimmed[len(prefix):]
+		if rest == "" {
+			return ""
+		}
+		if rest[0] == ' ' || rest[0] == '\t' {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return trimmed
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
