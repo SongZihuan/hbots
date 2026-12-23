@@ -1,31 +1,24 @@
-package auth_test
+package plugin_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
-	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/auth/plugin"
 	"github.com/SongZihuan/hbots/contract"
 )
 
 func TestNewPluginVerifyAndMe(t *testing.T) {
-	svc, err := auth.New(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db")})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = svc.Close() })
-	admin, err := svc.InitFirstAdmin("root")
-	if err != nil {
-		t.Fatalf("InitFirstAdmin: %v", err)
-	}
-	plain, _, err := svc.IssueToken(admin.ID)
-	if err != nil {
-		t.Fatalf("IssueToken: %v", err)
+	t.Parallel()
+
+	mock := &mockProvider{
+		tokens: map[string]*plugin.Identity{
+			"tok-admin": {ID: "u1", Name: "root", Status: "active", Roles: []string{"admin"}},
+		},
 	}
 
 	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
-	p := auth.NewPlugin(svc)
+	p := plugin.New(mock)
 	if p.Name() != "auth" {
 		t.Fatalf("Name = %q", p.Name())
 	}
@@ -35,7 +28,7 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 
 	var actor string
 	state := &contract.StepState{
-		Secrets: tokenSecrets{token: plain},
+		Secrets: tokenSecrets{token: "tok-admin"},
 		SetRunVar: func(key, value string) {
 			if key == "actor_id" {
 				actor = value
@@ -46,7 +39,7 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if out["id"] != admin.ID || actor != admin.ID {
+	if out["id"] != "u1" || actor != "u1" {
 		t.Fatalf("verify out=%#v actor=%q", out, actor)
 	}
 	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, state)
@@ -64,16 +57,40 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 		t.Fatalf("allowed by name: %v", err)
 	}
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"allowed": []any{"role:admin"},
+	}}, state); err != nil {
+		t.Fatalf("allowed by role: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
 		"allowed": "root",
 	}}, state); err == nil {
 		t.Fatal("expected malformed allowed to fail closed")
 	}
+	// Resolve token via explicit SecretRef marker.
+	out, err = reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"token": contract.SecretRef{Namespace: "runner", Key: "token"}.ToMarker(),
+	}}, state)
+	if err != nil || out["id"] != "u1" {
+		t.Fatalf("verify via marker = %#v, %v", out, err)
+	}
 }
 
-func TestNewPluginRejectsNilService(t *testing.T) {
-	if err := auth.NewPlugin(nil).Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
-		t.Fatal("expected nil service to fail Register")
+func TestNewPluginRejectsNilProvider(t *testing.T) {
+	t.Parallel()
+	if err := plugin.New(nil).Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
+		t.Fatal("expected nil provider to fail Register")
 	}
+}
+
+type mockProvider struct {
+	tokens map[string]*plugin.Identity
+}
+
+func (m *mockProvider) VerifyToken(plain string) (*plugin.Identity, error) {
+	if id, ok := m.tokens[plain]; ok {
+		return id, nil
+	}
+	return nil, errString("unauthorized")
 }
 
 type tokenSecrets struct{ token string }

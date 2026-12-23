@@ -1,4 +1,4 @@
-package auth_test
+package service_test
 
 import (
 	"encoding/json"
@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/auth"
+	auth "github.com/SongZihuan/hbots/auth/service"
 )
 
 func openSignedService(t *testing.T, key []byte) *auth.Service {

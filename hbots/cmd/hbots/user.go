@@ -6,14 +6,14 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/auth"
+	authsvc "github.com/SongZihuan/hbots/auth/service"
 )
 
 func newUserCmd() *cobra.Command {
 	var configFile string
 	cmd := &cobra.Command{Use: "user", Short: "管理装配层用户、身份与 Token"}
 	cmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "装配层 config.yaml 或工作区目录")
-	withAuth := func(fn func(*cobra.Command, *auth.Service) error) func(*cobra.Command, []string) error {
+	withAuth := func(fn func(*cobra.Command, *authsvc.Service) error) func(*cobra.Command, []string) error {
 		return func(cmd *cobra.Command, _ []string) error {
 			cfg, err := loadAssembly(cmd, configFile)
 			if err != nil {
@@ -29,7 +29,7 @@ func newUserCmd() *cobra.Command {
 	}
 	var name string
 	var roles []string
-	pair := &cobra.Command{Use: "pair-admin", Short: "配对首次 admin 并签发 Token", RunE: withAuth(func(cmd *cobra.Command, svc *auth.Service) error {
+	pair := &cobra.Command{Use: "pair-admin", Short: "配对首次 admin 并签发 Token", RunE: withAuth(func(cmd *cobra.Command, svc *authsvc.Service) error {
 		if strings.TrimSpace(name) == "" {
 			name = "admin"
 		}
@@ -45,7 +45,7 @@ func newUserCmd() *cobra.Command {
 		return nil
 	})}
 	pair.Flags().StringVar(&name, "name", "admin", "首次 admin 名称")
-	create := &cobra.Command{Use: "create", Short: "创建用户", RunE: withAuth(func(cmd *cobra.Command, svc *auth.Service) error {
+	create := &cobra.Command{Use: "create", Short: "创建用户", RunE: withAuth(func(cmd *cobra.Command, svc *authsvc.Service) error {
 		user, err := svc.CreateUser(name, roles)
 		if err != nil {
 			return err
@@ -57,7 +57,7 @@ func newUserCmd() *cobra.Command {
 	create.Flags().StringSliceVar(&roles, "role", nil, "角色（可重复）")
 	_ = create.MarkFlagRequired("name")
 	_ = create.MarkFlagRequired("role")
-	list := &cobra.Command{Use: "list", Short: "列出用户", RunE: withAuth(func(cmd *cobra.Command, svc *auth.Service) error {
+	list := &cobra.Command{Use: "list", Short: "列出用户", RunE: withAuth(func(cmd *cobra.Command, svc *authsvc.Service) error {
 		users, err := svc.ListUsers()
 		if err != nil {
 			return err
@@ -68,7 +68,7 @@ func newUserCmd() *cobra.Command {
 		return nil
 	})}
 	var userID, tokenID string
-	issue := &cobra.Command{Use: "issue-token", Short: "为用户签发 Token，明文只打印一次", RunE: withAuth(func(cmd *cobra.Command, svc *auth.Service) error {
+	issue := &cobra.Command{Use: "issue-token", Short: "为用户签发 Token，明文只打印一次", RunE: withAuth(func(cmd *cobra.Command, svc *authsvc.Service) error {
 		plain, info, err := svc.IssueToken(userID)
 		if err != nil {
 			return err
@@ -78,7 +78,7 @@ func newUserCmd() *cobra.Command {
 	})}
 	issue.Flags().StringVar(&userID, "id", "", "用户 ID")
 	_ = issue.MarkFlagRequired("id")
-	revoke := &cobra.Command{Use: "revoke-token", Short: "吊销 Token", RunE: withAuth(func(cmd *cobra.Command, svc *auth.Service) error {
+	revoke := &cobra.Command{Use: "revoke-token", Short: "吊销 Token", RunE: withAuth(func(cmd *cobra.Command, svc *authsvc.Service) error {
 		if err := svc.RevokeToken(tokenID); err != nil {
 			return err
 		}
@@ -87,7 +87,7 @@ func newUserCmd() *cobra.Command {
 	})}
 	revoke.Flags().StringVar(&tokenID, "id", "", "Token ID")
 	_ = revoke.MarkFlagRequired("id")
-	listTokens := &cobra.Command{Use: "list-tokens", Short: "列出 Token 元信息，不输出明文", RunE: withAuth(func(cmd *cobra.Command, svc *auth.Service) error {
+	listTokens := &cobra.Command{Use: "list-tokens", Short: "列出 Token 元信息，不输出明文", RunE: withAuth(func(cmd *cobra.Command, svc *authsvc.Service) error {
 		users, err := svc.ListUsers()
 		if err != nil {
 			return err

@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/SongZihuan/hbots/auth"
+	authsvc "github.com/SongZihuan/hbots/auth/service"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/secret"
 )
@@ -21,8 +22,8 @@ func loadAssembly(cmd *cobra.Command, configFile string) (app.Config, error) {
 	return app.Load(cfgPath)
 }
 
-func openAuth(cfg app.Config) (*auth.Service, error) {
-	return auth.New(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
+func openAuth(cfg app.Config) (*authsvc.Service, error) {
+	return auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
 }
 
 func openSecrets(cfg app.Config) (*secret.Service, error) {

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/SongZihuan/hbots/auth"
+	authsvc "github.com/SongZihuan/hbots/auth/service"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/contract"
@@ -20,7 +21,7 @@ import (
 
 // App assembles the six peer subsystems onto the BotGate facade.
 type App struct {
-	auth    *auth.Service
+	auth    *authsvc.Service
 	secrets *secret.Service
 	notify  *notify.Service
 	ticket  *ticket.Service
@@ -48,7 +49,7 @@ func New(cfg Config) (*App, error) {
 		}
 	}()
 	var err error
-	if a.auth, err = auth.New(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey}); err != nil {
+	if a.auth, err = auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey}); err != nil {
 		return nil, err
 	}
 	if a.secrets, err = secret.New(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey}); err != nil {
@@ -127,7 +128,7 @@ func (a *App) closeStores() error {
 	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
 }
 
-func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {
+func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *authsvc.Service) error {
 	var errs []error
 	if cronSvc != nil {
 		errs = append(errs, cronSvc.Close())
@@ -166,7 +167,7 @@ func (a *App) Gate() gate.Gate {
 	return a.kernel.Gate()
 }
 
-func (a *App) Auth() *auth.Service { return lockGet(a, func() *auth.Service { return a.auth }) }
+func (a *App) Auth() *authsvc.Service { return lockGet(a, func() *authsvc.Service { return a.auth }) }
 func (a *App) Secrets() *secret.Service {
 	return lockGet(a, func() *secret.Service { return a.secrets })
 }

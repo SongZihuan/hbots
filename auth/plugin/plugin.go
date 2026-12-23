@@ -1,4 +1,5 @@
-package auth
+// Package plugin adapts a Provider as a BotGate contract.Plugin for token verification.
+package plugin
 
 import (
 	"context"
@@ -10,24 +11,37 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-type plugin struct{ svc *Service }
+// Identity is the plugin-owned verified identity snapshot.
+type Identity struct {
+	ID     string
+	Name   string
+	Status string
+	Roles  []string
+}
 
-// NewPlugin adapts Service as a contract.Plugin that verifies tokens and exposes identity.
-func NewPlugin(svc *Service) contract.Plugin { return &plugin{svc: svc} }
-func (p *plugin) Name() string               { return "auth" }
+// Provider verifies opaque bearer tokens into Identity values.
+type Provider interface {
+	VerifyToken(plain string) (*Identity, error)
+}
+
+type plugin struct{ provider Provider }
+
+// New adapts Provider as a contract.Plugin that verifies tokens and exposes identity.
+func New(p Provider) contract.Plugin { return &plugin{provider: p} }
+func (p *plugin) Name() string       { return "auth" }
 
 func (p *plugin) Register(r contract.Registrar) error {
-	if p.svc == nil {
-		return fmt.Errorf("auth service is required")
+	if p.provider == nil {
+		return fmt.Errorf("auth provider is required")
 	}
-	r.RegisterStep(step{svc: p.svc, typ: "auth.verify"})
-	r.RegisterStep(step{svc: p.svc, typ: "auth.me"})
+	r.RegisterStep(step{provider: p.provider, typ: "auth.verify"})
+	r.RegisterStep(step{provider: p.provider, typ: "auth.me"})
 	return nil
 }
 
 type step struct {
-	svc *Service
-	typ string
+	provider Provider
+	typ      string
 }
 
 func (s step) Type() string { return s.typ }
@@ -71,7 +85,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	return map[string]any{"ok": true, "id": user.ID, "name": user.Name, "roles": user.Roles}, nil
 }
 
-func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contract.StepState) (*User, error) {
+func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contract.StepState) (*Identity, error) {
 	token := ""
 	if spec.Config != nil {
 		if raw := spec.Config["token"]; raw != nil {
@@ -92,7 +106,7 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token is required")
 	}
-	return s.svc.VerifyToken(token)
+	return s.provider.VerifyToken(token)
 }
 
 func allowedOf(v any) ([]string, error) {
@@ -129,7 +143,7 @@ func allowedOf(v any) ([]string, error) {
 	return out, nil
 }
 
-func identityAllowed(user *User, allowed []string) bool {
+func identityAllowed(user *Identity, allowed []string) bool {
 	for _, item := range allowed {
 		if item == "*" || item == user.ID || item == user.Name {
 			return true
