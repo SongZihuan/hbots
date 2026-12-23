@@ -1,23 +1,19 @@
-package ticket_test
+package plugin_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/ticket"
+	"github.com/SongZihuan/hbots/ticket/plugin"
 )
 
-func TestNewPluginCreateListApprove(t *testing.T) {
-	svc, err := ticket.Open(ticket.Config{DBPath: filepath.Join(t.TempDir(), "ticket.db")}, nil)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = svc.Close() })
+func TestNewPluginCreateListApproveReject(t *testing.T) {
+	t.Parallel()
 
+	mock := &mockProvider{items: map[string]*plugin.Record{}}
 	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
-	p := ticket.NewPlugin(svc)
+	p := plugin.New(mock)
 	if p.Name() != "ticket" {
 		t.Fatalf("Name = %q", p.Name())
 	}
@@ -56,15 +52,64 @@ func TestNewPluginCreateListApprove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if approved["status"] != ticket.StatusApproved {
+	if approved["status"] != "approved" || approved["decided_by"] != "lead" {
 		t.Fatalf("approve = %#v", approved)
+	}
+	rejected, err := reg.steps["ticket.reject"].Execute(ctx, contract.StepSpec{Config: map[string]any{
+		"id": id, "note": "hold",
+	}}, &contract.StepState{
+		Vars: actorVars{id: "lead", roles: `["ops"]`},
+	})
+	if err != nil || rejected["status"] != "rejected" {
+		t.Fatalf("reject = %#v, %v", rejected, err)
 	}
 }
 
-func TestNewPluginRejectsNilService(t *testing.T) {
-	if err := ticket.NewPlugin(nil).Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
-		t.Fatal("expected nil service to fail Register")
+func TestNewPluginRejectsNilProvider(t *testing.T) {
+	t.Parallel()
+	if err := plugin.New(nil).Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
+		t.Fatal("expected nil provider to fail Register")
 	}
+}
+
+type mockProvider struct {
+	items map[string]*plugin.Record
+}
+
+func (m *mockProvider) Create(approverRole, summary string, snapshot map[string]any) (*plugin.Record, error) {
+	rec := &plugin.Record{ID: "t1", Status: "pending", ApproverRole: approverRole, Summary: summary, Snapshot: snapshot}
+	m.items[rec.ID] = rec
+	return rec, nil
+}
+
+func (m *mockProvider) Get(id string) (*plugin.Record, error) {
+	rec, ok := m.items[id]
+	if !ok {
+		return nil, errString("not found")
+	}
+	return rec, nil
+}
+
+func (m *mockProvider) List(status, _ string) ([]plugin.Record, error) {
+	var out []plugin.Record
+	for _, rec := range m.items {
+		if status == "" || rec.Status == status {
+			out = append(out, *rec)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockProvider) Approve(_ context.Context, id, actorID string, _ []string, _ string) (*plugin.Record, error) {
+	rec := m.items[id]
+	rec.Status, rec.DecidedBy = "approved", actorID
+	return rec, nil
+}
+
+func (m *mockProvider) Reject(_ context.Context, id, actorID string, _ []string, _ string) (*plugin.Record, error) {
+	rec := m.items[id]
+	rec.Status, rec.DecidedBy = "rejected", actorID
+	return rec, nil
 }
 
 type actorVars struct{ id, roles string }

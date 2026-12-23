@@ -19,6 +19,7 @@ import (
 	"github.com/SongZihuan/hbots/secret"
 	secretsvc "github.com/SongZihuan/hbots/secret/service"
 	"github.com/SongZihuan/hbots/ticket"
+	ticketsvc "github.com/SongZihuan/hbots/ticket/service"
 )
 
 // App assembles the six peer subsystems onto the BotGate facade.
@@ -26,7 +27,7 @@ type App struct {
 	auth    *authsvc.Service
 	secrets *secretsvc.Service
 	notify  *notifysvc.Service
-	ticket  *ticket.Service
+	ticket  *ticketsvc.Service
 	cron    *cron.Service
 	kernel  *botgate.Instance
 	ns      string
@@ -60,7 +61,7 @@ func New(cfg Config) (*App, error) {
 	if a.notify, err = notify.NewService(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks)}); err != nil {
 		return nil, err
 	}
-	if a.ticket, err = ticket.Open(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
+	if a.ticket, err = ticket.NewService(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
 		return nil, err
 	}
 	httpSvc, err := httpclient.NewService(
@@ -130,7 +131,7 @@ func (a *App) closeStores() error {
 	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
 }
 
-func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notifysvc.Service, store *secretsvc.Service, users *authsvc.Service) error {
+func closeOpened(cronSvc *cron.Service, tickets *ticketsvc.Service, inbox *notifysvc.Service, store *secretsvc.Service, users *authsvc.Service) error {
 	var errs []error
 	if cronSvc != nil {
 		errs = append(errs, cronSvc.Close())
@@ -174,8 +175,8 @@ func (a *App) Secrets() *secretsvc.Service {
 	return lockGet(a, func() *secretsvc.Service { return a.secrets })
 }
 func (a *App) Notify() *notifysvc.Service { return lockGet(a, func() *notifysvc.Service { return a.notify }) }
-func (a *App) Tickets() *ticket.Service {
-	return lockGet(a, func() *ticket.Service { return a.ticket })
+func (a *App) Tickets() *ticketsvc.Service {
+	return lockGet(a, func() *ticketsvc.Service { return a.ticket })
 }
 func (a *App) Cron() *cron.Service { return lockGet(a, func() *cron.Service { return a.cron }) }
 func (a *App) Kernel() *botgate.Instance {
