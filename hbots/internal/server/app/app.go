@@ -22,7 +22,6 @@ import (
 type App struct {
 	auth    *auth.Service
 	secrets *secret.Service
-	http    *httpclient.Service
 	notify  *notify.Service
 	ticket  *ticket.Service
 	cron    *cron.Service
@@ -61,7 +60,11 @@ func New(cfg Config) (*App, error) {
 	if a.ticket, err = ticket.Open(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
 		return nil, err
 	}
-	if a.http, err = httpclient.New(httpclient.Config{Timeout: cfg.HTTP.Timeout, MaxResponseBytes: cfg.HTTP.MaxResponseBytes, Secrets: httpRules(cfg.HTTP.Secrets)}, namespacedSecrets{ns: a.ns, inner: a.secrets.Resolver()}); err != nil {
+	httpSvc, err := httpclient.NewService(
+		httpclient.Config{Timeout: cfg.HTTP.Timeout, MaxResponseBytes: cfg.HTTP.MaxResponseBytes, Secrets: httpRules(cfg.HTTP.Secrets)},
+		namespacedSecrets{ns: a.ns, inner: a.secrets.Resolver()},
+	)
+	if err != nil {
 		return nil, err
 	}
 	if a.cron, err = cron.New(cron.Config{DBPath: cfg.Cron.DBPath, SyncInterval: cfg.Cron.SyncInterval, Jobs: cronJobs(cfg.Cron.Jobs), Runner: a.runJob}); err != nil {
@@ -73,7 +76,7 @@ func New(cfg Config) (*App, error) {
 		botgate.WithPlugin(ticket.NewPlugin(a.ticket)),
 		botgate.WithPlugin(cron.NewPlugin(a.cron)),
 		botgate.WithPlugin(notify.NewPlugin(a.notify)),
-		botgate.WithPlugin(httpclient.NewPlugin(a.http)),
+		botgate.WithPlugin(httpclient.NewPlugin(httpSvc)),
 	)
 	if err != nil {
 		return nil, err
@@ -115,7 +118,7 @@ func (a *App) Stop(context.Context) error {
 		err = kernel.Close()
 	}
 	a.mu.Lock()
-	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth, a.http = nil, nil, nil, nil, nil, nil, nil
+	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
 	return errors.Join(err, closeOpened(cronSvc, tickets, inbox, store, users))
 }
@@ -166,9 +169,6 @@ func (a *App) Gate() gate.Gate {
 func (a *App) Auth() *auth.Service { return lockGet(a, func() *auth.Service { return a.auth }) }
 func (a *App) Secrets() *secret.Service {
 	return lockGet(a, func() *secret.Service { return a.secrets })
-}
-func (a *App) HTTP() *httpclient.Service {
-	return lockGet(a, func() *httpclient.Service { return a.http })
 }
 func (a *App) Notify() *notify.Service { return lockGet(a, func() *notify.Service { return a.notify }) }
 func (a *App) Tickets() *ticket.Service {

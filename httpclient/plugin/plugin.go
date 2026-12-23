@@ -1,4 +1,5 @@
-package httpclient
+// Package plugin adapts a Provider as a BotGate contract.Plugin for controlled HTTPS requests.
+package plugin
 
 import (
 	"context"
@@ -11,21 +12,47 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-type plugin struct{ svc *Service }
+// Request is the plugin-owned outbound HTTPS request model.
+type Request struct {
+	Method        string
+	URL           string
+	URLTemplate   *contract.SecretTemplate
+	Query         url.Values
+	SecretQuery   map[string]contract.SecretTemplate
+	Header        http.Header
+	SecretHeaders map[string]contract.SecretTemplate
+	Body          []byte
+	BodyTemplate  *contract.SecretTemplate
+}
 
-// NewPlugin adapts Service as a contract.Plugin that executes controlled HTTPS requests.
-func NewPlugin(svc *Service) contract.Plugin { return &plugin{svc: svc} }
-func (p *plugin) Name() string               { return "httpclient" }
+// Response is the plugin-owned outbound HTTPS response model.
+type Response struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+}
+
+// Provider executes controlled outbound HTTPS requests.
+type Provider interface {
+	Do(ctx context.Context, req Request) (*Response, error)
+}
+
+type plugin struct{ provider Provider }
+
+// New adapts Provider as a contract.Plugin that executes controlled HTTPS requests.
+func New(p Provider) contract.Plugin { return &plugin{provider: p} }
+
+func (p *plugin) Name() string { return "httpclient" }
 
 func (p *plugin) Register(r contract.Registrar) error {
-	if p.svc == nil {
-		return fmt.Errorf("httpclient service is required")
+	if p.provider == nil {
+		return fmt.Errorf("httpclient provider is required")
 	}
-	r.RegisterStep(step{svc: p.svc})
+	r.RegisterStep(step{provider: p.provider})
 	return nil
 }
 
-type step struct{ svc *Service }
+type step struct{ provider Provider }
 
 func (step) Type() string { return "http.request" }
 func (step) Capabilities() contract.StepCapabilities {
@@ -37,7 +64,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, _ *contract.S
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.svc.Do(ctx, req)
+	resp, err := s.provider.Do(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -90,16 +117,38 @@ func requestFrom(cfg map[string]any) (Request, error) {
 	return req, nil
 }
 
+func refTemplate(ref contract.SecretRef) contract.SecretTemplate {
+	return contract.SecretTemplate{Template: "{}", Refs: []contract.SecretRef{ref}}
+}
+
+func validateTemplate(t contract.SecretTemplate) error {
+	if strings.Count(t.Template, "{}") != len(t.Refs) {
+		return fmt.Errorf("secret template placeholder count must match refs")
+	}
+	for _, ref := range t.Refs {
+		if strings.TrimSpace(ref.Key) == "" {
+			return fmt.Errorf("secret ref key is required")
+		}
+	}
+	return nil
+}
+
 func asTemplate(v any) (contract.SecretTemplate, bool, error) {
 	switch val := v.(type) {
 	case contract.SecretTemplate:
 		return val, true, validateTemplate(val)
 	case contract.SecretRef:
-		return RefTemplate(val), true, nil
+		if strings.TrimSpace(val.Key) == "" {
+			return contract.SecretTemplate{}, true, fmt.Errorf("secret marker missing key")
+		}
+		return refTemplate(val), true, nil
 	case map[string]any:
 		if raw, ok := val[contract.SecretMarkerKey]; ok && len(val) == 1 {
 			ref, err := parseRef(raw)
-			return RefTemplate(ref), true, err
+			if err != nil {
+				return contract.SecretTemplate{}, true, err
+			}
+			return refTemplate(ref), true, nil
 		}
 		raw, hasTpl := val[contract.SecretTplMarkerKey]
 		if !hasTpl {
@@ -117,8 +166,11 @@ func asTemplate(v any) (contract.SecretTemplate, bool, error) {
 }
 
 func parseRef(raw any) (contract.SecretRef, error) {
-	if ref, ok := raw.(contract.SecretRef); ok {
-		return ref, nil
+	if val, ok := raw.(contract.SecretRef); ok {
+		if strings.TrimSpace(val.Key) == "" {
+			return contract.SecretRef{}, fmt.Errorf("secret marker missing key")
+		}
+		return val, nil
 	}
 	m, _ := raw.(map[string]any)
 	ns, _ := m["ns"].(string)
