@@ -104,7 +104,23 @@ func Probe(ctx context.Context, home string) (Status, error) {
 	return st, err
 }
 
-func Halt(ctx context.Context, home string) error { return client(home).Stop(ctx) }
+func Halt(ctx context.Context, home string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := client(home).Stop(ctx); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := Probe(ctx, home)
+		if err == nil && st.State == "stopped" {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return fmt.Errorf("server did not stop")
+}
 
 func Run(ctx context.Context, home, configPath string) error {
 	if ctx == nil {
@@ -127,17 +143,20 @@ func Run(ctx context.Context, home, configPath string) error {
 		return err
 	}
 	appErr := make(chan error, 1)
+	ipcErr := make(chan error, 1)
+	go func() { ipcErr <- ipc.Serve(ctx) }()
 	go func() { appErr <- gateway.ServeApp(runCtx, cfg) }()
 	if err := waitHTTP(runCtx, addr, appErr); err != nil {
 		cancel()
 		_ = ipc.Close()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 	mu.Lock()
 	state = "running"
 	mu.Unlock()
-	ipcErr := make(chan error, 1)
-	go func() { ipcErr <- ipc.Serve(ctx) }()
 	select {
 	case err := <-ipcErr:
 		cancel()
@@ -148,11 +167,14 @@ func Run(ctx context.Context, home, configPath string) error {
 	}
 }
 
-func Spawn(home, configPath string) error {
+func Spawn(ctx context.Context, home, configPath string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return err
 	}
-	if st, err := Probe(context.Background(), home); err == nil && st.State == "running" {
+	if st, err := Probe(ctx, home); err == nil && (st.State == "running" || st.State == "starting") {
 		return fmt.Errorf("%w: %s", localipc.ErrAlreadyRunning, SocketPath(home))
 	}
 	exe, err := executablePath()
@@ -161,7 +183,11 @@ func Spawn(home, configPath string) error {
 	}
 	args := []string{"server", "start", "--foreground", "--home", home}
 	if path := strings.TrimSpace(configPath); path != "" {
-		args = append(args, "--config", path)
+		abs, absErr := filepath.Abs(path)
+		if absErr != nil {
+			return absErr
+		}
+		args = append(args, "--config", abs)
 	}
 	logFile, err := os.OpenFile(filepath.Join(home, "server.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -173,15 +199,30 @@ func Spawn(home, configPath string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	_ = cmd.Process.Release()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := Probe(context.Background(), home); err == nil && st.State == "running" {
+		if st, err := Probe(ctx, home); err == nil && st.State == "running" {
+			_ = cmd.Process.Release()
 			return nil
 		}
-		time.Sleep(30 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			_ = stopChild(home, cmd)
+			return ctx.Err()
+		case <-time.After(30 * time.Millisecond):
+		}
 	}
+	_ = stopChild(home, cmd)
 	return fmt.Errorf("server did not become ready")
+}
+
+func stopChild(home string, cmd *exec.Cmd) error {
+	_ = Halt(context.Background(), home)
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}
+	return nil
 }
 
 func waitHTTP(ctx context.Context, addr string, appErr <-chan error) error {
@@ -199,7 +240,15 @@ func waitHTTP(ctx context.Context, addr string, appErr <-chan error) error {
 			if resp, err := client.Get(url); err == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
-					return nil
+					select {
+					case err := <-appErr:
+						if err != nil {
+							return err
+						}
+						return fmt.Errorf("assembly server stopped during startup")
+					default:
+						return nil
+					}
 				}
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -216,7 +265,14 @@ type svcProgram struct {
 func (p *svcProgram) Start(service.Service) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel, p.done = cancel, make(chan error, 1)
-	go func() { p.done <- Run(ctx, p.home, p.config) }()
+	go func() {
+		err := Run(ctx, p.home, p.config)
+		p.done <- err
+		if err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}()
 	return nil
 }
 
@@ -238,8 +294,12 @@ func newService(home, configPath string) (service.Service, error) {
 		return nil, err
 	}
 	args := []string{"server", "start", "--foreground", "--home", home}
-	if configPath != "" {
-		args = append(args, "--config", configPath)
+	if path := strings.TrimSpace(configPath); path != "" {
+		abs, absErr := filepath.Abs(path)
+		if absErr != nil {
+			return nil, absErr
+		}
+		args = append(args, "--config", abs)
 	}
 	return service.New(&svcProgram{home: home, config: configPath}, &service.Config{Name: "hbots-server", DisplayName: "HBots Server", Description: "HBots assembly server", Executable: exe, Arguments: args, Option: service.KeyValue{"UserService": true, "Restart": "on-failure"}})
 }

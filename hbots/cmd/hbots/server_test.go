@@ -154,6 +154,9 @@ func TestServerDaemonInitStartStatusStop(t *testing.T) {
 }
 
 func TestServerServiceInstallUninstall(t *testing.T) {
+	if os.Getenv("HBOTS_TEST_SERVICE") == "" {
+		t.Skip("set HBOTS_TEST_SERVICE=1 to exercise the real service manager")
+	}
 	home := t.TempDir()
 	if _, err := execute(t, "server", "init", "--home", home); err != nil {
 		t.Fatal(err)
