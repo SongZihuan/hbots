@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/SongZihuan/hbots/hbots/internal/repinit"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 	"github.com/SongZihuan/hbots/hbots/internal/server/workspace"
 )
@@ -54,6 +55,13 @@ func newValidateCmd() *cobra.Command {
 		cfgPath, err := resolveWorkspaceConfigPath(configFile)
 		if err != nil {
 			return err
+		}
+		if app.LooksLikeAssembly(cfgPath) {
+			if err := app.Check(cfgPath); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "校验通过：配置、密钥、工作区与流水线均合法。")
+			return nil
 		}
 		return printValidate(cmd, cfgPath)
 	}}

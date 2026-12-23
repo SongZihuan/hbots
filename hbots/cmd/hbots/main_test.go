@@ -8,10 +8,18 @@ import (
 
 func execute(t *testing.T, args ...string) (string, error) {
 	t.Helper()
+	return executeIn(t, "", args...)
+}
+
+func executeIn(t *testing.T, stdin string, args ...string) (string, error) {
+	t.Helper()
 	cmd := newRootCmd(nil)
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
+	if stdin != "" {
+		cmd.SetIn(strings.NewReader(stdin))
+	}
 	cmd.SetArgs(args)
 	err := cmd.Execute()
 	return buf.String(), err
@@ -22,7 +30,7 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, want := range []string{"hbots", "version", "init", "token", "serve", "validate", "client", "tui", "daemon", "demo", "help"} {
+	for _, want := range []string{"hbots", "version", "init", "token", "serve", "server", "user", "secret", "pipeline", "validate", "client", "tui", "daemon", "demo", "help"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--help output missing %q:\n%s", want, out)
 		}

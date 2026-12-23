@@ -23,6 +23,29 @@ func openService(t *testing.T) (*auth.Service, string) {
 	return svc, path
 }
 
+func TestListUsersReturnsClonedIdentities(t *testing.T) {
+	svc, _ := openService(t)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	users, err := svc.ListUsers()
+	if err != nil {
+		t.Fatalf("ListUsers: %v", err)
+	}
+	if len(users) != 1 || users[0].ID != admin.ID || users[0].Name != "root" {
+		t.Fatalf("ListUsers = %#v", users)
+	}
+	users[0].Name = "mutated"
+	again, err := svc.ListUsers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again[0].Name != "root" {
+		t.Fatal("ListUsers must return cloned users")
+	}
+}
+
 func TestInitFirstAdminAndRejectReentry(t *testing.T) {
 	svc, _ := openService(t)
 	admin, err := svc.InitFirstAdmin("root")

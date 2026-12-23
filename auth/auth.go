@@ -216,6 +216,17 @@ func (s *Service) ListTokens(userID string) ([]TokenInfo, error) {
 	return out, nil
 }
 
+// ListUsers returns a snapshot of stored identities without token material.
+func (s *Service) ListUsers() ([]User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]User, len(s.state.Users))
+	for i, user := range s.state.Users {
+		out[i] = cloneUser(user)
+	}
+	return out, nil
+}
+
 func (s *Service) createUserLocked(name string, roles []string, forceAdmin bool) (*User, error) {
 	if name = strings.TrimSpace(name); name == "" {
 		return nil, fmt.Errorf("name is required")

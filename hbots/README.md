@@ -4,7 +4,7 @@
 
 HBots 承接人类侧交互：本地初始化、通知收件与审批入口。它通过 BotGate 的标准 HTTP API 与网关通信，不接管 Bot 的大脑与推理运行时。
 
-当前提供 `hbots init`、`hbots serve`、`hbots validate`、`hbots client`、`hbots token`、`hbots tui`、`hbots demo` 与交互式 TUI。仓库对外唯一二进制是 `hbots`。[BotGate](../botgate/README.md) 作为嵌入式库被本模块装配，不提供独立用户 CLI。
+当前提供 `hbots init`、`hbots serve`、`hbots server`、`hbots user`、`hbots secret`、`hbots pipeline`、`hbots validate`、`hbots client`、`hbots token`、`hbots tui`、`hbots demo` 与交互式 TUI。仓库对外唯一二进制是 `hbots`。[BotGate](../botgate/README.md) 作为嵌入式库被本模块装配，不提供独立用户 CLI。
 
 ## 人类客户端配置（`~/.hbots/`）
 
@@ -70,6 +70,35 @@ hbots client command notify.send --input '{"to":"ops","text":"hello"}'
 `hbots client` 只读取 `--url` / `--token` / `--timeout` 与环境变量 `BOTGATE_URL` / `BOTGATE_TOKEN`，不读取 `~/.hbots/` 等人类端配置。`query` 与 `command` 必须提供非空 Token；缺失 Token、非 2xx 响应或非法 JSON 输入都会非 0 退出。错误信息不会回显 Token 明文。
 
 生产工作区模板位于 `internal/server/workspace/templates/`。
+
+## 控制面单二进制命令
+
+装配层工作区使用 `kernel` / `auth` / `secret` 配置与密钥文件。控制面命令直接调用配置加载与子系统 `Service`，不进入 BotGate 流水线。既有 `hbots serve` 与 `hbots token` 保持兼容。
+
+```bash
+# 启动装配层服务（/healthz 与 /mcp）；hbots server 与 hbots server start 等价
+hbots server start -c ./site
+hbots server status -c ./site
+hbots server config -c ./site
+
+# 首次配对 admin、创建用户并签发 Token（明文只显示一次）
+hbots user pair-admin -c ./site --name admin
+hbots user create -c ./site --name bot --role bot
+hbots user list -c ./site
+hbots user issue-token -c ./site --id <user_id>
+hbots user revoke-token -c ./site --id <token_id>
+
+# 密钥值只从 stdin 或 --value-file 读取，命令输出不含明文
+printf '%s' "$API_TOKEN" | hbots secret set -c ./site --name api_token
+hbots secret list -c ./site
+hbots secret delete -c ./site --name api_token
+
+hbots pipeline list -c ./site
+hbots pipeline check -c ./site
+hbots validate -c ./site
+```
+
+`hbots validate` 对旧版 `engine`/`plugins` 工作区继续做原有静态检查；对装配层配置则校验配置文件、密钥、工作区与 Starlark 流水线语法/加载，不启动监听端口。
 
 ## 审批工作台 TUI
 
