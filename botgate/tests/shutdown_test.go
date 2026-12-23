@@ -3,34 +3,54 @@ package e2e_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/internal/app"
-	"github.com/SongZihuan/hbots/botgate/internal/engine"
-	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
-	channelbinding "github.com/SongZihuan/hbots/botgate/plugins/channel"
-	workbinding "github.com/SongZihuan/hbots/botgate/plugins/work"
+	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/contract"
 )
 
 type failPlugin struct{}
 
 func (failPlugin) Name() string { return "fail" }
 
-func (failPlugin) Register(plugin.Registrar) error {
+func (failPlugin) Register(contract.Registrar) error {
 	return errors.New("forced register failure")
 }
 
-func TestEngineCloseWithoutStartReturnsPromptly(t *testing.T) {
+type restartLifecyclePlugin struct {
+	name   string
+	closed atomic.Int32
+}
+
+func (p *restartLifecyclePlugin) Name() string { return p.name }
+
+func (p *restartLifecyclePlugin) Register(r contract.Registrar) error {
+	r.AddBackground(p.name+"-lifecycle", func(ctx context.Context, _ contract.Host) error {
+		<-ctx.Done()
+		p.closed.Add(1)
+		return nil
+	})
+	return nil
+}
+
+func TestInstanceCloseWithoutRunReturnsPromptly(t *testing.T) {
 	tmp := t.TempDir()
-	inst, err := engine.New(engine.Config{
+	pipeDir := filepath.Join(tmp, "pipelines")
+	if err := os.MkdirAll(pipeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := botgate.New(botgate.Config{
 		DBPath:          filepath.Join(tmp, "botgate.db"),
 		WorkflowsDBPath: filepath.Join(tmp, "workflows.db"),
-		PipelinesDir:    filepath.Join(tmp, "pipelines"),
+		PipelinesDir:    pipeDir,
 	})
 	if err != nil {
-		t.Fatalf("engine.New: %v", err)
+		t.Fatalf("botgate.New: %v", err)
 	}
 
 	done := make(chan error, 1)
@@ -42,60 +62,59 @@ func TestEngineCloseWithoutStartReturnsPromptly(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("engine.Close blocked when workflow worker was never started")
+		t.Fatal("Close blocked when workflow worker was never started")
 	}
 }
 
-func TestAppNewMountFailureDoesNotBlockClose(t *testing.T) {
+func TestNewMountFailureDoesNotBlockClose(t *testing.T) {
 	tmp := t.TempDir()
+	pipeDir := filepath.Join(tmp, "pipelines")
+	if err := os.MkdirAll(pipeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	done := make(chan error, 1)
 	go func() {
-		_, err := app.New(engine.Config{
+		_, err := botgate.New(botgate.Config{
 			DBPath:          filepath.Join(tmp, "botgate.db"),
 			WorkflowsDBPath: filepath.Join(tmp, "workflows.db"),
-			PipelinesDir:    filepath.Join(tmp, "pipelines"),
-		}, failPlugin{})
+			PipelinesDir:    pipeDir,
+		}, botgate.WithPlugin(failPlugin{}))
 		done <- err
 	}()
 
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Fatal("expected app.New to fail when plugin registration fails")
+			t.Fatal("expected botgate.New to fail when plugin registration fails")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("app.New cleanup blocked after plugin mount failure")
+		t.Fatal("botgate.New cleanup blocked after plugin mount failure")
 	}
 }
 
-func TestRestartClosesPluginDatabasesBeforeReboot(t *testing.T) {
-	ctx := context.Background()
+func TestRestartClosesPluginBackgroundsBeforeReboot(t *testing.T) {
 	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "botgate.db")
-	wfDBPath := filepath.Join(tmp, "workflows.db")
-	authDBPath := filepath.Join(tmp, "auth.db")
-	inboxDBPath := filepath.Join(tmp, "inbox.db")
-	worksDBPath := filepath.Join(tmp, "works.db")
-	pipeDir := filepath.Join(tmp, "pipelines")
-
-	if err := engine.Init(ctx, dbPath); err != nil {
-		t.Fatalf("Init: %v", err)
+	cfg := botgate.Config{
+		DBPath:          filepath.Join(tmp, "botgate.db"),
+		WorkflowsDBPath: filepath.Join(tmp, "workflows.db"),
+		PipelinesDir:    filepath.Join(tmp, "pipelines"),
 	}
-	writeTestPipelines(t, pipeDir)
+	if err := os.MkdirAll(cfg.PipelinesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	auth1 := newSeededAuth(t, authDBPath)
-	_, cleanup1 := bootTestInstance(t, engine.Config{
-		DBPath:          dbPath,
-		WorkflowsDBPath: wfDBPath,
-		PipelinesDir:    pipeDir,
-	}, auth1, workbinding.New(worksDBPath), channelbinding.New(inboxDBPath))
+	p1 := &restartLifecyclePlugin{name: "store-a"}
+	_, cleanup1 := bootInstance(t, cfg, p1)
 	cleanup1()
+	if p1.closed.Load() != 1 {
+		t.Fatalf("expected first plugin background to close before reboot, got %d", p1.closed.Load())
+	}
 
-	auth2 := newSeededAuth(t, authDBPath)
-	_, cleanup2 := bootTestInstance(t, engine.Config{
-		DBPath:          dbPath,
-		WorkflowsDBPath: wfDBPath,
-		PipelinesDir:    pipeDir,
-	}, auth2, workbinding.New(worksDBPath), channelbinding.New(inboxDBPath))
+	p2 := &restartLifecyclePlugin{name: "store-a"}
+	_, cleanup2 := bootInstance(t, cfg, p2)
 	cleanup2()
+	if p2.closed.Load() != 1 {
+		t.Fatalf("expected second plugin background to close, got %d", p2.closed.Load())
+	}
 }

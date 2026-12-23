@@ -112,7 +112,7 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	root := newRootCmd(nil)
+	root := newRootCmd()
 	root.SetArgs([]string{"server", "start", "-c", cfg})
 	done := make(chan error, 1)
 	go func() { done <- root.ExecuteContext(ctx) }()

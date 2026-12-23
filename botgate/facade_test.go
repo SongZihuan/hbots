@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate"
-	"github.com/SongZihuan/hbots/botgate/pkg/gate"
-	"github.com/SongZihuan/hbots/botgate/pkg/plugin"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -46,12 +44,7 @@ func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	g := inst.Gate()
-	if g == nil {
-		t.Fatal("Gate returned nil")
-	}
-
-	q, err := g.Query(context.Background(), gate.ExecuteRequest{PipelineName: "ping"})
+	q, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "ping"})
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
@@ -59,7 +52,7 @@ func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
 		t.Fatalf("unexpected query output: %#v", q.Output)
 	}
 
-	c, err := g.Command(context.Background(), gate.ExecuteRequest{
+	c, err := inst.Command(context.Background(), botgate.ExecuteRequest{
 		PipelineName: "echo",
 		Inputs:       map[string]any{"text": "hello"},
 	})
@@ -81,14 +74,7 @@ func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- inst.Run(ctx) }()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for !started.Load() {
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatal("background task did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitUntil(t, started.Load, "background task did not start")
 
 	cancel()
 	select {
@@ -112,8 +98,8 @@ func TestCloseDuringRunStopsBackgroundBeforeEngineShutdown(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
-	plugin := &lifecyclePlugin{name: "life-run"}
-	inst, err := botgate.New(cfg, botgate.WithPlugin(plugin))
+	plug := &lifecyclePlugin{name: "life-run"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -123,7 +109,7 @@ func TestCloseDuringRunStopsBackgroundBeforeEngineShutdown(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- inst.Run(ctx) }()
 
-	waitUntil(t, plugin.started.Load, "plugin background did not start")
+	waitUntil(t, plug.started.Load, "plugin background did not start")
 
 	if err := inst.Close(); err != nil {
 		t.Fatalf("Close during Run: %v", err)
@@ -136,7 +122,7 @@ func TestCloseDuringRunStopsBackgroundBeforeEngineShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after Close")
 	}
-	if !plugin.released.Load() {
+	if !plug.released.Load() {
 		t.Fatal("expected plugin resource to be released after Close during Run")
 	}
 	if err := inst.Close(); err != nil {
@@ -148,22 +134,22 @@ func TestCloseWithoutRunReleasesPluginResources(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
-	plugin := &lifecyclePlugin{name: "life-idle"}
-	inst, err := botgate.New(cfg, botgate.WithPlugin(plugin))
+	plug := &lifecyclePlugin{name: "life-idle"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if !plugin.opened.Load() {
+	if !plug.opened.Load() {
 		t.Fatal("expected plugin to open resources during Register")
 	}
-	if plugin.released.Load() {
+	if plug.released.Load() {
 		t.Fatal("plugin resource released before Close")
 	}
 
 	if err := inst.Close(); err != nil {
 		t.Fatalf("Close without Run: %v", err)
 	}
-	if !plugin.released.Load() {
+	if !plug.released.Load() {
 		t.Fatal("expected Close without Run to release plugin resources")
 	}
 }
@@ -200,8 +186,8 @@ func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
-	plugin := &lifecyclePlugin{name: "life-late"}
-	inst, err := botgate.New(cfg, botgate.WithPlugin(plugin))
+	plug := &lifecyclePlugin{name: "life-late"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -209,7 +195,7 @@ func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- inst.Run(ctx) }()
-	waitUntil(t, plugin.started.Load, "plugin background did not start")
+	waitUntil(t, plug.started.Load, "plugin background did not start")
 	cancel()
 	select {
 	case err := <-done:
@@ -231,7 +217,7 @@ func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
 	if lateRan.Load() {
 		t.Fatal("late AddBackground after Run must be ignored")
 	}
-	if !plugin.released.Load() {
+	if !plug.released.Load() {
 		t.Fatal("expected plugin resource released after Close")
 	}
 }
@@ -254,12 +240,25 @@ def run(ctx, inputs, env):
 	}
 	defer func() { _ = inst.Close() }()
 
-	got, err := inst.Gate().Query(context.Background(), gate.ExecuteRequest{PipelineName: "contract-step"})
+	got, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "contract-step"})
 	if err != nil {
 		t.Fatalf("Query contract-step: %v", err)
 	}
 	if got.Output["ok"] != true {
 		t.Fatalf("expected contract step output, got %#v", got.Output)
+	}
+}
+
+func TestDuplicatePluginRejected(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	_, err := botgate.New(cfg,
+		botgate.WithPlugin(contractPingPlugin{}),
+		botgate.WithPlugin(contractPingPlugin{}),
+	)
+	if err == nil {
+		t.Fatal("expected duplicate plugin to fail")
 	}
 }
 
@@ -286,8 +285,8 @@ func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
-	var secrets plugin.SecretLookup = stdlibSecret{}
-	var loop plugin.BackgroundLoop = func(ctx context.Context) error {
+	var secrets contract.SecretLookup = stdlibSecret{}
+	var loop contract.BackgroundLoop = func(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
 	}
@@ -300,7 +299,7 @@ func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {
 
 	inst.AddBackground("stdlib-loop", loop)
 
-	got, err := inst.Gate().Query(context.Background(), gate.ExecuteRequest{PipelineName: "secret-ref"})
+	got, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "secret-ref"})
 	if err != nil {
 		t.Fatalf("Query secret-ref: %v", err)
 	}
@@ -324,9 +323,9 @@ type lifecyclePlugin struct {
 
 func (p *lifecyclePlugin) Name() string { return p.name }
 
-func (p *lifecyclePlugin) Register(r plugin.Registrar) error {
+func (p *lifecyclePlugin) Register(r contract.Registrar) error {
 	p.opened.Store(true)
-	r.AddBackground(p.name+"-lifecycle", func(ctx context.Context, _ plugin.Host) error {
+	r.AddBackground(p.name+"-lifecycle", func(ctx context.Context, _ contract.Host) error {
 		p.started.Store(true)
 		<-ctx.Done()
 		p.released.Store(true)
@@ -339,21 +338,21 @@ type nilAdaptPlugin struct{}
 
 func (nilAdaptPlugin) Name() string { return "nil-adapt" }
 
-func (nilAdaptPlugin) Register(r plugin.Registrar) error {
-	r.AddBackground("nil-adapt", plugin.AdaptBackground(nil))
+func (nilAdaptPlugin) Register(r contract.Registrar) error {
+	r.AddBackground("nil-adapt", contract.AdaptBackground(nil))
 	return nil
 }
 
 type stdlibPlugin struct {
-	secret plugin.SecretLookup
+	secret contract.SecretLookup
 }
 
 func (stdlibPlugin) Name() string { return "stdlib-plugin" }
 
-func (p stdlibPlugin) Register(r plugin.Registrar) error {
+func (p stdlibPlugin) Register(r contract.Registrar) error {
 	r.RegisterSecretProvider("vault", p.secret)
 	r.RegisterVarProvider("plugin-vault", stdlibSecret{})
-	r.AddBackground("plugin-loop", func(ctx context.Context, _ plugin.Host) error {
+	r.AddBackground("plugin-loop", func(ctx context.Context, _ contract.Host) error {
 		<-ctx.Done()
 		return nil
 	})

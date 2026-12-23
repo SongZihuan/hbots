@@ -2,6 +2,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,8 +16,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/pkg/gate"
+	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/contract"
 )
+
+// Gate is the consumer-defined inbound interface required by the MCP handler.
+type Gate interface {
+	Command(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
+	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
+}
 
 const (
 	protocolVersion = "2025-11-25"
@@ -35,14 +43,14 @@ var (
 
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
 type Handler struct {
-	gate         gate.Gate
+	gate         Gate
 	pipelinesDir string
 	mu           sync.Mutex
 	sessions     map[string]time.Time
 }
 
 // New returns an MCP handler that forwards tools to g and discovers pipelines in dir.
-func New(g gate.Gate, pipelinesDir string) *Handler {
+func New(g Gate, pipelinesDir string) *Handler {
 	return &Handler{gate: g, pipelinesDir: pipelinesDir, sessions: map[string]time.Time{}}
 }
 
@@ -69,9 +77,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[string]string) {
-	if _, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets}); err != nil {
+	if _, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets}); err != nil {
 		status := 401
-		if errors.Is(err, gate.ErrForbidden) || errors.Is(err, gate.ErrGuardDenied) {
+		if errors.Is(err, botgate.ErrForbidden) || errors.Is(err, botgate.ErrGuardDenied) {
 			status = 403
 		}
 		httpError(w, status, err.Error())
@@ -127,7 +135,7 @@ func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessag
 		if err != nil {
 			return nil, -32000, err.Error()
 		}
-		return map[string]any{"tools": []map[string]any{toolSchema("query", visible, gate.KindQuery), toolSchema("cmd", visible, gate.KindCommand)}}, 0, ""
+		return map[string]any{"tools": []map[string]any{toolSchema("query", visible, contract.KindQuery), toolSchema("cmd", visible, contract.KindCommand)}}, 0, ""
 	case "tools/call":
 		return h.call(r, params, secrets)
 	default:
@@ -154,16 +162,16 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[stri
 	if !ok {
 		return toolErr("pipeline not found"), 0, ""
 	}
-	req := gate.ExecuteRequest{PipelineName: in.Arguments.Pipeline, Inputs: in.Arguments.Inputs, Secrets: secrets}
-	var res *gate.ExecuteResult
+	req := botgate.ExecuteRequest{PipelineName: in.Arguments.Pipeline, Inputs: in.Arguments.Inputs, Secrets: secrets}
+	var res *botgate.ExecuteResult
 	switch in.Name {
 	case "query":
-		if kind != string(gate.KindQuery) {
+		if kind != string(contract.KindQuery) {
 			return toolErr("pipeline is not a query"), 0, ""
 		}
 		res, err = h.gate.Query(r.Context(), req)
 	case "cmd":
-		if kind != string(gate.KindCommand) {
+		if kind != string(contract.KindCommand) {
 			return toolErr("pipeline is not a command"), 0, ""
 		}
 		res, err = h.gate.Command(r.Context(), req)
@@ -178,7 +186,7 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[stri
 }
 
 func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[string]string, error) {
-	me, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets})
+	me, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets})
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +215,7 @@ func (h *Handler) pipelineKinds(r *http.Request, secrets map[string]string) (map
 }
 
 func (h *Handler) listPipelines(r *http.Request, secrets map[string]string) (map[string]string, map[string]string, error) {
-	listed, err := h.gate.Query(r.Context(), gate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
+	listed, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -349,7 +357,7 @@ func guardSource(src string) string {
 	return b.String()
 }
 
-func toolSchema(name string, visible map[string]string, kind gate.PipelineKind) map[string]any {
+func toolSchema(name string, visible map[string]string, kind contract.PipelineKind) map[string]any {
 	names := []string{}
 	for pipe, k := range visible {
 		if k == string(kind) {
