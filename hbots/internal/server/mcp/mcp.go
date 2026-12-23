@@ -55,7 +55,7 @@ func New(g Gate, pipelinesDir string) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+	token := parseBearerToken(r.Header.Get("Authorization"))
 	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
@@ -444,6 +444,24 @@ func httpError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func parseBearerToken(hdr string) string {
+	trimmed := strings.TrimSpace(hdr)
+	if trimmed == "" {
+		return ""
+	}
+	const prefix = "Bearer"
+	if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		rest := trimmed[len(prefix):]
+		if rest == "" {
+			return ""
+		}
+		if rest[0] == ' ' || rest[0] == '\t' {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return trimmed
 }
 
 func contains(items []string, want string) bool {

@@ -19,16 +19,24 @@ import (
 
 // App assembles the six peer subsystems onto the BotGate facade.
 type App struct {
-	auth    *auth.Service
-	secrets *secret.Service
-	notify  *notify.Service
-	ticket  *ticket.Service
-	cron    *cron.Service
-	kernel  *botgate.Instance
-	ns      string
-	mu      sync.Mutex
-	started bool
-	stopped bool
+	auth      *auth.Service
+	secrets   *secret.Service
+	notify    *notify.Service
+	ticket    *ticket.Service
+	cron      *cron.Service
+	kernel    *botgate.Instance
+	ns        string
+	mu        sync.Mutex
+	started   bool
+	stopping  bool
+	stopped   bool
+	stopDone  chan struct{}
+	runCancel context.CancelFunc
+	runDone   chan struct{}
+}
+
+var cronJobRunner = func(a *App, ctx context.Context, job cron.JobSpec) error {
+	return a.runJob(ctx, job)
 }
 
 // New opens the six subsystems and mounts their NewPlugin adapters on botgate.
@@ -66,7 +74,12 @@ func New(cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if a.cron, err = cron.NewService(cron.Config{DBPath: cfg.Cron.DBPath, SyncInterval: cfg.Cron.SyncInterval, Jobs: cronJobs(cfg.Cron.Jobs), Runner: a.runJob}); err != nil {
+	if a.cron, err = cron.NewService(cron.Config{
+		DBPath:       cfg.Cron.DBPath,
+		SyncInterval: cfg.Cron.SyncInterval,
+		Jobs:         cronJobs(cfg.Cron.Jobs),
+		Runner:       func(ctx context.Context, job cron.JobSpec) error { return cronJobRunner(a, ctx, job) },
+	}); err != nil {
 		return nil, err
 	}
 	kernel, err := botgate.New(botgate.Config{DBPath: cfg.Kernel.DBPath, WorkflowsDBPath: cfg.Kernel.WorkflowsDBPath, PipelinesDir: cfg.Kernel.PipelinesDir},
@@ -89,14 +102,22 @@ func (a *App) Start(ctx context.Context) error {
 		return fmt.Errorf("app is nil")
 	}
 	a.mu.Lock()
-	if a.stopped || a.started || a.kernel == nil {
+	if a.stopped || a.stopping || a.started || a.kernel == nil {
 		a.mu.Unlock()
 		return fmt.Errorf("app is not startable")
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	a.started = true
+	a.runCancel = cancel
+	a.runDone = done
 	kernel := a.kernel
 	a.mu.Unlock()
-	return kernel.Run(ctx)
+	defer func() {
+		cancel()
+		close(done)
+	}()
+	return kernel.Run(runCtx)
 }
 
 func (a *App) Stop(context.Context) error {
@@ -108,17 +129,39 @@ func (a *App) Stop(context.Context) error {
 		a.mu.Unlock()
 		return nil
 	}
+	if a.stopping {
+		done := a.stopDone
+		a.mu.Unlock()
+		<-done
+		return nil
+	}
+	a.stopping = true
+	stopDone := make(chan struct{})
+	a.stopDone = stopDone
+	runCancel, runDone := a.runCancel, a.runDone
+	a.mu.Unlock()
+	defer close(stopDone)
+
+	// Stop supervised background loops (including cron) and wait for in-flight
+	// jobs to drain while Gate()/Kernel() remain open and accessible.
+	if runCancel != nil {
+		runCancel()
+	}
+	if runDone != nil {
+		<-runDone
+	}
+
+	a.mu.Lock()
 	a.stopped = true
 	kernel := a.kernel
 	cronSvc, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
+	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
+
 	var err error
 	if kernel != nil {
 		err = kernel.Close()
 	}
-	a.mu.Lock()
-	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil
-	a.mu.Unlock()
 	return errors.Join(err, closeOpened(cronSvc, tickets, inbox, store, users))
 }
 
@@ -146,14 +189,44 @@ func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.S
 	return errors.Join(errs...)
 }
 
-// Running reports whether Start has begun and Stop has not completed.
+// Ready returns a channel that is closed once the kernel workflow worker has started.
+func (a *App) Ready() <-chan struct{} {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	stopped, kernel := a.stopped, a.kernel
+	a.mu.Unlock()
+	if stopped || kernel == nil {
+		return nil
+	}
+	return kernel.Ready()
+}
+
+// Running reports whether the kernel workflow worker has started and the app is still running.
 func (a *App) Running() bool {
 	if a == nil {
 		return false
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.started && !a.stopped && a.kernel != nil
+	started, stopping, stopped, kernel, runDone := a.started, a.stopping, a.stopped, a.kernel, a.runDone
+	a.mu.Unlock()
+	if !started || stopping || stopped || kernel == nil {
+		return false
+	}
+	if runDone != nil {
+		select {
+		case <-runDone:
+			return false
+		default:
+		}
+	}
+	select {
+	case <-kernel.Ready():
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *App) Gate() *botgate.Instance {
