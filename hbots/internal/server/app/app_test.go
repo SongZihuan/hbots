@@ -10,9 +10,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
-	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
 )
 
@@ -62,6 +60,7 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Workspace = ""
 	cfg.Secret.Namespace = ""
+	writePipelines(t, cfg.Kernel.PipelinesDir)
 	hosted, err := app.New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -70,18 +69,12 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 	if err := hosted.Secrets().Set("api_token", "plain-secret"); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := hosted.HTTP().Do(context.Background(), httpclient.Request{
-		Method: "GET",
-		URL:    "https://example.com/",
-		SecretHeaders: map[string]contract.SecretTemplate{
-			"X-Token": httpclient.RefTemplate(contract.SecretRef{Namespace: "secret", Key: "api_token"}),
-		},
-	})
+	httpOut, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{PipelineName: "http.request"})
 	if err != nil {
 		t.Fatalf("default secret namespace: %v", err)
 	}
-	if resp.StatusCode == 0 {
-		t.Fatal("expected HTTP response")
+	if httpOut.Output["status"] == nil {
+		t.Fatalf("http.request = %#v", httpOut.Output)
 	}
 }
 
@@ -201,20 +194,6 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 		t.Fatalf("notify = %#v", sent.Output)
 	}
 
-	resp, err := hosted.HTTP().Do(context.Background(), httpclient.Request{
-		Method: "GET",
-		URL:    "https://example.com/",
-		SecretHeaders: map[string]contract.SecretTemplate{
-			"X-Token": httpclient.RefTemplate(contract.SecretRef{Namespace: "secret", Key: "api_token"}),
-		},
-	})
-	if err != nil {
-		t.Fatalf("httpclient secret release: %v", err)
-	}
-	if resp.StatusCode == 0 {
-		t.Fatal("expected HTTP response after secret release")
-	}
-
 	httpOut, err := hosted.Gate().Command(context.Background(), gate.ExecuteRequest{PipelineName: "http.request"})
 	if err != nil {
 		t.Fatalf("http.request: %v", err)
@@ -313,7 +292,7 @@ def run(ctx, inputs, env):
 def guard(ctx, inputs, env):
     return True
 def run(ctx, inputs, env):
-    return env.http.request(method = "GET", url = "https://example.com/")
+    return env.http.request(method = "GET", url = "https://example.com/", secret_headers = {"X-Token": ctx.secret("secret", "api_token")})
 `,
 	}
 	for name, body := range files {

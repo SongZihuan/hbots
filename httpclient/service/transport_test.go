@@ -1,4 +1,4 @@
-package httpclient
+package service
 
 import (
 	"net"
@@ -9,13 +9,13 @@ import (
 func TestDefaultTransportReusedAndProxyDisabled(t *testing.T) {
 	t.Parallel()
 
-	client, err := New(Config{}, nil)
+	c, err := New(Config{}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	first := client.roundTripper()
-	second := client.roundTripper()
-	if first != second || first != client.safe {
+	first := c.roundTripper()
+	second := c.roundTripper()
+	if first != second || first != c.safe {
 		t.Fatal("default safe transport must be reused")
 	}
 	transport, ok := first.(*stdhttp.Transport)
