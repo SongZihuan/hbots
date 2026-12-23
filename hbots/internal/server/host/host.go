@@ -111,7 +111,7 @@ func Halt(ctx context.Context, home string) error {
 	if err := client(home).Stop(ctx); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err := Probe(ctx, home)
 		if err == nil && st.State == "stopped" {
@@ -157,7 +157,7 @@ func Run(ctx context.Context, home, configPath string) error {
 	if err := waitHTTP(runCtx, addr, appDone, &appStop); err != nil {
 		cancel()
 		_ = ipc.Close()
-		if errors.Is(err, context.Canceled) || runCtx.Err() != nil || ctx.Err() != nil {
+		if runCtx.Err() != nil || ctx.Err() != nil {
 			return nil
 		}
 		return err
@@ -254,7 +254,7 @@ func waitHTTP(ctx context.Context, addr string, appDone <-chan struct{}, appStop
 			if *appStop != nil {
 				return *appStop
 			}
-			return context.Canceled
+			return fmt.Errorf("assembly server stopped during startup")
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
@@ -266,7 +266,7 @@ func waitHTTP(ctx context.Context, addr string, appDone <-chan struct{}, appStop
 						if *appStop != nil {
 							return *appStop
 						}
-						return context.Canceled
+						return fmt.Errorf("assembly server stopped during startup")
 					default:
 						return nil
 					}
@@ -281,16 +281,18 @@ type svcProgram struct {
 	home, config string
 	cancel       context.CancelFunc
 	done         chan error
+	finished     chan struct{}
 	mu           sync.Mutex
 	stopping     bool
 }
 
 func (p *svcProgram) Start(service.Service) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	p.cancel, p.done = cancel, make(chan error, 1)
+	p.cancel, p.done, p.finished = cancel, make(chan error, 1), make(chan struct{})
 	go func() {
 		err := Run(ctx, p.home, p.config)
 		p.done <- err
+		close(p.finished)
 		p.mu.Lock()
 		stopping := p.stopping
 		p.mu.Unlock()
@@ -330,7 +332,12 @@ func newService(home, configPath string) (service.Service, error) {
 		}
 		args = append(args, "--config", abs)
 	}
-	return service.New(&svcProgram{home: home, config: configPath}, &service.Config{Name: "hbots-server", DisplayName: "HBots Server", Description: "HBots assembly server", Executable: exe, Arguments: args, Option: service.KeyValue{"UserService": true, "Restart": "on-failure"}})
+	prg := &svcProgram{home: home, config: configPath}
+	return service.New(prg, &service.Config{Name: "hbots-server", DisplayName: "HBots Server", Description: "HBots assembly server", Executable: exe, Arguments: args, Option: service.KeyValue{"UserService": true, "Restart": "on-failure", "RunWait": func() {
+		if prg.finished != nil {
+			<-prg.finished
+		}
+	}}})
 }
 
 func RunForeground(ctx context.Context, home, configPath string) error {
