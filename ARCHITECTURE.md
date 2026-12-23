@@ -67,6 +67,7 @@ contract/ （零业务依赖的统一插件与步骤契约）
         ├── server/
         │   ├── app/        # 装配 6 个子系统并挂载到 botgate.Instance
         │   ├── config/     # 服务端配置与环境变量加载
+        │   ├── control/    # 离线控制面服务：用户/Token/密钥管理、工作区发现与服务状态检查
         │   ├── gateway/    # REST 网关（/v1/command, /v1/query, /healthz）
         │   └── mcp/        # MCP 协议入口（/mcp）
         └── client/
@@ -79,10 +80,10 @@ contract/ （零业务依赖的统一插件与步骤契约）
 
 ## 4. 依赖边界与静态守卫
 
-- **`botgate` 内部单向 DAG**：`botgate/internal/core/` 禁止反向依赖其他 `botgate/internal/*` 子包，由 `botgate/.golangci.yml` 与 `botgate/imports_test.go` 守卫。
+- **`botgate` 内部单向 DAG**：`botgate/internal/core/` 禁止反向依赖其他 `botgate/internal/*` 子包，由 `botgate/.golangci.yml` 守卫。
 - **内核与子系统零配置耦合**：`botgate` 根包与所有子包以及 6 个平级业务子系统均禁止依赖 `hbots` 以及配置/CLI 框架（`koanf`、`viper`、`cobra`、`pflag` 等）。
 - **子系统横向隔离**：6 个平级子系统（`auth`、`secret`、`httpclient`、`notify`、`ticket`、`cron`）之间禁止互相 import，也禁止反向依赖 `botgate`。上述边界由各模块 `.golangci.yml` 中的 `depguard` 与 `forbidigo` 在 `make lint` / `make check` 及 CI 中强制执行。
-- **客户端边界**：`hbots/internal/client/` 的依赖边界由 `hbots/internal/client/imports_test.go` 守卫。
+- **宿主分层边界**：`hbots/internal/client/` 禁止导入 `botgate` 与 `hbots/internal/server/`、`hbots/cmd/` 禁止直接导入内核/契约/业务子系统（强制经 `internal/` 调用），且非 `cmd/` 包禁止反向导入 `hbots/cmd/`；均由 `hbots/.golangci.yml`（`depguard`）统一守卫。
 - **外部调用方最小依赖**：嵌入 BotGate 内核仅需依赖 `github.com/SongZihuan/hbots/botgate` 和 `github.com/SongZihuan/hbots/contract`。
 
 核心术语定义见 [GLOSSARY.md](./GLOSSARY.md)。

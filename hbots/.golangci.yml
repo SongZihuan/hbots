@@ -14,3 +14,37 @@ linters:
           deny:
             - pkg: "github.com/SongZihuan/hbots/hbots/cmd"
               desc: "禁止依赖 cmd/"
+
+        # 规则 2：internal/client 禁止依赖 botgate 或 internal/server
+        no_client_import_server_or_botgate:
+          files:
+            - "**/internal/client/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate"
+              desc: "internal/client 禁止依赖 botgate，必须通过公开 HTTP API 通信"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server"
+              desc: "internal/client 禁止依赖 internal/server，必须保持客户端与服务端隔离"
+
+        # 规则 3：cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统
+        no_cmd_import_subsystems_or_kernel:
+          files:
+            - "**/cmd/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/contract"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/auth"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/secret"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/httpclient"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/notify"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/ticket"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/cron"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+  exclusions:
+    generated: disable

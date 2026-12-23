@@ -183,15 +183,6 @@ func TestValidateAssemblyRejectsBadPipelineAndMissingKey(t *testing.T) {
 	}
 }
 
-func TestDialAddrRewritesListenWildcards(t *testing.T) {
-	if got := dialAddr(":8080"); got != "127.0.0.1:8080" {
-		t.Fatalf("dialAddr(:8080) = %q", got)
-	}
-	if got := dialAddr("0.0.0.0:9"); got != "127.0.0.1:9" {
-		t.Fatalf("dialAddr(0.0.0.0:9) = %q", got)
-	}
-}
-
 func TestValidateAcceptsDefaultedAssemblyConfig(t *testing.T) {
 	dir, _ := writeAssemblyWorkspace(t)
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("{}\n"), 0o644); err != nil {
