@@ -279,6 +279,7 @@ func waitHTTP(ctx context.Context, addr string, appDone <-chan struct{}, appStop
 
 type svcProgram struct {
 	home, config string
+	parent       context.Context
 	cancel       context.CancelFunc
 	done         chan error
 	finished     chan struct{}
@@ -287,7 +288,11 @@ type svcProgram struct {
 }
 
 func (p *svcProgram) Start(service.Service) error {
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := p.parent
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	p.cancel, p.done, p.finished = cancel, make(chan error, 1), make(chan struct{})
 	go func() {
 		err := Run(ctx, p.home, p.config)
@@ -319,7 +324,7 @@ func (p *svcProgram) Stop(service.Service) error {
 	}
 }
 
-func newService(home, configPath string) (service.Service, error) {
+func newService(home, configPath string, parent context.Context) (service.Service, error) {
 	exe, err := executablePath()
 	if err != nil {
 		return nil, err
@@ -332,8 +337,18 @@ func newService(home, configPath string) (service.Service, error) {
 		}
 		args = append(args, "--config", abs)
 	}
-	prg := &svcProgram{home: home, config: configPath}
+	prg := &svcProgram{home: home, config: configPath, parent: parent}
 	return service.New(prg, &service.Config{Name: "hbots-server", DisplayName: "HBots Server", Description: "HBots assembly server", Executable: exe, Arguments: args, Option: service.KeyValue{"UserService": true, "Restart": "on-failure", "RunWait": func() {
+		if prg.parent != nil {
+			select {
+			case <-prg.parent.Done():
+				if prg.cancel != nil {
+					prg.cancel()
+				}
+			case <-prg.finished:
+				return
+			}
+		}
 		if prg.finished != nil {
 			<-prg.finished
 		}
@@ -344,7 +359,7 @@ func RunForeground(ctx context.Context, home, configPath string) error {
 	if service.Interactive() {
 		return Run(ctx, home, configPath)
 	}
-	svc, err := newService(home, configPath)
+	svc, err := newService(home, configPath, ctx)
 	if err != nil {
 		return err
 	}
@@ -352,7 +367,7 @@ func RunForeground(ctx context.Context, home, configPath string) error {
 }
 
 func ControlService(home, configPath, action string) (string, error) {
-	svc, err := newService(home, configPath)
+	svc, err := newService(home, configPath, nil)
 	if err != nil {
 		return "", err
 	}
