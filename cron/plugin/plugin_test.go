@@ -1,33 +1,24 @@
-package cron_test
+package plugin_test
 
 import (
 	"context"
-	"path/filepath"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/cron"
+	"github.com/SongZihuan/hbots/cron/plugin"
 )
 
 func TestNewPluginRegistersBackgroundAndStatus(t *testing.T) {
 	t.Parallel()
 
-	var ran sync.WaitGroup
-	ran.Add(1)
-	svc, err := cron.New(cron.Config{
-		DBPath: filepath.Join(t.TempDir(), "cron.db"),
-		Jobs:   []cron.JobSpec{{Name: "tick", Interval: time.Hour, Immediate: true}},
-		Runner: func(context.Context, cron.JobSpec) error { ran.Done(); return nil },
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
+	ran := false
+	mock := &mockProvider{
+		run:    func(context.Context) error { ran = true; return nil },
+		status: []map[string]any{{"name": "tick"}},
 	}
-	t.Cleanup(func() { _ = svc.Close() })
 
 	reg := &captureRegistrar{}
-	p := cron.NewPlugin(svc)
+	p := plugin.New(mock)
 	if p.Name() != "cron" {
 		t.Fatalf("Name = %q", p.Name())
 	}
@@ -37,38 +28,33 @@ func TestNewPluginRegistersBackgroundAndStatus(t *testing.T) {
 	if reg.bg == nil || reg.step == nil || reg.step.Type() != "cron.status" {
 		t.Fatalf("registered bg=%v step=%v", reg.bg != nil, reg.step)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- reg.bg(ctx, nil) }()
-	wait := make(chan struct{})
-	go func() { ran.Wait(); close(wait) }()
-	select {
-	case <-wait:
-	case <-time.After(2 * time.Second):
-		t.Fatal("cron background did not run immediate job")
+	if err := reg.bg(context.Background(), nil); err != nil || !ran {
+		t.Fatalf("background ran=%v err=%v", ran, err)
 	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("background: %v", err)
-	}
-
 	out, err := reg.step.Execute(context.Background(), contract.StepSpec{Type: "cron.status"}, nil)
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	jobs, _ := out["jobs"].([]cron.JobStatus)
-	if len(jobs) != 1 || jobs[0].Name != "tick" {
+	jobs, _ := out["jobs"].([]map[string]any)
+	if len(jobs) != 1 || jobs[0]["name"] != "tick" {
 		t.Fatalf("status jobs = %#v", out["jobs"])
 	}
 }
 
-func TestNewPluginRejectsNilService(t *testing.T) {
+func TestNewPluginRejectsNilProvider(t *testing.T) {
 	t.Parallel()
-	if err := cron.NewPlugin(nil).Register(&captureRegistrar{}); err == nil {
-		t.Fatal("expected nil service to fail Register")
+	if err := plugin.New(nil).Register(&captureRegistrar{}); err == nil {
+		t.Fatal("expected nil provider to fail Register")
 	}
 }
+
+type mockProvider struct {
+	run    func(context.Context) error
+	status any
+}
+
+func (m *mockProvider) Run(ctx context.Context) error { return m.run(ctx) }
+func (m *mockProvider) Status() any                   { return m.status }
 
 type captureRegistrar struct {
 	step contract.StepExecutor

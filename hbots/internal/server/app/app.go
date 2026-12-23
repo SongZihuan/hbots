@@ -13,6 +13,7 @@ import (
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron"
+	cronsvc "github.com/SongZihuan/hbots/cron/service"
 	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
 	notifysvc "github.com/SongZihuan/hbots/notify/service"
@@ -28,7 +29,7 @@ type App struct {
 	secrets *secretsvc.Service
 	notify  *notifysvc.Service
 	ticket  *ticketsvc.Service
-	cron    *cron.Service
+	cron    *cronsvc.Service
 	kernel  *botgate.Instance
 	ns      string
 	mu      sync.Mutex
@@ -71,7 +72,7 @@ func New(cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if a.cron, err = cron.New(cron.Config{DBPath: cfg.Cron.DBPath, SyncInterval: cfg.Cron.SyncInterval, Jobs: cronJobs(cfg.Cron.Jobs), Runner: a.runJob}); err != nil {
+	if a.cron, err = cron.NewService(cron.Config{DBPath: cfg.Cron.DBPath, SyncInterval: cfg.Cron.SyncInterval, Jobs: cronJobs(cfg.Cron.Jobs), Runner: a.runJob}); err != nil {
 		return nil, err
 	}
 	kernel, err := botgate.New(botgate.Config{DBPath: cfg.Kernel.DBPath, WorkflowsDBPath: cfg.Kernel.WorkflowsDBPath, PipelinesDir: cfg.Kernel.PipelinesDir},
@@ -131,7 +132,7 @@ func (a *App) closeStores() error {
 	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
 }
 
-func closeOpened(cronSvc *cron.Service, tickets *ticketsvc.Service, inbox *notifysvc.Service, store *secretsvc.Service, users *authsvc.Service) error {
+func closeOpened(cronSvc *cronsvc.Service, tickets *ticketsvc.Service, inbox *notifysvc.Service, store *secretsvc.Service, users *authsvc.Service) error {
 	var errs []error
 	if cronSvc != nil {
 		errs = append(errs, cronSvc.Close())
@@ -178,7 +179,7 @@ func (a *App) Notify() *notifysvc.Service { return lockGet(a, func() *notifysvc.
 func (a *App) Tickets() *ticketsvc.Service {
 	return lockGet(a, func() *ticketsvc.Service { return a.ticket })
 }
-func (a *App) Cron() *cron.Service { return lockGet(a, func() *cron.Service { return a.cron }) }
+func (a *App) Cron() *cronsvc.Service { return lockGet(a, func() *cronsvc.Service { return a.cron }) }
 func (a *App) Kernel() *botgate.Instance {
 	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }
