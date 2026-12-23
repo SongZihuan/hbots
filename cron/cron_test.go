@@ -9,7 +9,7 @@ import (
 
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron"
-	cronsvc "github.com/SongZihuan/hbots/cron/service"
+	cronsvc "github.com/SongZihuan/hbots/cron/internal/service"
 )
 
 func TestNewServiceAndNewPluginShareScheduler(t *testing.T) {

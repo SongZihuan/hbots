@@ -43,20 +43,20 @@ linters:
         # 服务层禁止依赖 contract 与 plugin 适配层；插件层禁止依赖 service 层。
         no_contract_or_plugin_in_service:
           files:
-            - "**/service/*.go"
-            - "**/service/**/*.go"
+            - "**/internal/service/*.go"
+            - "**/internal/service/**/*.go"
           deny:
             - pkg: "github.com/SongZihuan/hbots/contract"
               desc: "service 核心实现禁止依赖 contract 契约"
-            - pkg: "github.com/SongZihuan/hbots/auth/plugin"
-              desc: "service 核心实现禁止依赖 plugin/"
+            - pkg: "github.com/SongZihuan/hbots/auth/internal/plugin"
+              desc: "service 核心实现禁止依赖 internal/plugin/"
         no_service_in_plugin:
           files:
-            - "**/plugin/*.go"
-            - "**/plugin/**/*.go"
+            - "**/internal/plugin/*.go"
+            - "**/internal/plugin/**/*.go"
           deny:
-            - pkg: "github.com/SongZihuan/hbots/auth/service"
-              desc: "plugin 适配层禁止直接依赖 service/，请通过 Provider 接口解耦"
+            - pkg: "github.com/SongZihuan/hbots/auth/internal/service"
+              desc: "plugin 适配层禁止直接依赖 internal/service/，请通过 Provider 接口解耦"
     forbidigo:
       analyze-types: true
       forbid:

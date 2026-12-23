@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	notify "github.com/SongZihuan/hbots/notify/service"
+	notify "github.com/SongZihuan/hbots/notify/internal/service"
 )
 
 func TestConfigValidate(t *testing.T) {

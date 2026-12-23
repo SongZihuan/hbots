@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/cron/plugin"
+	"github.com/SongZihuan/hbots/cron/internal/plugin"
 )
 
 func TestNewPluginRegistersBackgroundAndStatus(t *testing.T) {

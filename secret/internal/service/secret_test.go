@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	secret "github.com/SongZihuan/hbots/secret/service"
+	secret "github.com/SongZihuan/hbots/secret/internal/service"
 	_ "modernc.org/sqlite"
 )
 

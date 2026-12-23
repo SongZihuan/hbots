@@ -7,7 +7,7 @@ import (
 
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/ticket"
-	ticketsvc "github.com/SongZihuan/hbots/ticket/service"
+	ticketsvc "github.com/SongZihuan/hbots/ticket/internal/service"
 )
 
 func TestNewServiceAndNewPluginShareStore(t *testing.T) {

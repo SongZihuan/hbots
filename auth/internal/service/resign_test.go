@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	auth "github.com/SongZihuan/hbots/auth/service"
+	auth "github.com/SongZihuan/hbots/auth/internal/service"
 )
 
 func openSignedService(t *testing.T, key []byte) *auth.Service {

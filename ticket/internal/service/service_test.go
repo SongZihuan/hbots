@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	ticket "github.com/SongZihuan/hbots/ticket/service"
+	ticket "github.com/SongZihuan/hbots/ticket/internal/service"
 	_ "modernc.org/sqlite"
 )
 

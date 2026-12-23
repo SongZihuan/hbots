@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/httpclient/plugin"
+	"github.com/SongZihuan/hbots/httpclient/internal/plugin"
 )
 
 func TestNewPluginDecodesRequestsAndValidatesHandles(t *testing.T) {

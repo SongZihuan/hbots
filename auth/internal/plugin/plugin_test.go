@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/SongZihuan/hbots/auth/plugin"
+	"github.com/SongZihuan/hbots/auth/internal/plugin"
 	"github.com/SongZihuan/hbots/contract"
 )
 

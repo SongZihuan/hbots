@@ -6,8 +6,8 @@ import (
 	"context"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/httpclient/plugin"
-	"github.com/SongZihuan/hbots/httpclient/service"
+	"github.com/SongZihuan/hbots/httpclient/internal/plugin"
+	"github.com/SongZihuan/hbots/httpclient/internal/service"
 )
 
 // Service is the controlled outbound HTTPS service.
