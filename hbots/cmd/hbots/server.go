@@ -2,11 +2,10 @@ package main
 
 import (
 	"fmt"
-	"net"
-	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/SongZihuan/hbots/hbots/internal/server/control"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 )
 
@@ -21,26 +20,22 @@ func newServerCmd() *cobra.Command {
 			return startAssembly(cmd, configFile)
 		}},
 		&cobra.Command{Use: "status", Short: "查看服务端监听状态", RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := loadAssembly(cmd, configFile)
+			svc, err := control.Open(configFile)
 			if err != nil {
 				return err
 			}
-			conn, dialErr := net.DialTimeout("tcp", dialAddr(cfg.Server.HTTP.Addr), 300*time.Millisecond)
-			state := "stopped"
-			if dialErr == nil {
-				state = "running"
-				_ = conn.Close()
-			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "status=%s addr=%s workspace=%s pipelines=%s\n", state, cfg.Server.HTTP.Addr, cfg.Workspace, cfg.Kernel.PipelinesDir)
+			st := svc.Status()
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "status=%s addr=%s workspace=%s pipelines=%s\n", st.State, st.Addr, st.Workspace, st.PipelinesDir)
 			return nil
 		}},
 		&cobra.Command{Use: "config", Short: "查看已解析的非敏感服务端配置", RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := loadAssembly(cmd, configFile)
+			svc, err := control.Open(configFile)
 			if err != nil {
 				return err
 			}
+			sum := svc.ConfigSummary()
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "workspace=%s\naddr=%s\npipelines_dir=%s\nauth_db=%s\nsecret_db=%s\nsecret_namespace=%s\n",
-				cfg.Workspace, cfg.Server.HTTP.Addr, cfg.Kernel.PipelinesDir, cfg.Auth.DBPath, cfg.Secret.DBPath, cfg.Secret.Namespace)
+				sum.Workspace, sum.Addr, sum.PipelinesDir, sum.AuthDBPath, sum.SecretDBPath, sum.SecretNamespace)
 			return nil
 		}},
 	)
@@ -48,21 +43,10 @@ func newServerCmd() *cobra.Command {
 }
 
 func startAssembly(cmd *cobra.Command, configFile string) error {
-	cfg, err := loadAssembly(cmd, configFile)
+	cfg, err := control.LoadConfig(configFile)
 	if err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "starting assembly server on %s\n", cfg.Server.HTTP.Addr)
 	return gateway.ServeApp(cmd.Context(), cfg)
-}
-
-func dialAddr(addr string) string {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port)
 }

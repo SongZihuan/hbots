@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/control"
 )
 
 func newPipelineCmd() *cobra.Command {
@@ -13,7 +14,7 @@ func newPipelineCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "pipeline", Short: "列出或检查工作区流水线定义"}
 	cmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "装配层 config.yaml 或工作区目录")
 	list := &cobra.Command{Use: "list", Short: "列出已加载的流水线名称、类型与路径", RunE: func(cmd *cobra.Command, _ []string) error {
-		cfg, err := loadAssembly(cmd, configFile)
+		cfg, err := control.LoadConfig(configFile)
 		if err != nil {
 			return err
 		}
@@ -27,7 +28,7 @@ func newPipelineCmd() *cobra.Command {
 		return nil
 	}}
 	check := &cobra.Command{Use: "check", Short: "检查流水线语法与加载", RunE: func(cmd *cobra.Command, _ []string) error {
-		cfgPath, err := resolveWorkspaceConfigPath(configFile)
+		cfgPath, err := control.ResolveConfigPath(configFile)
 		if err != nil {
 			return err
 		}
