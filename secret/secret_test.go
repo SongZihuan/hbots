@@ -54,6 +54,26 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+func TestClosedStoreDoesNotPanicOnRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.db")
+	store, err := secret.Open(validConfig(t, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("api_token", "keep"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !store.Has("api_token") || len(store.ListNames()) != 1 {
+		t.Fatal("closed store should keep last snapshot without panicking")
+	}
+	if _, err := store.Resolver().Get(context.Background(), "api_token"); err != nil {
+		t.Fatalf("closed store Get: %v", err)
+	}
+}
+
 func TestReloadSeesSecretChangesFromAnotherHandle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.db")
 	cfg := validConfig(t, path)
