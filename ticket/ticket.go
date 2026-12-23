@@ -10,6 +10,9 @@ import (
 	"github.com/SongZihuan/hbots/ticket/service"
 )
 
+// Service is the approval ticket service.
+type Service = service.Service
+
 // Config configures the approval ticket service.
 type Config = service.Config
 
@@ -17,12 +20,12 @@ type Config = service.Config
 type EventSink = service.EventSink
 
 // NewService opens the approval ticket service.
-func NewService(cfg Config, events EventSink) (*service.Service, error) {
+func NewService(cfg Config, events EventSink) (*Service, error) {
 	return service.Open(cfg, events)
 }
 
 // NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
-func NewPlugin(svc *service.Service) contract.Plugin {
+func NewPlugin(svc *Service) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil)
 	}

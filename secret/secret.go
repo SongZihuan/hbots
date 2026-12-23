@@ -8,16 +8,22 @@ import (
 	"github.com/SongZihuan/hbots/secret/service"
 )
 
+// Service is the encrypted secret store service.
+type Service = service.Service
+
+// Resolver resolves stored secret values by key.
+type Resolver = service.Resolver
+
 // Config configures the encrypted secret store service.
 type Config = service.Config
 
 // NewService opens the encrypted secret store service.
-func NewService(cfg Config) (*service.Service, error) {
+func NewService(cfg Config) (*Service, error) {
 	return service.New(cfg)
 }
 
 // NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
-func NewPlugin(svc *service.Service, namespace string) contract.Plugin {
+func NewPlugin(svc *Service, namespace string) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil, namespace)
 	}
