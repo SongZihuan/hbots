@@ -23,6 +23,17 @@ type Config struct {
 	Notify    NotifyConfig `koanf:"notify"`
 	Cron      CronConfig   `koanf:"cron"`
 	HTTP      HTTPConfig   `koanf:"httpclient"`
+	Server    ServerConfig `koanf:"server"`
+}
+
+type ServerConfig struct {
+	HTTP ListenConfig `koanf:"http"`
+}
+
+type ListenConfig struct {
+	Addr              string        `koanf:"addr"`
+	ReadHeaderTimeout time.Duration `koanf:"read_header_timeout"`
+	ShutdownTimeout   time.Duration `koanf:"shutdown_timeout"`
 }
 
 type KernelConfig struct {
@@ -95,6 +106,7 @@ func DefaultConfig() Config {
 		Ticket: TicketConfig{DBPath: "./data/ticket.db"},
 		Notify: NotifyConfig{DBPath: "./data/notify.db"},
 		Cron:   CronConfig{DBPath: "./data/cron.db"},
+		Server: ServerConfig{HTTP: ListenConfig{Addr: ":8080", ReadHeaderTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second}},
 	}
 }
 
@@ -138,6 +150,15 @@ func (c *Config) resolve(base string) error {
 	if strings.TrimSpace(c.Secret.Namespace) == "" {
 		c.Secret.Namespace = "secret"
 	}
+	if strings.TrimSpace(c.Server.HTTP.Addr) == "" {
+		c.Server.HTTP.Addr = ":8080"
+	}
+	if c.Server.HTTP.ReadHeaderTimeout <= 0 {
+		c.Server.HTTP.ReadHeaderTimeout = 10 * time.Second
+	}
+	if c.Server.HTTP.ShutdownTimeout <= 0 {
+		c.Server.HTTP.ShutdownTimeout = 5 * time.Second
+	}
 	var err error
 	if len(c.Auth.SignKey) == 0 {
 		c.Auth.SignKey, err = readKey(c.Auth.SignKeyFile)
@@ -171,6 +192,9 @@ func (c Config) Validate() error {
 	}
 	if len(c.Secret.MasterKey) != 32 || len(c.Secret.PrivateKey) != 32 {
 		return fmt.Errorf("secret master_key and private_key must be 32 bytes")
+	}
+	if strings.TrimSpace(c.Server.HTTP.Addr) == "" {
+		return fmt.Errorf("server.http.addr is required")
 	}
 	return nil
 }
