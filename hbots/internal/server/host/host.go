@@ -134,22 +134,30 @@ func Run(ctx context.Context, home, configPath string) error {
 	var mu sync.Mutex
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	appDone := make(chan struct{})
+	var appStop error
 	ipc, err := localipc.Listen(localipc.Options{SocketPath: SocketPath(home), StatusFunc: func() any {
 		mu.Lock()
 		defer mu.Unlock()
 		return Status{OK: state == "running", State: state, PID: os.Getpid(), StartedAt: startedAt, Home: home, Addr: addr}
-	}, OnShutdown: func(context.Context) error { cancel(); return nil }})
+	}, OnShutdown: func(context.Context) error {
+		cancel()
+		<-appDone
+		return appStop
+	}})
 	if err != nil {
 		return err
 	}
-	appErr := make(chan error, 1)
 	ipcErr := make(chan error, 1)
 	go func() { ipcErr <- ipc.Serve(ctx) }()
-	go func() { appErr <- gateway.ServeApp(runCtx, cfg) }()
-	if err := waitHTTP(runCtx, addr, appErr); err != nil {
+	go func() {
+		appStop = gateway.ServeApp(runCtx, cfg)
+		close(appDone)
+	}()
+	if err := waitHTTP(runCtx, addr, appDone, &appStop); err != nil {
 		cancel()
 		_ = ipc.Close()
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		if errors.Is(err, context.Canceled) || runCtx.Err() != nil || ctx.Err() != nil {
 			return nil
 		}
 		return err
@@ -160,10 +168,11 @@ func Run(ctx context.Context, home, configPath string) error {
 	select {
 	case err := <-ipcErr:
 		cancel()
-		return errors.Join(err, <-appErr)
-	case err := <-appErr:
+		<-appDone
+		return errors.Join(err, appStop)
+	case <-appDone:
 		_ = ipc.Close()
-		return errors.Join(err, <-ipcErr)
+		return errors.Join(appStop, <-ipcErr)
 	}
 }
 
@@ -199,41 +208,53 @@ func Spawn(ctx context.Context, home, configPath string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := Probe(ctx, home); err == nil && st.State == "running" {
-			_ = cmd.Process.Release()
+		if st, err := Probe(ctx, home); err == nil && st.State == "running" && st.PID == cmd.Process.Pid {
 			return nil
 		}
 		select {
+		case err := <-waitErr:
+			if err == nil {
+				return fmt.Errorf("server exited during startup")
+			}
+			return fmt.Errorf("server exited during startup: %w", err)
 		case <-ctx.Done():
-			_ = stopChild(home, cmd)
+			_ = stopChild(home, cmd, waitErr)
 			return ctx.Err()
 		case <-time.After(30 * time.Millisecond):
 		}
 	}
-	_ = stopChild(home, cmd)
+	_ = stopChild(home, cmd, waitErr)
 	return fmt.Errorf("server did not become ready")
 }
 
-func stopChild(home string, cmd *exec.Cmd) error {
-	_ = Halt(context.Background(), home)
+func stopChild(home string, cmd *exec.Cmd, waitErr <-chan error) error {
+	if st, err := Probe(context.Background(), home); err == nil && cmd.Process != nil && st.PID == cmd.Process.Pid {
+		_ = Halt(context.Background(), home)
+	}
 	if cmd.Process != nil {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+	}
+	select {
+	case err := <-waitErr:
+		_ = err
+	case <-time.After(5 * time.Second):
 	}
 	return nil
 }
 
-func waitHTTP(ctx context.Context, addr string, appErr <-chan error) error {
+func waitHTTP(ctx context.Context, addr string, appDone <-chan struct{}, appStop *error) error {
 	client, url := &http.Client{Timeout: 200 * time.Millisecond}, "http://"+control.DialAddr(addr)+"/healthz"
 	for {
 		select {
-		case err := <-appErr:
-			if err != nil {
-				return err
+		case <-appDone:
+			if *appStop != nil {
+				return *appStop
 			}
-			return fmt.Errorf("assembly server stopped during startup")
+			return context.Canceled
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
@@ -241,11 +262,11 @@ func waitHTTP(ctx context.Context, addr string, appErr <-chan error) error {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
 					select {
-					case err := <-appErr:
-						if err != nil {
-							return err
+					case <-appDone:
+						if *appStop != nil {
+							return *appStop
 						}
-						return fmt.Errorf("assembly server stopped during startup")
+						return context.Canceled
 					default:
 						return nil
 					}
@@ -260,6 +281,8 @@ type svcProgram struct {
 	home, config string
 	cancel       context.CancelFunc
 	done         chan error
+	mu           sync.Mutex
+	stopping     bool
 }
 
 func (p *svcProgram) Start(service.Service) error {
@@ -268,15 +291,21 @@ func (p *svcProgram) Start(service.Service) error {
 	go func() {
 		err := Run(ctx, p.home, p.config)
 		p.done <- err
-		if err != nil {
-			os.Exit(1)
+		p.mu.Lock()
+		stopping := p.stopping
+		p.mu.Unlock()
+		if stopping {
+			return
 		}
-		os.Exit(0)
+		requestServiceExit(err)
 	}()
 	return nil
 }
 
 func (p *svcProgram) Stop(service.Service) error {
+	p.mu.Lock()
+	p.stopping = true
+	p.mu.Unlock()
 	if p.cancel != nil {
 		p.cancel()
 	}
