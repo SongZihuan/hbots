@@ -190,23 +190,80 @@ func TestClientMissingSocket(t *testing.T) {
 	}
 }
 
+func TestClientCancelAndTimeoutNotNotRunning(t *testing.T) {
+	sock := socketPath(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srv, err := Listen(Options{SocketPath: sock, Handler: mux})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := serveAsync(srv, ctx)
+	waitReady(t, sock)
+
+	canceled, stop := context.WithCancel(context.Background())
+	stop()
+	err = NewClient(sock, time.Second).Ping(canceled)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ping err = %v, want context.Canceled", err)
+	}
+	if errors.Is(err, ErrNotRunning) {
+		t.Fatalf("canceled ping misreported as ErrNotRunning: %v", err)
+	}
+
+	err = NewClient(sock, 50*time.Millisecond).DoJSON(context.Background(), http.MethodGet, "/slow", nil, nil)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if errors.Is(err, ErrNotRunning) {
+		t.Fatalf("timeout misreported as ErrNotRunning: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout err = %v, want context.DeadlineExceeded", err)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
 func TestUnixSocketPermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix permission bits are not enforced on windows")
 	}
-	sock := socketPath(t)
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(parent, "nested", "control.sock")
 	srv, err := Listen(Options{SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = srv.Close() }()
 
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parentInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("existing parent perm = %o, want unchanged 0755", parentInfo.Mode().Perm())
+	}
 	dirInfo, err := os.Stat(filepath.Dir(sock))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("dir perm = %o, want 0700", dirInfo.Mode().Perm())
+		t.Fatalf("created dir perm = %o, want 0700", dirInfo.Mode().Perm())
 	}
 	sockInfo, err := os.Stat(sock)
 	if err != nil {
