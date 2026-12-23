@@ -1,42 +1,81 @@
 package notify_test
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
-	"time"
 
+	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/notify"
+	notifysvc "github.com/SongZihuan/hbots/notify/service"
 )
 
-func TestConfigValidate(t *testing.T) {
+func TestNewServiceAndNewPluginShareInbox(t *testing.T) {
 	t.Parallel()
 
-	if err := (notify.Config{}).Validate(); err == nil {
-		t.Fatal("expected empty Config to fail Validate")
+	if err := notify.NewPlugin(nil).Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
+		t.Fatal("expected nil service to fail Register")
 	}
-	if err := (notify.Config{DBPath: "   "}).Validate(); err == nil {
-		t.Fatal("expected blank db_path to fail Validate")
+
+	svc, err := notify.NewService(notify.Config{DBPath: filepath.Join(t.TempDir(), "notify.db")})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
 	}
-	if err := (notify.Config{DBPath: "./data/notify.db"}).Validate(); err != nil {
-		t.Fatalf("valid Config.Validate: %v", err)
+	t.Cleanup(func() { _ = svc.Close() })
+
+	p := notify.NewPlugin(svc)
+	np, ok := p.(contract.NotifierProvider)
+	if !ok || np.Notifier() == nil {
+		t.Fatal("expected NotifierProvider")
 	}
-	for _, path := range []string{":memory:", "file:notify.db", "notify.db?mode=memory"} {
-		if err := (notify.Config{DBPath: path}).Validate(); err == nil {
-			t.Fatalf("expected db_path %q to fail Validate", path)
-		}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := p.Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
 	}
-	if err := (notify.Config{DBPath: "./data/notify.db", WebhookTimeout: -time.Second}).Validate(); err == nil {
-		t.Fatal("expected negative webhook_timeout to fail Validate")
+
+	ctx := context.Background()
+	if _, err := reg.steps["notify.send"].Execute(ctx, contract.StepSpec{Config: map[string]any{
+		"to": "user:alice", "kind": "ping", "payload": map[string]any{"n": 1},
+	}}, nil); err != nil {
+		t.Fatalf("send: %v", err)
 	}
-	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "  "}}}).Validate(); err == nil {
-		t.Fatal("expected blank webhook url to fail Validate")
+
+	items, err := svc.List(ctx, notifysvc.ListQuery{UserID: "alice"})
+	if err != nil || len(items) != 1 || items[0].Kind != "ping" {
+		t.Fatalf("service List = %#v, %v", items, err)
 	}
-	if err := (notify.Config{DBPath: "./data/notify.db", WebhookMaxRetries: -1}).Validate(); err == nil {
-		t.Fatal("expected negative webhook_max_retries to fail Validate")
+
+	out, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:alice"}}, &contract.StepState{
+		Vars: actorVars{id: "alice"},
+	})
+	if err != nil {
+		t.Fatalf("pull: %v", err)
 	}
-	if err := (notify.Config{DBPath: "./data/notify.db", WebhookRetryInitialInterval: -time.Second}).Validate(); err == nil {
-		t.Fatal("expected negative webhook_retry_initial_interval to fail Validate")
-	}
-	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "https://example.test", Secret: "not-a-secret"}}}).Validate(); err == nil {
-		t.Fatal("expected invalid webhook secret to fail Validate")
+	msgs, _ := out["messages"].([]notifysvc.Item)
+	if len(msgs) != 1 || msgs[0].Kind != "ping" {
+		t.Fatalf("pull messages = %#v", out["messages"])
 	}
 }
+
+type actorVars struct{ id string }
+
+func (v actorVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" && key == "actor_id" {
+		return v.id, nil
+	}
+	return "", errString("missing")
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
+type captureRegistrar struct {
+	steps map[string]contract.StepExecutor
+}
+
+func (r *captureRegistrar) Host() contract.Host                                              { return nil }
+func (r *captureRegistrar) RegisterStep(exec contract.StepExecutor)                          { r.steps[exec.Type()] = exec }
+func (r *captureRegistrar) RegisterVarProvider(string, contract.ValueProvider)               {}
+func (r *captureRegistrar) RegisterSecretProvider(string, contract.ValueProvider)            {}
+func (r *captureRegistrar) AddBackground(string, func(context.Context, contract.Host) error) {}

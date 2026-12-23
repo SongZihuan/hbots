@@ -1,4 +1,5 @@
-package notify
+// Package plugin adapts a Provider as a BotGate notification and inbox plugin.
+package plugin
 
 import (
 	"context"
@@ -9,27 +10,41 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-type plugin struct{ svc *Service }
+// Provider delivers notifications, runs background webhook dispatch, and reads inbox items.
+type Provider interface {
+	contract.Notifier
+	Run(ctx context.Context) error
+	List(ctx context.Context, userID, role string) (any, error)
+}
 
-// NewPlugin adapts Service as a contract.Plugin that delivers notifications and inbox reads.
-func NewPlugin(svc *Service) contract.Plugin { return &plugin{svc: svc} }
+type plugin struct{ provider Provider }
 
-func (p *plugin) Name() string                { return "notify" }
-func (p *plugin) Notifier() contract.Notifier { return p.svc }
+// New adapts Provider as a contract.Plugin that delivers notifications and inbox reads.
+func New(p Provider) contract.Plugin { return &plugin{provider: p} }
+
+func (p *plugin) Name() string { return "notify" }
+
+// Notifier returns the underlying in-process notifier contract.
+func (p *plugin) Notifier() contract.Notifier {
+	if p.provider == nil {
+		return nil
+	}
+	return p.provider
+}
 
 func (p *plugin) Register(r contract.Registrar) error {
-	if p.svc == nil {
-		return fmt.Errorf("notify service is required")
+	if p.provider == nil {
+		return fmt.Errorf("notify provider is required")
 	}
-	r.RegisterStep(step{svc: p.svc, typ: "notify.send"})
-	r.RegisterStep(step{svc: p.svc, typ: "notify.pull"})
-	r.AddBackground("notify", contract.AdaptBackground(p.svc.Run))
+	r.RegisterStep(step{provider: p.provider, typ: "notify.send"})
+	r.RegisterStep(step{provider: p.provider, typ: "notify.pull"})
+	r.AddBackground("notify", contract.AdaptBackground(p.provider.Run))
 	return nil
 }
 
 type step struct {
-	svc *Service
-	typ string
+	provider Provider
+	typ      string
 }
 
 func (s step) Type() string { return s.typ }
@@ -45,7 +60,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 			kind = "notice"
 		}
 		payload, _ := first(spec, state, "payload").(map[string]any)
-		if err := s.svc.Notify(ctx, to, kind, payload); err != nil {
+		if err := s.provider.Notify(ctx, to, kind, payload); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "to": to, "kind": kind}, nil
@@ -54,18 +69,18 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	if actor == "" {
 		return nil, fmt.Errorf("authenticated actor is required")
 	}
-	q := ListQuery{UserID: actor}
+	userID, role := actor, ""
 	if to != "" {
-		if role, ok := strings.CutPrefix(to, "role:"); ok {
-			if !contains(roles, role) {
-				return nil, fmt.Errorf("actor %q cannot pull role inbox %q", actor, role)
+		if r, ok := strings.CutPrefix(to, "role:"); ok {
+			if !contains(roles, r) {
+				return nil, fmt.Errorf("actor %q cannot pull role inbox %q", actor, r)
 			}
-			q = ListQuery{Role: role}
+			userID, role = "", r
 		} else if id := strings.TrimPrefix(to, "user:"); id != actor {
 			return nil, fmt.Errorf("actor %q cannot pull inbox %q", actor, to)
 		}
 	}
-	items, err := s.svc.List(ctx, q)
+	items, err := s.provider.List(ctx, userID, role)
 	if err != nil {
 		return nil, err
 	}

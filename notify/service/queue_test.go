@@ -1,4 +1,4 @@
-package notify
+package service
 
 import (
 	"context"

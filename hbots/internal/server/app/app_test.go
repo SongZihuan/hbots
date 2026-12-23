@@ -11,7 +11,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/notify"
+	notifysvc "github.com/SongZihuan/hbots/notify/service"
 )
 
 func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
@@ -97,7 +97,7 @@ func TestTicketDecisionDoesNotNotifyTicketID(t *testing.T) {
 	if _, err := hosted.Tickets().Approve(context.Background(), item.ID, admin.ID, []string{"admin"}, "ok"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := hosted.Notify().List(context.Background(), notify.ListQuery{UserID: item.ID})
+	got, err := hosted.Notify().List(context.Background(), notifysvc.ListQuery{UserID: item.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
