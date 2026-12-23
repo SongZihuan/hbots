@@ -54,6 +54,15 @@ func TestServeStatusAndJSONRoundTrip(t *testing.T) {
 		t.Fatalf("echo = %#v", out)
 	}
 
+	mux.HandleFunc("POST /fail", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "already exists"})
+	})
+	if err := client.DoJSON(context.Background(), http.MethodPost, "/fail", nil, nil); err == nil || err.Error() != "already exists" {
+		t.Fatalf("fail err = %v, want already exists", err)
+	}
+
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("serve: %v", err)

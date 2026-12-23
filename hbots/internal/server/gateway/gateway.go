@@ -17,8 +17,12 @@ var startApp = func(a *app.App, ctx context.Context) error {
 	return a.Start(ctx)
 }
 
-// ServeApp starts the six-subsystem assembly and publishes /healthz, /v1/command, /v1/query, and /mcp.
-func ServeApp(ctx context.Context, cfg app.Config) error {
+// ServeApp starts the six-subsystem assembly and publishes /healthz, /v1/command, /v1/query, /v1/ops/pair, and /mcp.
+func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
+	pm := NewPairManager()
+	if len(pair) > 0 && pair[0] != nil {
+		pm = pair[0]
+	}
 	hosted, err := app.New(cfg)
 	if err != nil {
 		return err
@@ -35,6 +39,8 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 		}
 		return err
 	}
+	pm.BindAuth(hosted.Auth())
+	defer pm.BindAuth(nil)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -42,6 +48,7 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 	rest := newRESTHandler(hosted.Gate())
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
+	mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 	mux.Handle("/mcp", mcp.New(hosted.Gate(), cfg.Kernel.PipelinesDir))
 	httpSrv := &http.Server{Addr: cfg.Server.HTTP.Addr, Handler: mux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout}
 	ln, err := net.Listen("tcp", cfg.Server.HTTP.Addr)

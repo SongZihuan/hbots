@@ -1,10 +1,13 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 )
 
 func TestDefaultHomeAndOverride(t *testing.T) {
@@ -175,5 +179,126 @@ func TestStatusJSONShape(t *testing.T) {
 		if !strings.Contains(string(raw), key) {
 			t.Fatalf("status json missing %s: %s", key, raw)
 		}
+	}
+}
+
+func TestPairOverControlSocketAndOpsHTTP(t *testing.T) {
+	home := startHome(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- Run(ctx, home, "") }()
+
+	st := waitRunning(t, home)
+	baseURL := "http://" + st.Addr
+
+	// --revoke-old without --recover fails immediately.
+	if _, err := Pair(context.Background(), home, PairRequest{RevokeOld: true}); err == nil {
+		t.Fatal("expected error for --revoke-old without --recover")
+	}
+
+	// Bootstrap pairing via control.sock.
+	issued, err := Pair(context.Background(), home, PairRequest{})
+	if err != nil {
+		t.Fatalf("Pair bootstrap: %v", err)
+	}
+	if issued.Mode != "bootstrap" || len(issued.Code) != 64 {
+		t.Fatalf("unexpected pair result: %+v", issued)
+	}
+
+	// Ensure pairing code is never written anywhere under home.
+	assertNoDiskLeak(t, home, issued.Code)
+
+	// Redeem via POST /v1/ops/pair.
+	redeemed, status := postPair(t, baseURL, map[string]any{"code": issued.Code})
+	if status != http.StatusOK || redeemed.Token == "" || redeemed.User.Name != "admin" {
+		t.Fatalf("ops pair redeem: status=%d resp=%+v", status, redeemed)
+	}
+	assertNoDiskLeak(t, home, issued.Code)
+
+	// Second redeem of same code fails with 401.
+	if _, status := postPair(t, baseURL, map[string]any{"code": issued.Code}); status != http.StatusUnauthorized {
+		t.Fatalf("reused code status = %d, want 401", status)
+	}
+
+	// Default Pair is now rejected.
+	if _, err := Pair(context.Background(), home, PairRequest{}); err == nil || !strings.Contains(err.Error(), "管理员侧的用户创建流程") {
+		t.Fatalf("default pair after admin exists err = %v", err)
+	}
+
+	// Recover with --revoke-old via control.sock and redeem.
+	rec, err := Pair(context.Background(), home, PairRequest{Recover: "admin", RevokeOld: true})
+	if err != nil {
+		t.Fatalf("Pair recover: %v", err)
+	}
+	assertNoDiskLeak(t, home, rec.Code)
+	recRedeemed, status := postPair(t, baseURL, map[string]any{"code": rec.Code})
+	if status != http.StatusOK || recRedeemed.Token == "" || recRedeemed.RevokedOldTokens != 1 {
+		t.Fatalf("recover redeem: status=%d resp=%+v", status, recRedeemed)
+	}
+	assertNoDiskLeak(t, home, rec.Code)
+
+	// Issue another recovery code, stop/restart server, verify in-memory code did not survive restart.
+	recBeforeRestart, err := Pair(context.Background(), home, PairRequest{Recover: "admin"})
+	if err != nil {
+		t.Fatalf("Pair before restart: %v", err)
+	}
+	if err := Halt(context.Background(), home); err != nil {
+		t.Fatalf("halt: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	errCh2 := make(chan error, 1)
+	go func() { errCh2 <- Run(ctx2, home, "") }()
+	st2 := waitRunning(t, home)
+	if _, status := postPair(t, "http://"+st2.Addr, map[string]any{"code": recBeforeRestart.Code}); status != http.StatusUnauthorized {
+		t.Fatalf("code from previous run should not survive restart: status=%d", status)
+	}
+	cancel2()
+	if err := <-errCh2; err != nil {
+		t.Fatalf("run2: %v", err)
+	}
+}
+
+func postPair(t *testing.T, baseURL string, payload map[string]any) (gateway.PairRedeemResponse, int) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(baseURL+"/v1/ops/pair", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out gateway.PairRedeemResponse
+	_ = json.Unmarshal(body, &out)
+	return out, resp.StatusCode
+}
+
+func assertNoDiskLeak(t *testing.T, dir, secret string) {
+	t.Helper()
+	if err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSocket != 0 {
+			return err
+		}
+		raw, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("secret leaked to %s", path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
 	}
 }

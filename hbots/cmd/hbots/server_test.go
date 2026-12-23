@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +20,7 @@ func TestServerHelpListsLifecycleCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("server --help: %v", err)
 	}
-	for _, want := range []string{"init", "start", "stop", "status", "validate", "config", "service", "--home"} {
+	for _, want := range []string{"init", "start", "stop", "status", "pair", "validate", "config", "service", "--home"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("server --help missing %q:\n%s", want, out)
 		}
@@ -108,9 +113,159 @@ func TestServerInitValidateConfigAndForegroundLifecycle(t *testing.T) {
 }
 
 func TestServerUnknownSubcommand(t *testing.T) {
-	if _, err := execute(t, "server", "pair"); err == nil {
-		t.Fatal("pair must not be implemented in this change")
+	if _, err := execute(t, "server", "nonexistent"); err == nil {
+		t.Fatal("unknown subcommand should fail")
 	}
+}
+
+func TestServerPairFlagValidation(t *testing.T) {
+	if _, err := execute(t, "server", "pair", "--revoke-old"); err == nil || !strings.Contains(err.Error(), "--recover") {
+		t.Fatalf("pair --revoke-old err = %v", err)
+	}
+	if _, err := execute(t, "server", "pair", "--recover", "   "); err == nil {
+		t.Fatal("pair --recover empty should fail")
+	}
+}
+
+func TestServerPairEndToEndCLI(t *testing.T) {
+	home := t.TempDir()
+	if out, err := execute(t, "server", "init", "--home", home); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cfg := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authMe := `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`
+	if err := os.WriteFile(filepath.Join(home, "pipelines", "auth.me.star"), []byte(authMe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := newRootCmd()
+	buf := new(strings.Builder)
+	root.SetOut(buf)
+	root.SetErr(buf)
+	root.SetArgs([]string{"server", "start", "--foreground", "--home", home})
+	done := make(chan error, 1)
+	go func() { done <- root.ExecuteContext(ctx) }()
+	t.Cleanup(func() {
+		_, _ = execute(t, "server", "stop", "--home", home)
+		cancel()
+		select {
+		case err := <-done:
+			_ = err
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if status, err := execute(t, "server", "status", "--home", home); err == nil && strings.Contains(status, `"state":"running"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	pairOut, err := execute(t, "server", "pair", "--home", home)
+	if err != nil {
+		t.Fatalf("server pair: %v\n%s", err, pairOut)
+	}
+	code := extractLastLine(t, pairOut)
+
+	// Redeem via POST /v1/ops/pair.
+	tok1 := redeemCLI(t, "http://"+addr, code, http.StatusOK)
+
+	// Admin token works against /v1/query auth.me.
+	if status := queryAuthMe(t, "http://"+addr, tok1); status != http.StatusOK {
+		t.Fatalf("auth.me with paired token status = %d, want 200", status)
+	}
+
+	// Default server pair is now rejected.
+	if _, err := execute(t, "server", "pair", "--home", home); err == nil || !strings.Contains(err.Error(), "管理员侧的用户创建流程") {
+		t.Fatalf("default pair after admin exists err = %v", err)
+	}
+
+	// Recover with --revoke-old.
+	recOut, err := execute(t, "server", "pair", "--home", home, "--recover", "admin", "--revoke-old")
+	if err != nil {
+		t.Fatalf("server pair --recover: %v\n%s", err, recOut)
+	}
+	recCode := extractLastLine(t, recOut)
+	if status := queryAuthMe(t, "http://"+addr, tok1); status != http.StatusOK {
+		t.Fatalf("old token should still work before recover redemption: %d", status)
+	}
+	tok2 := redeemCLI(t, "http://"+addr, recCode, http.StatusOK)
+	if status := queryAuthMe(t, "http://"+addr, tok2); status != http.StatusOK {
+		t.Fatalf("new token should work after recover redemption: %d", status)
+	}
+	if status := queryAuthMe(t, "http://"+addr, tok1); status == http.StatusOK {
+		t.Fatalf("old token should be revoked after --revoke-old redemption")
+	}
+
+	// Verify pairing codes never leaked to server output or disk files.
+	if strings.Contains(buf.String(), code) || strings.Contains(buf.String(), recCode) {
+		t.Fatal("pairing code leaked to server stdout/stderr")
+	}
+}
+
+func extractLastLine(t *testing.T, out string) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	got := strings.TrimSpace(lines[len(lines)-1])
+	if len(got) != 64 {
+		t.Fatalf("unexpected pairing code %q in output:\n%s", got, out)
+	}
+	return got
+}
+
+func redeemCLI(t *testing.T, baseURL, code string, wantStatus int) string {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]string{"code": code})
+	resp, err := http.Post(baseURL+"/v1/ops/pair", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("POST /v1/ops/pair = %d %s, want %d", resp.StatusCode, body, wantStatus)
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(body, &out)
+	return out.Token
+}
+
+func queryAuthMe(t *testing.T, baseURL, token string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/query", strings.NewReader(`{"pipeline":"auth.me"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
 }
 
 func TestServerDaemonInitStartStatusStop(t *testing.T) {

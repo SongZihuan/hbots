@@ -278,6 +278,12 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, in, out any) e
 		return fmt.Errorf("localipc: read response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var body struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &body) == nil && strings.TrimSpace(body.Error) != "" {
+			return errors.New(strings.TrimSpace(body.Error))
+		}
 		return fmt.Errorf("localipc: %s %s: HTTP %d", method, path, resp.StatusCode)
 	}
 	if out == nil || len(bytes.TrimSpace(raw)) == 0 {

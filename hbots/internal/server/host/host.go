@@ -35,6 +35,9 @@ type Status struct {
 // ConfigView is the non-sensitive resolved server configuration.
 type ConfigView = control.ServerConfigSummary
 
+type PairRequest = gateway.PairIssueRequest
+type PairResult = gateway.PairIssueResponse
+
 var executablePath = os.Executable
 
 func ResolveHome(explicit string) (string, error) {
@@ -122,6 +125,15 @@ func Halt(ctx context.Context, home string) error {
 	return fmt.Errorf("server did not stop")
 }
 
+// Pair requests a one-time in-memory pairing code from the running server via control.sock.
+func Pair(ctx context.Context, home string, req PairRequest) (PairResult, error) {
+	if req.RevokeOld && strings.TrimSpace(req.Recover) == "" {
+		return PairResult{}, gateway.ErrPairRevokeRequiresRecover
+	}
+	var res PairResult
+	return res, client(home).DoJSON(ctx, http.MethodPost, "/pair", req, &res)
+}
+
 func Run(ctx context.Context, home, configPath string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -136,7 +148,9 @@ func Run(ctx context.Context, home, configPath string) error {
 	defer cancel()
 	appDone := make(chan struct{})
 	var appStop error
-	ipc, err := localipc.Listen(localipc.Options{SocketPath: SocketPath(home), StatusFunc: func() any {
+	pair, controlMux := gateway.NewPairManager(), http.NewServeMux()
+	controlMux.HandleFunc("POST /pair", pair.HandleControlIssue)
+	ipc, err := localipc.Listen(localipc.Options{SocketPath: SocketPath(home), Handler: controlMux, StatusFunc: func() any {
 		mu.Lock()
 		defer mu.Unlock()
 		return Status{OK: state == "running", State: state, PID: os.Getpid(), StartedAt: startedAt, Home: home, Addr: addr}
@@ -151,7 +165,7 @@ func Run(ctx context.Context, home, configPath string) error {
 	ipcErr := make(chan error, 1)
 	go func() { ipcErr <- ipc.Serve(ctx) }()
 	go func() {
-		appStop = gateway.ServeApp(runCtx, cfg)
+		appStop = gateway.ServeApp(runCtx, cfg, pair)
 		close(appDone)
 	}()
 	if err := waitHTTP(runCtx, addr, appDone, &appStop); err != nil {
