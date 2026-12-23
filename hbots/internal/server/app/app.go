@@ -15,6 +15,7 @@ import (
 	"github.com/SongZihuan/hbots/cron"
 	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
+	notifysvc "github.com/SongZihuan/hbots/notify/service"
 	"github.com/SongZihuan/hbots/secret"
 	secretsvc "github.com/SongZihuan/hbots/secret/service"
 	"github.com/SongZihuan/hbots/ticket"
@@ -24,7 +25,7 @@ import (
 type App struct {
 	auth    *authsvc.Service
 	secrets *secretsvc.Service
-	notify  *notify.Service
+	notify  *notifysvc.Service
 	ticket  *ticket.Service
 	cron    *cron.Service
 	kernel  *botgate.Instance
@@ -56,7 +57,7 @@ func New(cfg Config) (*App, error) {
 	if a.secrets, err = secret.NewService(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey}); err != nil {
 		return nil, err
 	}
-	if a.notify, err = notify.Open(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks)}); err != nil {
+	if a.notify, err = notify.NewService(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks)}); err != nil {
 		return nil, err
 	}
 	if a.ticket, err = ticket.Open(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
@@ -129,7 +130,7 @@ func (a *App) closeStores() error {
 	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
 }
 
-func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secretsvc.Service, users *authsvc.Service) error {
+func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notifysvc.Service, store *secretsvc.Service, users *authsvc.Service) error {
 	var errs []error
 	if cronSvc != nil {
 		errs = append(errs, cronSvc.Close())
@@ -172,7 +173,7 @@ func (a *App) Auth() *authsvc.Service { return lockGet(a, func() *authsvc.Servic
 func (a *App) Secrets() *secretsvc.Service {
 	return lockGet(a, func() *secretsvc.Service { return a.secrets })
 }
-func (a *App) Notify() *notify.Service { return lockGet(a, func() *notify.Service { return a.notify }) }
+func (a *App) Notify() *notifysvc.Service { return lockGet(a, func() *notifysvc.Service { return a.notify }) }
 func (a *App) Tickets() *ticket.Service {
 	return lockGet(a, func() *ticket.Service { return a.ticket })
 }

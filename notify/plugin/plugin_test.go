@@ -1,24 +1,20 @@
-package notify_test
+package plugin_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/notify"
+	"github.com/SongZihuan/hbots/notify/plugin"
 )
 
 func TestNewPluginSendPullAndNotifier(t *testing.T) {
-	svc, err := notify.Open(notify.Config{DBPath: filepath.Join(t.TempDir(), "notify.db")})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = svc.Close() })
+	t.Parallel()
 
-	p := notify.NewPlugin(svc)
-	provider, ok := p.(contract.NotifierProvider)
-	if !ok || provider.Notifier() == nil {
+	mock := &mockProvider{}
+	p := plugin.New(mock)
+	np, ok := p.(contract.NotifierProvider)
+	if !ok || np.Notifier() == nil {
 		t.Fatal("expected NotifierProvider")
 	}
 	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
@@ -38,6 +34,9 @@ func TestNewPluginSendPullAndNotifier(t *testing.T) {
 	}}, nil); err != nil {
 		t.Fatalf("send: %v", err)
 	}
+	if len(mock.sent) != 1 || mock.sent[0].to != "user:alice" || mock.sent[0].kind != "ping" {
+		t.Fatalf("sent = %#v", mock.sent)
+	}
 	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{}, nil); err == nil {
 		t.Fatal("expected pull without authenticated actor to fail")
 	}
@@ -46,29 +45,75 @@ func TestNewPluginSendPullAndNotifier(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected pull of another inbox to fail")
 	}
+	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "role:admin"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops"]`},
+	}); err == nil {
+		t.Fatal("expected pull of unauthorized role inbox to fail")
+	}
 	out, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:alice"}}, &contract.StepState{
 		Vars: actorVars{id: "alice"},
 	})
 	if err != nil {
 		t.Fatalf("pull: %v", err)
 	}
-	msgs, _ := out["messages"].([]notify.Item)
-	if len(msgs) != 1 || msgs[0].Kind != "ping" {
+	if mock.lastUser != "alice" || mock.lastRole != "" {
+		t.Fatalf("list query = user:%q role:%q", mock.lastUser, mock.lastRole)
+	}
+	if out["messages"] == nil {
 		t.Fatalf("pull messages = %#v", out["messages"])
 	}
-}
-
-func TestNewPluginRejectsNilService(t *testing.T) {
-	if err := notify.NewPlugin(nil).Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
-		t.Fatal("expected nil service to fail Register")
+	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "role:ops"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops"]`},
+	}); err != nil {
+		t.Fatalf("pull role inbox: %v", err)
+	}
+	if mock.lastUser != "" || mock.lastRole != "ops" {
+		t.Fatalf("role list query = user:%q role:%q", mock.lastUser, mock.lastRole)
 	}
 }
 
-type actorVars struct{ id string }
+func TestNewPluginRejectsNilProvider(t *testing.T) {
+	t.Parallel()
+	p := plugin.New(nil)
+	if np, ok := p.(contract.NotifierProvider); !ok || np.Notifier() != nil {
+		t.Fatal("expected nil Notifier for nil provider")
+	}
+	if err := p.Register(&captureRegistrar{steps: map[string]contract.StepExecutor{}}); err == nil {
+		t.Fatal("expected nil provider to fail Register")
+	}
+}
+
+type sentMsg struct {
+	to, kind string
+	payload  map[string]any
+}
+
+type mockProvider struct {
+	sent     []sentMsg
+	lastUser string
+	lastRole string
+}
+
+func (m *mockProvider) Notify(_ context.Context, to, kind string, payload map[string]any) error {
+	m.sent = append(m.sent, sentMsg{to: to, kind: kind, payload: payload})
+	return nil
+}
+
+func (m *mockProvider) Run(context.Context) error { return nil }
+
+func (m *mockProvider) List(_ context.Context, userID, role string) (any, error) {
+	m.lastUser, m.lastRole = userID, role
+	return []map[string]any{{"kind": "ping"}}, nil
+}
+
+type actorVars struct{ id, roles string }
 
 func (v actorVars) Get(_ context.Context, ns, key string) (string, error) {
 	if ns == "runner" && key == "actor_id" {
 		return v.id, nil
+	}
+	if ns == "runner" && key == "actor_roles" {
+		return v.roles, nil
 	}
 	return "", errString("missing")
 }

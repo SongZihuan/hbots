@@ -1,4 +1,4 @@
-package notify_test
+package service_test
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/notify"
+	notify "github.com/SongZihuan/hbots/notify/service"
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
 
