@@ -37,20 +37,17 @@ var (
 	ErrNotRunning = errors.New("localipc: socket not available")
 )
 
-// Status is the JSON payload returned by GET /status.
 type Status struct {
 	OK  bool `json:"ok"`
 	PID int  `json:"pid"`
 }
 
-// Options configures a local control server.
 type Options struct {
 	SocketPath string
 	Handler    http.Handler
 	OnShutdown func(context.Context) error
 }
 
-// Server is a Unix-domain HTTP control server guarded by a single-instance lock.
 type Server struct {
 	opts                Options
 	lock                *flock.Flock
@@ -67,11 +64,14 @@ func Listen(opts Options) (*Server, error) {
 		return nil, errors.New("localipc: socket path is required")
 	}
 	dir := filepath.Dir(opts.SocketPath)
+	_, statErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, fmt.Errorf("localipc: create socket dir: %w", err)
 	}
-	if err := chmodUnix(dir, dirMode); err != nil {
-		return nil, err
+	if errors.Is(statErr, os.ErrNotExist) {
+		if err := chmodUnix(dir, dirMode); err != nil {
+			return nil, err
+		}
 	}
 	lock := flock.New(opts.SocketPath+".lock", flock.SetPermissions(fileMode))
 	locked, err := lock.TryLock()
@@ -288,5 +288,12 @@ func wrapDialError(path string, err error) error {
 	if err == nil || errors.Is(err, ErrNotRunning) {
 		return err
 	}
-	return fmt.Errorf("%w: %s: %v", ErrNotRunning, path, err)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("localipc: %w", err)
+	}
+	var op *net.OpError
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || (errors.As(err, &op) && op.Op == "dial") {
+		return fmt.Errorf("%w: %s: %w", ErrNotRunning, path, err)
+	}
+	return fmt.Errorf("localipc: %w", err)
 }
