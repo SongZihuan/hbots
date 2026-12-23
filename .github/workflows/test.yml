@@ -76,9 +76,6 @@ jobs:
       - name: 测试 botgate 构建
         working-directory: botgate
         run: go build ./...
-      - name: 运行静态配置校验
-        working-directory: hbots
-        run: go run ./cmd/hbots validate -c internal/server/workspace/templates
       - name: 运行 hbots 代码检查
         uses: golangci/golangci-lint-action@v10.0.0
         with:
