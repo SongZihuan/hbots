@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	cron "github.com/SongZihuan/hbots/cron/service"
+	cron "github.com/SongZihuan/hbots/cron/internal/service"
 	_ "modernc.org/sqlite"
 )
 

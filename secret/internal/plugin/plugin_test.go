@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/secret/plugin"
+	"github.com/SongZihuan/hbots/secret/internal/plugin"
 )
 
 func TestNewPluginRegistersSecretProvider(t *testing.T) {

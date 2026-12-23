@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/ticket/plugin"
+	"github.com/SongZihuan/hbots/ticket/internal/plugin"
 )
 
 func TestNewPluginCreateListApproveReject(t *testing.T) {

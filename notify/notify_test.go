@@ -7,7 +7,7 @@ import (
 
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/notify"
-	notifysvc "github.com/SongZihuan/hbots/notify/service"
+	notifysvc "github.com/SongZihuan/hbots/notify/internal/service"
 )
 
 func TestNewServiceAndNewPluginShareInbox(t *testing.T) {

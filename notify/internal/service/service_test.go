@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	notify "github.com/SongZihuan/hbots/notify/service"
+	notify "github.com/SongZihuan/hbots/notify/internal/service"
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
 

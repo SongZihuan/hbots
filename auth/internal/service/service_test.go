@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	auth "github.com/SongZihuan/hbots/auth/service"
+	auth "github.com/SongZihuan/hbots/auth/internal/service"
 	_ "modernc.org/sqlite"
 )
 

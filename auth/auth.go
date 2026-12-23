@@ -3,8 +3,8 @@
 package auth
 
 import (
-	"github.com/SongZihuan/hbots/auth/plugin"
-	"github.com/SongZihuan/hbots/auth/service"
+	"github.com/SongZihuan/hbots/auth/internal/plugin"
+	"github.com/SongZihuan/hbots/auth/internal/service"
 	"github.com/SongZihuan/hbots/contract"
 )
 

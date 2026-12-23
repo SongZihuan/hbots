@@ -4,8 +4,8 @@ package secret
 
 import (
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/secret/plugin"
-	"github.com/SongZihuan/hbots/secret/service"
+	"github.com/SongZihuan/hbots/secret/internal/plugin"
+	"github.com/SongZihuan/hbots/secret/internal/service"
 )
 
 // Service is the encrypted secret store service.

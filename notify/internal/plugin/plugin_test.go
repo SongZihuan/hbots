@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/notify/plugin"
+	"github.com/SongZihuan/hbots/notify/internal/plugin"
 )
 
 func TestNewPluginSendPullAndNotifier(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"context"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/cron/plugin"
-	"github.com/SongZihuan/hbots/cron/service"
+	"github.com/SongZihuan/hbots/cron/internal/plugin"
+	"github.com/SongZihuan/hbots/cron/internal/service"
 )
 
 // Service is the cron scheduler service.

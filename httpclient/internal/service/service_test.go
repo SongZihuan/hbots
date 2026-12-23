@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/httpclient/service"
+	"github.com/SongZihuan/hbots/httpclient/internal/service"
 )
 
 func TestConfigValidate(t *testing.T) {

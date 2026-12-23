@@ -6,8 +6,8 @@ import (
 	"context"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/notify/plugin"
-	"github.com/SongZihuan/hbots/notify/service"
+	"github.com/SongZihuan/hbots/notify/internal/plugin"
+	"github.com/SongZihuan/hbots/notify/internal/service"
 )
 
 // Service is the notification and inbox service.

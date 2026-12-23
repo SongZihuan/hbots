@@ -6,8 +6,8 @@ import (
 	"context"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/ticket/plugin"
-	"github.com/SongZihuan/hbots/ticket/service"
+	"github.com/SongZihuan/hbots/ticket/internal/plugin"
+	"github.com/SongZihuan/hbots/ticket/internal/service"
 )
 
 // Service is the approval ticket service.

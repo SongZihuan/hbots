@@ -3,7 +3,7 @@ package service_test
 import (
 	"testing"
 
-	auth "github.com/SongZihuan/hbots/auth/service"
+	auth "github.com/SongZihuan/hbots/auth/internal/service"
 )
 
 func TestConfigValidate(t *testing.T) {
