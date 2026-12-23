@@ -16,13 +16,14 @@ import (
 	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
 	"github.com/SongZihuan/hbots/secret"
+	secretsvc "github.com/SongZihuan/hbots/secret/service"
 	"github.com/SongZihuan/hbots/ticket"
 )
 
 // App assembles the six peer subsystems onto the BotGate facade.
 type App struct {
 	auth    *authsvc.Service
-	secrets *secret.Service
+	secrets *secretsvc.Service
 	notify  *notify.Service
 	ticket  *ticket.Service
 	cron    *cron.Service
@@ -52,7 +53,7 @@ func New(cfg Config) (*App, error) {
 	if a.auth, err = auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey}); err != nil {
 		return nil, err
 	}
-	if a.secrets, err = secret.New(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey}); err != nil {
+	if a.secrets, err = secret.NewService(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey}); err != nil {
 		return nil, err
 	}
 	if a.notify, err = notify.Open(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks)}); err != nil {
@@ -128,7 +129,7 @@ func (a *App) closeStores() error {
 	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
 }
 
-func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *authsvc.Service) error {
+func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secretsvc.Service, users *authsvc.Service) error {
 	var errs []error
 	if cronSvc != nil {
 		errs = append(errs, cronSvc.Close())
@@ -168,8 +169,8 @@ func (a *App) Gate() gate.Gate {
 }
 
 func (a *App) Auth() *authsvc.Service { return lockGet(a, func() *authsvc.Service { return a.auth }) }
-func (a *App) Secrets() *secret.Service {
-	return lockGet(a, func() *secret.Service { return a.secrets })
+func (a *App) Secrets() *secretsvc.Service {
+	return lockGet(a, func() *secretsvc.Service { return a.secrets })
 }
 func (a *App) Notify() *notify.Service { return lockGet(a, func() *notify.Service { return a.notify }) }
 func (a *App) Tickets() *ticket.Service {
@@ -220,7 +221,7 @@ func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 // to the contract.ValueResolver required by httpclient.
 type namespacedSecrets struct {
 	ns    string
-	inner secret.Resolver
+	inner secretsvc.Resolver
 }
 
 func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (string, error) {

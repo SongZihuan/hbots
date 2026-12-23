@@ -1,29 +1,19 @@
-package secret_test
+package plugin_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/SongZihuan/hbots/contract"
-	"github.com/SongZihuan/hbots/secret"
+	"github.com/SongZihuan/hbots/secret/plugin"
 )
 
 func TestNewPluginRegistersSecretProvider(t *testing.T) {
 	t.Parallel()
 
-	master, priv := testKeys(t)
-	svc, err := secret.New(secret.Config{DBPath: filepath.Join(t.TempDir(), "secrets.db"), MasterKey: master, PrivateKey: priv})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = svc.Close() })
-	if err := svc.Set("gh_token", "plain-secret"); err != nil {
-		t.Fatalf("Set: %v", err)
-	}
-
+	mock := mapProvider{"gh_token": "plain-secret"}
 	reg := &captureRegistrar{}
-	p := secret.NewPlugin(svc, "vault")
+	p := plugin.New(mock, "vault")
 	if p.Name() != "secret" {
 		t.Fatalf("Name = %q", p.Name())
 	}
@@ -37,14 +27,36 @@ func TestNewPluginRegistersSecretProvider(t *testing.T) {
 	if err != nil || got != "plain-secret" {
 		t.Fatalf("Get = %q, %v", got, err)
 	}
-}
 
-func TestNewPluginRejectsNilService(t *testing.T) {
-	t.Parallel()
-	if err := secret.NewPlugin(nil, "").Register(&captureRegistrar{}); err == nil {
-		t.Fatal("expected nil service to fail Register")
+	defReg := &captureRegistrar{}
+	if err := plugin.New(mock, "  ").Register(defReg); err != nil {
+		t.Fatalf("default namespace Register: %v", err)
+	}
+	if defReg.secretNS != "secret" {
+		t.Fatalf("default namespace = %q, want secret", defReg.secretNS)
 	}
 }
+
+func TestNewPluginRejectsNilProvider(t *testing.T) {
+	t.Parallel()
+	if err := plugin.New(nil, "").Register(&captureRegistrar{}); err == nil {
+		t.Fatal("expected nil provider to fail Register")
+	}
+}
+
+type mapProvider map[string]string
+
+func (m mapProvider) Get(_ context.Context, key string) (string, error) {
+	v, ok := m[key]
+	if !ok {
+		return "", errString("missing")
+	}
+	return v, nil
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 type captureRegistrar struct {
 	secretNS string
