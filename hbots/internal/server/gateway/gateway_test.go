@@ -64,6 +64,13 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 	if !strings.Contains(adminTools, "admin.action") || !strings.Contains(adminTools, "auth.me") {
 		t.Fatalf("admin should see admin.action and auth.me: %s", adminTools)
 	}
+	if strings.Contains(adminTools, "ops/pair") || strings.Contains(adminTools, "pair") {
+		t.Fatalf("MCP must never expose /v1/ops/pair: %s", adminTools)
+	}
+	opsWrong := postRaw(t, base+"/v1/ops/pair", "", `{"code":"not-a-valid-code"}`)
+	if opsWrong.status != http.StatusUnauthorized || !strings.Contains(opsWrong.body, "invalid or expired pairing code") {
+		t.Fatalf("POST /v1/ops/pair invalid code = %d %s", opsWrong.status, opsWrong.body)
+	}
 
 	botInit := postMCP(t, base, botToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
 	botTools := listTools(t, base, botToken, botInit.session)

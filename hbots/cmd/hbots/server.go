@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -63,6 +65,32 @@ func newServerCmd() *cobra.Command {
 		}
 		return json.NewEncoder(c.OutOrStdout()).Encode(st)
 	})
+	var recoverAdmin string
+	var revokeOld bool
+	pairCmd := &cobra.Command{Use: "pair", Short: "向运行中的服务端申请一次性配对码", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		target := strings.TrimSpace(recoverAdmin)
+		if c.Flags().Changed("recover") && target == "" {
+			return fmt.Errorf("--recover 必须指定目标管理员")
+		}
+		dir, err := resolveServerHome(home)
+		if err != nil {
+			return err
+		}
+		res, err := host.Pair(c.Context(), dir, host.PairRequest{Recover: target, RevokeOld: revokeOld})
+		if err != nil {
+			return err
+		}
+		exp := res.ExpiresAt.UTC().Format(time.RFC3339)
+		if res.Mode == "recover" {
+			_, err = fmt.Fprintf(c.OutOrStdout(), "管理员恢复配对码（目标：%s [%s]，有效期至 %s，吊销旧Token=%t）：\n%s\n", res.UserName, res.UserID, exp, res.RevokeOld, res.Code)
+		} else {
+			_, err = fmt.Fprintf(c.OutOrStdout(), "一次性配对码（仅保留在服务端内存中，有效期至 %s）：\n%s\n", exp, res.Code)
+		}
+		return err
+	}}
+	pairCmd.Flags().StringVar(&recoverAdmin, "recover", "", "为指定的已有管理员生成恢复配对码（用户名或用户 ID）")
+	pairCmd.Flags().BoolVar(&revokeOld, "revoke-old", false, "配合 --recover 使用，在恢复兑换成功后吊销该管理员的旧 Token")
+	cmd.AddCommand(pairCmd)
 	add("validate", "校验服务端配置与流水线", func(c *cobra.Command, dir string) error {
 		if err := host.Validate(dir, configFile); err != nil {
 			return err
