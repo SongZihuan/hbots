@@ -102,7 +102,7 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 		t.Fatalf("validate output = %s", validated)
 	}
 
-	cfgView, err := execute(t, "server", "config", "-c", cfg)
+	cfgView, err := execute(t, "server", "config", "--home", dir, "-c", cfg)
 	if err != nil {
 		t.Fatalf("server config: %v\n%s", err, cfgView)
 	}
@@ -113,16 +113,16 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	root := newRootCmd()
-	root.SetArgs([]string{"server", "start", "-c", cfg})
+	root.SetArgs([]string{"server", "start", "--foreground", "--home", dir, "-c", cfg})
 	done := make(chan error, 1)
 	go func() { done <- root.ExecuteContext(ctx) }()
 	waitHTTP(t, "http://"+addr+"/healthz")
 
-	status, err := execute(t, "server", "status", "-c", cfg)
+	status, err := execute(t, "server", "status", "--home", dir)
 	if err != nil {
 		t.Fatalf("server status: %v\n%s", err, status)
 	}
-	if !strings.Contains(status, "status=running") {
+	if !strings.Contains(status, `"state":"running"`) {
 		t.Fatalf("status = %s", status)
 	}
 
@@ -155,7 +155,9 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 		t.Fatalf("secret delete: %v", err)
 	}
 
-	cancel()
+	if _, err := execute(t, "server", "stop", "--home", dir); err != nil {
+		t.Fatalf("server stop: %v", err)
+	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -164,6 +166,7 @@ func TestUserSecretPipelineValidateAndMCPLoop(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not stop")
 	}
+	cancel()
 }
 
 func TestValidateAssemblyRejectsBadPipelineAndMissingKey(t *testing.T) {
