@@ -8,28 +8,23 @@ import (
 	"sync"
 
 	"github.com/SongZihuan/hbots/auth"
-	authsvc "github.com/SongZihuan/hbots/auth/service"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/botgate/pkg/gate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron"
-	cronsvc "github.com/SongZihuan/hbots/cron/service"
 	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
-	notifysvc "github.com/SongZihuan/hbots/notify/service"
 	"github.com/SongZihuan/hbots/secret"
-	secretsvc "github.com/SongZihuan/hbots/secret/service"
 	"github.com/SongZihuan/hbots/ticket"
-	ticketsvc "github.com/SongZihuan/hbots/ticket/service"
 )
 
 // App assembles the six peer subsystems onto the BotGate facade.
 type App struct {
-	auth    *authsvc.Service
-	secrets *secretsvc.Service
-	notify  *notifysvc.Service
-	ticket  *ticketsvc.Service
-	cron    *cronsvc.Service
+	auth    *auth.Service
+	secrets *secret.Service
+	notify  *notify.Service
+	ticket  *ticket.Service
+	cron    *cron.Service
 	kernel  *botgate.Instance
 	ns      string
 	mu      sync.Mutex
@@ -132,7 +127,7 @@ func (a *App) closeStores() error {
 	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
 }
 
-func closeOpened(cronSvc *cronsvc.Service, tickets *ticketsvc.Service, inbox *notifysvc.Service, store *secretsvc.Service, users *authsvc.Service) error {
+func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {
 	var errs []error
 	if cronSvc != nil {
 		errs = append(errs, cronSvc.Close())
@@ -171,15 +166,15 @@ func (a *App) Gate() gate.Gate {
 	return a.kernel.Gate()
 }
 
-func (a *App) Auth() *authsvc.Service { return lockGet(a, func() *authsvc.Service { return a.auth }) }
-func (a *App) Secrets() *secretsvc.Service {
-	return lockGet(a, func() *secretsvc.Service { return a.secrets })
+func (a *App) Auth() *auth.Service { return lockGet(a, func() *auth.Service { return a.auth }) }
+func (a *App) Secrets() *secret.Service {
+	return lockGet(a, func() *secret.Service { return a.secrets })
 }
-func (a *App) Notify() *notifysvc.Service { return lockGet(a, func() *notifysvc.Service { return a.notify }) }
-func (a *App) Tickets() *ticketsvc.Service {
-	return lockGet(a, func() *ticketsvc.Service { return a.ticket })
+func (a *App) Notify() *notify.Service { return lockGet(a, func() *notify.Service { return a.notify }) }
+func (a *App) Tickets() *ticket.Service {
+	return lockGet(a, func() *ticket.Service { return a.ticket })
 }
-func (a *App) Cron() *cronsvc.Service { return lockGet(a, func() *cronsvc.Service { return a.cron }) }
+func (a *App) Cron() *cron.Service { return lockGet(a, func() *cron.Service { return a.cron }) }
 func (a *App) Kernel() *botgate.Instance {
 	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }
@@ -224,7 +219,7 @@ func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 // to the contract.ValueResolver required by httpclient.
 type namespacedSecrets struct {
 	ns    string
-	inner secretsvc.Resolver
+	inner secret.Resolver
 }
 
 func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (string, error) {

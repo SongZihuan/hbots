@@ -10,6 +10,9 @@ import (
 	"github.com/SongZihuan/hbots/httpclient/service"
 )
 
+// Service is the controlled outbound HTTPS service.
+type Service = service.Service
+
 // Config configures the controlled outbound HTTPS service.
 type Config = service.Config
 
@@ -17,12 +20,12 @@ type Config = service.Config
 type SecretRule = service.SecretRule
 
 // NewService constructs the controlled outbound HTTPS service.
-func NewService(cfg Config, secrets service.SecretResolver) (*service.Service, error) {
+func NewService(cfg Config, secrets service.SecretResolver) (*Service, error) {
 	return service.New(cfg, secrets)
 }
 
 // NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
-func NewPlugin(svc *service.Service) contract.Plugin {
+func NewPlugin(svc *Service) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil)
 	}

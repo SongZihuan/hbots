@@ -10,6 +10,9 @@ import (
 	"github.com/SongZihuan/hbots/cron/service"
 )
 
+// Service is the cron scheduler service.
+type Service = service.Service
+
 // Config configures the cron scheduler service.
 type Config = service.Config
 
@@ -20,12 +23,12 @@ type JobSpec = service.JobSpec
 type Runner = service.Runner
 
 // NewService constructs the cron scheduler service.
-func NewService(cfg Config) (*service.Service, error) {
+func NewService(cfg Config) (*Service, error) {
 	return service.New(cfg)
 }
 
 // NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
-func NewPlugin(svc *service.Service) contract.Plugin {
+func NewPlugin(svc *Service) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil)
 	}
