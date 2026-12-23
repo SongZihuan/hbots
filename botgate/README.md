@@ -32,4 +32,4 @@ res, err := inst.Query(ctx, botgate.ExecuteRequest{
 })
 ```
 
-更多架构说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+更多架构说明与核心术语见 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [GLOSSARY.md](../GLOSSARY.md)。

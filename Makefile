@@ -62,4 +62,4 @@ sync:
 	go mod download
 
 clean:
-	rm -rf "$(BIN_DIR)" botgate/bin hbots/bin
+	rm -rf "$(BIN_DIR)" hbots/bin
