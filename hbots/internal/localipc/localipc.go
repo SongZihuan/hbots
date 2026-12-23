@@ -46,6 +46,7 @@ type Options struct {
 	SocketPath string
 	Handler    http.Handler
 	OnShutdown func(context.Context) error
+	StatusFunc func() any
 }
 
 type Server struct {
@@ -99,6 +100,10 @@ func Listen(opts Options) (*Server, error) {
 	s := &Server{opts: opts, lock: lock, ln: ln, stop: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+		if opts.StatusFunc != nil {
+			writeJSON(w, opts.StatusFunc())
+			return
+		}
 		writeJSON(w, Status{OK: true, PID: os.Getpid()})
 	})
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, _ *http.Request) {

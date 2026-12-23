@@ -57,12 +57,12 @@ func ServeApp(ctx context.Context, cfg app.Config) error {
 	}()
 	select {
 	case <-ctx.Done():
-		shutdownCtx, stop := context.WithTimeout(context.Background(), cfg.Server.HTTP.ShutdownTimeout)
-		defer stop()
-		_ = httpSrv.Shutdown(shutdownCtx)
 		cancel()
 		runErr := <-errCh
 		stopErr := hosted.Stop(context.Background())
+		shutdownCtx, stop := context.WithTimeout(context.Background(), cfg.Server.HTTP.ShutdownTimeout)
+		defer stop()
+		_ = httpSrv.Shutdown(shutdownCtx)
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			return errors.Join(runErr, stopErr)
 		}

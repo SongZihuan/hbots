@@ -145,6 +145,36 @@ func TestCloseRemovesSocketAndReleasesLock(t *testing.T) {
 	}
 }
 
+func TestCustomStatusFuncOverridesDefaultStatus(t *testing.T) {
+	sock := socketPath(t)
+	srv, err := Listen(Options{
+		SocketPath: sock,
+		StatusFunc: func() any {
+			return map[string]any{"ok": true, "state": "running", "home": "/tmp/hbots-server"}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := serveAsync(srv, ctx)
+	waitReady(t, sock)
+
+	var st map[string]any
+	if err := NewClient(sock, time.Second).DoJSON(context.Background(), http.MethodGet, "/status", nil, &st); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st["state"] != "running" || st["home"] != "/tmp/hbots-server" {
+		t.Fatalf("custom status = %#v", st)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
 func TestStopRouteTriggersShutdown(t *testing.T) {
 	sock := socketPath(t)
 	stopped := make(chan struct{})

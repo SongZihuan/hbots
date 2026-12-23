@@ -76,10 +76,15 @@ hbots client command notify.send --input '{"to":"ops","text":"hello"}'
 装配层工作区使用 `kernel` / `auth` / `secret` 配置与密钥文件。控制面命令直接调用配置加载与子系统 `Service`，不进入 BotGate 流水线。既有 `hbots serve` 与 `hbots token` 保持兼容。
 
 ```bash
-# 启动装配层服务（/healthz 与 /mcp）；hbots server 与 hbots server start 等价
-hbots server start -c ./site
-hbots server status -c ./site
-hbots server config -c ./site
+# 服务端默认数据目录 ~/.hbots/server，可用 --home 覆盖
+hbots server init
+hbots server start
+hbots server status
+hbots server stop
+hbots server validate
+hbots server config
+hbots server service install
+hbots server start --foreground --home ./site -c ./site
 
 # 首次配对 admin、创建用户并签发 Token（明文只显示一次）
 hbots user pair-admin -c ./site --name admin
