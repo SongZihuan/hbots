@@ -1,4 +1,4 @@
-package auth_test
+package service_test
 
 import (
 	"database/sql"
@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/auth"
+	auth "github.com/SongZihuan/hbots/auth/service"
 	_ "modernc.org/sqlite"
 )
 
