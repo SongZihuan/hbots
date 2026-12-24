@@ -480,16 +480,16 @@ func validateServerURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	p, err := url.Parse(trimmed)
 	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" || p.Hostname() == "" {
-		return "", fmt.Errorf("无效的服务端地址 %q：必须为合法的 http:// 或 https:// 地址", raw)
+		return "", fmt.Errorf("无效的服务端地址：必须为合法的 http:// 或 https:// 地址")
 	}
 	if p.User != nil {
 		return "", fmt.Errorf("无效的服务端地址：不允许包含用户信息（userinfo）")
 	}
 	if p.RawQuery != "" || p.ForceQuery {
-		return "", fmt.Errorf("无效的服务端地址 %q：不允许包含查询参数（query）", raw)
+		return "", fmt.Errorf("无效的服务端地址：不允许包含查询参数（query）")
 	}
 	if p.Fragment != "" || p.RawFragment != "" || strings.Contains(trimmed, "#") {
-		return "", fmt.Errorf("无效的服务端地址 %q：不允许包含片段标识（fragment）", raw)
+		return "", fmt.Errorf("无效的服务端地址：不允许包含片段标识（fragment）")
 	}
 	return strings.TrimRight(trimmed, "/"), nil
 }
