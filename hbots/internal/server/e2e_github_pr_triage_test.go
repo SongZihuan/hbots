@@ -263,9 +263,8 @@ server:
 		Timeout: 10 * time.Second,
 	})
 	workbenchAPI := &tui.HTTPWorkbenchClient{
-		API:      adminAPI,
-		Token:    adminToken,
-		NotifyTo: "role:admin",
+		API:   adminAPI,
+		Token: adminToken,
 	}
 
 	// --- Branch 1: Checks fail & unresolved review threads -> bundled return to Bot ---
@@ -496,6 +495,7 @@ server:
 
 		ticket := waitPendingTicketForPR(t, workbenchAPI, 104)
 		waitAdminInboxMessage(t, workbenchAPI, "pr.triage.approval_required", 104)
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.approval_required", 104)
 		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", ticket.ID)
 
 		// Simulate force-push / new commit arriving on GitHub BEFORE admin clicks approve!

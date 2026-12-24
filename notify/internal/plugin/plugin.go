@@ -15,6 +15,7 @@ type Provider interface {
 	contract.Notifier
 	Run(ctx context.Context) error
 	List(ctx context.Context, userID, role string) (any, error)
+	ListInboxes(ctx context.Context, userID string, roles []string) (any, error)
 }
 
 type plugin struct{ provider Provider }
@@ -69,16 +70,21 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	if actor == "" {
 		return nil, fmt.Errorf("authenticated actor is required")
 	}
-	userID, role := actor, ""
-	if to != "" {
-		if r, ok := strings.CutPrefix(to, "role:"); ok {
-			if !contains(roles, r) {
-				return nil, fmt.Errorf("actor %q cannot pull role inbox %q", actor, r)
-			}
-			userID, role = "", r
-		} else if id := strings.TrimPrefix(to, "user:"); id != actor {
-			return nil, fmt.Errorf("actor %q cannot pull inbox %q", actor, to)
+	if to == "" {
+		items, err := s.provider.ListInboxes(ctx, actor, roles)
+		if err != nil {
+			return nil, err
 		}
+		return map[string]any{"messages": items}, nil
+	}
+	userID, role := actor, ""
+	if r, ok := strings.CutPrefix(to, "role:"); ok {
+		if !contains(roles, r) {
+			return nil, fmt.Errorf("actor %q cannot pull role inbox %q", actor, r)
+		}
+		userID, role = "", r
+	} else if id := strings.TrimPrefix(to, "user:"); id != actor {
+		return nil, fmt.Errorf("actor %q cannot pull inbox %q", actor, to)
 	}
 	items, err := s.provider.List(ctx, userID, role)
 	if err != nil {
@@ -112,7 +118,20 @@ func decodeRoles(raw string) []string {
 	if json.Unmarshal([]byte(raw), &roles) != nil {
 		return nil
 	}
-	return roles
+	seen := make(map[string]struct{}, len(roles))
+	out := make([]string, 0, len(roles))
+	for _, role := range roles {
+		role = strings.TrimSpace(role)
+		if role == "" {
+			continue
+		}
+		if _, ok := seen[role]; ok {
+			continue
+		}
+		seen[role] = struct{}{}
+		out = append(out, role)
+	}
+	return out
 }
 
 func contains(items []string, want string) bool {

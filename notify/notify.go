@@ -48,3 +48,7 @@ func (a providerAdapter) Run(ctx context.Context) error {
 func (a providerAdapter) List(ctx context.Context, userID, role string) (any, error) {
 	return a.svc.List(ctx, service.ListQuery{UserID: userID, Role: role})
 }
+
+func (a providerAdapter) ListInboxes(ctx context.Context, userID string, roles []string) (any, error) {
+	return a.svc.List(ctx, service.ListQuery{UserID: userID, Roles: roles})
+}

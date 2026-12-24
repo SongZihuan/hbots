@@ -57,11 +57,200 @@ func TestNewServiceAndNewPluginShareInbox(t *testing.T) {
 	}
 }
 
-type actorVars struct{ id string }
+func TestPullDefaultMergesUserAndRoleInboxes(t *testing.T) {
+	t.Parallel()
+
+	svc, err := notify.NewService(notify.Config{DBPath: filepath.Join(t.TempDir(), "notify.db")})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := notify.NewPlugin(svc).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	pull := reg.steps["notify.pull"]
+	ctx := context.Background()
+
+	deliveries := []struct {
+		to, kind string
+	}{
+		{"user:alice", "alice-1"},
+		{"role:ops", "ops-1"},
+		{"user:bob", "bob-1"},
+		{"role:admin", "admin-1"},
+		{"role:billing", "billing-1"},
+		{"user:alice", "alice-2"},
+		{"user:charlie", "charlie-1"},
+	}
+	for _, d := range deliveries {
+		if err := svc.Notify(ctx, d.to, d.kind, map[string]any{"k": d.kind}); err != nil {
+			t.Fatalf("Notify(%s, %s): %v", d.to, d.kind, err)
+		}
+	}
+
+	// Default pull (omitted, empty, whitespace) merges user:alice + role:ops + role:admin, sorted by seq and deduped.
+	for _, spec := range []contract.StepSpec{
+		{},
+		{Config: map[string]any{"to": ""}},
+		{Config: map[string]any{"to": "   "}},
+	} {
+		out, err := pull.Execute(ctx, spec, &contract.StepState{
+			Vars: actorVars{id: "alice", roles: `["ops", "admin", "ops"]`},
+		})
+		if err != nil {
+			t.Fatalf("default pull (%#v): %v", spec, err)
+		}
+		msgs, ok := out["messages"].([]notifysvc.Item)
+		if !ok {
+			t.Fatalf("messages type = %T", out["messages"])
+		}
+		gotKinds := make([]string, len(msgs))
+		for i, m := range msgs {
+			gotKinds[i] = m.Kind
+			if i > 0 && m.Seq <= msgs[i-1].Seq {
+				t.Fatalf("messages not strictly ordered by seq: %#v", msgs)
+			}
+		}
+		wantKinds := []string{"alice-1", "ops-1", "admin-1", "alice-2"}
+		if len(gotKinds) != len(wantKinds) {
+			t.Fatalf("default pull kinds = %#v, want %#v", gotKinds, wantKinds)
+		}
+		for i := range wantKinds {
+			if gotKinds[i] != wantKinds[i] {
+				t.Fatalf("default pull kinds = %#v, want %#v", gotKinds, wantKinds)
+			}
+		}
+	}
+
+	// User without roles only receives their own personal inbox.
+	out, err := pull.Execute(ctx, contract.StepSpec{}, &contract.StepState{
+		Vars: actorVars{id: "charlie"},
+	})
+	if err != nil {
+		t.Fatalf("charlie default pull: %v", err)
+	}
+	charlieMsgs, _ := out["messages"].([]notifysvc.Item)
+	if len(charlieMsgs) != 1 || charlieMsgs[0].Kind != "charlie-1" {
+		t.Fatalf("charlie messages = %#v", charlieMsgs)
+	}
+
+	// User whose ID equals a role name without holding that role must not receive shared role messages.
+	out, err = pull.Execute(ctx, contract.StepSpec{}, &contract.StepState{
+		Vars: actorVars{id: "ops"},
+	})
+	if err != nil {
+		t.Fatalf("ops-named user default pull: %v", err)
+	}
+	if opsUserMsgs, _ := out["messages"].([]notifysvc.Item); len(opsUserMsgs) != 0 {
+		t.Fatalf("ops-named user without ops role got %#v, want empty", opsUserMsgs)
+	}
+
+	// Explicit to preserves single-inbox query and authorization checks.
+	out, err = pull.Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:alice"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops", "admin"]`},
+	})
+	if err != nil {
+		t.Fatalf("explicit user pull: %v", err)
+	}
+	if msgs, _ := out["messages"].([]notifysvc.Item); len(msgs) != 2 || msgs[0].Kind != "alice-1" || msgs[1].Kind != "alice-2" {
+		t.Fatalf("explicit user pull = %#v", msgs)
+	}
+
+	out, err = pull.Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "role:admin"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops", "admin"]`},
+	})
+	if err != nil {
+		t.Fatalf("explicit role pull: %v", err)
+	}
+	if msgs, _ := out["messages"].([]notifysvc.Item); len(msgs) != 1 || msgs[0].Kind != "admin-1" {
+		t.Fatalf("explicit role pull = %#v", msgs)
+	}
+
+	if _, err := pull.Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:bob"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops", "admin"]`},
+	}); err == nil {
+		t.Fatal("expected explicit pull of another user inbox to fail")
+	}
+	if _, err := pull.Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "role:billing"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops", "admin"]`},
+	}); err == nil {
+		t.Fatal("expected explicit pull of unauthorized role inbox to fail")
+	}
+}
+
+func TestPullDefaultWithRoleResolverDoesNotLeakOtherUsers(t *testing.T) {
+	t.Parallel()
+
+	svc, err := notify.NewService(notify.Config{
+		DBPath: filepath.Join(t.TempDir(), "notify.db"),
+		RoleResolver: func(_ context.Context, role string) ([]string, error) {
+			switch role {
+			case "ops":
+				return []string{"alice", "carol"}, nil
+			case "admin":
+				return []string{"alice"}, nil
+			case "billing":
+				return []string{"carol"}, nil
+			default:
+				return nil, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := notify.NewPlugin(svc).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	pull := reg.steps["notify.pull"]
+	ctx := context.Background()
+
+	for _, d := range []struct{ to, kind string }{
+		{"user:alice", "alice-direct"},
+		{"role:ops", "ops-fanout"},
+		{"role:admin", "admin-fanout"},
+		{"role:billing", "billing-fanout"},
+		{"user:carol", "carol-direct"},
+	} {
+		if err := svc.Notify(ctx, d.to, d.kind, nil); err != nil {
+			t.Fatalf("Notify(%s, %s): %v", d.to, d.kind, err)
+		}
+	}
+
+	out, err := pull.Execute(ctx, contract.StepSpec{}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops", "admin"]`},
+	})
+	if err != nil {
+		t.Fatalf("alice default pull: %v", err)
+	}
+	msgs, _ := out["messages"].([]notifysvc.Item)
+	wantKinds := []string{"alice-direct", "ops-fanout", "admin-fanout"}
+	if len(msgs) != len(wantKinds) {
+		t.Fatalf("alice messages = %#v, want %v", msgs, wantKinds)
+	}
+	for i, want := range wantKinds {
+		if msgs[i].Kind != want || msgs[i].UserID != "alice" {
+			t.Fatalf("alice message[%d] = %#v, want kind=%q user_id=alice", i, msgs[i], want)
+		}
+		if i > 0 && msgs[i].Seq <= msgs[i-1].Seq {
+			t.Fatalf("messages not strictly ordered by seq: %#v", msgs)
+		}
+	}
+}
+
+type actorVars struct{ id, roles string }
 
 func (v actorVars) Get(_ context.Context, ns, key string) (string, error) {
 	if ns == "runner" && key == "actor_id" {
 		return v.id, nil
+	}
+	if ns == "runner" && key == "actor_roles" && v.roles != "" {
+		return v.roles, nil
 	}
 	return "", errString("missing")
 }

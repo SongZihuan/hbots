@@ -21,6 +21,7 @@ type Item struct {
 
 type ListQuery struct {
 	UserID, Role string
+	Roles        []string
 	SinceSeq     int64
 }
 
