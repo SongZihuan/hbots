@@ -411,3 +411,63 @@ def run(ctx, inputs, env):
 		}
 	}
 }
+
+func TestPipelineFacadeInspectValidateAndReload(t *testing.T) {
+	dir := t.TempDir()
+	pipesDir := filepath.Join(dir, "pipelines")
+	writeKernelPipelines(t, pipesDir)
+
+	inst, err := botgate.New(botgate.Config{
+		DBPath:          filepath.Join(dir, "botgate.db"),
+		WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+		PipelinesDir:    pipesDir,
+	})
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+	defer func() { _ = inst.Close() }()
+
+	pipes, err := inst.ListPipelines(context.Background())
+	if err != nil || len(pipes) != 3 || pipes[0].Name != "echo" || pipes[1].Name != "ping" || pipes[2].Name != "secret-ref" {
+		t.Fatalf("ListPipelines = %+v, %v", pipes, err)
+	}
+	p, err := inst.GetPipeline(context.Background(), "ping")
+	if err != nil || p.Name != "ping" || p.FileName != "ping.star" {
+		t.Fatalf("GetPipeline(ping) = %+v, %v", p, err)
+	}
+
+	// ValidatePipeline does not mutate runtime.
+	added := `pipeline(name = "added", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"added": True}
+`
+	parsed, err := botgate.ValidatePipeline("added.star", added)
+	if err != nil || parsed.Name != "added" {
+		t.Fatalf("ValidatePipeline = %+v, %v", parsed, err)
+	}
+
+	// Write new file and ReloadPipelines -> immediately queryable.
+	if err := os.WriteFile(filepath.Join(pipesDir, "added.star"), []byte(added), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.ReloadPipelines(); err != nil {
+		t.Fatalf("ReloadPipelines: %v", err)
+	}
+	res, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "added"})
+	if err != nil || res.Output["added"] != true {
+		t.Fatalf("Query(added) = %+v, %v", res, err)
+	}
+
+	// Duplicate pipeline name in another file fails ReloadPipelines while preserving active snapshot.
+	if err := os.WriteFile(filepath.Join(pipesDir, "dup.star"), []byte(added), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.ReloadPipelines(); err == nil {
+		t.Fatal("expected duplicate pipeline reload error")
+	}
+	if _, err := inst.GetPipeline(context.Background(), "added"); err != nil {
+		t.Fatalf("existing snapshot broken after failed reload: %v", err)
+	}
+}

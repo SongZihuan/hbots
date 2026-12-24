@@ -67,6 +67,9 @@ func (s *FSPipelineStore) Reload() error {
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", e.Name(), err)
 		}
+		if prev, dup := next[p.Name]; dup {
+			return fmt.Errorf("duplicate pipeline %q in %s and %s", p.Name, prev.FileName, e.Name())
+		}
 		next[p.Name] = p
 	}
 

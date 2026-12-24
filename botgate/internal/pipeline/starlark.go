@@ -165,6 +165,7 @@ func extractStagesFromAST(fileName, source string) ([]core.PipelineStage, error)
 	var (
 		stages     []core.PipelineStage
 		seenHelper bool
+		lastPos    syntax.Position
 	)
 	for _, stmt := range file.Stmts {
 		def, ok := stmt.(*syntax.DefStmt)
@@ -175,28 +176,30 @@ func extractStagesFromAST(fileName, source string) ([]core.PipelineStage, error)
 		switch {
 		case name == "guard" || strings.HasPrefix(name, "guard_"):
 			if seenHelper {
-				return nil, fmt.Errorf("%s: stage %q cannot appear after helper_* functions", fileName, name)
+				return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("stage %q cannot appear after helper_* functions", name)}
 			}
 			if len(stages)%2 != 0 {
-				return nil, fmt.Errorf("%s: expected run* stage after %q, got %q (stages must strictly alternate guard* -> run*)", fileName, stages[len(stages)-1].Name, name)
+				return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("expected run* stage after %q, got %q (stages must strictly alternate guard* -> run*)", stages[len(stages)-1].Name, name)}
 			}
 			stages = append(stages, core.PipelineStage{Name: name, Kind: core.StageGuard})
+			lastPos = def.Def
 		case name == "run" || strings.HasPrefix(name, "run_"):
 			if seenHelper {
-				return nil, fmt.Errorf("%s: stage %q cannot appear after helper_* functions", fileName, name)
+				return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("stage %q cannot appear after helper_* functions", name)}
 			}
 			if len(stages)%2 != 1 {
-				return nil, fmt.Errorf("%s: expected guard* stage before %q (stages must strictly alternate guard* -> run*)", fileName, name)
+				return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("expected guard* stage before %q (stages must strictly alternate guard* -> run*)", name)}
 			}
 			stages = append(stages, core.PipelineStage{Name: name, Kind: core.StageRun})
+			lastPos = def.Def
 		case strings.HasPrefix(name, "helper_"):
 			seenHelper = true
 		default:
-			return nil, fmt.Errorf("%s: top-level function %q must use prefix guard_, run_, or helper_ (or be named guard/run)", fileName, name)
+			return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("top-level function %q must use prefix guard_, run_, or helper_ (or be named guard/run)", name)}
 		}
 	}
 	if len(stages)%2 != 0 {
-		return nil, fmt.Errorf("%s: guard stage %q must be followed by a run* stage", fileName, stages[len(stages)-1].Name)
+		return nil, syntax.Error{Pos: lastPos, Msg: fmt.Sprintf("guard stage %q must be followed by a run* stage", stages[len(stages)-1].Name)}
 	}
 	return stages, nil
 }
