@@ -179,13 +179,7 @@ func resolveExecutablePath(exe, goos string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("解析可执行文件绝对路径失败: %w", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		if absResolved, aerr := filepath.Abs(resolved); aerr == nil {
-			return absResolved, nil
-		}
-		return resolved, nil
-	}
-	return abs, nil
+	return filepath.Clean(abs), nil
 }
 
 func isWindowsAbsPath(p string) bool {
