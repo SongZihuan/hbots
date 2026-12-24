@@ -43,6 +43,88 @@ func ResolveOps(configFlag, urlFlag, tokenFlag string) (string, string, string, 
 	return path, opsURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_OPS_TOKEN"), cfg.OpsToken), nil
 }
 
+// CheckWritable verifies that path can be parsed (if it already exists) and
+// that its parent directory can be created and written to before consuming
+// one-time credentials such as pairing codes.
+func CheckWritable(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return fmt.Errorf("客户端配置路径不能为空")
+	}
+	if strings.HasSuffix(path, string(os.PathSeparator)) {
+		return fmt.Errorf("客户端配置路径不能是目录：%s", path)
+	}
+	if info, err := os.Stat(path); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("客户端配置路径不能是目录：%s", path)
+		}
+		if _, err := Load(path); err != nil {
+			return fmt.Errorf("读取已有客户端配置失败：%w", err)
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			return fmt.Errorf("客户端配置文件不可写：%w", err)
+		}
+		_ = f.Close()
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("检查客户端配置文件失败：%w", err)
+	}
+
+	dir := filepath.Dir(path)
+	missing, err := missingAncestors(dir)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		defer func() {
+			for _, d := range missing {
+				_ = os.Remove(d)
+			}
+		}()
+		if err := os.MkdirAll(dir, dirMode); err != nil {
+			return fmt.Errorf("创建客户端配置目录失败：%w", err)
+		}
+	}
+
+	tmp, err := os.CreateTemp(dir, ".config-check-*.tmp")
+	if err != nil {
+		return fmt.Errorf("客户端配置目录不可写：%w", err)
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := tmp.Chmod(fileMode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("设置客户端配置临时文件权限失败：%w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭客户端配置临时文件失败：%w", err)
+	}
+	return nil
+}
+
+func missingAncestors(dir string) ([]string, error) {
+	var missing []string
+	cur := filepath.Clean(dir)
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("客户端配置父路径不是目录：%s", cur)
+			}
+			return missing, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("检查客户端配置目录失败：%w", err)
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return missing, nil
+		}
+		cur = parent
+	}
+}
+
 // SaveOps updates ops_url and ops_token atomically while preserving existing client fields.
 func SaveOps(path, opsURL, opsToken string) error {
 	cfg, err := loadOptional(path)
@@ -193,6 +275,9 @@ func checkPerms(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("客户端配置路径不能是目录：%s", path)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("客户端配置文件权限必须为 0600：%s", path)

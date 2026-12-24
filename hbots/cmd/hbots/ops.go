@@ -67,6 +67,9 @@ func newOpsCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if err := config.CheckWritable(cfgPath); err != nil {
+			return fmt.Errorf("配对前检查客户端配置路径失败（未消费配对码）：%w", err)
+		}
 		res, err := cl.Pair(c.Context(), code, pairName)
 		if err != nil {
 			return err
@@ -75,7 +78,16 @@ func newOpsCmd() *cobra.Command {
 			return fmt.Errorf("服务端未返回有效管理员 Token")
 		}
 		if err := config.SaveOps(cfgPath, opsURL, res.Token); err != nil {
-			return fmt.Errorf("保存客户端配置失败：%w", err)
+			return fmt.Errorf(
+				"服务端配对已成功，但写入本地配置文件失败（%s）：%w\n"+
+					"配对信息：user_id=%s name=%s token_id=%s\n"+
+					"请立即妥善保存管理员 Token（不会再次显示）：\n%s\n"+
+					"恢复指引：请手动将 ops_url（%s）与 ops_token 写入 %s（权限 0600），或通过环境变量 HBOTS_OPS_URL / HBOTS_OPS_TOKEN 使用。",
+				cfgPath, err,
+				res.User.ID, res.User.Name, res.TokenID,
+				res.Token,
+				opsURL, cfgPath,
+			)
 		}
 		_, _ = fmt.Fprintf(c.OutOrStdout(), "配对成功：user_id=%s name=%s token_id=%s\n已保存管理员凭据到 %s（权限 0600）\n", res.User.ID, res.User.Name, res.TokenID, cfgPath)
 		if res.RevokedOldTokens > 0 {
