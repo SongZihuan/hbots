@@ -589,3 +589,55 @@ func jobStatus(sched *cron.Service, name string) cron.JobStatus {
 	}
 	return cron.JobStatus{}
 }
+
+func TestDynamicRegisterSelfUnregisterAndTriggerToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.db")
+	var hits atomic.Int32
+	var sched *cron.Service
+	var err error
+	sched, err = cron.New(cron.Config{
+		DBPath: path,
+		Runner: func(_ context.Context, job cron.JobSpec) error {
+			n := hits.Add(1)
+			if n >= 2 {
+				return sched.Unregister(job.Name)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+
+	if tok := sched.TriggerToken(); tok == "" || !sched.VerifyTriggerToken(tok) || sched.VerifyTriggerToken("wrong") {
+		t.Fatalf("unexpected trigger token verification: tok=%q", tok)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+
+	if err := sched.Register(cron.JobSpec{
+		Name:      "dyn-job",
+		Interval:  20 * time.Millisecond,
+		Immediate: true,
+		Payload:   map[string]any{"pipeline": "demo"},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return hits.Load() >= 2 && jobStatus(sched, "dyn-job").Name == ""
+	})
+	before := hits.Load()
+	time.Sleep(80 * time.Millisecond)
+	if hits.Load() != before {
+		t.Fatalf("job kept firing after Unregister: before=%d after=%d", before, hits.Load())
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}

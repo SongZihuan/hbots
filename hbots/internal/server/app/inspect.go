@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 
@@ -72,7 +73,7 @@ func pipelineDecl(path, src string) (string, string, error) {
 		return starlark.None, nil
 	})
 	thread := &starlark.Thread{Name: "inspect:" + path, Print: func(*starlark.Thread, string) {}}
-	if _, err := starlark.ExecFileOptions(&syntax.FileOptions{}, thread, path, src, starlark.StringDict{"pipeline": pipelineFn}); err != nil {
+	if _, err := starlark.ExecFileOptions(&syntax.FileOptions{}, thread, path, src, starlark.StringDict{"pipeline": pipelineFn, "json": starlarkjson.Module}); err != nil {
 		return "", "", err
 	}
 	if name == "" {

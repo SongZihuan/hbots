@@ -5,6 +5,7 @@ package app
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,7 @@ type HTTPConfig struct {
 	Timeout          time.Duration             `koanf:"timeout"`
 	MaxResponseBytes int64                     `koanf:"max_response_bytes"`
 	Secrets          map[string]HTTPSecretRule `koanf:"secrets"`
+	Transport        http.RoundTripper         `koanf:"-"`
 }
 
 type HTTPSecretRule struct {

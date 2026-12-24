@@ -31,7 +31,7 @@ func TestNewServiceAndNewPluginShareScheduler(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = svc.Close() })
 
-	reg := &captureRegistrar{}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
 	p := cron.NewPlugin(svc)
 	if p.Name() != "cron" {
 		t.Fatalf("Name = %q", p.Name())
@@ -55,7 +55,7 @@ func TestNewServiceAndNewPluginShareScheduler(t *testing.T) {
 		t.Fatalf("background: %v", err)
 	}
 
-	out, err := reg.step.Execute(context.Background(), contract.StepSpec{Type: "cron.status"}, nil)
+	out, err := reg.steps["cron.status"].Execute(context.Background(), contract.StepSpec{Type: "cron.status"}, nil)
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -66,12 +66,12 @@ func TestNewServiceAndNewPluginShareScheduler(t *testing.T) {
 }
 
 type captureRegistrar struct {
-	step contract.StepExecutor
-	bg   func(context.Context, contract.Host) error
+	steps map[string]contract.StepExecutor
+	bg    func(context.Context, contract.Host) error
 }
 
 func (r *captureRegistrar) Host() contract.Host                                   { return nil }
-func (r *captureRegistrar) RegisterStep(exec contract.StepExecutor)               { r.step = exec }
+func (r *captureRegistrar) RegisterStep(exec contract.StepExecutor)               { r.steps[exec.Type()] = exec }
 func (r *captureRegistrar) RegisterVarProvider(string, contract.ValueProvider)    {}
 func (r *captureRegistrar) RegisterSecretProvider(string, contract.ValueProvider) {}
 func (r *captureRegistrar) AddBackground(_ string, fn func(context.Context, contract.Host) error) {

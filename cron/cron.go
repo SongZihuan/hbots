@@ -4,6 +4,7 @@ package cron
 
 import (
 	"context"
+	"time"
 
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron/internal/plugin"
@@ -39,3 +40,8 @@ type providerAdapter struct{ svc *service.Service }
 
 func (a providerAdapter) Run(ctx context.Context) error { return a.svc.Run(ctx) }
 func (a providerAdapter) Status() any                   { return a.svc.Status() }
+func (a providerAdapter) Register(name, schedule string, interval time.Duration, immediate bool, payload map[string]any) error {
+	return a.svc.Register(service.JobSpec{Name: name, Schedule: schedule, Interval: interval, Immediate: immediate, Payload: payload})
+}
+func (a providerAdapter) Unregister(name string) error          { return a.svc.Unregister(name) }
+func (a providerAdapter) VerifyTriggerToken(token string) bool  { return a.svc.VerifyTriggerToken(token) }
