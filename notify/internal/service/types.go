@@ -17,6 +17,8 @@ type Item struct {
 	Kind    string         `json:"kind"`
 	Payload map[string]any `json:"payload,omitempty"`
 	Read    bool           `json:"read"`
+
+	lead bool // first row of one Send; carries persistent-webhook delivery
 }
 
 type ListQuery struct {

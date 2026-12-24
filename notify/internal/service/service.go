@@ -20,6 +20,7 @@ type Service struct {
 	maxRetries   uint
 	retryInitial time.Duration
 	hooks        []WebhookConfig
+	key          []byte
 	resolve      RoleResolver
 	onFail       func(WebhookFailure)
 	mu           sync.Mutex
@@ -45,7 +46,12 @@ func Open(cfg Config) (*Service, error) {
 		hook.Headers = maps.Clone(hook.Headers)
 		hooks[i] = hook
 	}
-	return &Service{db: db, client: client, timeout: timeout, maxRetries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
+	key, err := deriveWebhookKey(cfg.WebhookKey)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Service{db: db, key: key, client: client, timeout: timeout, maxRetries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
 }
 
 func (s *Service) Close() error {
@@ -78,9 +84,10 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 		return err
 	}
 	stored, err := s.insert(ctx, to, kind, role, roleInbox, users, payload)
-	if err != nil || len(s.hooks) == 0 {
+	if err != nil || len(stored) == 0 || (len(s.hooks) == 0 && !s.hasDynamic(ctx, to)) {
 		return err
 	}
+	stored[0].lead = true
 	s.mu.Lock()
 	s.queue = append(s.queue, stored...)
 	s.mu.Unlock()

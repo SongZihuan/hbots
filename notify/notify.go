@@ -22,6 +22,21 @@ type Config = service.Config
 // WebhookConfig configures one outbound webhook destination.
 type WebhookConfig = service.WebhookConfig
 
+// WebhookInput creates or updates a persistent webhook.
+type WebhookInput = service.WebhookInput
+
+// WebhookInfo is the redacted view of a persistent webhook.
+type WebhookInfo = service.WebhookInfo
+
+// ErrWebhookNotFound is returned when a webhook id does not exist.
+var ErrWebhookNotFound = service.ErrWebhookNotFound
+
+// ErrWebhookKeyRequired is returned when saving a secret without an encryption key.
+var ErrWebhookKeyRequired = service.ErrWebhookKeyRequired
+
+// ValidateWebhookTarget validates and normalizes a webhook target.
+func ValidateWebhookTarget(target string) (string, error) { return service.ValidateTarget(target) }
+
 // NewService opens the notification and inbox service.
 func NewService(cfg Config) (*Service, error) {
 	return service.Open(cfg)
