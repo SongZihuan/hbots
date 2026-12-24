@@ -36,6 +36,13 @@ func TestNewServiceAndNewPluginShareStore(t *testing.T) {
 	if err := svc.Set("gh_token", "plain-secret"); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
+	sealed, err := secret.Seal(svc.PublicKey(), "sealed-secret")
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := svc.SetSealed("sealed_token", sealed); err != nil {
+		t.Fatalf("SetSealed: %v", err)
+	}
 
 	reg := &captureRegistrar{}
 	p := secret.NewPlugin(svc, "vault")
@@ -48,6 +55,10 @@ func TestNewServiceAndNewPluginShareStore(t *testing.T) {
 	got, err := reg.secrets.Get(context.Background(), "gh_token")
 	if err != nil || got != "plain-secret" {
 		t.Fatalf("Get = %q, %v", got, err)
+	}
+	gotSealed, err := reg.secrets.Get(context.Background(), "sealed_token")
+	if err != nil || gotSealed != "sealed-secret" {
+		t.Fatalf("Get sealed_token = %q, %v", gotSealed, err)
 	}
 }
 

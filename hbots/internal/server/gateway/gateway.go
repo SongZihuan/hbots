@@ -1,4 +1,4 @@
-// Package gateway serves the public BotGate HTTP API (/v1/command, /v1/query, /healthz) together with /mcp.
+// Package gateway serves the public BotGate HTTP API (/v1/command, /v1/query, /healthz), /mcp, and Ops HTTP endpoints (/v1/ops/*).
 package gateway
 
 import (
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
@@ -17,7 +18,7 @@ var startApp = func(a *app.App, ctx context.Context) error {
 	return a.Start(ctx)
 }
 
-// ServeApp starts the six-subsystem assembly and publishes /healthz, /v1/command, /v1/query, /v1/ops/pair, and /mcp.
+// ServeApp starts the six-subsystem assembly and publishes execution and Ops HTTP endpoints.
 func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	pm := NewPairManager()
 	if len(pair) > 0 && pair[0] != nil {
@@ -29,7 +30,7 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 3)
 	go func() { errCh <- startApp(hosted, runCtx) }()
 	if err := waitAppReady(runCtx, hosted, errCh); err != nil {
 		cancel()
@@ -41,6 +42,8 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	}
 	pm.BindAuth(hosted.Auth())
 	defer pm.BindAuth(nil)
+	opsAddr := strings.TrimSpace(cfg.Server.HTTP.OpsAddr)
+	ops := newOpsHandler(hosted.Auth(), hosted.Secrets(), Version, cfg.Server.HTTP.Addr, opsAddr, time.Now().UTC())
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -48,8 +51,11 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	rest := newRESTHandler(hosted.Gate())
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
-	mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 	mux.Handle("/mcp", mcp.New(hosted.Gate(), cfg.Kernel.PipelinesDir))
+	if opsAddr == "" {
+		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
+		mux.Handle("/v1/ops/", ops)
+	}
 	httpSrv := &http.Server{Addr: cfg.Server.HTTP.Addr, Handler: mux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout}
 	ln, err := net.Listen("tcp", cfg.Server.HTTP.Addr)
 	if err != nil {
@@ -57,25 +63,46 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 		_ = hosted.Stop(context.Background())
 		return err
 	}
-	go func() {
-		if serveErr := httpSrv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			errCh <- serveErr
+	servers, listeners := []*http.Server{httpSrv}, []net.Listener{ln}
+	if opsAddr != "" {
+		opsMux := http.NewServeMux()
+		opsMux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
+		opsMux.Handle("/v1/ops/", ops)
+		opsLn, opsErr := net.Listen("tcp", opsAddr)
+		if opsErr != nil {
+			_ = ln.Close()
+			cancel()
+			_ = hosted.Stop(context.Background())
+			return opsErr
 		}
-	}()
+		servers = append(servers, &http.Server{Addr: opsAddr, Handler: opsMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout})
+		listeners = append(listeners, opsLn)
+	}
+	for i := range servers {
+		go func(s *http.Server, l net.Listener) {
+			if serveErr := s.Serve(l); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				errCh <- serveErr
+			}
+		}(servers[i], listeners[i])
+	}
 	select {
 	case <-ctx.Done():
-		cancel()
-		runErr := <-errCh
-		stopErr := hosted.Stop(context.Background())
 		shutdownCtx, stop := context.WithTimeout(context.Background(), cfg.Server.HTTP.ShutdownTimeout)
 		defer stop()
-		_ = httpSrv.Shutdown(shutdownCtx)
+		for _, srv := range servers {
+			_ = srv.Shutdown(shutdownCtx)
+		}
+		cancel()
+		runErr, stopErr := <-errCh, hosted.Stop(context.Background())
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			return errors.Join(runErr, stopErr)
 		}
 		return stopErr
 	case err := <-errCh:
-		_ = httpSrv.Close()
+		cancel()
+		for _, srv := range servers {
+			_ = srv.Close()
+		}
 		_ = hosted.Stop(context.Background())
 		return err
 	}

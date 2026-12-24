@@ -32,6 +32,7 @@ type ServerConfig struct {
 
 type ListenConfig struct {
 	Addr              string        `koanf:"addr"`
+	OpsAddr           string        `koanf:"ops_addr"`
 	ReadHeaderTimeout time.Duration `koanf:"read_header_timeout"`
 	ShutdownTimeout   time.Duration `koanf:"shutdown_timeout"`
 }
@@ -153,6 +154,7 @@ func (c *Config) resolve(base string) error {
 	if strings.TrimSpace(c.Server.HTTP.Addr) == "" {
 		c.Server.HTTP.Addr = ":8080"
 	}
+	c.Server.HTTP.OpsAddr = strings.TrimSpace(c.Server.HTTP.OpsAddr)
 	if c.Server.HTTP.ReadHeaderTimeout <= 0 {
 		c.Server.HTTP.ReadHeaderTimeout = 10 * time.Second
 	}
