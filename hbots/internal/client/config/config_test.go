@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -555,8 +556,10 @@ func TestCheckPermsForOSWindowsSkipsPOSIXBits(t *testing.T) {
 	if err := checkPermsForOS(path, "windows"); err != nil {
 		t.Fatalf("checkPermsForOS(0644 file in 0755 dir, windows) = %v, want nil", err)
 	}
-	if err := checkPermsForOS(path, "linux"); err == nil || !strings.Contains(err.Error(), "0600") {
-		t.Fatalf("checkPermsForOS(0644 file, linux) = %v, want 0600 error", err)
+	if runtime.GOOS != "windows" {
+		if err := checkPermsForOS(path, "linux"); err == nil || !strings.Contains(err.Error(), "0600") {
+			t.Fatalf("checkPermsForOS(0644 file, linux) = %v, want 0600 error", err)
+		}
 	}
 
 	// Tight file with loose .hbots directory is skipped on Windows but rejected on Linux.
@@ -566,15 +569,17 @@ func TestCheckPermsForOSWindowsSkipsPOSIXBits(t *testing.T) {
 	if err := checkPermsForOS(path, "windows"); err != nil {
 		t.Fatalf("checkPermsForOS(0600 file in 0755 dir, windows) = %v, want nil", err)
 	}
-	if err := checkPermsForOS(path, "linux"); err == nil || !strings.Contains(err.Error(), "0700") {
-		t.Fatalf("checkPermsForOS(0755 dir, linux) = %v, want 0700 error", err)
-	}
+	if runtime.GOOS != "windows" {
+		if err := checkPermsForOS(path, "linux"); err == nil || !strings.Contains(err.Error(), "0700") {
+			t.Fatalf("checkPermsForOS(0755 dir, linux) = %v, want 0700 error", err)
+		}
 
-	// Tight file and tight .hbots directory pass on Linux.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkPermsForOS(path, "linux"); err != nil {
-		t.Fatalf("checkPermsForOS(0600 file in 0700 dir, linux) = %v, want nil", err)
+		// Tight file and tight .hbots directory pass on Linux.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkPermsForOS(path, "linux"); err != nil {
+			t.Fatalf("checkPermsForOS(0600 file in 0700 dir, linux) = %v, want nil", err)
+		}
 	}
 }
