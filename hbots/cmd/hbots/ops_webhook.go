@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
 )
+
+var webhookTestTimeout = 2 * time.Minute
 
 func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "webhook", Short: "远程管理出站 Webhook（set/list/delete/test）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
@@ -84,6 +87,15 @@ func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 		_, _ = fmt.Fprintf(c.OutOrStdout(), "Webhook %s 测试投递成功\n", whID)
 		return nil
 	})
+	runTest := test.RunE
+	test.RunE = func(c *cobra.Command, args []string) error {
+		if !c.Flags().Changed("timeout") {
+			prev := f.timeout
+			f.timeout = webhookTestTimeout
+			defer func() { f.timeout = prev }()
+		}
+		return runTest(c, args)
+	}
 	cmd.AddCommand(set, list, del, test)
 	return cmd
 }

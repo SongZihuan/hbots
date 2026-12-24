@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -35,9 +34,9 @@ func (h *opsHandler) withNotify(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.notify == nil {
 			writeOpsErr(w, http.StatusServiceUnavailable, "notify service unavailable")
-			return
+		} else {
+			next(w, r)
 		}
-		next(w, r)
 	}
 }
 
@@ -64,13 +63,18 @@ func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request)
 	if !decodeOpsJSON(w, r, &req) {
 		return
 	}
-	id := strings.TrimSpace(req.ID)
-	if pathID := strings.TrimSpace(r.PathValue("id")); pathID != "" {
+	id, updateOnly := strings.TrimSpace(req.ID), r.Method == http.MethodPut
+	if updateOnly {
+		pathID := strings.TrimSpace(r.PathValue("id"))
 		if id != "" && id != pathID {
 			writeOpsErr(w, http.StatusBadRequest, "webhook id in body does not match path")
 			return
 		}
 		id = pathID
+	} else if id == "" {
+		var buf [16]byte
+		_, _ = rand.Read(buf[:])
+		id = hex.EncodeToString(buf[:])
 	}
 	var hdrs map[string]string
 	if req.Headers != nil {
@@ -83,37 +87,18 @@ func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request)
 			hdrs[k] = v
 		}
 	}
-	var existing notify.WebhookInfo
-	existed := false
-	if id == "" {
-		var buf [16]byte
-		_, _ = rand.Read(buf[:])
-		id = hex.EncodeToString(buf[:])
-	} else if cur, err := h.notify.GetWebhook(r.Context(), id); err == nil {
-		existing, existed = cur, true
-	} else if !errors.Is(err, notify.ErrWebhookNotFound) {
-		writeOpsErr(w, http.StatusInternalServerError, "failed to load webhook")
-		return
+	in := notify.WebhookInput{
+		ID: id, Target: req.Target, URL: req.URL, Secret: req.Secret, ClearSecret: req.ClearSecret,
+		Headers: hdrs, Enabled: req.Enabled != nil && *req.Enabled, KeepEnabled: req.Enabled == nil, UpdateOnly: updateOnly,
 	}
-	enabled, target, rawURL := true, strings.TrimSpace(req.Target), strings.TrimSpace(req.URL)
-	if existed {
-		enabled = existing.Enabled
-		target = cmp.Or(target, existing.Target)
-		rawURL = cmp.Or(rawURL, existing.URL)
-	}
-	if req.Enabled != nil {
-		enabled = *req.Enabled
-	}
-	info, err := h.notify.UpsertWebhook(r.Context(), notify.WebhookInput{
-		ID: id, Target: target, URL: rawURL, Secret: req.Secret, ClearSecret: req.ClearSecret, Headers: hdrs, Enabled: enabled,
-	})
+	info, created, err := h.notify.SaveWebhook(r.Context(), in)
 	if err != nil {
 		writeWebhookErr(w, err, "save")
 		return
 	}
-	status := http.StatusCreated
-	if existed {
-		status = http.StatusOK
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
 	}
 	writeJSON(w, status, toWebhookDTO(info))
 }

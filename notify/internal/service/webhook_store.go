@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -30,15 +31,18 @@ var (
 
 const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, enabled, created_at, updated_at`
 
-// WebhookInput creates or updates a persistent webhook. On update, an empty
-// Secret keeps the stored secret; ClearSecret removes it. Nil Headers keeps
-// stored headers on update while a non-nil empty map clears them. Enabled is always applied.
+// WebhookInput creates or updates a persistent webhook. On update, empty
+// Target/URL/Secret or nil Headers keep stored values; ClearSecret removes the
+// secret and a non-nil empty Headers clears headers. KeepEnabled preserves the
+// stored Enabled state on update and defaults to true on create. UpdateOnly
+// returns ErrWebhookNotFound when the webhook does not exist.
 type WebhookInput struct {
-	ID, Target, URL string
-	Secret          string
-	ClearSecret     bool
-	Headers         map[string]string
-	Enabled         bool
+	ID, Target, URL         string
+	Secret                  string
+	ClearSecret             bool
+	Headers                 map[string]string
+	Enabled                 bool
+	KeepEnabled, UpdateOnly bool
 }
 
 // WebhookInfo is the redacted view of a webhook; it never carries secret material.
@@ -155,77 +159,96 @@ func (s *Service) queryWebhooks(ctx context.Context, where string, args ...any) 
 
 // UpsertWebhook creates or updates the webhook identified by in.ID.
 func (s *Service) UpsertWebhook(ctx context.Context, in WebhookInput) (WebhookInfo, error) {
+	info, _, err := s.SaveWebhook(ctx, in)
+	return info, err
+}
+
+// SaveWebhook creates or updates the webhook identified by in.ID, reporting whether it was newly created.
+func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo, bool, error) {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
-		return WebhookInfo{}, fmt.Errorf("webhook id is required")
-	}
-	target, err := ValidateTarget(in.Target)
-	if err != nil {
-		return WebhookInfo{}, err
-	}
-	u, err := url.Parse(strings.TrimSpace(in.URL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return WebhookInfo{}, fmt.Errorf("url must be a valid http:// or https:// URL with a host")
+		return WebhookInfo{}, false, fmt.Errorf("webhook id is required")
 	}
 	if in.Secret != "" {
 		if in.ClearSecret {
-			return WebhookInfo{}, fmt.Errorf("secret and clear_secret are mutually exclusive")
+			return WebhookInfo{}, false, fmt.Errorf("secret and clear_secret are mutually exclusive")
 		}
 		if len(s.key) == 0 {
-			return WebhookInfo{}, ErrWebhookKeyRequired
+			return WebhookInfo{}, false, ErrWebhookKeyRequired
 		}
 		if _, err := standardwebhooks.NewWebhook(in.Secret); err != nil {
-			return WebhookInfo{}, fmt.Errorf("secret: %w", err)
+			return WebhookInfo{}, false, fmt.Errorf("secret: %w", err)
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
-		return WebhookInfo{}, fmt.Errorf("notify closed")
+		return WebhookInfo{}, false, fmt.Errorf("notify closed")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return WebhookInfo{}, err
+		return WebhookInfo{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var ct, nonce []byte
-	var existingHeaders string
+	var existingTarget, existingURL, existingHeaders string
+	var existingEnabled bool
 	now, created := time.Now().Unix(), time.Now().Unix()
-	err = tx.QueryRowContext(ctx, `SELECT secret_ct, secret_nonce, headers_json, created_at FROM webhooks WHERE id = ?`, id).Scan(&ct, &nonce, &existingHeaders, &created)
+	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_json, enabled, created_at FROM webhooks WHERE id = ?`, id).
+		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeaders, &existingEnabled, &created)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return WebhookInfo{}, err
+		return WebhookInfo{}, false, err
+	}
+	existed := err == nil
+	if in.UpdateOnly && !existed {
+		return WebhookInfo{}, false, ErrWebhookNotFound
+	}
+	rawTarget, rawURL := strings.TrimSpace(in.Target), strings.TrimSpace(in.URL)
+	if existed {
+		rawTarget, rawURL = cmp.Or(rawTarget, existingTarget), cmp.Or(rawURL, existingURL)
+	}
+	target, err := ValidateTarget(rawTarget)
+	if err != nil {
+		return WebhookInfo{}, false, err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return WebhookInfo{}, false, fmt.Errorf("url must be a valid http:// or https:// URL with a host")
+	}
+	enabled := in.Enabled
+	if in.KeepEnabled {
+		enabled = !existed || existingEnabled
 	}
 	hdrs := in.Headers
-	if hdrs == nil {
-		if existingHeaders != "" {
-			if err := json.Unmarshal([]byte(existingHeaders), &hdrs); err != nil {
-				return WebhookInfo{}, err
-			}
-		} else {
-			hdrs = map[string]string{}
+	if hdrs == nil && existingHeaders != "" {
+		if err := json.Unmarshal([]byte(existingHeaders), &hdrs); err != nil {
+			return WebhookInfo{}, false, err
 		}
+	}
+	if hdrs == nil {
+		hdrs = map[string]string{}
 	}
 	headers, err := json.Marshal(hdrs)
 	if err != nil {
-		return WebhookInfo{}, err
+		return WebhookInfo{}, false, err
 	}
 	if in.ClearSecret {
 		ct, nonce = nil, nil
 	} else if in.Secret != "" {
 		if nonce, ct, err = s.seal(id, in.Secret); err != nil {
-			return WebhookInfo{}, err
+			return WebhookInfo{}, false, err
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_json=excluded.headers_json, enabled=excluded.enabled, updated_at=excluded.updated_at`,
-		id, target, u.String(), ct, nonce, string(headers), in.Enabled, created, now); err != nil {
-		return WebhookInfo{}, err
+		id, target, u.String(), ct, nonce, string(headers), enabled, created, now); err != nil {
+		return WebhookInfo{}, false, err
 	}
 	if err = tx.Commit(); err != nil {
-		return WebhookInfo{}, err
+		return WebhookInfo{}, false, err
 	}
-	return scanInfo(webhookRow{info: WebhookInfo{ID: id, Target: target, URL: u.String(), Enabled: in.Enabled,
-		CreatedAt: time.Unix(created, 0).UTC(), UpdatedAt: time.Unix(now, 0).UTC()}, ct: ct, headers: hdrs}), nil
+	return scanInfo(webhookRow{info: WebhookInfo{ID: id, Target: target, URL: u.String(), Enabled: enabled,
+		CreatedAt: time.Unix(created, 0).UTC(), UpdatedAt: time.Unix(now, 0).UTC()}, ct: ct, headers: hdrs}), !existed, nil
 }
 
 func scanInfo(r webhookRow) WebhookInfo {

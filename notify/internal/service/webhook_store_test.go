@@ -356,3 +356,93 @@ func TestWebhookUpdatePreservesOrClearsHeaders(t *testing.T) {
 		t.Fatalf("headers after clear = (%q, %q), want empty", gotAuth, gotEnv)
 	}
 }
+
+func TestWebhookTransactionalPartialUpdateAndUpdateOnly(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	ctx := context.Background()
+
+	// UpdateOnly on missing webhook (both full and partial payloads) returns ErrWebhookNotFound and creates nothing.
+	for _, in := range []notify.WebhookInput{
+		{ID: "missing-full", Target: "user:a", URL: "https://example.com/a", UpdateOnly: true},
+		{ID: "missing-partial", KeepEnabled: true, UpdateOnly: true},
+	} {
+		if _, created, err := svc.SaveWebhook(ctx, in); !errors.Is(err, notify.ErrWebhookNotFound) || created {
+			t.Fatalf("UpdateOnly(%s) = created=%t err=%v, want ErrWebhookNotFound", in.ID, created, err)
+		}
+	}
+	if list, err := svc.ListWebhooks(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("webhooks after UpdateOnly misses = %+v err=%v", list, err)
+	}
+
+	// KeepEnabled on create defaults enabled to true and reports created=true.
+	info, created, err := svc.SaveWebhook(ctx, notify.WebhookInput{
+		ID: "w1", Target: "user:a", URL: "https://example.com/v1", Secret: testSecret,
+		Headers: map[string]string{"X-A": "1"}, KeepEnabled: true,
+	})
+	if err != nil || !created || !info.Enabled || !info.HasSecret || strings.Join(info.HeaderNames, ",") != "X-A" {
+		t.Fatalf("create = %+v created=%t err=%v", info, created, err)
+	}
+
+	// Partial UpdateOnly omitting Target/URL/Secret/Headers/Enabled keeps all stored values.
+	got, created, err := svc.SaveWebhook(ctx, notify.WebhookInput{ID: "w1", KeepEnabled: true, UpdateOnly: true})
+	if err != nil || created || got.Target != "user:a" || got.URL != "https://example.com/v1" || !got.Enabled || !got.HasSecret || strings.Join(got.HeaderNames, ",") != "X-A" {
+		t.Fatalf("partial keep = %+v created=%t err=%v", got, created, err)
+	}
+
+	// Disable explicitly, then partially update URL -> stays disabled.
+	got, created, err = svc.SaveWebhook(ctx, notify.WebhookInput{ID: "w1", Enabled: false, UpdateOnly: true})
+	if err != nil || created || got.Enabled || got.URL != "https://example.com/v1" {
+		t.Fatalf("disable = %+v created=%t err=%v", got, created, err)
+	}
+	got, created, err = svc.SaveWebhook(ctx, notify.WebhookInput{ID: "w1", URL: "https://example.com/v2", KeepEnabled: true, UpdateOnly: true})
+	if err != nil || created || got.Enabled || got.URL != "https://example.com/v2" || got.Target != "user:a" || !got.HasSecret || strings.Join(got.HeaderNames, ",") != "X-A" {
+		t.Fatalf("update url keep disabled = %+v created=%t err=%v", got, created, err)
+	}
+}
+
+func TestWebhookConcurrentPartialUpdatesDoNotLoseFields(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	ctx := context.Background()
+
+	for i := range 20 {
+		id := "c" + string(rune('a'+i))
+		if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+			ID: id, Target: "user:orig", URL: "https://example.com/orig",
+			Headers: map[string]string{"X-Keep": "1"}, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		errs := make(chan error, 3)
+		updates := []notify.WebhookInput{
+			{ID: id, Target: "role:new", KeepEnabled: true, UpdateOnly: true},
+			{ID: id, URL: "https://example.com/new", KeepEnabled: true, UpdateOnly: true},
+			{ID: id, Enabled: false, UpdateOnly: true},
+		}
+		var wg sync.WaitGroup
+		for _, in := range updates {
+			wg.Add(1)
+			go func(in notify.WebhookInput) {
+				defer wg.Done()
+				<-start
+				_, _, err := svc.SaveWebhook(ctx, in)
+				errs <- err
+			}(in)
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("round %d concurrent SaveWebhook err: %v", i, err)
+			}
+		}
+		got, err := svc.GetWebhook(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Target != "role:new" || got.URL != "https://example.com/new" || got.Enabled || strings.Join(got.HeaderNames, ",") != "X-Keep" {
+			t.Fatalf("round %d lost concurrent update: %+v", i, got)
+		}
+	}
+}

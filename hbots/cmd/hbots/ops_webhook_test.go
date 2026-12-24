@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
@@ -167,5 +168,74 @@ func TestOpsWebhookCLIRejectsPlaintextSecretFlagAndInvalidInput(t *testing.T) {
 	helpOut, err := execute(t, "ops", "webhook", "--help")
 	if err != nil || !strings.Contains(helpOut, "远程管理出站 Webhook") {
 		t.Fatalf("webhook help err=%v out=%s", err, helpOut)
+	}
+}
+
+func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
+	if webhookTestTimeout < 90*time.Second {
+		t.Fatalf("default webhookTestTimeout = %s, want >= 90s", webhookTestTimeout)
+	}
+	origTimeout := webhookTestTimeout
+	t.Cleanup(func() { webhookTestTimeout = origTimeout })
+
+	var mu sync.Mutex
+	var delay time.Duration
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/ops/webhooks/wh1/test" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		d := delay
+		mu.Unlock()
+		select {
+		case <-time.After(d):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"wh1","ok":true}`))
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("HBOTS_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
+	t.Setenv("HBOTS_OPS_URL", srv.URL)
+	t.Setenv("HBOTS_OPS_TOKEN", "dummy")
+
+	setDelay := func(d time.Duration) {
+		mu.Lock()
+		delay = d
+		mu.Unlock()
+	}
+
+	// Without --timeout, webhook test uses webhookTestTimeout instead of the default 30s Ops timeout.
+	webhookTestTimeout = 80 * time.Millisecond
+	setDelay(400 * time.Millisecond)
+	start := time.Now()
+	if _, err := execute(t, "ops", "webhook", "test", "wh1"); err == nil {
+		t.Fatal("expected timeout error when server exceeds webhookTestTimeout")
+	}
+	if elapsed := time.Since(start); elapsed >= 350*time.Millisecond {
+		t.Fatalf("expected webhookTestTimeout (~80ms) to abort request, took %s", elapsed)
+	}
+
+	// Explicit --timeout longer than webhookTestTimeout is respected in both subcommand and parent positions.
+	webhookTestTimeout = 50 * time.Millisecond
+	setDelay(120 * time.Millisecond)
+	if out, err := execute(t, "ops", "webhook", "test", "--timeout", "500ms", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
+		t.Fatalf("subcommand --timeout 500ms failed: err=%v out=%s", err, out)
+	}
+	if out, err := execute(t, "ops", "--timeout", "500ms", "webhook", "test", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
+		t.Fatalf("parent --timeout 500ms failed: err=%v out=%s", err, out)
+	}
+
+	// Explicit --timeout shorter than the 2m default is also respected.
+	webhookTestTimeout = origTimeout
+	setDelay(400 * time.Millisecond)
+	start = time.Now()
+	if _, err := execute(t, "ops", "webhook", "test", "--timeout", "60ms", "wh1"); err == nil {
+		t.Fatal("expected timeout error for explicit --timeout 60ms")
+	}
+	if elapsed := time.Since(start); elapsed >= 350*time.Millisecond {
+		t.Fatalf("expected explicit --timeout 60ms to abort request, took %s", elapsed)
 	}
 }
