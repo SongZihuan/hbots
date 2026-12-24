@@ -283,3 +283,108 @@ func TestOpsWebhooksValidationAndKeyRequired(t *testing.T) {
 		t.Fatalf("nil notify = %d %s, want 503", rec503.Code, rec503.Body.String())
 	}
 }
+
+func TestOpsWebhooksPUTMissingReturns404AndPOSTExplicitID(t *testing.T) {
+	handler, token := setupOpsWebhookHarness(t, true)
+
+	// PUT on non-existent id returns 404 for both full and partial bodies without creating anything.
+	for _, tc := range []struct{ id, body string }{
+		{"missing-full", `{"target":"*","url":"https://example.com"}`},
+		{"missing-partial", `{"enabled":false}`},
+	} {
+		rec := doOpsHandlerReq(t, handler, http.MethodPut, "/v1/ops/webhooks/"+tc.id, token, tc.body)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "webhook not found") {
+			t.Fatalf("PUT %s = %d %s, want 404 webhook not found", tc.id, rec.Code, rec.Body.String())
+		}
+	}
+	listRec := doOpsHandlerReq(t, handler, http.MethodGet, "/v1/ops/webhooks", token, "")
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"webhooks":[]`) {
+		t.Fatalf("list after missing PUTs = %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// POST with explicit new id creates (201, enabled=true); subsequent POST updates (200) and keeps omitted fields.
+	createRec := doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/webhooks", token,
+		`{"id":"explicit-1","target":"user:bot-1","url":"https://example.com/v1","headers":{"X-Env":"prod"}}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST explicit create = %d %s, want 201", createRec.Code, createRec.Body.String())
+	}
+	var dto opsWebhookDTO
+	if err := json.Unmarshal(createRec.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.ID != "explicit-1" || !dto.Enabled || strings.Join(dto.HeaderNames, ",") != "X-Env" {
+		t.Fatalf("unexpected explicit create dto: %+v", dto)
+	}
+
+	updRec := doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/webhooks", token, `{"id":"explicit-1","enabled":false}`)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("POST explicit update = %d %s, want 200", updRec.Code, updRec.Body.String())
+	}
+	if err := json.Unmarshal(updRec.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.Enabled || dto.Target != "user:bot-1" || dto.URL != "https://example.com/v1" || strings.Join(dto.HeaderNames, ",") != "X-Env" {
+		t.Fatalf("POST explicit update lost fields: %+v", dto)
+	}
+}
+
+func TestOpsWebhooksConcurrentUpdatesPreserveFields(t *testing.T) {
+	handler, token := setupOpsWebhookHarness(t, true)
+
+	for i := range 15 {
+		id := "race-" + string(rune('a'+i))
+		createBody, _ := json.Marshal(map[string]any{
+			"id": id, "target": "user:orig", "url": "https://example.com/orig",
+			"headers": map[string]string{"X-Keep": "v"},
+		})
+		if rec := doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/webhooks", token, string(createBody)); rec.Code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", id, rec.Code, rec.Body.String())
+		}
+
+		start := make(chan struct{})
+		codes := make(chan int, 3)
+		reqs := []struct{ method, path, body string }{
+			{http.MethodPut, "/v1/ops/webhooks/" + id, `{"enabled":false}`},
+			{http.MethodPut, "/v1/ops/webhooks/" + id, `{"url":"https://example.com/new"}`},
+			{http.MethodPost, "/v1/ops/webhooks", `{"id":"` + id + `","target":"role:new"}`},
+		}
+		var wg sync.WaitGroup
+		for _, r := range reqs {
+			wg.Add(1)
+			go func(r struct{ method, path, body string }) {
+				defer wg.Done()
+				<-start
+				codes <- doOpsHandlerReq(t, handler, r.method, r.path, token, r.body).Code
+			}(r)
+		}
+		close(start)
+		wg.Wait()
+		close(codes)
+		for code := range codes {
+			if code != http.StatusOK {
+				t.Fatalf("round %d concurrent update status = %d, want 200", i, code)
+			}
+		}
+
+		listRec := doOpsHandlerReq(t, handler, http.MethodGet, "/v1/ops/webhooks", token, "")
+		var list struct {
+			Webhooks []opsWebhookDTO `json:"webhooks"`
+		}
+		if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		var found *opsWebhookDTO
+		for idx := range list.Webhooks {
+			if list.Webhooks[idx].ID == id {
+				found = &list.Webhooks[idx]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("round %d missing webhook %s", i, id)
+		}
+		if found.Enabled || found.Target != "role:new" || found.URL != "https://example.com/new" || strings.Join(found.HeaderNames, ",") != "X-Keep" {
+			t.Fatalf("round %d lost concurrent field: %+v", i, *found)
+		}
+	}
+}
