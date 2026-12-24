@@ -17,6 +17,7 @@ type Record struct {
 	ApproverRole string
 	Summary      string
 	DecidedBy    string
+	DecisionNote string
 	Snapshot     map[string]any
 }
 
@@ -92,7 +93,7 @@ func recordOut(item *Record) map[string]any {
 	if item == nil {
 		return nil
 	}
-	return map[string]any{"id": item.ID, "status": item.Status, "approver_role": item.ApproverRole, "summary": item.Summary, "snapshot": item.Snapshot, "decided_by": item.DecidedBy}
+	return map[string]any{"id": item.ID, "status": item.Status, "approver_role": item.ApproverRole, "summary": item.Summary, "snapshot": item.Snapshot, "decided_by": item.DecidedBy, "decision_note": item.DecisionNote}
 }
 
 func verifiedActor(ctx context.Context, state *contract.StepState) (string, []string) {

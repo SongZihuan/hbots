@@ -158,8 +158,41 @@ def run(ctx, inputs, env):
     pr_data = json.decode(pr_resp["body"])
     ctx.assert(type(pr_data) == "dict", "invalid pull request response")
 
+    current_sha = ""
+    head_obj = pr_data.get("head")
+    if type(head_obj) == "dict":
+        raw_sha = head_obj.get("sha", "")
+        if type(raw_sha) == "string":
+            current_sha = raw_sha.strip()
+
     if pr_data.get("merged", False) == True:
         merge_sha = pr_data.get("merge_commit_sha", "")
+        if head_sha != "" and current_sha != "" and current_sha != head_sha:
+            env.notify.send(
+                to = notify_to,
+                kind = "pr.triage.merged_different_sha",
+                payload = {
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                    "locked_head_sha": head_sha,
+                    "current_head_sha": current_sha,
+                    "merge_sha": merge_sha,
+                    "already_merged": True,
+                    "reason": "head_sha_changed",
+                },
+            )
+            helper_unregister_job(env, job_name)
+            return {
+                "action": "merged_different_sha",
+                "already_merged": True,
+                "repo": repo,
+                "pr_number": pr_number,
+                "locked_head_sha": head_sha,
+                "current_head_sha": current_sha,
+                "merge_sha": merge_sha,
+                "reason": "head_sha_changed",
+            }
         env.notify.send(
             to = notify_to,
             kind = "pr.triage.merged",
@@ -168,14 +201,14 @@ def run(ctx, inputs, env):
                 "pr_number": pr_number,
                 "head_sha": head_sha,
                 "merge_sha": merge_sha,
-                "auto_merged": True,
+                "auto_merged": False,
                 "already_merged": True,
             },
         )
         helper_unregister_job(env, job_name)
         return {
             "action": "merged",
-            "auto_merged": True,
+            "auto_merged": False,
             "already_merged": True,
             "repo": repo,
             "pr_number": pr_number,
@@ -247,10 +280,6 @@ def run(ctx, inputs, env):
         }
 
     # 4. 路径 (c)：Checks 全部通过且无未解决讨论，先核对 PR 当前 head_sha 未漂移
-    current_sha = ""
-    head_obj = pr_data.get("head")
-    if type(head_obj) == "dict":
-        current_sha = head_obj.get("sha", "")
     if current_sha != head_sha:
         reject_payload = {
             "repo": repo,
@@ -368,7 +397,7 @@ def run(ctx, inputs, env):
             "message": merge_data.get("message", "merge failed"),
         }
 
-    # 7. 高风险改动或触及敏感路径 -> 先查是否已有对应 (repo, pr_number, head_sha) 的审批工单（重试幂等）
+    # 7. 高风险改动或触及敏感路径 -> 仅检查是否存在待审批（pending）的同 (repo, pr_number, head_sha) 工单（重试幂等且不阻塞终态后重新发起审批）
     existing_ticket = helper_find_existing_ticket(env, repo, pr_number, head_sha)
     if existing_ticket != None:
         helper_unregister_job(env, job_name)
@@ -422,7 +451,7 @@ def helper_unregister_job(env, job_name):
         env.cron.unregister(name = job_name.strip())
 
 def helper_find_existing_ticket(env, repo, pr_number, head_sha):
-    listed = env.ticket.list(status = "", approver_role = "")
+    listed = env.ticket.list(status = "pending", approver_role = "")
     if type(listed) != "dict":
         return None
     tickets = listed.get("tickets", [])
@@ -430,6 +459,8 @@ def helper_find_existing_ticket(env, repo, pr_number, head_sha):
         return None
     for tk in tickets:
         if type(tk) != "dict":
+            continue
+        if tk.get("status", "") != "pending":
             continue
         snap = tk.get("snapshot")
         if type(snap) != "dict":

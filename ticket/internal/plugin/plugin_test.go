@@ -52,7 +52,7 @@ func TestNewPluginCreateListApproveReject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if approved["status"] != "approved" || approved["decided_by"] != "lead" {
+	if approved["status"] != "approved" || approved["decided_by"] != "lead" || approved["decision_note"] != "ok" {
 		t.Fatalf("approve = %#v", approved)
 	}
 	rejected, err := reg.steps["ticket.reject"].Execute(ctx, contract.StepSpec{Config: map[string]any{
@@ -60,8 +60,12 @@ func TestNewPluginCreateListApproveReject(t *testing.T) {
 	}}, &contract.StepState{
 		Vars: actorVars{id: "lead", roles: `["ops"]`},
 	})
-	if err != nil || rejected["status"] != "rejected" {
+	if err != nil || rejected["status"] != "rejected" || rejected["decision_note"] != "hold" {
 		t.Fatalf("reject = %#v, %v", rejected, err)
+	}
+	got, err := reg.steps["ticket.get"].Execute(ctx, contract.StepSpec{Config: map[string]any{"id": id}}, nil)
+	if err != nil || got["decision_note"] != "hold" {
+		t.Fatalf("get = %#v, %v", got, err)
 	}
 }
 
@@ -100,15 +104,15 @@ func (m *mockProvider) List(status, _ string) ([]plugin.Record, error) {
 	return out, nil
 }
 
-func (m *mockProvider) Approve(_ context.Context, id, actorID string, _ []string, _ string) (*plugin.Record, error) {
+func (m *mockProvider) Approve(_ context.Context, id, actorID string, _ []string, note string) (*plugin.Record, error) {
 	rec := m.items[id]
-	rec.Status, rec.DecidedBy = "approved", actorID
+	rec.Status, rec.DecidedBy, rec.DecisionNote = "approved", actorID, note
 	return rec, nil
 }
 
-func (m *mockProvider) Reject(_ context.Context, id, actorID string, _ []string, _ string) (*plugin.Record, error) {
+func (m *mockProvider) Reject(_ context.Context, id, actorID string, _ []string, note string) (*plugin.Record, error) {
 	rec := m.items[id]
-	rec.Status, rec.DecidedBy = "rejected", actorID
+	rec.Status, rec.DecidedBy, rec.DecisionNote = "rejected", actorID, note
 	return rec, nil
 }
 

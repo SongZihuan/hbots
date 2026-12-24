@@ -51,8 +51,12 @@ func TestNewServiceAndNewPluginShareStore(t *testing.T) {
 	}}, &contract.StepState{
 		Vars: actorVars{id: "lead", roles: `["ops"]`},
 	})
-	if err != nil || approved["status"] != ticketsvc.StatusApproved {
+	if err != nil || approved["status"] != ticketsvc.StatusApproved || approved["decision_note"] != "ok" {
 		t.Fatalf("approve = %#v, %v", approved, err)
+	}
+	gotPlugin, err := reg.steps["ticket.get"].Execute(ctx, contract.StepSpec{Config: map[string]any{"id": id}}, nil)
+	if err != nil || gotPlugin["decision_note"] != "ok" {
+		t.Fatalf("plugin get = %#v, %v", gotPlugin, err)
 	}
 }
 

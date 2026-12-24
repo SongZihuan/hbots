@@ -28,6 +28,7 @@ DEFAULT_API_BASE_URL = "https://api.github.com"
 DEFAULT_MERGE_METHOD = "squash"
 DEFAULT_APPROVAL_TIMEOUT = "24h"
 DEFAULT_APPROVER_ROLE = "admin"
+DEFAULT_REJECTION_REASON = "approval rejected"
 
 def guard(ctx, inputs, env):
     if inputs.get("manual", False):
@@ -142,9 +143,13 @@ def run(ctx, inputs, env):
     if decision == "":
         decision = ev.get("status", "")
     if decision != "approved":
-        reason = ev.get("reason", "")
-        if reason == "":
+        reason = ev.get("decision_note", "")
+        if type(reason) != "string" or reason.strip() == "":
+            reason = ev.get("reason", "")
+        if type(reason) != "string" or reason.strip() == "":
             reason = ev.get("note", "")
+        if type(reason) != "string" or reason.strip() == "":
+            reason = DEFAULT_REJECTION_REASON
         env.notify.send(
             to = notify_to,
             kind = "pr.triage.approval_rejected",

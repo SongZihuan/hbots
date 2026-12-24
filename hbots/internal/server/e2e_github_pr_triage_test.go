@@ -753,13 +753,54 @@ server:
 
 		msg := waitBotInboxMessage(t, botMCP, "pr.triage.merged", 108, testGitHubToken)
 		payload, _ := msg["payload"].(map[string]any)
-		if payload["already_merged"] != true || payload["merge_sha"] != "merged-sha-108" {
+		if payload["already_merged"] != true || payload["auto_merged"] != false || payload["merge_sha"] != "merged-sha-108" || payload["head_sha"] != "sha-merged-108" {
 			t.Fatalf("unexpected already-merged receipt: %#v", payload)
 		}
 		if got := gh.mergeCalls(testRepo, 108); len(got) != 0 {
 			t.Fatalf("already-merged PR retry MUST NOT call merge API again, got %#v", got)
 		}
 		assertNoBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 108)
+
+		// Already-merged PR whose current head.sha differs from the locked head_sha (force-pushed
+		// and merged a different commit) MUST NOT emit pr.triage.merged; it must emit
+		// pr.triage.merged_different_sha with both locked_head_sha and current_head_sha.
+		gh.setPR(testRepo, 115, &mockPR{
+			Number:         115,
+			Title:          "docs: force-pushed and merged different sha",
+			HeadSHA:        "sha-merged-other-115",
+			CheckHeadSHA:   "sha-locked-115",
+			State:          "closed",
+			Merged:         true,
+			MergeCommitSHA: "merged-other-115",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "README.md", Additions: 2, Deletions: 1, Changes: 3},
+			},
+		})
+
+		botMCP.callTool(t, "cmd", "github.pr.submit", map[string]any{
+			"repo":          testRepo,
+			"pr_number":     115,
+			"head_sha":      "sha-locked-115",
+			"api_base_url":  gh.server.URL,
+			"poll_interval": "40ms",
+		})
+
+		diffMsg := waitBotInboxMessage(t, botMCP, "pr.triage.merged_different_sha", 115, testGitHubToken)
+		diffPayload, _ := diffMsg["payload"].(map[string]any)
+		if diffPayload["locked_head_sha"] != "sha-locked-115" ||
+			diffPayload["current_head_sha"] != "sha-merged-other-115" ||
+			diffPayload["merge_sha"] != "merged-other-115" ||
+			diffPayload["already_merged"] != true ||
+			diffPayload["reason"] != "head_sha_changed" {
+			t.Fatalf("unexpected merged_different_sha receipt: %#v", diffPayload)
+		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merged", 115)
+		if got := gh.mergeCalls(testRepo, 115); len(got) != 0 {
+			t.Fatalf("merged-different-sha PR MUST NOT call merge API, got %#v", got)
+		}
 
 		// Closed (unmerged) PR should emit pr.triage.closed and unregister without merge attempts.
 		gh.setPR(testRepo, 109, &mockPR{
@@ -846,14 +887,48 @@ server:
 			t.Fatalf("unexpected idempotent poll output: %#v", pollRes.Output)
 		}
 
-		// Verify strictly one ticket exists for PR #110.
+		// Verify strictly one ticket exists for PR #110 while pending.
 		if got := countTicketsForPR(t, adminAPI, testRepo, 110, "sha-high-retry-110"); got != 1 {
 			t.Fatalf("ticket count for PR #110 = %d, want 1", got)
 		}
-		if _, err := workbenchAPI.RejectTicket(context.Background(), ticket.ID, "cleanup"); err != nil {
+		// Reject the first ticket (terminal state). Subsequent re-submission / poll for the
+		// same (repo, pr_number, head_sha) MUST NOT be blocked by the terminal ticket and
+		// must create a fresh pending approval ticket + trigger github.pr.approval_merge.
+		if _, err := workbenchAPI.RejectTicket(context.Background(), ticket.ID, "initial rejection"); err != nil {
 			t.Fatalf("RejectTicket(PR #110): %v", err)
 		}
 		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", ticket.ID)
+		waitBotInboxMessage(t, botMCP, "pr.triage.approval_rejected", 110, testGitHubToken)
+
+		botMCP.callTool(t, "cmd", "github.pr.submit", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            110,
+			"head_sha":             "sha-high-retry-110",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"sensitive_paths":      []string{"auth/"},
+			"poll_interval":        "40ms",
+		})
+		ticket2 := waitPendingTicketForPR(t, workbenchAPI, 110)
+		if ticket2.ID == ticket.ID {
+			t.Fatalf("expected a fresh ticket after prior terminal rejection, got same id %s", ticket2.ID)
+		}
+		if got := countTicketsForPR(t, adminAPI, testRepo, 110, "sha-high-retry-110"); got != 2 {
+			t.Fatalf("ticket count for PR #110 after recovery = %d, want 2", got)
+		}
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", ticket2.ID)
+
+		if _, err := workbenchAPI.ApproveTicket(context.Background(), ticket2.ID, "recovered and approved"); err != nil {
+			t.Fatalf("ApproveTicket(PR #110 recovery): %v", err)
+		}
+		mergedMsg := waitBotInboxMessage(t, botMCP, "pr.triage.merged", 110, testGitHubToken)
+		mergedPayload, _ := mergedMsg["payload"].(map[string]any)
+		if mergedPayload["ticket_id"] != ticket2.ID || mergedPayload["auto_merged"] != false {
+			t.Fatalf("unexpected recovery merge receipt: %#v", mergedPayload)
+		}
+		if got := gh.mergeCalls(testRepo, 110); len(got) != 1 || got[0] != "sha-high-retry-110" {
+			t.Fatalf("merge calls for PR #110 = %#v, want [sha-high-retry-110]", got)
+		}
 	})
 
 	// --- Branch 5c: Enterprise /api/v3 automatically maps GraphQL endpoint to /api/graphql ---
@@ -928,7 +1003,7 @@ server:
 		tkApprove := waitPendingTicketForPR(t, workbenchAPI, 112)
 		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tkApprove.ID)
 
-		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkApprove.ID, "approved", "ops-admin")
+		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkApprove.ID, "approved", "ops-admin", "")
 		resApprove, err := workbenchAPI.ApproveTicket(context.Background(), tkApprove.ID, "retry-approve")
 		if err != nil {
 			t.Fatalf("idempotent ApproveTicket retry failed: %v", err)
@@ -975,7 +1050,7 @@ server:
 		tkReject := waitPendingTicketForPR(t, workbenchAPI, 113)
 		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tkReject.ID)
 
-		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkReject.ID, "rejected", "ops-admin")
+		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkReject.ID, "rejected", "ops-admin", "")
 		resReject, err := workbenchAPI.RejectTicket(context.Background(), tkReject.ID, "retry-reject")
 		if err != nil {
 			t.Fatalf("idempotent RejectTicket retry failed: %v", err)
@@ -1018,7 +1093,7 @@ server:
 		tkTimeout := waitPendingTicketForPR(t, workbenchAPI, 114)
 		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tkTimeout.ID)
 
-		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkTimeout.ID, "approved", "ops-admin")
+		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkTimeout.ID, "approved", "ops-admin", "")
 		msgTimeoutMerge := waitBotInboxMessage(t, botMCP, "pr.triage.merged", 114, testGitHubToken)
 		payloadTimeoutMerge, _ := msgTimeoutMerge["payload"].(map[string]any)
 		if payloadTimeoutMerge["ticket_id"] != tkTimeout.ID || payloadTimeoutMerge["auto_merged"] != false {
@@ -1027,6 +1102,46 @@ server:
 		assertNoBotInboxMessage(t, botMCP, "pr.triage.approval_timeout", 114)
 		if got := gh.mergeCalls(testRepo, 114); len(got) != 1 || got[0] != "sha-timeout-recheck-114" {
 			t.Fatalf("merge calls for PR #114 = %#v, want [sha-timeout-recheck-114]", got)
+		}
+
+		// 4) Timeout branch in github.pr.approval_merge re-checks ticket.get for a rejected
+		//    ticket and preserves the approver's decision_note as reason/note in the receipt.
+		gh.setPR(testRepo, 116, &mockPR{
+			Number:  116,
+			Title:   "feat(auth): timeout recheck preserves rejection reason",
+			HeadSHA: "sha-timeout-reject-116",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "auth/timeout_reject.go", Additions: 8, Deletions: 2, Changes: 10},
+			},
+		})
+		botMCP.callTool(t, "cmd", "github.pr.submit", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            116,
+			"head_sha":             "sha-timeout-reject-116",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"sensitive_paths":      []string{"auth/"},
+			"approval_timeout":     "250ms",
+			"poll_interval":        "40ms",
+		})
+		tkTimeoutReject := waitPendingTicketForPR(t, workbenchAPI, 116)
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tkTimeoutReject.ID)
+
+		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tkTimeoutReject.ID, "rejected", "ops-admin", "missing threat model review")
+		msgTimeoutReject := waitBotInboxMessage(t, botMCP, "pr.triage.approval_rejected", 116, testGitHubToken)
+		payloadTimeoutReject, _ := msgTimeoutReject["payload"].(map[string]any)
+		if payloadTimeoutReject["ticket_id"] != tkTimeoutReject.ID ||
+			payloadTimeoutReject["decided_by"] != "ops-admin" ||
+			payloadTimeoutReject["reason"] != "missing threat model review" ||
+			payloadTimeoutReject["note"] != "missing threat model review" {
+			t.Fatalf("unexpected timeout-recheck rejection receipt: %#v", payloadTimeoutReject)
+		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.approval_timeout", 116)
+		if got := gh.mergeCalls(testRepo, 116); len(got) != 0 {
+			t.Fatalf("rejected PR #116 MUST NOT merge, got %#v", got)
 		}
 	})
 }
@@ -1072,6 +1187,7 @@ type mockPR struct {
 	Number             int
 	Title              string
 	HeadSHA            string
+	CheckHeadSHA       string
 	State              string
 	Merged             bool
 	MergeCommitSHA     string
@@ -1193,7 +1309,7 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		var pr *mockPR
 		for k, candidate := range m.prs {
-			if strings.HasPrefix(k, repo+"#") && candidate.HeadSHA == sha {
+			if strings.HasPrefix(k, repo+"#") && (candidate.HeadSHA == sha || candidate.CheckHeadSHA == sha) {
 				pr = candidate
 				break
 			}
@@ -1613,14 +1729,14 @@ func countTicketsForPR(t *testing.T, adminAPI *httpapi.Client, repo string, prNu
 	return count
 }
 
-func forceTicketStatusInDB(t *testing.T, ticketDBPath, ticketID, status, decidedBy string) {
+func forceTicketStatusInDB(t *testing.T, ticketDBPath, ticketID, status, decidedBy, decisionNote string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", ticketDBPath)
 	if err != nil {
 		t.Fatalf("open ticket db: %v", err)
 	}
 	defer func() { _ = db.Close() }()
-	res, err := db.Exec(`UPDATE tickets SET status = ?, decided_by = ? WHERE id = ?`, status, decidedBy, ticketID)
+	res, err := db.Exec(`UPDATE tickets SET status = ?, decided_by = ?, decision_note = ? WHERE id = ?`, status, decidedBy, decisionNote, ticketID)
 	if err != nil {
 		t.Fatalf("update ticket %s status to %s: %v", ticketID, status, err)
 	}
