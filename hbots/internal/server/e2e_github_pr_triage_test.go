@@ -1490,6 +1490,259 @@ server:
 			t.Fatalf("PR #119 MUST NOT merge after rejecting newer ticket, got %#v", got)
 		}
 	})
+
+	// --- Branch 5f: Concurrent merge TOCTOU recheck (PUT /merge 405/409 -> re-GET /pulls/{n}) ---
+	t.Run("branch5f_concurrent_merge_405_recheck_no_false_failure", func(t *testing.T) {
+		// (a) github.pr.poll low-risk auto-merge hits 405 "Pull Request is already merged",
+		//     rechecks GET /pulls/121 -> merged=true with same head_sha -> returns already_merged
+		//     without emitting pr.triage.merge_failed.
+		gh.setPR(testRepo, 121, &mockPR{
+			Number:                 121,
+			Title:                  "docs: concurrent auto-merge already merged",
+			HeadSHA:                "sha-race-low-121",
+			ConcurrentMergeOnPut:   http.StatusMethodNotAllowed,
+			ConcurrentMergeMessage: "Pull Request is already merged",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "docs/race.md", Additions: 3, Deletions: 1, Changes: 4},
+			},
+		})
+		resp121, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            121,
+			"head_sha":             "sha-race-low-121",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 50,
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		})
+		if err != nil {
+			t.Fatalf("github.pr.poll(PR #121): %v", err)
+		}
+		var poll121 struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := resp121.Decode(&poll121); err != nil {
+			t.Fatalf("decode poll output(PR #121): %v", err)
+		}
+		if poll121.Output["action"] != "already_merged" ||
+			poll121.Output["merged"] != true ||
+			poll121.Output["head_sha"] != "sha-race-low-121" ||
+			poll121.Output["merge_sha"] != "merged-sha-race-low-121" {
+			t.Fatalf("unexpected concurrent auto-merge output(PR #121): %#v", poll121.Output)
+		}
+		if got := gh.prGetCount(testRepo, 121); got != 2 {
+			t.Fatalf("PR #121 GET count = %d, want 2 (initial GET + post-405 recheck GET)", got)
+		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 121)
+
+		// (b) github.pr.approval_merge hits 405 "Pull Request is already merged" after approval,
+		//     rechecks GET /pulls/122 -> merged=true with same head_sha -> exits cleanly without
+		//     emitting pr.triage.merge_failed.
+		gh.setPR(testRepo, 122, &mockPR{
+			Number:                 122,
+			Title:                  "feat(auth): concurrent approval_merge already merged",
+			HeadSHA:                "sha-race-approval-122",
+			ConcurrentMergeOnPut:   http.StatusMethodNotAllowed,
+			ConcurrentMergeMessage: "Pull Request is already merged",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "auth/race_approval.go", Additions: 10, Deletions: 2, Changes: 12},
+			},
+		})
+		if _, err := adminAPI.Command(context.Background(), "github.pr.approval_merge", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            122,
+			"head_sha":             "sha-race-approval-122",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"approval_timeout":     "24h",
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		}); err != nil {
+			t.Fatalf("start github.pr.approval_merge(PR #122): %v", err)
+		}
+		tk122 := waitPendingTicketForPR(t, workbenchAPI, 122)
+		runID122 := waitForEventWatchRunID(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk122.ID)
+		if _, err := workbenchAPI.ApproveTicket(context.Background(), tk122.ID, "approve concurrent merge"); err != nil {
+			t.Fatalf("ApproveTicket(PR #122): %v", err)
+		}
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", tk122.ID)
+		waitForRunCompleted(t, cfg.Kernel.DBPath, runID122)
+		if got := gh.mergeCalls(testRepo, 122); len(got) != 1 || got[0] != "sha-race-approval-122" {
+			t.Fatalf("merge calls for PR #122 = %#v, want [sha-race-approval-122]", got)
+		}
+		if got := gh.prGetCount(testRepo, 122); got != 2 {
+			t.Fatalf("PR #122 GET count = %d, want 2 (pre-merge GET + post-405 recheck GET)", got)
+		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 122)
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merged", 122)
+
+		// (c) github.pr.poll approved-ticket direct merge hits 405 "Pull Request is already merged",
+		//     rechecks GET /pulls/123 -> merged=true with same head_sha -> returns already_merged
+		//     without emitting pr.triage.merge_failed.
+		gh.setPR(testRepo, 123, &mockPR{
+			Number:                 123,
+			Title:                  "feat(auth): concurrent poll approved direct merge already merged",
+			HeadSHA:                "sha-race-poll-approved-123",
+			ConcurrentMergeOnPut:   http.StatusMethodNotAllowed,
+			ConcurrentMergeMessage: "Pull Request is already merged",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "auth/race_poll_approved.go", Additions: 10, Deletions: 2, Changes: 12},
+			},
+		})
+		if _, err := adminAPI.Command(context.Background(), "github.pr.approval_merge", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            123,
+			"head_sha":             "sha-race-poll-approved-123",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"approval_timeout":     "150ms",
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		}); err != nil {
+			t.Fatalf("start github.pr.approval_merge(PR #123): %v", err)
+		}
+		waitBotInboxMessage(t, botMCP, "pr.triage.approval_timeout", 123, testGitHubToken)
+		waitForApprovalMergeCompleted(t, cfg.Kernel.DBPath, "sha-race-poll-approved-123")
+		tk123 := waitPendingTicketForPR(t, workbenchAPI, 123)
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", tk123.ID)
+		if _, err := workbenchAPI.ApproveTicket(context.Background(), tk123.ID, "late approve before poll race"); err != nil {
+			t.Fatalf("ApproveTicket(PR #123): %v", err)
+		}
+		resp123, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            123,
+			"head_sha":             "sha-race-poll-approved-123",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"sensitive_paths":      []string{"auth/"},
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		})
+		if err != nil {
+			t.Fatalf("github.pr.poll(PR #123): %v", err)
+		}
+		var poll123 struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := resp123.Decode(&poll123); err != nil {
+			t.Fatalf("decode poll output(PR #123): %v", err)
+		}
+		if poll123.Output["action"] != "already_merged" ||
+			poll123.Output["merged"] != true ||
+			poll123.Output["ticket_id"] != tk123.ID ||
+			poll123.Output["merge_sha"] != "merged-sha-race-poll-approved-123" {
+			t.Fatalf("unexpected concurrent approved-poll output(PR #123): %#v", poll123.Output)
+		}
+		if got := gh.prGetCount(testRepo, 123); got != 2 {
+			t.Fatalf("PR #123 GET count = %d, want 2 (initial GET + post-405 recheck GET)", got)
+		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 123)
+
+		// (d) PUT /merge returns 409 and recheck GET sees merged=true with a different head.sha ->
+		//     reports head_changed (merged_different_sha) rather than merge_failed.
+		gh.setPR(testRepo, 124, &mockPR{
+			Number:                  124,
+			Title:                   "docs: concurrent merge with drifted sha",
+			HeadSHA:                 "sha-race-locked-124",
+			ConcurrentMergeOnPut:    http.StatusConflict,
+			ConcurrentMergeMessage:  "Head branch was modified",
+			ConcurrentMergedHeadSHA: "sha-race-other-124",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "docs/drift_race.md", Additions: 2, Deletions: 1, Changes: 3},
+			},
+		})
+		resp124, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            124,
+			"head_sha":             "sha-race-locked-124",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 50,
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		})
+		if err != nil {
+			t.Fatalf("github.pr.poll(PR #124): %v", err)
+		}
+		var poll124 struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := resp124.Decode(&poll124); err != nil {
+			t.Fatalf("decode poll output(PR #124): %v", err)
+		}
+		if poll124.Output["action"] != "head_changed" ||
+			poll124.Output["reason"] != "head_changed" ||
+			poll124.Output["current_head_sha"] != "sha-race-other-124" {
+			t.Fatalf("unexpected head_changed recheck output(PR #124): %#v", poll124.Output)
+		}
+		diff124 := waitBotInboxMessage(t, botMCP, "pr.triage.merged_different_sha", 124, testGitHubToken)
+		diff124Payload, _ := diff124["payload"].(map[string]any)
+		if diff124Payload["reason"] != "head_changed" || diff124Payload["current_head_sha"] != "sha-race-other-124" {
+			t.Fatalf("unexpected head_changed receipt(PR #124): %#v", diff124Payload)
+		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 124)
+
+		// (e) Genuine merge failure (405 + recheck GET confirms merged=false) still emits merge_failed.
+		gh.setPR(testRepo, 125, &mockPR{
+			Number:           125,
+			Title:            "docs: genuine merge failure",
+			HeadSHA:          "sha-real-fail-125",
+			FailMergeStatus:  http.StatusMethodNotAllowed,
+			FailMergeMessage: "Pull Request is not mergeable",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "docs/fail.md", Additions: 2, Deletions: 1, Changes: 3},
+			},
+		})
+		resp125, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            125,
+			"head_sha":             "sha-real-fail-125",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 50,
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		})
+		if err != nil {
+			t.Fatalf("github.pr.poll(PR #125): %v", err)
+		}
+		var poll125 struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := resp125.Decode(&poll125); err != nil {
+			t.Fatalf("decode poll output(PR #125): %v", err)
+		}
+		if poll125.Output["action"] != "merge_failed" {
+			t.Fatalf("unexpected genuine merge_failed output(PR #125): %#v", poll125.Output)
+		}
+		if got := gh.prGetCount(testRepo, 125); got != 2 {
+			t.Fatalf("PR #125 GET count = %d, want 2 (initial GET + post-405 recheck GET)", got)
+		}
+		fail125 := waitBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 125, testGitHubToken)
+		fail125Payload, _ := fail125["payload"].(map[string]any)
+		if intOf(fail125Payload["http_status"]) != http.StatusMethodNotAllowed {
+			t.Fatalf("unexpected genuine merge_failed receipt(PR #125): %#v", fail125Payload)
+		}
+	})
 }
 
 // --- Mock GitHub TLS Server ---
@@ -1530,20 +1783,25 @@ type mockFile struct {
 }
 
 type mockPR struct {
-	Number             int
-	Title              string
-	HeadSHA            string
-	CheckHeadSHA       string
-	State              string
-	Merged             bool
-	MergeCommitSHA     string
-	FailPRGetRemaining int
-	CheckPageSize      int
-	ThreadPageSize     int
-	CheckPolls         [][]mockCheckRun
-	ReviewThreads      []mockReviewThread
-	Reviews            []mockReview
-	Files              []mockFile
+	Number                  int
+	Title                   string
+	HeadSHA                 string
+	CheckHeadSHA            string
+	State                   string
+	Merged                  bool
+	MergeCommitSHA          string
+	FailPRGetRemaining      int
+	ConcurrentMergeOnPut    int
+	ConcurrentMergeMessage  string
+	ConcurrentMergedHeadSHA string
+	FailMergeStatus         int
+	FailMergeMessage        string
+	CheckPageSize           int
+	ThreadPageSize          int
+	CheckPolls              [][]mockCheckRun
+	ReviewThreads           []mockReviewThread
+	Reviews                 []mockReview
+	Files                   []mockFile
 }
 
 type mockGitHub struct {
@@ -1757,6 +2015,36 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		m.merges[m.prKey(repo, num)] = append(m.merges[m.prKey(repo, num)], body.SHA)
+		if pr.ConcurrentMergeOnPut != 0 {
+			status := pr.ConcurrentMergeOnPut
+			msg := pr.ConcurrentMergeMessage
+			if msg == "" {
+				msg = "Pull Request is already merged"
+			}
+			pr.Merged = true
+			pr.State = "closed"
+			if pr.ConcurrentMergedHeadSHA != "" {
+				pr.HeadSHA = pr.ConcurrentMergedHeadSHA
+			}
+			if pr.MergeCommitSHA == "" {
+				pr.MergeCommitSHA = "merged-" + pr.HeadSHA
+			}
+			m.mu.Unlock()
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"merged": false, "message": msg})
+			return
+		}
+		if pr.FailMergeStatus != 0 {
+			status := pr.FailMergeStatus
+			msg := pr.FailMergeMessage
+			if msg == "" {
+				msg = "Pull Request is not mergeable"
+			}
+			m.mu.Unlock()
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"merged": false, "message": msg})
+			return
+		}
 		match := body.SHA == pr.HeadSHA
 		if match {
 			pr.Merged = true
