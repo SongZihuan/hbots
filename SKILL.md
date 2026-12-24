@@ -33,7 +33,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 1. `initialize`：服务端在响应头返回 `MCP-Session-Id`。
 2. 之后所有请求都必须携带 `MCP-Session-Id`，否则返回 HTTP 400；会话空闲 30 分钟过期，过期后重新 `initialize`。
-3. `tools/list`：发现当前身份可见的流水线。
+3. `tools/list`：发现可用的流水线。
 4. `tools/call`：调用 `query` 或 `cmd`。
 5. 结束时可 `DELETE /mcp`（带 `MCP-Session-Id`）释放会话。
 
@@ -60,7 +60,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 }
 ```
 
-- `pipeline`（必填）：流水线名称。`tools/list` 返回的每个工具描述里，`inputSchema.properties.pipeline.enum` 列出了当前 Bot 可见的该类流水线。
+- `pipeline`（必填）：流水线名称。`tools/list` 返回的每个工具描述里，`inputSchema.properties.pipeline.enum` 列出了该类（query / command）的全部流水线。
 - `inputs`（可选对象）：流水线入参，字段以各流水线声明为准。
 - 用错工具（对 `command` 流水线调 `query`，或反之）会返回 `isError: true`。
 
@@ -74,7 +74,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 ### 可见性
 
-`tools/list` 按调用者身份与角色过滤：Bot 只能看到其角色被流水线守卫（`guard`）允许的流水线。例如 `github-pr-triage` 模板中，Bot 可见 `github.pr.submit`、`notify.pull`、`auth.me`，看不到仅限 `admin` 的 `ticket.*`，也看不到仅供内部 cron 使用的 `github.pr.poll`。
+`tools/list` 只按流水线类型（query / command）列出流水线，不在暴露层按角色过滤。是否有权调用由各流水线自身的 `guard` 在执行时校验，无权调用会返回 `isError: true` 与守卫拒绝信息。例如 `github-pr-triage` 模板中，Bot 调用仅限 `admin` 的 `ticket.*` 会被 guard 拒绝。
 
 ## 四、样板流水线：`github-pr-triage`
 

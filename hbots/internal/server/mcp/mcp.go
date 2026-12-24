@@ -9,9 +9,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -32,26 +29,16 @@ const (
 	maxSessions     = 256
 )
 
-var (
-	allowedRE = regexp.MustCompile(`allowed\s*=\s*\[([^\]]*)\]`)
-	roleRE    = regexp.MustCompile(`(?:^|[^\w])role\s*=\s*["']([^"']+)["']`)
-	quotedRE  = regexp.MustCompile(`["']([^"']+)["']`)
-	guardDef  = regexp.MustCompile(`(?m)^def\s+(guard[\w]*)\s*\(`)
-	nextDefRE = regexp.MustCompile(`(?m)^def\s+`)
-	branchRE  = regexp.MustCompile(`(?m)^\s*(if|elif)\b|^\s*else\s*:`)
-)
-
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
 type Handler struct {
-	gate         Gate
-	pipelinesDir string
-	mu           sync.Mutex
-	sessions     map[string]time.Time
+	gate     Gate
+	mu       sync.Mutex
+	sessions map[string]time.Time
 }
 
-// New returns an MCP handler that forwards tools to g and discovers pipelines in dir.
-func New(g Gate, pipelinesDir string) *Handler {
-	return &Handler{gate: g, pipelinesDir: pipelinesDir, sessions: map[string]time.Time{}}
+// New returns an MCP handler that forwards tools to g.
+func New(g Gate) *Handler {
+	return &Handler{gate: g, sessions: map[string]time.Time{}}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -131,11 +118,11 @@ func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessag
 	case "ping":
 		return map[string]any{}, 0, ""
 	case "tools/list":
-		visible, err := h.visible(r, secrets)
+		kinds, err := h.pipelineKinds(r, secrets)
 		if err != nil {
 			return nil, -32000, err.Error()
 		}
-		return map[string]any{"tools": []map[string]any{toolSchema("query", visible, contract.KindQuery), toolSchema("cmd", visible, contract.KindCommand)}}, 0, ""
+		return map[string]any{"tools": []map[string]any{toolSchema("query", kinds, contract.KindQuery), toolSchema("cmd", kinds, contract.KindCommand)}}, 0, ""
 	case "tools/call":
 		return h.call(r, params, secrets)
 	default:
@@ -185,186 +172,33 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[stri
 	return map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}, 0, ""
 }
 
-func (h *Handler) visible(r *http.Request, secrets map[string]string) (map[string]string, error) {
-	me, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets})
-	if err != nil {
-		return nil, err
-	}
-	ident, _ := me.Output["identity"].(map[string]any)
-	if ident == nil {
-		ident = me.Output
-	}
-	id, _ := ident["id"].(string)
-	roles := stringList(ident["roles"])
-	kinds, files, err := h.listPipelines(r, secrets)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for name, kind := range kinds {
-		if h.pipelineVisible(name, files[name], id, roles) {
-			out[name] = kind
-		}
-	}
-	return out, nil
-}
-
 func (h *Handler) pipelineKinds(r *http.Request, secrets map[string]string) (map[string]string, error) {
-	kinds, _, err := h.listPipelines(r, secrets)
-	return kinds, err
-}
-
-func (h *Handler) listPipelines(r *http.Request, secrets map[string]string) (map[string]string, map[string]string, error) {
 	listed, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	kinds, files := map[string]string{}, map[string]string{}
+	kinds := map[string]string{}
 	items, _ := listed.Output["pipelines"].([]any)
 	for _, item := range items {
 		m, _ := item.(map[string]any)
 		name, _ := m["name"].(string)
 		kind, _ := m["kind"].(string)
-		file, _ := m["file_name"].(string)
 		if name == "" {
 			continue
 		}
-		kinds[name], files[name] = kind, file
+		kinds[name] = kind
 	}
-	return kinds, files, nil
+	return kinds, nil
 }
 
-func (h *Handler) pipelineVisible(name, file, id string, roles []string) bool {
-	if file == "" {
-		file = name + ".star"
-	}
-	raw, err := os.ReadFile(filepath.Join(h.pipelinesDir, filepath.Base(file)))
-	if err != nil {
-		return false
-	}
-	src := stripComments(guardSource(string(raw)))
-	if src == "" {
-		return false
-	}
-	code := stripStrings(src)
-	branched := branchRE.MatchString(code) || strings.Contains(code, " if ") || strings.Contains(code, " else ")
-	constrained, anyMatch, allMatch := false, false, true
-	check := func(ok bool) {
-		constrained = true
-		if ok {
-			anyMatch = true
-		} else {
-			allMatch = false
-		}
-	}
-	for _, m := range roleRE.FindAllStringSubmatch(src, -1) {
-		if len(m) == 2 {
-			check(contains(roles, m[1]))
-		}
-	}
-	for _, m := range allowedRE.FindAllStringSubmatch(src, -1) {
-		names := quotedRE.FindAllStringSubmatch(m[1], -1)
-		if len(names) == 0 {
-			continue
-		}
-		ok := false
-		for _, item := range names {
-			if item[1] == "*" || item[1] == id {
-				ok = true
-			}
-			if role, okRole := strings.CutPrefix(item[1], "role:"); okRole && contains(roles, role) {
-				ok = true
-			}
-		}
-		check(ok)
-	}
-	if !constrained {
-		return true
-	}
-	if branched {
-		return anyMatch
-	}
-	return allMatch
-}
-
-func stripStrings(src string) string {
-	var b strings.Builder
-	quote := byte(0)
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			if c == '\n' {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-			continue
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-func stripComments(src string) string {
-	var b strings.Builder
-	for _, line := range strings.Split(src, "\n") {
-		quote, cut := byte(0), -1
-		for i := 0; i < len(line); i++ {
-			c := line[i]
-			if quote != 0 {
-				if c == quote {
-					quote = 0
-				}
-				continue
-			}
-			if c == '"' || c == '\'' {
-				quote = c
-				continue
-			}
-			if c == '#' {
-				cut = i
-				break
-			}
-		}
-		if cut >= 0 {
-			line = line[:cut]
-		}
-		b.WriteString(line)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func guardSource(src string) string {
-	idxs := guardDef.FindAllStringIndex(src, -1)
-	if len(idxs) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for _, idx := range idxs {
-		rest := src[idx[0]:]
-		if next := nextDefRE.FindStringIndex(rest[1:]); next != nil {
-			rest = rest[:next[0]+1]
-		}
-		b.WriteString(rest)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func toolSchema(name string, visible map[string]string, kind contract.PipelineKind) map[string]any {
+func toolSchema(name string, kinds map[string]string, kind contract.PipelineKind) map[string]any {
 	names := []string{}
-	for pipe, k := range visible {
+	for pipe, k := range kinds {
 		if k == string(kind) {
 			names = append(names, pipe)
 		}
 	}
-	return map[string]any{"name": name, "description": "Visible pipelines: " + strings.Join(names, ", "), "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"pipeline": map[string]any{"type": "string", "enum": names}, "inputs": map[string]any{"type": "object"}}, "required": []string{"pipeline"}}}
+	return map[string]any{"name": name, "description": "Available pipelines: " + strings.Join(names, ", "), "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"pipeline": map[string]any{"type": "string", "enum": names}, "inputs": map[string]any{"type": "object"}}, "required": []string{"pipeline"}}}
 }
 
 func (h *Handler) knownSession(id string) bool {
@@ -410,21 +244,6 @@ func (h *Handler) dropSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func stringList(v any) []string {
-	var out []string
-	switch items := v.(type) {
-	case []any:
-		for _, item := range items {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
-			}
-		}
-	case []string:
-		out = items
-	}
-	return out
-}
-
 func toolErr(msg string) map[string]any {
 	return map[string]any{"content": []map[string]any{{"type": "text", "text": msg}}, "isError": true}
 }
@@ -462,13 +281,4 @@ func parseBearerToken(hdr string) string {
 		}
 	}
 	return trimmed
-}
-
-func contains(items []string, want string) bool {
-	for _, item := range items {
-		if item == want {
-			return true
-		}
-	}
-	return false
 }
