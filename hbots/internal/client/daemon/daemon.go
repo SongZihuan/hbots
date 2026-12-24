@@ -92,22 +92,32 @@ func DefaultStatePath() (string, error) {
 	return filepath.Join(home, ".hbots", "daemon-state.json"), nil
 }
 
-func readStateFile(path string) (map[string]time.Time, error) {
+func readStateFile(path string) (map[string]time.Time, map[string]json.RawMessage, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]time.Time{}, nil
+			return map[string]time.Time{}, map[string]json.RawMessage{}, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	seen := map[string]time.Time{}
-	if err := json.Unmarshal(raw, &seen); err != nil {
-		return nil, err
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, nil, err
 	}
-	if seen == nil {
-		seen = map[string]time.Time{}
+	seen := make(map[string]time.Time, len(root))
+	extra := make(map[string]json.RawMessage)
+	for k, v := range root {
+		if k == clientCursorsKey {
+			extra[k] = v
+			continue
+		}
+		var ts time.Time
+		if err := json.Unmarshal(v, &ts); err != nil {
+			return nil, nil, err
+		}
+		seen[k] = ts
 	}
-	return seen, nil
+	return seen, extra, nil
 }
 
 func mergeSeen(disk, pending map[string]time.Time) map[string]time.Time {
@@ -137,7 +147,7 @@ func ensureStateDir(dir string) error {
 }
 
 func LoadState(path string) (*StateStore, error) {
-	seen, err := readStateFile(path)
+	seen, _, err := readStateFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +178,7 @@ func (s *StateStore) Mark(id string, now time.Time) {
 }
 
 func (s *StateStore) reloadLocked() error {
-	diskSeen, err := readStateFile(s.path)
+	diskSeen, _, err := readStateFile(s.path)
 	if err != nil {
 		return err
 	}
@@ -188,12 +198,19 @@ func (s *StateStore) saveWithContext(ctx context.Context) error {
 }
 
 func (s *StateStore) saveLocked() error {
-	diskSeen, err := readStateFile(s.path)
+	diskSeen, extra, err := readStateFile(s.path)
 	if err != nil {
 		return err
 	}
 	merged := mergeSeen(diskSeen, s.pending)
-	raw, err := json.MarshalIndent(merged, "", "  ")
+	out := make(map[string]any, len(merged)+len(extra))
+	for k, v := range extra {
+		out[k] = v
+	}
+	for id, ts := range merged {
+		out[id] = ts
+	}
+	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
 	}

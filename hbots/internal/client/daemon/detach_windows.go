@@ -8,12 +8,12 @@ import (
 )
 
 const (
-	detachedProcess       = 0x00000008
 	createNewProcessGroup = 0x00000200
+	createNoWindow        = 0x08000000
 )
 
 func detachSysProcAttr() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{HideWindow: true, CreationFlags: detachedProcess | createNewProcessGroup}
+	return &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow | createNewProcessGroup}
 }
 
 func chmodUnix(string, os.FileMode) error { return nil }

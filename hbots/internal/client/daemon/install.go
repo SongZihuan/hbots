@@ -54,16 +54,13 @@ func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
 			return AutostartResult{}, err
 		}
 	}
-	exe := strings.TrimSpace(spec.Executable)
-	if exe == "" {
-		var err error
-		if exe, err = executablePath(); err != nil {
-			return AutostartResult{}, err
-		}
+	exe, err := resolveExecutablePath(spec.Executable, goos)
+	if err != nil {
+		return AutostartResult{}, err
 	}
-	args := autostartArgs(spec)
 	switch goos {
 	case "darwin":
+		args := autostartArgs(spec, true)
 		path := filepath.Join(home, "Library", "LaunchAgents", LaunchAgentLabel+".plist")
 		logPath := filepath.Join(home, ".hbots", "daemon.log")
 		var b strings.Builder
@@ -73,11 +70,12 @@ func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
 		for _, a := range append([]string{exe}, args...) {
 			fmt.Fprintf(&b, "    <string>%s</string>\n", xmlEscape(a))
 		}
-		b.WriteString("  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>LimitLoadToSessionType</key>\n  <string>Aqua</string>\n")
+		b.WriteString("  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n  <key>LimitLoadToSessionType</key>\n  <string>Aqua</string>\n")
 		fmt.Fprintf(&b, "  <key>StandardOutPath</key>\n  <string>%s</string>\n  <key>StandardErrorPath</key>\n  <string>%s</string>\n", xmlEscape(logPath), xmlEscape(logPath))
 		b.WriteString("</dict>\n</plist>\n")
 		return AutostartResult{OS: "darwin", Kind: "launchd", Path: path, Command: "launchctl load -w " + path, Content: b.String()}, nil
 	case "linux":
+		args := autostartArgs(spec, true)
 		path := filepath.Join(home, ".config", "systemd", "user", SystemdUnitName)
 		quoted := make([]string, 0, len(args)+1)
 		for _, a := range append([]string{exe}, args...) {
@@ -86,6 +84,10 @@ func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
 		content := fmt.Sprintf("[Unit]\nDescription=HBots Client Notification Daemon\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart=%s\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n", strings.Join(quoted, " "))
 		return AutostartResult{OS: "linux", Kind: "systemd-user", Path: path, Command: "systemctl --user daemon-reload && systemctl --user enable --now " + SystemdUnitName, Content: content}, nil
 	case "windows":
+		// Omit --foreground on Windows so `client daemon start` spawns the hidden background
+		// worker via detach_windows.go (CREATE_NO_WINDOW) and exits immediately without leaving
+		// a visible console window.
+		args := autostartArgs(spec, false)
 		path := filepath.Join(home, ".hbots", "hbots-client-daemon-task.xml")
 		quoted := make([]string, 0, len(args))
 		for _, a := range args {
@@ -108,6 +110,7 @@ func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Hidden>true</Hidden>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
@@ -157,8 +160,46 @@ func defaultCommandRunner(ctx context.Context, name string, args ...string) erro
 	return nil
 }
 
-func autostartArgs(spec AutostartSpec) []string {
-	args := []string{"client", "daemon", "start", "--foreground"}
+func resolveExecutablePath(exe, goos string) (string, error) {
+	exe = strings.TrimSpace(exe)
+	if exe == "" {
+		var err error
+		if exe, err = executablePath(); err != nil {
+			return "", err
+		}
+		exe = strings.TrimSpace(exe)
+	}
+	if exe == "" {
+		return "", fmt.Errorf("无法解析可执行文件路径")
+	}
+	if goos == "windows" && runtime.GOOS != "windows" && isWindowsAbsPath(exe) {
+		return exe, nil
+	}
+	abs, err := filepath.Abs(exe)
+	if err != nil {
+		return "", fmt.Errorf("解析可执行文件绝对路径失败: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		if absResolved, aerr := filepath.Abs(resolved); aerr == nil {
+			return absResolved, nil
+		}
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func isWindowsAbsPath(p string) bool {
+	if strings.HasPrefix(p, `\\`) {
+		return true
+	}
+	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+func autostartArgs(spec AutostartSpec, foreground bool) []string {
+	args := []string{"client", "daemon", "start"}
+	if foreground {
+		args = append(args, "--foreground")
+	}
 	if p := strings.TrimSpace(spec.ConfigPath); p != "" {
 		args = append(args, "--config", p)
 	}

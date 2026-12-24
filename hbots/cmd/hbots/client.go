@@ -367,15 +367,19 @@ func (f *clientFlags) resolveLoginInput(c *cobra.Command, defaultURL string) (st
 }
 
 func (f *clientFlags) resolveRuntime(c *cobra.Command, requireToken bool) (string, string, error) {
-	_, serverURL, token, err := config.ResolveClient(f.configPath, f.url, f.token)
+	return resolveClientRuntime(f.configPath, f.url, flagChanged(c, "url"), f.token, flagChanged(c, "token"), requireToken)
+}
+
+func resolveClientRuntime(configPath, urlFlag string, urlSet bool, tokenFlag string, tokenSet bool, requireToken bool) (string, string, error) {
+	_, serverURL, token, err := config.ResolveClient(configPath, urlFlag, tokenFlag)
 	if err != nil {
 		return "", "", errCLI(ExitUsage, "config_error", err.Error())
 	}
-	if flagChanged(c, "url") {
-		serverURL = strings.TrimSpace(f.url)
+	if urlSet {
+		serverURL = strings.TrimSpace(urlFlag)
 	}
-	if flagChanged(c, "token") {
-		token = strings.TrimSpace(f.token)
+	if tokenSet {
+		token = strings.TrimSpace(tokenFlag)
 	}
 	cleanURL, err := validateServerURL(serverURL)
 	if err != nil {
