@@ -94,5 +94,5 @@ hbots ops user issue-token <bot_user_id>
 
 ### 3. Bot 端（MCP）与人类审批端（TUI / Client）协同
 
-- **Bot 端**：使用 Bot Bearer Token 连接服务端 `/mcp`（Streamable HTTP），通过 `tools/call` 调用 `cmd` 执行 `github.pr.submit` 提交 PR，随后可通过 `query` 调用 `notify.pull` 拉取分流回执（`pr.triage.returned` / `pr.triage.merged` / `pr.triage.merge_rejected`）。Bot 在 MCP 工具列表中仅可见 `github.pr.submit` 等授权流水线，无法直接调用内部轮询或审批工单接口。
+- **Bot 端**：使用 Bot Bearer Token 连接服务端 `/mcp`（Streamable HTTP），通过 `tools/call` 调用 `cmd` 执行 `github.pr.submit` 提交 PR，随后可通过 `query` 调用 `notify.pull` 拉取分流回执（`pr.triage.returned` / `pr.triage.merged` / `pr.triage.merged_different_sha` / `pr.triage.merge_rejected` / `pr.triage.approval_rejected`；其中轮询发现同 `head_sha` 已被合并时返回 `pr.triage.merged`，且固定标记 `auto_merged: false` 与 `already_merged: true`）。Bot 在 MCP 工具列表中仅可见 `github.pr.submit` 等授权流水线，无法直接调用内部轮询或审批工单接口。
 - **人类端**：登录管理员凭据后运行 `hbots client tui`，在待审工单列表中查看网关采集的不可篡改快照（仓库、PR 号、`head_sha`、变更行数、命中敏感路径），按 `a` 确认批准后触发 `ticket.approved`，网关自动二次核对 `head_sha` 并完成合并。

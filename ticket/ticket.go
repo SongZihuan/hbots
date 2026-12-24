@@ -76,6 +76,7 @@ func toRecord(item *service.Ticket) *plugin.Record {
 		ApproverRole: item.ApproverRole,
 		Summary:      item.Summary,
 		DecidedBy:    item.DecidedBy,
+		DecisionNote: item.DecisionNote,
 		Snapshot:     item.Snapshot,
 	}
 }
