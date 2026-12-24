@@ -1,10 +1,13 @@
-# hbots Windows 一键安装脚本（兼容 PowerShell 5.1+ 与 PowerShell 7+）
-# 用法：
+# hbots Windows installer (compatible with PowerShell 5.1+ and PowerShell 7+)
+# Usage:
 #   irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version v0.1.0
-# 说明：
-#   设置 -BaseUrl 或 HBOTS_BASE_URL 后，按 <base-url>/<tag>/<filename> 下载；
-#   当版本为 latest 时，读取 <base-url>/latest 首行非空文本作为版本号（如 v0.1.0）。
+# Notes:
+#   When -BaseUrl or HBOTS_BASE_URL is set, files are downloaded from <base-url>/<tag>/<filename>.
+#   When the version is "latest", the first non-empty line of <base-url>/latest is used as the
+#   version tag (for example v0.1.0).
+# This file must stay pure ASCII and have no BOM (Windows PowerShell 5.1 decodes BOM-less
+# files with the system ANSI code page).
 
 [CmdletBinding()]
 param(
@@ -20,20 +23,20 @@ $ProgressPreference = 'SilentlyContinue'
 
 if ($Help) {
     Write-Host @'
-hbots 一键安装脚本（Windows PowerShell）
+hbots installer (Windows PowerShell)
 
-用法：
+Usage:
   .\install.ps1 [-Version <vX.Y.Z|latest>] [-InstallDir <dir>] [-Repo <owner/repo>] [-BaseUrl <url>]
   irm <url>/install.ps1 | iex
 
-参数：
-  -Version     指定版本（兼容 0.1.0 / v0.1.0，环境变量 HBOTS_VERSION，默认 latest）
-  -InstallDir  安装目录（环境变量 HBOTS_INSTALL_DIR，默认 $env:LOCALAPPDATA\hbots\bin）
-  -Repo        GitHub 仓库（环境变量 HBOTS_REPO，默认 SongZihuan/hbots）
-  -BaseUrl     下载根地址（环境变量 HBOTS_BASE_URL，用于镜像源或离线测试）
-               设置后按 <base-url>/<tag>/<filename> 下载；
-               版本为 latest 时读取 <base-url>/latest 首行文本解析标签
-  -Help        显示本帮助并退出
+Parameters:
+  -Version     Version to install (0.1.0 and v0.1.0 both work; env HBOTS_VERSION; default: latest)
+  -InstallDir  Install directory (env HBOTS_INSTALL_DIR; default: $env:LOCALAPPDATA\hbots\bin)
+  -Repo        GitHub repository (env HBOTS_REPO; default: SongZihuan/hbots)
+  -BaseUrl     Download base URL (env HBOTS_BASE_URL; for mirrors or offline tests)
+               When set, files are downloaded from <base-url>/<tag>/<filename>;
+               for "latest", the first line of <base-url>/latest is used as the tag
+  -Help        Show this help and exit
 '@
     return
 }
@@ -49,19 +52,19 @@ function Invoke-HttpDownload {
     try {
         Invoke-WebRequest @params | Out-Null
     } catch {
-        throw "下载失败：${Uri}（$($_.Exception.Message)）"
+        throw "Download failed: ${Uri} ($($_.Exception.Message))"
     }
 }
 
 function Get-WindowsArch {
     $rawArch = $env:PROCESSOR_ARCHITEW6432
     if ([string]::IsNullOrWhiteSpace($rawArch)) { $rawArch = $env:PROCESSOR_ARCHITECTURE }
-    if ([string]::IsNullOrWhiteSpace($rawArch)) { throw '无法探测当前系统 CPU 架构' }
+    if ([string]::IsNullOrWhiteSpace($rawArch)) { throw 'Unable to detect the CPU architecture of this system' }
     switch ($rawArch.ToUpperInvariant()) {
         'AMD64' { return 'amd64' }
         'X64'   { return 'amd64' }
         'ARM64' { return 'arm64' }
-        default { throw "不支持的 CPU 架构：${rawArch}（仅支持 amd64 / arm64）" }
+        default { throw "Unsupported CPU architecture: ${rawArch} (only amd64 / arm64 are supported)" }
     }
 }
 
@@ -74,7 +77,7 @@ function Resolve-LatestTag {
             $trimmed = $line.Trim()
             if (-not [string]::IsNullOrWhiteSpace($trimmed)) { return $trimmed }
         }
-        throw "无法从 ${RootUrl}/latest 解析出有效版本号"
+        throw "Unable to parse a valid version from ${RootUrl}/latest"
     }
 
     try {
@@ -93,7 +96,7 @@ function Resolve-LatestTag {
             }
         }
     } catch {
-        # 重定向解析失败时继续回退到 GitHub API
+        # If redirect parsing fails, fall back to the GitHub API
     }
 
     $params = @{
@@ -105,17 +108,17 @@ function Resolve-LatestTag {
         $release = Invoke-RestMethod @params
         if ($release -and -not [string]::IsNullOrWhiteSpace($release.tag_name)) { return $release.tag_name.Trim() }
     } catch {
-        throw "无法解析 ${RepoName} 的最新 Release 版本（$($_.Exception.Message)），请检查网络或通过 -Version 指定版本"
+        throw "Unable to resolve the latest release of ${RepoName} ($($_.Exception.Message)); check your network or specify -Version"
     }
-    throw "无法解析 ${RepoName} 的最新 Release 版本，请检查网络或通过 -Version 指定版本"
+    throw "Unable to resolve the latest release of ${RepoName}; check your network or specify -Version"
 }
 
 function Normalize-Version {
     param([Parameter(Mandatory = $true)][string]$InputVersion)
     $trimmed = $InputVersion.Trim()
     $ver = if ($trimmed.StartsWith('v')) { $trimmed.Substring(1) } else { $trimmed }
-    if ([string]::IsNullOrWhiteSpace($ver)) { throw '版本号不能为空' }
-    if ($ver -match '[/\\]|\.\.|\s') { throw "非法版本号：${InputVersion}" }
+    if ([string]::IsNullOrWhiteSpace($ver)) { throw 'Version must not be empty' }
+    if ($ver -match '[/\\]|\.\.|\s') { throw "Invalid version: ${InputVersion}" }
     return $ver
 }
 
@@ -135,10 +138,10 @@ function Assert-Sha256Checksum {
         if ($candidateFile.StartsWith('*')) { $candidateFile = $candidateFile.Substring(1) }
         if ($candidateFile -ceq $FileName) { $expected = $parts[0].ToLowerInvariant(); break }
     }
-    if ([string]::IsNullOrWhiteSpace($expected)) { throw "校验文件 checksums.txt 中未找到产物条目：${FileName}" }
-    if ($expected -notmatch '^[0-9a-f]{64}$') { throw "checksums.txt 中 ${FileName} 的校验和格式无效：${expected}" }
+    if ([string]::IsNullOrWhiteSpace($expected)) { throw "No entry for ${FileName} found in checksums.txt" }
+    if ($expected -notmatch '^[0-9a-f]{64}$') { throw "Invalid checksum format for ${FileName} in checksums.txt: ${expected}" }
     $actual = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) { throw "SHA256 校验失败（${FileName}）：期望 ${expected}，实际 ${actual}" }
+    if ($actual -ne $expected) { throw "SHA256 mismatch (${FileName}): expected ${expected}, got ${actual}" }
 }
 
 function Test-DirInPath {
@@ -160,7 +163,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $InstallDir = Join-Path $env:LOCALAPPDATA 'hbots\bin'
     } else {
-        throw '无法确定默认安装目录（LOCALAPPDATA 未设置），请通过 -InstallDir 或 HBOTS_INSTALL_DIR 指定'
+        throw 'Unable to determine the default install directory (LOCALAPPDATA is not set); specify -InstallDir or HBOTS_INSTALL_DIR'
     }
 }
 if ([string]::IsNullOrWhiteSpace($Repo)) {
@@ -188,17 +191,17 @@ try {
     $archivePath = Join-Path $tempDir $archiveName
     $checksumsPath = Join-Path $tempDir 'checksums.txt'
 
-    Write-Host "正在下载 hbots $tag（windows/$arch）..."
+    Write-Host "Downloading hbots $tag (windows/$arch)..."
     Invoke-HttpDownload -Uri "$downloadRoot/$archiveName" -OutFile $archivePath
     Invoke-HttpDownload -Uri "$downloadRoot/checksums.txt" -OutFile $checksumsPath
 
-    Write-Host '正在校验 SHA256...'
+    Write-Host 'Verifying SHA256...'
     Assert-Sha256Checksum -ChecksumsPath $checksumsPath -FileName $archiveName -ArchivePath $archivePath
 
     $extractDir = Join-Path $tempDir 'extract'
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
     $extractedExe = Join-Path $extractDir 'hbots.exe'
-    if (-not (Test-Path -LiteralPath $extractedExe -PathType Leaf)) { throw '压缩包中未找到可执行文件 hbots.exe' }
+    if (-not (Test-Path -LiteralPath $extractedExe -PathType Leaf)) { throw 'hbots.exe not found in the archive' }
 
     if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -228,15 +231,15 @@ try {
     }
 
     $installedVer = (& $targetPath version 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw "安装后执行核验失败：$installedVer" }
-    Write-Host "安装成功：$targetPath"
-    Write-Host "当前版本：$installedVer"
+    if ($LASTEXITCODE -ne 0) { throw "Post-install verification failed: $installedVer" }
+    Write-Host "Installed successfully: $targetPath"
+    Write-Host "Installed version: $installedVer"
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not (Test-DirInPath -PathValue $env:PATH -TargetDir $InstallDir) -and -not (Test-DirInPath -PathValue $userPath -TargetDir $InstallDir)) {
         Write-Host ''
-        Write-Host "提示：安装目录 $InstallDir 当前不在 PATH 中。"
-        Write-Host '请在「编辑账户的环境变量」中将该目录加入用户 Path，或在 PowerShell 中手动执行：'
+        Write-Host "Note: the install directory $InstallDir is not in PATH."
+        Write-Host 'Add it to your user Path (Edit environment variables for your account), or run this in PowerShell:'
         Write-Host '  $current = [Environment]::GetEnvironmentVariable(''Path'', ''User'')'
         Write-Host "  [Environment]::SetEnvironmentVariable('Path', (`$current + ';$InstallDir').TrimStart(';'), 'User')"
     }
