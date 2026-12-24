@@ -341,7 +341,16 @@ func TestClientBinaryExitCodesAndStreams(t *testing.T) {
 	}{
 		{"health ok json", []string{"client", "health", "--url", srv.URL, "--json"}, ExitOK, true, ""},
 		{"usage missing pipeline json", []string{"client", "query", "--json"}, ExitUsage, true, "请指定流水线名称"},
-		{"usage bad flag json", []string{"client", "--json", "health", "--nope"}, ExitUsage, true, "参数错误"},
+		{"usage bad flag after json", []string{"client", "--json", "health", "--nope"}, ExitUsage, true, "参数错误"},
+		{"usage bad flag before json", []string{"client", "query", "--bad-flag", "--json"}, ExitUsage, true, "参数错误"},
+		{"usage bad flag before json on client root", []string{"client", "--bad-flag", "--json"}, ExitUsage, true, "参数错误"},
+		{"usage invalid duration before json", []string{"client", "health", "--timeout=not-a-dur", "--json"}, ExitUsage, true, "参数错误"},
+		{"usage unknown subcmd json", []string{"client", "unknown-subcmd", "--json"}, ExitUsage, true, "未知子命令"},
+		{"usage unknown subcmd after json", []string{"client", "--json", "unknown-subcmd"}, ExitUsage, true, "未知子命令"},
+		{"usage unknown subcmd text", []string{"client", "unknown-subcmd"}, ExitUsage, false, "未知子命令"},
+		{"usage bad flag with json=false", []string{"client", "query", "--bad-flag", "--json=false"}, ExitUsage, false, "参数错误"},
+		{"usage bad flag with json after dash", []string{"client", "query", "--bad-flag", "--", "--json"}, ExitUsage, false, "参数错误"},
+		{"usage bad flag with json as input value", []string{"client", "query", "--input", "--json", "--bad-flag"}, ExitUsage, false, "参数错误"},
 		{"usage invalid input text", []string{"client", "query", "auth.me", "--input", "[]"}, ExitUsage, false, "无效的输入参数"},
 		{"auth unauthenticated json", []string{"client", "query", "auth.me", "--url", srv.URL, "--json"}, ExitAuth, true, "未登录"},
 		{"auth 401 text", []string{"client", "query", "auth.me", "--url", srv.URL, "--token", "wrong"}, ExitAuth, false, "认证失败"},
@@ -443,7 +452,7 @@ func TestClientLoginPreflightInteractiveAndValidation(t *testing.T) {
 		}
 	}
 
-	// 6. Interactive TTY login reads URL and token from terminal stdin.
+	// 6. Interactive TTY login reads URL without over-buffering and hides token via readPassword.
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -453,8 +462,20 @@ func TestClientLoginPreflightInteractiveAndValidation(t *testing.T) {
 	_ = w.Close()
 
 	origTTY := isTerminal
+	origReadPassword := readPassword
 	isTerminal = func(fd uintptr) bool { return fd == r.Fd() }
-	t.Cleanup(func() { isTerminal = origTTY })
+	var readPwdCalled bool
+	var readPwdFD int
+	readPassword = func(fd int) ([]byte, error) {
+		readPwdCalled = true
+		readPwdFD = fd
+		raw, rerr := io.ReadAll(r)
+		return bytes.TrimRight(raw, "\r\n"), rerr
+	}
+	t.Cleanup(func() {
+		isTerminal = origTTY
+		readPassword = origReadPassword
+	})
 
 	ttyCfg := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
 	cmd := newRootCmd()
@@ -466,12 +487,181 @@ func TestClientLoginPreflightInteractiveAndValidation(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("interactive login: %v (stderr=%s)", err, errBuf.String())
 	}
+	if !readPwdCalled || readPwdFD != int(r.Fd()) {
+		t.Fatalf("expected readPassword called with fd=%d, got called=%v fd=%d", int(r.Fd()), readPwdCalled, readPwdFD)
+	}
+	if !strings.HasSuffix(errBuf.String(), "用户 Token: \n") {
+		t.Fatalf("expected newline after hidden token prompt, stderr=%q", errBuf.String())
+	}
 	if strings.Contains(outBuf.String()+errBuf.String(), testClientToken) {
 		t.Fatalf("interactive login leaked token")
 	}
 	loaded, err := config.Load(ttyCfg)
 	if err != nil || loaded.GatewayURL != "http://127.0.0.1:9999" || loaded.AccessToken != testClientToken {
 		t.Fatalf("interactive saved config = %+v err=%v", loaded, err)
+	}
+
+	// 7. Interactive TTY readPassword failure returns ExitUsage and still emits newline.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r2.Close() })
+	_ = w2.Close()
+	isTerminal = func(fd uintptr) bool { return fd == r2.Fd() }
+	readPassword = func(int) ([]byte, error) { return nil, errors.New("tty aborted") }
+	cmd2 := newRootCmd()
+	var errBuf2 bytes.Buffer
+	cmd2.SetOut(io.Discard)
+	cmd2.SetErr(&errBuf2)
+	cmd2.SetIn(r2)
+	cmd2.SetArgs([]string{"client", "login", "--config", ttyCfg, "--url", "http://127.0.0.1:9999"})
+	err = cmd2.Execute()
+	mustExitCode(t, err, ExitUsage)
+	if !strings.Contains(err.Error(), "从终端读取用户凭据失败") {
+		t.Fatalf("unexpected readPassword err: %v", err)
+	}
+	if !strings.HasSuffix(errBuf2.String(), "用户 Token: \n") {
+		t.Fatalf("expected newline on readPassword error, stderr=%q", errBuf2.String())
+	}
+
+	// 8. Non-TTY stdin login does not call readPassword.
+	isTerminal = func(uintptr) bool { return false }
+	readPassword = func(int) ([]byte, error) {
+		t.Fatal("readPassword must not be called for non-TTY stdin")
+		return nil, nil
+	}
+	pipeCfg := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	if _, err := executeIn(t, testClientToken+"\n", "client", "login", "--config", pipeCfg, "--url", "http://127.0.0.1:8080"); err != nil {
+		t.Fatalf("non-TTY login failed: %v", err)
+	}
+}
+
+func TestClientLoginSaveConfigFailureExitUsage(t *testing.T) {
+	clearClientEnv(t)
+	origSave := saveClientConfig
+	saveClientConfig = func(string, string, string) error {
+		return errors.New("simulated save failure")
+	}
+	t.Cleanup(func() { saveClientConfig = origSave })
+
+	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	out, err := execute(t, "client", "login", "--config", cfgPath, "--url", "http://127.0.0.1:8080", "--token", testClientToken, "--json")
+	mustExitCode(t, err, ExitUsage)
+	if strings.Contains(out+err.Error(), testClientToken) {
+		t.Fatalf("save failure leaked token: out=%s err=%v", out, err)
+	}
+	env := decodeEnvelope(t, out)
+	if env.OK || env.Command != "login" || env.ExitCode != ExitUsage || env.Error == nil || env.Error.Code != "config_error" || !strings.Contains(env.Error.Message, "保存客户端配置失败") {
+		t.Fatalf("unexpected save failure envelope: %+v errBody=%+v", env, env.Error)
+	}
+}
+
+func TestClientJSONOutputPreservesLargeIntegerPrecision(t *testing.T) {
+	clearClientEnv(t)
+
+	const (
+		bigInt  = "9007199254740993"
+		bigUInt = "18446744073709551615"
+	)
+
+	var lastReqBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		lastReqBody = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"run_id":"run-big","status":"completed","output":{"id":` + bigInt + `,"u64":` + bigUInt + `,"nested":[` + bigInt + `]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, subcmd := range []string{"query", "cmd"} {
+		t.Run(subcmd, func(t *testing.T) {
+			out, err := execute(t, "client", subcmd, "precision.job", "--url", srv.URL, "--token", testClientToken, "--input", `{"id":`+bigInt+`}`, "--json")
+			mustExitCode(t, err, ExitOK)
+			if !strings.Contains(lastReqBody, bigInt) {
+				t.Fatalf("request lost large integer precision: %s", lastReqBody)
+			}
+			if !strings.Contains(out, bigInt) || strings.Contains(out, "9007199254740992") {
+				t.Fatalf("%s --json lost bigInt precision:\n%s", subcmd, out)
+			}
+			if !strings.Contains(out, bigUInt) {
+				t.Fatalf("%s --json lost bigUInt precision:\n%s", subcmd, out)
+			}
+			env := decodeEnvelope(t, out)
+			if !env.OK || env.Command != subcmd {
+				t.Fatalf("unexpected envelope: %+v", env)
+			}
+			dec := json.NewDecoder(bytes.NewReader(env.Data))
+			dec.UseNumber()
+			var data struct {
+				Output map[string]any `json:"output"`
+			}
+			if err := dec.Decode(&data); err != nil {
+				t.Fatalf("decode data: %v", err)
+			}
+			if got := data.Output["id"]; got != json.Number(bigInt) {
+				t.Fatalf("output.id = %v (%T), want json.Number(%s)", got, got, bigInt)
+			}
+			if got := data.Output["u64"]; got != json.Number(bigUInt) {
+				t.Fatalf("output.u64 = %v (%T), want json.Number(%s)", got, got, bigUInt)
+			}
+		})
+	}
+}
+
+func TestValidateServerURLRejectsUnsafeForms(t *testing.T) {
+	clearClientEnv(t)
+
+	invalidCases := []struct {
+		name      string
+		raw       string
+		wantSub   string
+		forbidSub string
+	}{
+		{"userinfo with password", "http://user:s3cr3t@127.0.0.1:8080", "用户信息", "s3cr3t"},
+		{"userinfo username only", "https://alice@example.com", "用户信息", "alice"},
+		{"empty userinfo", "http://@127.0.0.1:8080", "用户信息", ""},
+		{"query params", "http://127.0.0.1:8080?foo=bar", "查询参数", ""},
+		{"force empty query", "http://127.0.0.1:8080/?", "查询参数", ""},
+		{"fragment", "http://127.0.0.1:8080#frag", "片段标识", ""},
+		{"empty trailing fragment", "http://127.0.0.1:8080/#", "片段标识", ""},
+		{"non-http scheme", "ftp://127.0.0.1:8080", "http:// 或 https://", ""},
+		{"empty host", "http://:8080", "http:// 或 https://", ""},
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := validateServerURL(tc.raw); err == nil {
+				t.Fatalf("validateServerURL(%q) unexpectedly succeeded", tc.raw)
+			} else {
+				if !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("validateServerURL(%q) err = %q, want substring %q", tc.raw, err.Error(), tc.wantSub)
+				}
+				if tc.forbidSub != "" && strings.Contains(err.Error(), tc.forbidSub) {
+					t.Fatalf("validateServerURL(%q) leaked %q in err = %q", tc.raw, tc.forbidSub, err.Error())
+				}
+			}
+			out, err := execute(t, "client", "login", "--config", cfgPath, "--url", tc.raw, "--token", "tok", "--json")
+			mustExitCode(t, err, ExitUsage)
+			env := decodeEnvelope(t, out)
+			if env.OK || env.ExitCode != ExitUsage || env.Error == nil || !strings.Contains(env.Error.Message, tc.wantSub) {
+				t.Fatalf("login with %q unexpected envelope: %+v errBody=%+v", tc.raw, env, env.Error)
+			}
+		})
+	}
+
+	validCases := map[string]string{
+		"http://127.0.0.1:8080/":       "http://127.0.0.1:8080",
+		"https://api.example.com/v1/":  "https://api.example.com/v1",
+		"http://[::1]:8080/":           "http://[::1]:8080",
+		"  https://botgate.local:8443": "https://botgate.local:8443",
+	}
+	for raw, want := range validCases {
+		got, err := validateServerURL(raw)
+		if err != nil || got != want {
+			t.Fatalf("validateServerURL(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
 	}
 }
 
@@ -604,6 +794,16 @@ func TestClientHelpIndependentAndNoTokenLeak(t *testing.T) {
 	for _, banned := range []string{"tui", "daemon", "wizard", testClientToken} {
 		if strings.Contains(strings.ToLower(out), strings.ToLower(banned)) {
 			t.Fatalf("client --help should not contain %q:\n%s", banned, out)
+		}
+	}
+
+	qHelp, err := execute(t, "client", "query", "--help")
+	if err != nil {
+		t.Fatalf("client query --help: %v", err)
+	}
+	for _, want := range []string{"query <pipeline>", "--input", "--input-file", "--json"} {
+		if !strings.Contains(qHelp, want) {
+			t.Fatalf("client query --help missing %q:\n%s", want, qHelp)
 		}
 	}
 }
