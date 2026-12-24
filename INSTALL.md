@@ -190,6 +190,25 @@ hbots ops user issue-token <bot_user_id>
 
 若远程 MCP 客户端要求 HTTPS（例如仅在私有内网 / Tailnet 内访问），可在服务端机器上用 `tailscale serve --bg --https=<port> http://127.0.0.1:8080` 提供 TLS 反代，Bot 连接 `https://<host>:<port>/mcp` 即可，无需暴露到公网。
 
+#### 出站 Webhook 推送（可选）
+
+除了让 Bot 主动调用 `notify.pull` 拉取回执外，也可以配置出站 Webhook，将指定目标（`user:<id>`、`role:<role>` 或 `*`）的通知推送到外部 HTTPS 接口。签名密钥仅支持从 stdin 或文件读取，不会出现在命令行参数或回显输出中：
+
+```bash
+# 交互输入或从密钥管理工具读取后通过 stdin 传入
+printf '%s' "$WEBHOOK_SECRET" | hbots ops webhook set \
+  --to user:<bot_user_id> \
+  --url https://example.com/webhook \
+  --secret-stdin
+
+# 也可使用 --secret-file <path>、可重复的 --header K=V 或 --disabled
+hbots ops webhook list
+hbots ops webhook test <webhook_id>
+hbots ops webhook delete <webhook_id>
+```
+
+更新已有 Webhook 时传入 `--id <webhook_id>`；未传 `--header` 会保留原请求头，未传 `--disabled` 会保留原启用状态，传入 `--clear-secret` 可清除已保存的签名密钥。`list` 与 `set` 输出均为脱敏视图（不含密钥明文或请求头值）。
+
 ### 7. 人类审批人登录
 
 审批人需要一个带 `admin` 角色的用户 Token。可以直接为第 3 步配对得到的管理员签发：

@@ -117,6 +117,22 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 各回执的具体字段以收到的 JSON 为准。
 
+### 出站 Webhook 推送（可选）
+
+除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端：
+
+```bash
+printf '%s' "$WEBHOOK_SECRET" | hbots ops webhook set \
+  --to user:<bot_user_id> \
+  --url https://example.com/webhook \
+  --secret-stdin
+hbots ops webhook list
+hbots ops webhook test <webhook_id>
+hbots ops webhook delete <webhook_id>
+```
+
+支持 `--secret-file <path>`、`--clear-secret`、可重复的 `--header K=V` 与 `--disabled`。所有响应与输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
+
 ## 六、推荐的 Bot 工作流
 
 1. **自检**：`query` → `auth.me`，确认身份与角色为 `bot`。

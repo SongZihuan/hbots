@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/notify"
 	"github.com/SongZihuan/hbots/secret"
 )
 
@@ -35,6 +36,7 @@ type OpsStatusResponse struct {
 type opsHandler struct {
 	auth                   *auth.Service
 	secrets                *secret.Service
+	notify                 *notify.Service
 	pipelines              opsPipelineStore
 	pipelinesDir           string
 	pipelineMu             sync.Mutex
@@ -42,11 +44,14 @@ type opsHandler struct {
 	startedAt              time.Time
 }
 
-func newOpsHandler(authSvc *auth.Service, secretSvc *secret.Service, pipelines opsPipelineStore, pipelinesDir, version, addr, opsAddr string, startedAt time.Time) http.Handler {
+func newOpsHandler(authSvc *auth.Service, secretSvc *secret.Service, pipelines opsPipelineStore, pipelinesDir, version, addr, opsAddr string, startedAt time.Time, notifySvc ...*notify.Service) http.Handler {
 	if strings.TrimSpace(version) == "" {
 		version = "0.0.0-dev"
 	}
 	h := &opsHandler{auth: authSvc, secrets: secretSvc, pipelines: pipelines, pipelinesDir: pipelinesDir, version: version, addr: addr, opsAddr: opsAddr, startedAt: startedAt}
+	if len(notifySvc) > 0 {
+		h.notify = notifySvc[0]
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/ops/status", func(w http.ResponseWriter, _ *http.Request) {
 		resp := OpsStatusResponse{Status: "running", Version: h.version, StartedAt: h.startedAt, Addr: h.addr, OpsAddr: h.opsAddr}
@@ -106,6 +111,15 @@ func newOpsHandler(authSvc *auth.Service, secretSvc *secret.Service, pipelines o
 	mux.HandleFunc("GET /v1/ops/pipelines/{name}", h.withPipelines(h.handleGetPipeline))
 	mux.HandleFunc("PUT /v1/ops/pipelines/{name}", h.withPipelines(h.handlePushPipeline))
 	mux.HandleFunc("DELETE /v1/ops/pipelines/{name}", h.withPipelines(h.handleDeletePipeline))
+	mux.HandleFunc("GET /v1/ops/webhooks", h.withNotify(h.handleListWebhooks))
+	mux.HandleFunc("POST /v1/ops/webhooks", h.withNotify(h.handleUpsertWebhook))
+	mux.HandleFunc("PUT /v1/ops/webhooks/{id}", h.withNotify(h.handleUpsertWebhook))
+	mux.HandleFunc("DELETE /v1/ops/webhooks/{id}", h.withNotify(func(w http.ResponseWriter, r *http.Request) {
+		h.handleWebhookByID(w, r, "delete", h.notify.DeleteWebhook, "deleted")
+	}))
+	mux.HandleFunc("POST /v1/ops/webhooks/{id}/test", h.withNotify(func(w http.ResponseWriter, r *http.Request) {
+		h.handleWebhookByID(w, r, "test", h.notify.TestWebhook, "ok")
+	}))
 	return h.requireAdmin(mux)
 }
 

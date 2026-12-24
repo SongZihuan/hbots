@@ -31,7 +31,8 @@ var (
 const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, enabled, created_at, updated_at`
 
 // WebhookInput creates or updates a persistent webhook. On update, an empty
-// Secret keeps the stored secret; ClearSecret removes it. Enabled is always applied.
+// Secret keeps the stored secret; ClearSecret removes it. Nil Headers keeps
+// stored headers on update while a non-nil empty map clears them. Enabled is always applied.
 type WebhookInput struct {
 	ID, Target, URL string
 	Secret          string
@@ -177,10 +178,6 @@ func (s *Service) UpsertWebhook(ctx context.Context, in WebhookInput) (WebhookIn
 			return WebhookInfo{}, fmt.Errorf("secret: %w", err)
 		}
 	}
-	headers, err := json.Marshal(cmpHeaders(in.Headers))
-	if err != nil {
-		return WebhookInfo{}, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -192,9 +189,24 @@ func (s *Service) UpsertWebhook(ctx context.Context, in WebhookInput) (WebhookIn
 	}
 	defer func() { _ = tx.Rollback() }()
 	var ct, nonce []byte
+	var existingHeaders string
 	now, created := time.Now().Unix(), time.Now().Unix()
-	err = tx.QueryRowContext(ctx, `SELECT secret_ct, secret_nonce, created_at FROM webhooks WHERE id = ?`, id).Scan(&ct, &nonce, &created)
+	err = tx.QueryRowContext(ctx, `SELECT secret_ct, secret_nonce, headers_json, created_at FROM webhooks WHERE id = ?`, id).Scan(&ct, &nonce, &existingHeaders, &created)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return WebhookInfo{}, err
+	}
+	hdrs := in.Headers
+	if hdrs == nil {
+		if existingHeaders != "" {
+			if err := json.Unmarshal([]byte(existingHeaders), &hdrs); err != nil {
+				return WebhookInfo{}, err
+			}
+		} else {
+			hdrs = map[string]string{}
+		}
+	}
+	headers, err := json.Marshal(hdrs)
+	if err != nil {
 		return WebhookInfo{}, err
 	}
 	if in.ClearSecret {
@@ -213,14 +225,7 @@ func (s *Service) UpsertWebhook(ctx context.Context, in WebhookInput) (WebhookIn
 		return WebhookInfo{}, err
 	}
 	return scanInfo(webhookRow{info: WebhookInfo{ID: id, Target: target, URL: u.String(), Enabled: in.Enabled,
-		CreatedAt: time.Unix(created, 0).UTC(), UpdatedAt: time.Unix(now, 0).UTC()}, ct: ct, headers: in.Headers}), nil
-}
-
-func cmpHeaders(h map[string]string) map[string]string {
-	if h == nil {
-		return map[string]string{}
-	}
-	return h
+		CreatedAt: time.Unix(created, 0).UTC(), UpdatedAt: time.Unix(now, 0).UTC()}, ct: ct, headers: hdrs}), nil
 }
 
 func scanInfo(r webhookRow) WebhookInfo {

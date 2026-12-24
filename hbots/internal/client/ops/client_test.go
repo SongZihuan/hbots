@@ -143,3 +143,71 @@ func TestFormatAPIErrorProducesClearChineseMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestWebhookClientMethods(t *testing.T) {
+	var seenUpsertBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer admin-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/ops/webhooks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"webhooks": []Webhook{{ID: "wh1", Target: "*", URL: "https://example.com", Enabled: true, HasSecret: true, HeaderNames: []string{"X-A"}}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks":
+			raw, _ := io.ReadAll(r.Body)
+			seenUpsertBodies = append(seenUpsertBodies, string(raw))
+			_ = json.NewEncoder(w).Encode(Webhook{ID: "wh1", Target: "*", URL: "https://example.com", Enabled: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks/wh1/test":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "wh1", "ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks/fail/test":
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "webhook test delivery failed: webhook status 500"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks/missing/test":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "webhook not found"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/ops/webhooks/wh1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "wh1", "deleted": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := New(srv.URL, "admin-tok", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	list, err := cl.ListWebhooks(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != "wh1" || !list[0].HasSecret {
+		t.Fatalf("ListWebhooks = %+v err=%v", list, err)
+	}
+	// nil Headers encodes as null; omitted Enabled is absent.
+	if _, err := cl.UpsertWebhook(ctx, WebhookUpsert{ID: "wh1", URL: "https://example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	// empty non-nil Headers encodes as {}; explicit Enabled encodes.
+	disabled := false
+	if _, err := cl.UpsertWebhook(ctx, WebhookUpsert{ID: "wh1", Headers: map[string]string{}, Enabled: &disabled}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seenUpsertBodies) != 2 || !strings.Contains(seenUpsertBodies[0], `"headers":null`) || strings.Contains(seenUpsertBodies[0], `"enabled"`) {
+		t.Fatalf("unexpected first upsert body: %v", seenUpsertBodies)
+	}
+	if !strings.Contains(seenUpsertBodies[1], `"headers":{}`) || !strings.Contains(seenUpsertBodies[1], `"enabled":false`) {
+		t.Fatalf("unexpected second upsert body: %s", seenUpsertBodies[1])
+	}
+	if err := cl.TestWebhook(ctx, "wh1"); err != nil {
+		t.Fatalf("TestWebhook ok: %v", err)
+	}
+	if err := cl.TestWebhook(ctx, "missing"); err == nil || !strings.Contains(err.Error(), "目标资源不存在") {
+		t.Fatalf("TestWebhook missing err = %v", err)
+	}
+	if err := cl.TestWebhook(ctx, "fail"); err == nil || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("TestWebhook fail err = %v", err)
+	}
+	if err := cl.DeleteWebhook(ctx, "wh1"); err != nil {
+		t.Fatalf("DeleteWebhook: %v", err)
+	}
+}

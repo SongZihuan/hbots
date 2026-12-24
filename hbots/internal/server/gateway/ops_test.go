@@ -226,6 +226,11 @@ func TestOpsAuthEnforcementAndStatus(t *testing.T) {
 		{http.MethodGet, "/v1/ops/pipelines/auth.me", ""},
 		{http.MethodPut, "/v1/ops/pipelines/demo.p", `{"content":"pipeline(name=\"demo.p\", kind=\"query\")\ndef guard(ctx, inputs): return True\ndef run(ctx, inputs): return {}"}`},
 		{http.MethodDelete, "/v1/ops/pipelines/auth.me", ""},
+		{http.MethodGet, "/v1/ops/webhooks", ""},
+		{http.MethodPost, "/v1/ops/webhooks", `{"target":"*","url":"https://example.com/hook"}`},
+		{http.MethodPut, "/v1/ops/webhooks/x", `{"target":"*","url":"https://example.com/hook"}`},
+		{http.MethodDelete, "/v1/ops/webhooks/x", ""},
+		{http.MethodPost, "/v1/ops/webhooks/x/test", ""},
 		{http.MethodGet, "/v1/ops/nonexistent", ""},
 	}
 	for _, ep := range endpoints {

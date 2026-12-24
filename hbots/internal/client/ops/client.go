@@ -66,6 +66,27 @@ type Pipeline struct {
 	Content  string `json:"content,omitempty"`
 }
 
+type Webhook struct {
+	ID          string    `json:"id"`
+	Target      string    `json:"target"`
+	URL         string    `json:"url"`
+	HasSecret   bool      `json:"has_secret"`
+	Enabled     bool      `json:"enabled"`
+	HeaderNames []string  `json:"header_names,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type WebhookUpsert struct {
+	ID          string            `json:"id,omitempty"`
+	Target      string            `json:"target,omitempty"`
+	URL         string            `json:"url,omitempty"`
+	Secret      string            `json:"secret,omitempty"`
+	ClearSecret bool              `json:"clear_secret,omitempty"`
+	Headers     map[string]string `json:"headers"`
+	Enabled     *bool             `json:"enabled,omitempty"`
+}
+
 type Client struct {
 	baseURL, token string
 	http           *http.Client
@@ -180,6 +201,22 @@ func (c *Client) PushPipeline(ctx context.Context, name, content string) (Pipeli
 }
 func (c *Client) DeletePipeline(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/ops/pipelines/"+url.PathEscape(strings.TrimSpace(name)), true, nil, nil)
+}
+
+func (c *Client) ListWebhooks(ctx context.Context) ([]Webhook, error) {
+	r, err := doJSON[struct {
+		Webhooks []Webhook `json:"webhooks"`
+	}](c, ctx, http.MethodGet, "/v1/ops/webhooks", true, nil)
+	return r.Webhooks, err
+}
+func (c *Client) UpsertWebhook(ctx context.Context, req WebhookUpsert) (Webhook, error) {
+	return doJSON[Webhook](c, ctx, http.MethodPost, "/v1/ops/webhooks", true, req)
+}
+func (c *Client) DeleteWebhook(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/ops/webhooks/"+url.PathEscape(strings.TrimSpace(id)), true, nil, nil)
+}
+func (c *Client) TestWebhook(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/v1/ops/webhooks/"+url.PathEscape(strings.TrimSpace(id))+"/test", true, nil, nil)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, auth bool, body, out any) error {

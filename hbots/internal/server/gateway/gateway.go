@@ -43,7 +43,7 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	pm.BindAuth(hosted.Auth())
 	defer pm.BindAuth(nil)
 	opsAddr := strings.TrimSpace(cfg.Server.HTTP.OpsAddr)
-	ops := newOpsHandler(hosted.Auth(), hosted.Secrets(), hosted.Gate(), cfg.Kernel.PipelinesDir, Version, cfg.Server.HTTP.Addr, opsAddr, time.Now().UTC())
+	ops := newOpsHandler(hosted.Auth(), hosted.Secrets(), hosted.Gate(), cfg.Kernel.PipelinesDir, Version, cfg.Server.HTTP.Addr, opsAddr, time.Now().UTC(), hosted.Notify())
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
