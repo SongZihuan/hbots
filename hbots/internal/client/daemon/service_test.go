@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
 	"github.com/SongZihuan/hbots/hbots/internal/localipc"
 )
@@ -1193,5 +1194,280 @@ func TestServiceShutdownCancelsStuckCursorLockWait(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "写入游标失败 (seq=1)") || !strings.Contains(stderr.String(), context.Canceled.Error()) {
 		t.Fatalf("expected canceled cursor save error in stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
+	// Not parallel because config.ResolveClient reads process env vars cleared via t.Setenv.
+	for _, k := range []string{"HBOTS_CONFIG", "HBOTS_URL", "BOTGATE_URL", "HBOTS_TOKEN", "BOTGATE_TOKEN"} {
+		t.Setenv(k, "")
+	}
+
+	const (
+		oldTok  = "hbots_old_revoked_token_001"
+		newTok1 = "hbots_valid_token_srv1_002"
+		newTok2 = "hbots_valid_token_srv2_003"
+	)
+
+	var srv1AuthFailures atomic.Int32
+	var srv1OKCalls atomic.Int32
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer " + oldTok:
+			n := srv1AuthFailures.Add(1)
+			if n == 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			} else {
+				http.Error(w, "forbidden", http.StatusForbidden)
+			}
+			return
+		case "Bearer " + newTok1:
+			srv1OKCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "completed",
+				"output": map[string]any{
+					"messages": []InboxItem{
+						{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "服务1消息", "body": "srv1-ok"}},
+					},
+				},
+			})
+		default:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+newTok2 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{
+				"messages": []InboxItem{
+					{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "服务2消息", "body": "srv2-ok"}},
+				},
+			},
+		})
+	}))
+	defer srv2.Close()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
+	sockPath := shortSocketPath(t, "hot-reload.sock")
+
+	// Start with config file containing gateway_url but NO access_token.
+	if err := config.Save(cfgPath, config.Config{GatewayURL: srv1.URL}); err != nil {
+		t.Fatalf("save initial config without token: %v", err)
+	}
+
+	var factoryCalls atomic.Int32
+	notifier := &fakeNotifier{}
+	var stderr bytes.Buffer
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunService(context.Background(), ServiceOptions{
+			PullerFactory: func(sURL, tok string) InboxClient {
+				factoryCalls.Add(1)
+				return &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok}), Token: tok}
+			},
+			CredentialResolver: func() (string, string, error) {
+				_, u, tok, err := config.ResolveClient(cfgPath, "", "")
+				return u, tok, err
+			},
+			Notifier:   notifier,
+			SocketPath: sockPath,
+			StatePath:  statePath,
+			Interval:   20 * time.Millisecond,
+			Stderr:     &stderr,
+		})
+	}()
+
+	// Phase 1: started with no token -> records unauthenticated error without crashing.
+	waitUntil(t, 3*time.Second, "unauthenticated status", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && strings.Contains(st.LastError, "未登录")
+	})
+	if factoryCalls.Load() != 0 {
+		t.Fatalf("PullerFactory should not be called without token, got %d", factoryCalls.Load())
+	}
+
+	// Phase 2: write old/invalid token -> polls srv1 and gets 401/403.
+	if err := config.SaveClient(cfgPath, srv1.URL, oldTok); err != nil {
+		t.Fatalf("save old token: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "401/403 poll errors", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && srv1AuthFailures.Load() >= 2 && strings.Contains(st.LastError, "HTTP 403")
+	})
+	if got := factoryCalls.Load(); got != 1 {
+		t.Fatalf("PullerFactory calls with unchanged oldTok = %d, want 1", got)
+	}
+
+	// Phase 3: update config.yaml with valid access_token -> next poll succeeds!
+	if err := config.SaveClient(cfgPath, srv1.URL, newTok1); err != nil {
+		t.Fatalf("save valid token: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "valid token pulls seq 1", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.Cursor == 1 && st.LastError == "" && srv1OKCalls.Load() >= 3
+	})
+	if got := factoryCalls.Load(); got != 2 {
+		t.Fatalf("PullerFactory should not rebuild while config unchanged: got %d, want 2", got)
+	}
+
+	// Phase 4: update gateway_url (and token) in config.yaml -> hot-switches to srv2!
+	if err := config.SaveClient(cfgPath, srv2.URL, newTok2); err != nil {
+		t.Fatalf("save srv2 config: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "hot switch to srv2", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.ServerURL == srv2.URL && st.Cursor == 1 && st.LastError == ""
+	})
+	if got := factoryCalls.Load(); got != 3 {
+		t.Fatalf("PullerFactory calls after srv2 switch = %d, want 3", got)
+	}
+
+	if err := Stop(context.Background(), sockPath); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunService returned %v", err)
+	}
+
+	notes := notifier.snapshot()
+	if len(notes) != 2 || notes[0].Body != "srv1-ok" || notes[1].Body != "srv2-ok" {
+		t.Fatalf("unexpected notifications: %+v", notes)
+	}
+	logs := stderr.String()
+	for _, secret := range []string{oldTok, newTok1, newTok2} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("stderr leaked token %q:\n%s", secret, logs)
+		}
+	}
+	if cnt := strings.Count(logs, "未登录或缺少用户凭据"); cnt != 1 {
+		t.Fatalf("expected deduplicated unauthenticated log (count=1), got %d:\n%s", cnt, logs)
+	}
+}
+
+func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
+	for _, k := range []string{"HBOTS_CONFIG", "HBOTS_URL", "BOTGATE_URL", "HBOTS_TOKEN", "BOTGATE_TOKEN"} {
+		t.Setenv(k, "")
+	}
+
+	const secretTok = "hbots_secret_corrupt_test_token"
+	var addSecond atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secretTok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		msgs := []InboxItem{{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "第一条", "body": "before-corrupt"}}}
+		if addSecond.Load() {
+			msgs = append(msgs, InboxItem{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "第二条", "body": "after-heal"}})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output": map[string]any{"messages": msgs}})
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
+	sockPath := shortSocketPath(t, "corrupt-heal.sock")
+	if err := config.SaveClient(cfgPath, srv.URL, secretTok); err != nil {
+		t.Fatalf("save initial config: %v", err)
+	}
+
+	var corruptPolls atomic.Int32
+	var injectLeakErr atomic.Bool
+	notifier := &fakeNotifier{}
+	var stderr bytes.Buffer
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunService(context.Background(), ServiceOptions{
+			PullerFactory: func(sURL, tok string) InboxClient {
+				return &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok}), Token: tok}
+			},
+			CredentialResolver: func() (string, string, error) {
+				if injectLeakErr.Load() {
+					corruptPolls.Add(1)
+					return "", "", errors.New("parse error near " + secretTok)
+				}
+				_, u, tok, err := config.ResolveClient(cfgPath, "", "")
+				if err != nil {
+					corruptPolls.Add(1)
+				}
+				return u, tok, err
+			},
+			Notifier:   notifier,
+			SocketPath: sockPath,
+			StatePath:  statePath,
+			Interval:   20 * time.Millisecond,
+			Stderr:     &stderr,
+		})
+	}()
+
+	// Phase 1: healthy initial poll delivers seq 1.
+	waitUntil(t, 3*time.Second, "initial cursor 1", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.Cursor == 1 && st.LastError == ""
+	})
+
+	// Phase 2: corrupt config.yaml with malformed YAML -> daemon stays alive and records error once.
+	if err := os.WriteFile(cfgPath, []byte("gateway_url: [broken\n"), 0o600); err != nil {
+		t.Fatalf("corrupt config: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "corrupt config error recorded across multiple polls", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && strings.Contains(st.LastError, "读取客户端配置失败") && corruptPolls.Load() >= 3
+	})
+
+	// Phase 3: verify consecutive resolver errors still redact lastKnownToken even after currentToken was cleared.
+	beforeLeakPolls := corruptPolls.Load()
+	injectLeakErr.Store(true)
+	waitUntil(t, 3*time.Second, "redacted resolver error across consecutive polls", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && strings.Contains(st.LastError, "<redacted>") && !strings.Contains(st.LastError, secretTok) && corruptPolls.Load() >= beforeLeakPolls+3
+	})
+
+	// Phase 4: restore config.yaml and publish seq 2 -> daemon self-heals without re-notifying seq 1.
+	addSecond.Store(true)
+	if err := os.WriteFile(cfgPath, []byte("gateway_url: "+srv.URL+"\naccess_token: "+secretTok+"\n"), 0o600); err != nil {
+		t.Fatalf("restore config: %v", err)
+	}
+	injectLeakErr.Store(false)
+
+	waitUntil(t, 3*time.Second, "self-healed to cursor 2", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.Cursor == 2 && st.LastError == ""
+	})
+
+	if err := Stop(context.Background(), sockPath); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunService returned %v", err)
+	}
+
+	notes := notifier.snapshot()
+	if len(notes) != 2 || notes[0].Body != "before-corrupt" || notes[1].Body != "after-heal" {
+		t.Fatalf("unexpected notifications across corrupt/heal cycle: %+v", notes)
+	}
+	logs := stderr.String()
+	if strings.Contains(logs, secretTok) {
+		t.Fatalf("stderr leaked secret token:\n%s", logs)
+	}
+	if cnt := strings.Count(logs, "读取客户端配置失败"); cnt != 1 {
+		t.Fatalf("expected deduplicated corrupt-config log (count=1), got %d:\n%s", cnt, logs)
+	}
+	if cnt := strings.Count(logs, "parse error near <redacted>"); cnt != 1 {
+		t.Fatalf("expected deduplicated redacted error log (count=1), got %d:\n%s", cnt, logs)
 	}
 }
