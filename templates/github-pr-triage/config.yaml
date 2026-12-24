@@ -34,6 +34,8 @@ httpclient:
       path_prefixes:
         - /repos
         - /graphql
+        - /api/v3/repos
+        - /api/graphql
 
 server:
   http:

@@ -15,8 +15,13 @@ def guard(ctx, inputs, env):
     return True
 
 def run(ctx, inputs, env):
+    ticket_id = inputs["id"].strip()
     note = inputs.get("note", "")
-    res = env.ticket.reject(id = inputs["id"], note = note)
+    current = env.ticket.get(id = ticket_id)
+    if type(current) == "dict" and current.get("status", "") == "rejected":
+        res = current
+    else:
+        res = env.ticket.reject(id = ticket_id, note = note)
     env.sys.emit_event(
         event = "ticket.rejected",
         match_key = res["id"],

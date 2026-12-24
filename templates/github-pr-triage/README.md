@@ -36,7 +36,7 @@ templates/github-pr-triage/
 
 - **密钥名称**：`github_token`（位于 `secret` 命名空间，对应出站白名单规则 `secret.github_token`）。
 - **权限建议**：具备目标仓库 Pull Requests（Read & Write）与 Checks（Read）权限的细粒度 GitHub PAT 或 App Token。
-- **出站白名单**：`config.yaml` 默认仅允许 `secret.github_token` 发送至 `https://api.github.com/repos/...` 与 `https://api.github.com/graphql`。如需对接自托管 GitHub Enterprise 或本地测试 Mock Server，可调整 `httpclient.secrets."secret.github_token".hosts` 与入参 `api_base_url`。
+- **出站白名单**：`config.yaml` 默认将 `secret.github_token` 绑定至 `api.github.com`，并放行 REST（`/repos`、`/api/v3/repos`）与 GraphQL（`/graphql`、`/api/graphql`）路径前缀。如需对接自托管 GitHub Enterprise Server，可在 `httpclient.secrets."secret.github_token".hosts` 中添加企业域名并传入 `api_base_url: "https://<ghe-host>/api/v3"`（`github.pr.poll` 会自动将 `/api/v3` 映射为 `/api/graphql`，也支持通过 `graphql_url` 显式覆盖 GraphQL 端点）。
 
 ## `github.pr.submit` 入参说明
 
@@ -45,7 +45,8 @@ templates/github-pr-triage/
 | `repo` | 是 | - | 目标仓库，格式 `owner/name` |
 | `pr_number` | 是 | - | Pull Request 编号（正整数） |
 | `head_sha` | 是 | - | 待检查并锁定的 Head Commit SHA |
-| `api_base_url` | 否 | `https://api.github.com` | GitHub API Base URL（必须为 `https://`） |
+| `api_base_url` | 否 | `https://api.github.com` | GitHub API Base URL（必须为 `https://`；Enterprise 可传 `https://<host>/api/v3`） |
+| `graphql_url` | 否 | 自动推导 | 可选 GitHub GraphQL URL（必须为 `https://`；未传入时 `/api/v3` 自动映射为 `/api/graphql`，其余拼接 `/graphql`） |
 | `max_auto_merge_lines` | 否 | `200` | 低风险自动合并的最大变更行数阈值 |
 | `sensitive_paths` | 否 | `[".github/", "auth/", "secret/", "security/", "infra/"]` | 敏感路径前缀列表，命中即强制人工审批 |
 | `poll_interval` | 否 | `30s` | `cron` 轮询间隔 |

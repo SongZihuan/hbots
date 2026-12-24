@@ -8,6 +8,7 @@ pipeline(
         "pr_number": "Pull Request 编号（正整数）",
         "head_sha": "待检验并锁定的提交 SHA",
         "api_base_url": "可选 GitHub API Base URL（默认 https://api.github.com）",
+        "graphql_url": "可选 GitHub GraphQL URL（默认由 api_base_url 自动推导；/api/v3 映射为 /api/graphql）",
         "max_auto_merge_lines": "可选低风险自动合并变更行数上限（默认 200）",
         "sensitive_paths": "可选敏感路径前缀列表（默认 [\".github/\", \"auth/\", \"secret/\", \"security/\", \"infra/\"]）",
         "poll_interval": "可选 cron 轮询间隔（默认 30s）",
@@ -36,6 +37,10 @@ def guard(ctx, inputs, env):
     ctx.assert(helper_valid_sha(head_sha), "head_sha is required")
     base_url = helper_normalize_base_url(inputs.get("api_base_url", DEFAULT_API_BASE_URL))
     ctx.assert(base_url.startswith("https://"), "api_base_url must use https://")
+    raw_graphql_url = inputs.get("graphql_url", "")
+    ctx.assert(type(raw_graphql_url) == "string", "graphql_url must be a string")
+    if raw_graphql_url.strip() != "":
+        ctx.assert(raw_graphql_url.strip().startswith("https://"), "graphql_url must use https://")
     max_lines = helper_parse_int(inputs.get("max_auto_merge_lines", DEFAULT_MAX_AUTO_MERGE_LINES), -1)
     ctx.assert(max_lines >= 0, "max_auto_merge_lines must be >= 0")
     merge_method = inputs.get("merge_method", DEFAULT_MERGE_METHOD)
@@ -51,6 +56,7 @@ def run(ctx, inputs, env):
     pr_number = helper_parse_int(inputs["pr_number"], 0)
     head_sha = inputs["head_sha"].strip()
     base_url = helper_normalize_base_url(inputs.get("api_base_url", DEFAULT_API_BASE_URL))
+    graphql_url = inputs.get("graphql_url", "").strip().rstrip("/")
     max_lines = helper_parse_int(inputs.get("max_auto_merge_lines", DEFAULT_MAX_AUTO_MERGE_LINES), DEFAULT_MAX_AUTO_MERGE_LINES)
     sensitive_paths = inputs.get("sensitive_paths", DEFAULT_SENSITIVE_PATHS)
     poll_interval = inputs.get("poll_interval", DEFAULT_POLL_INTERVAL)
@@ -83,6 +89,7 @@ def run(ctx, inputs, env):
             "pr_number": pr_number,
             "head_sha": head_sha,
             "api_base_url": base_url,
+            "graphql_url": graphql_url,
             "max_auto_merge_lines": max_lines,
             "sensitive_paths": sensitive_paths,
             "merge_method": merge_method,
@@ -122,10 +129,7 @@ def helper_valid_sha(sha):
 def helper_normalize_base_url(raw):
     if type(raw) != "string" or raw.strip() == "":
         return DEFAULT_API_BASE_URL
-    s = raw.strip()
-    if s.endswith("/"):
-        s = s[:-1]
-    return s
+    return raw.strip().rstrip("/")
 
 def helper_parse_int(val, fallback):
     t = type(val)

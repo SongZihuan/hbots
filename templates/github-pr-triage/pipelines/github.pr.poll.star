@@ -9,6 +9,7 @@ pipeline(
         "head_sha": "待检验并锁定的提交 SHA",
         "job_name": "登记的 cron 任务名（分流最终动作成功后自动注销）",
         "api_base_url": "可选 GitHub API Base URL（默认 https://api.github.com）",
+        "graphql_url": "可选 GitHub GraphQL URL（默认由 api_base_url 自动推导；/api/v3 映射为 /api/graphql）",
         "max_auto_merge_lines": "可选自动合并变更行数上限（默认 200）",
         "sensitive_paths": "可选敏感路径前缀列表",
         "merge_method": "可选合并方式（默认 squash）",
@@ -68,6 +69,10 @@ def guard(ctx, inputs, env):
     ctx.assert(helper_valid_sha(inputs.get("head_sha", "")), "head_sha is required")
     base_url = helper_normalize_base_url(inputs.get("api_base_url", DEFAULT_API_BASE_URL))
     ctx.assert(base_url.startswith("https://"), "api_base_url must use https://")
+    raw_graphql_url = inputs.get("graphql_url", "")
+    ctx.assert(type(raw_graphql_url) == "string", "graphql_url must be a string")
+    if raw_graphql_url.strip() != "":
+        ctx.assert(raw_graphql_url.strip().startswith("https://"), "graphql_url must use https://")
     return True
 
 def run(ctx, inputs, env):
@@ -77,6 +82,7 @@ def run(ctx, inputs, env):
     head_sha = inputs["head_sha"].strip()
     job_name = inputs.get("job_name", "")
     base_url = helper_normalize_base_url(inputs.get("api_base_url", DEFAULT_API_BASE_URL))
+    graphql_url = helper_resolve_graphql_url(base_url, inputs.get("graphql_url", ""))
     max_lines = helper_parse_int(inputs.get("max_auto_merge_lines", DEFAULT_MAX_AUTO_MERGE_LINES), DEFAULT_MAX_AUTO_MERGE_LINES)
     sensitive_paths = inputs.get("sensitive_paths", DEFAULT_SENSITIVE_PATHS)
     merge_method = inputs.get("merge_method", DEFAULT_MERGE_METHOD)
@@ -141,7 +147,7 @@ def run(ctx, inputs, env):
             "pending_checks": pending_checks,
         }
 
-    # 2. 拉取 PR 详情、GraphQL reviewThreads（分页）与 Review 状态（分页）
+    # 2. 拉取 PR 详情，先检查是否已合并或已关闭（幂等重试保护），再查 GraphQL reviewThreads 与 Reviews（分页）
     pr_resp = env.http.request(
         method = "GET",
         url = base_url + "/repos/" + repo + "/pulls/" + pr_str,
@@ -150,8 +156,57 @@ def run(ctx, inputs, env):
     )
     ctx.assert(pr_resp["status"] == 200, "failed to fetch pull request: HTTP " + str(pr_resp["status"]))
     pr_data = json.decode(pr_resp["body"])
+    ctx.assert(type(pr_data) == "dict", "invalid pull request response")
 
-    review_threads = helper_fetch_review_threads(ctx, env, base_url, repo, pr_number, secret_headers)
+    if pr_data.get("merged", False) == True:
+        merge_sha = pr_data.get("merge_commit_sha", "")
+        env.notify.send(
+            to = notify_to,
+            kind = "pr.triage.merged",
+            payload = {
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "merge_sha": merge_sha,
+                "auto_merged": True,
+                "already_merged": True,
+            },
+        )
+        helper_unregister_job(env, job_name)
+        return {
+            "action": "merged",
+            "auto_merged": True,
+            "already_merged": True,
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "merge_sha": merge_sha,
+        }
+
+    pr_state = pr_data.get("state", "open")
+    if type(pr_state) == "string" and pr_state != "" and pr_state != "open":
+        env.notify.send(
+            to = notify_to,
+            kind = "pr.triage.closed",
+            payload = {
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "state": pr_state,
+                "pr_title": pr_data.get("title", ""),
+                "pr_url": pr_data.get("html_url", ""),
+            },
+        )
+        helper_unregister_job(env, job_name)
+        return {
+            "action": "closed",
+            "state": pr_state,
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+        }
+
+    review_threads = helper_fetch_review_threads(ctx, env, graphql_url, repo, pr_number, secret_headers)
     reviews_list = helper_fetch_paginated_list(
         ctx,
         env,
@@ -313,7 +368,24 @@ def run(ctx, inputs, env):
             "message": merge_data.get("message", "merge failed"),
         }
 
-    # 7. 高风险改动或触及敏感路径 -> 转入持久化审批合并流水线，成功触发后再注销轮询
+    # 7. 高风险改动或触及敏感路径 -> 先查是否已有对应 (repo, pr_number, head_sha) 的审批工单（重试幂等）
+    existing_ticket = helper_find_existing_ticket(env, repo, pr_number, head_sha)
+    if existing_ticket != None:
+        helper_unregister_job(env, job_name)
+        return {
+            "action": "approval_requested",
+            "already_requested": True,
+            "ticket_id": existing_ticket.get("id", ""),
+            "ticket_status": existing_ticket.get("status", ""),
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "reasons": reasons,
+            "total_changes": total_changes,
+            "touched_sensitive": touched_sensitive,
+        }
+
+    # 转入持久化审批合并流水线，成功触发后再注销轮询
     sub = ctx.command("github.pr.approval_merge", {
         "repo": repo,
         "pr_number": pr_number,
@@ -348,6 +420,31 @@ def run(ctx, inputs, env):
 def helper_unregister_job(env, job_name):
     if type(job_name) == "string" and job_name.strip() != "":
         env.cron.unregister(name = job_name.strip())
+
+def helper_find_existing_ticket(env, repo, pr_number, head_sha):
+    listed = env.ticket.list(status = "", approver_role = "")
+    if type(listed) != "dict":
+        return None
+    tickets = listed.get("tickets", [])
+    if type(tickets) != "list":
+        return None
+    for tk in tickets:
+        if type(tk) != "dict":
+            continue
+        snap = tk.get("snapshot")
+        if type(snap) != "dict":
+            continue
+        if snap.get("repo", "") == repo and helper_parse_int(snap.get("pr_number", 0), 0) == pr_number and snap.get("head_sha", "") == head_sha:
+            return tk
+    return None
+
+def helper_resolve_graphql_url(base_url, explicit_graphql_url):
+    if type(explicit_graphql_url) == "string" and explicit_graphql_url.strip() != "":
+        return explicit_graphql_url.strip().rstrip("/")
+    normalized = helper_normalize_base_url(base_url)
+    if normalized.endswith("/api/v3"):
+        return normalized[:-len("/api/v3")] + "/api/graphql"
+    return normalized + "/graphql"
 
 def helper_fetch_check_runs(ctx, env, base_url, repo, head_sha, headers, secret_headers):
     all_runs = []
@@ -393,7 +490,7 @@ def helper_fetch_paginated_list(ctx, env, url_base, headers, secret_headers, lab
             break
     return items
 
-def helper_fetch_review_threads(ctx, env, base_url, repo, pr_number, secret_headers):
+def helper_fetch_review_threads(ctx, env, graphql_url, repo, pr_number, secret_headers):
     parts = repo.split("/")
     owner = parts[0]
     name = parts[1]
@@ -414,7 +511,7 @@ def helper_fetch_review_threads(ctx, env, base_url, repo, pr_number, secret_head
             variables["cursor"] = cursor
         resp = env.http.request(
             method = "POST",
-            url = base_url + "/graphql",
+            url = graphql_url,
             headers = graphql_headers,
             secret_headers = secret_headers,
             body = {
@@ -553,10 +650,7 @@ def helper_valid_sha(sha):
 def helper_normalize_base_url(raw):
     if type(raw) != "string" or raw.strip() == "":
         return DEFAULT_API_BASE_URL
-    s = raw.strip()
-    if s.endswith("/"):
-        s = s[:-1]
-    return s
+    return raw.strip().rstrip("/")
 
 def helper_parse_int(val, fallback):
     t = type(val)
