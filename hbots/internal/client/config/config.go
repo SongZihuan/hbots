@@ -31,20 +31,38 @@ type Config struct {
 
 // ResolveOps resolves config path, Ops URL, and Ops Token with priority: flag > env > config file.
 func ResolveOps(configFlag, urlFlag, tokenFlag string) (string, string, string, error) {
-	path, err := ResolvePath(configFlag)
+	path, cfg, err := resolveAndLoadOptional(configFlag)
 	if err != nil {
-		return "", "", "", fmt.Errorf("解析客户端配置路径失败：%w", err)
-	}
-	path, err = normalizeConfigPath(path)
-	if err != nil {
-		return "", "", "", fmt.Errorf("解析客户端配置路径失败：%w", err)
-	}
-	cfg, err := loadOptional(path)
-	if err != nil {
-		return "", "", "", fmt.Errorf("读取客户端配置失败：%w", err)
+		return "", "", "", err
 	}
 	opsURL := strings.TrimRight(firstNonEmpty(urlFlag, os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL, cfg.GatewayURL, DefaultGatewayURL), "/")
 	return path, opsURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_OPS_TOKEN"), cfg.OpsToken), nil
+}
+
+// ResolveClient resolves config path, server URL, and user access token with priority: flag > env > config file.
+func ResolveClient(configFlag, urlFlag, tokenFlag string) (string, string, string, error) {
+	path, cfg, err := resolveAndLoadOptional(configFlag)
+	if err != nil {
+		return "", "", "", err
+	}
+	serverURL := strings.TrimRight(firstNonEmpty(urlFlag, os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL"), cfg.GatewayURL, DefaultGatewayURL), "/")
+	return path, serverURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_TOKEN"), os.Getenv("BOTGATE_TOKEN"), cfg.AccessToken), nil
+}
+
+func resolveAndLoadOptional(configFlag string) (string, Config, error) {
+	path, err := ResolvePath(configFlag)
+	if err != nil {
+		return "", Config{}, fmt.Errorf("解析客户端配置路径失败：%w", err)
+	}
+	path, err = normalizeConfigPath(path)
+	if err != nil {
+		return "", Config{}, fmt.Errorf("解析客户端配置路径失败：%w", err)
+	}
+	cfg, err := loadOptional(path)
+	if err != nil {
+		return "", Config{}, fmt.Errorf("读取客户端配置失败：%w", err)
+	}
+	return path, cfg, nil
 }
 
 func normalizeConfigPath(path string) (string, error) {
@@ -172,6 +190,43 @@ func SaveOps(path, opsURL, opsToken string) error {
 	}
 	cfg.OpsURL, cfg.OpsToken = strings.TrimRight(strings.TrimSpace(opsURL), "/"), strings.TrimSpace(opsToken)
 	return Save(path, cfg)
+}
+
+// SaveClient updates gateway_url and access_token atomically while preserving ops and other fields.
+func SaveClient(path, serverURL, accessToken string) error {
+	cfg, err := loadOptional(path)
+	if err != nil {
+		return fmt.Errorf("读取已有客户端配置失败：%w", err)
+	}
+	cfg.GatewayURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	cfg.AccessToken = strings.TrimSpace(accessToken)
+	return Save(path, cfg)
+}
+
+// ClearClient clears the persisted user access_token while preserving ops and other fields (mode 0600).
+func ClearClient(path string) (bool, error) {
+	cleanPath, err := normalizeConfigPath(path)
+	if err != nil {
+		return false, err
+	}
+	cfg, err := Load(cleanPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("读取已有客户端配置失败：%w", err)
+	}
+	if strings.TrimSpace(cfg.AccessToken) == "" {
+		return false, nil
+	}
+	if err := CheckWritable(cleanPath); err != nil {
+		return false, err
+	}
+	cfg.AccessToken = ""
+	if err := Save(cleanPath, cfg); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func loadOptional(path string) (Config, error) {

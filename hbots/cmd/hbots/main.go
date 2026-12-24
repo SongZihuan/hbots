@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -20,8 +21,16 @@ func main() {
 
 	root := newRootCmd()
 	if err := root.ExecuteContext(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		var se interface{ Silent() bool }
+		if !errors.As(err, &se) || !se.Silent() {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		}
+		code := ExitError
+		var ec interface{ ExitCode() int }
+		if errors.As(err, &ec) && ec.ExitCode() != 0 {
+			code = ec.ExitCode()
+		}
+		os.Exit(code)
 	}
 }
 
@@ -42,7 +51,7 @@ func newRootCmd() *cobra.Command {
 		newSecretCmd(),
 		newPipelineCmd(),
 		newValidateCmd(),
-		newProdClientCmd(),
+		newClientCmd(),
 		newTUICmd(),
 		newDaemonCmd(),
 	)
