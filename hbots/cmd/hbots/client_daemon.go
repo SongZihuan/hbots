@@ -125,7 +125,8 @@ func (df *clientDaemonFlags) doStart(c *cobra.Command, f *clientFlags, args []st
 	if df.interval <= 0 {
 		return nil, "", errCLI(ExitUsage, "invalid_argument", "--interval 必须大于 0")
 	}
-	serverURL, token, err := f.resolveRuntime(c, true)
+	requireToken := !foreground || flagChanged(c, "token")
+	serverURL, token, err := f.resolveRuntime(c, requireToken)
 	if err != nil {
 		return nil, "", err
 	}
@@ -134,7 +135,7 @@ func (df *clientDaemonFlags) doStart(c *cobra.Command, f *clientFlags, args []st
 		return nil, "", err
 	}
 	if foreground {
-		cfgPath := f.configPath
+		cfgPath := effectiveConfigOverride(f.configPath)
 		urlFlag, urlSet := f.url, flagChanged(c, "url")
 		tokFlag, tokSet := f.token, flagChanged(c, "token")
 		timeout, pipeline, to := f.timeout, df.pipeline, df.to

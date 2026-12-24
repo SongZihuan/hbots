@@ -398,14 +398,23 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	// Load initial cursor only after acquiring the single-instance lock so concurrent
 	// restarts never observe a stale cursor before the previous instance finishes flushing.
 	var (
-		activeScope  string
-		activePuller InboxClient
+		activeScope    string
+		activePuller   InboxClient
+		lastKnownToken = currentToken
+		lastLoggedErr  string
 	)
 	buildPuller := func(sURL, tok string) InboxClient {
 		if opts.PullerFactory != nil {
 			return opts.PullerFactory(sURL, tok)
 		}
 		return opts.Puller
+	}
+	logErr := func(line string) {
+		if line == "" || line == lastLoggedErr {
+			return
+		}
+		lastLoggedErr = line
+		_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", line)
 	}
 	if opts.CredentialResolver == nil {
 		initialScope := CursorScopeKey(currentServerURL, currentToken)
@@ -423,6 +432,9 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	} else if sURL, tok, credErr := opts.CredentialResolver(); credErr == nil {
 		sURL = strings.TrimRight(strings.TrimSpace(sURL), "/")
 		tok = strings.TrimSpace(tok)
+		if tok != "" {
+			lastKnownToken = tok
+		}
 		if sURL != "" && tok != "" {
 			initialScope := CursorScopeKey(sURL, tok)
 			loaded, loadErr := LoadCursor(opts.StatePath, initialScope)
@@ -453,6 +465,9 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 			now := time.Now().UTC()
 			sURL = strings.TrimRight(strings.TrimSpace(sURL), "/")
 			resolvedTok = strings.TrimSpace(resolvedTok)
+			if resolvedTok != "" {
+				lastKnownToken = resolvedTok
+			}
 			if credErr != nil || sURL == "" || resolvedTok == "" {
 				if pollCtx.Err() != nil {
 					return
@@ -463,7 +478,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 				var msg string
 				switch {
 				case credErr != nil:
-					msg = redactToken(redactToken(credErr.Error(), resolvedTok), prevTok)
+					msg = redactTokens(credErr.Error(), resolvedTok, prevTok, lastKnownToken)
 				case resolvedTok == "":
 					msg = "未登录或缺少用户凭据：请先运行 hbots client login"
 				default:
@@ -475,7 +490,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 				lastPollAt, lastErr = now, msg
 				currentServerURL, currentToken, cursor = sURL, "", 0
 				mu.Unlock()
-				_, _ = fmt.Fprintf(opts.Stderr, "daemon: 凭据加载失败: %s\n", msg)
+				logErr("凭据加载失败: " + msg)
 				return
 			}
 			scope = CursorScopeKey(sURL, resolvedTok)
@@ -492,7 +507,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 					lastPollAt, lastErr = now, msg
 					currentServerURL, currentToken, cursor = sURL, resolvedTok, 0
 					mu.Unlock()
-					_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", msg)
+					logErr(msg)
 					return
 				}
 				activeScope = scope
@@ -523,11 +538,11 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 			if pollCtx.Err() != nil {
 				return
 			}
-			msg := redactToken(pullErr.Error(), tok)
+			msg := redactTokens(pullErr.Error(), tok, lastKnownToken)
 			mu.Lock()
 			lastPollAt, lastErr = now, msg
 			mu.Unlock()
-			_, _ = fmt.Fprintf(opts.Stderr, "daemon: 轮询失败: %s\n", msg)
+			logErr("轮询失败: " + msg)
 			return
 		}
 		unread := make([]InboxItem, 0, len(items))
@@ -551,18 +566,21 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 					return
 				}
 				roundErr = fmt.Sprintf("发送通知失败 (seq=%d): %v", item.Seq, err)
-				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", roundErr)
+				logErr(roundErr)
 				break // 先弹成功再落游标，失败时停止本轮等待下次重试
 			}
 			if err := SaveCursorContext(saveCtx, opts.StatePath, scope, item.Seq); err != nil {
 				roundErr = fmt.Sprintf("写入游标失败 (seq=%d): %v", item.Seq, err)
-				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", roundErr)
+				logErr(roundErr)
 				break
 			}
 			cur = item.Seq
 			mu.Lock()
 			cursor = cur
 			mu.Unlock()
+		}
+		if roundErr == "" {
+			lastLoggedErr = ""
 		}
 		mu.Lock()
 		lastPollAt, lastErr = now, roundErr
@@ -686,9 +704,10 @@ func Spawn(ctx context.Context, opts SpawnOptions) (ServiceStatus, error) {
 	if opts.TokenSet {
 		env := make([]string, 0, len(os.Environ())+1)
 		for _, kv := range os.Environ() {
-			if !strings.HasPrefix(kv, "HBOTS_TOKEN=") {
-				env = append(env, kv)
+			if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "HBOTS_TOKEN") {
+				continue
 			}
+			env = append(env, kv)
 		}
 		cmd.Env = append(env, "HBOTS_TOKEN="+opts.Token)
 	}
@@ -796,6 +815,13 @@ func stripNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
 func redactToken(s, token string) string {
 	if t := strings.TrimSpace(token); t != "" {
 		return strings.ReplaceAll(s, t, "<redacted>")
+	}
+	return s
+}
+
+func redactTokens(s string, tokens ...string) string {
+	for _, tok := range tokens {
+		s = redactToken(s, tok)
 	}
 	return s
 }

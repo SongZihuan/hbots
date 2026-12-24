@@ -436,3 +436,316 @@ func TestClientDaemonReloadsCredentialsOnLogoutAndLogin(t *testing.T) {
 		t.Fatalf("state file leaked plaintext token:\n%s", rawState)
 	}
 }
+
+func TestClientDaemonForegroundStartsUnauthenticatedAndSelfHealsOnLoginAndCorruptConfig(t *testing.T) {
+	clearClientEnv(t)
+
+	const (
+		oldTok   = "bg_user_expired_token_001"
+		validTok = "bg_user_fresh_token_002"
+	)
+	var mu sync.Mutex
+	includeSecond := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/query" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+validTok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		second := includeSecond
+		mu.Unlock()
+		msgs := []map[string]any{{
+			"seq": 1, "kind": "notice", "read": false,
+			"payload": map[string]any{"title": "新令牌通知", "body": "after-login"},
+		}}
+		if second {
+			msgs = append(msgs, map[string]any{
+				"seq": 2, "kind": "notice", "read": false,
+				"payload": map[string]any{"title": "恢复通知", "body": "after-corrupt-heal"},
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{"messages": msgs},
+		})
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	sock := testSocketPath(t)
+	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
+
+	stub := &syncStubNotifier{}
+	orig := newClientDaemonNotifier
+	newClientDaemonNotifier = func() daemon.Notifier { return stub }
+	t.Cleanup(func() { newClientDaemonNotifier = orig })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := newRootCmd()
+	var daemonOut strings.Builder
+	root.SetOut(&daemonOut)
+	root.SetErr(&daemonOut)
+	// Start foreground daemon BEFORE any login (simulating launchd/systemd autostart).
+	root.SetArgs([]string{
+		"client", "daemon", "start", "--foreground",
+		"--config", cfgPath, "--socket", sock, "--state-file", statePath,
+		"--interval", "25ms",
+	})
+	done := make(chan error, 1)
+	go func() { done <- root.ExecuteContext(ctx) }()
+
+	waitStatus := func(desc string, pred func(daemon.ServiceStatus) bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			out, err := execute(t, "client", "daemon", "status", "--config", cfgPath, "--socket", sock, "--state-file", statePath, "--json")
+			if err == nil {
+				env := decodeEnvelope(t, out)
+				var st daemon.ServiceStatus
+				if json.Unmarshal(env.Data, &st) == nil && pred(st) {
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	waitStatus("unauthenticated foreground daemon running", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && strings.Contains(st.LastError, "未登录")
+	})
+
+	// Login with old/expired token -> daemon picks it up and hits HTTP 401.
+	_, err := execute(t, "client", "login", "--config", cfgPath, "--url", srv.URL, "--token", oldTok, "--json")
+	mustExitCode(t, err, ExitOK)
+	waitStatus("daemon hits 401 with expired token", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && st.ServerURL == srv.URL && strings.Contains(st.LastError, "HTTP 401")
+	})
+
+	// Re-login with valid token -> daemon reloads automatically on next poll and notifies seq=1.
+	_, err = execute(t, "client", "login", "--config", cfgPath, "--url", srv.URL, "--token", validTok, "--json")
+	mustExitCode(t, err, ExitOK)
+	waitStatus("daemon recovers with valid token and cursor=1", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && st.ServerURL == srv.URL && st.Cursor == 1 && st.LastError == ""
+	})
+
+	// Corrupt config file -> daemon stays alive and records config error.
+	if err := os.WriteFile(cfgPath, []byte("gateway_url: [bad\n"), 0o600); err != nil {
+		t.Fatalf("corrupt config: %v", err)
+	}
+	waitStatus("daemon reports corrupt config error", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && strings.Contains(st.LastError, "读取客户端配置失败")
+	})
+
+	// Restore valid config -> daemon self-heals and delivers seq=2 without duplicating seq=1.
+	mu.Lock()
+	includeSecond = true
+	mu.Unlock()
+	if err := os.WriteFile(cfgPath, []byte("gateway_url: "+srv.URL+"\naccess_token: "+validTok+"\n"), 0o600); err != nil {
+		t.Fatalf("restore config: %v", err)
+	}
+	waitStatus("daemon self-heals to cursor=2", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && st.Cursor == 2 && st.LastError == ""
+	})
+
+	_, err = execute(t, "client", "daemon", "stop", "--socket", sock, "--json")
+	mustExitCode(t, err, ExitOK)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("foreground daemon returned error: %v\n%s", err, daemonOut.String())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("foreground daemon did not exit after stop")
+	}
+
+	calls := stub.snapshot()
+	if len(calls) != 2 || calls[0][1] != "after-login" || calls[1][1] != "after-corrupt-heal" {
+		t.Fatalf("unexpected notification calls: %+v", calls)
+	}
+	if strings.Contains(daemonOut.String(), oldTok) || strings.Contains(daemonOut.String(), validTok) {
+		t.Fatalf("daemon output leaked token:\n%s", daemonOut.String())
+	}
+}
+
+func TestClientDaemonHonorsExplicitFlagAndEnvPrecedenceOnRelogin(t *testing.T) {
+	clearClientEnv(t)
+
+	const (
+		envTok = "bg_user_env_override_tok"
+		cfgTok = "bg_user_config_file_tok"
+	)
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+cfgTok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{
+				"messages": []map[string]any{{
+					"seq": 1, "kind": "notice", "read": false,
+					"payload": map[string]any{"title": "SRV1", "body": "url-flag-kept"},
+				}},
+			},
+		})
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+envTok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{
+				"messages": []map[string]any{{
+					"seq": 1, "kind": "notice", "read": false,
+					"payload": map[string]any{"title": "SRV2", "body": "env-tok-kept"},
+				}},
+			},
+		})
+	}))
+	defer srv2.Close()
+
+	waitStatus := func(t *testing.T, cfgPath, sock, statePath, desc string, pred func(daemon.ServiceStatus) bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			out, err := execute(t, "client", "daemon", "status", "--config", cfgPath, "--socket", sock, "--state-file", statePath, "--json")
+			if err == nil {
+				env := decodeEnvelope(t, out)
+				var st daemon.ServiceStatus
+				if json.Unmarshal(env.Data, &st) == nil && pred(st) {
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	// Case 1: HBOTS_TOKEN env var takes precedence over config.yaml access_token,
+	// while gateway_url still hot-reloads from config.yaml.
+	t.Run("HBOTS_TOKEN overrides config token while URL hot-reloads", func(t *testing.T) {
+		clearClientEnv(t)
+		t.Setenv("HBOTS_TOKEN", envTok)
+
+		tmp := t.TempDir()
+		cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+		sock := testSocketPath(t)
+		statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
+		if err := config.SaveClient(cfgPath, srv1.URL, "ignored_initial_tok"); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := &syncStubNotifier{}
+		orig := newClientDaemonNotifier
+		newClientDaemonNotifier = func() daemon.Notifier { return stub }
+		t.Cleanup(func() { newClientDaemonNotifier = orig })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		root := newRootCmd()
+		var daemonOut strings.Builder
+		root.SetOut(&daemonOut)
+		root.SetErr(&daemonOut)
+		root.SetArgs([]string{
+			"client", "daemon", "start", "--foreground",
+			"--config", cfgPath, "--socket", sock, "--state-file", statePath,
+			"--interval", "25ms",
+		})
+		done := make(chan error, 1)
+		go func() { done <- root.ExecuteContext(ctx) }()
+
+		waitStatus(t, cfgPath, sock, statePath, "srv1 rejects envTok with 401", func(st daemon.ServiceStatus) bool {
+			return st.State == "running" && st.ServerURL == srv1.URL && strings.Contains(st.LastError, "HTTP 401")
+		})
+
+		// Update config.yaml to point to srv2 with a different token -> URL switches to srv2,
+		// and HBOTS_TOKEN (envTok) still overrides cfgTok so srv2 accepts it!
+		if err := config.SaveClient(cfgPath, srv2.URL, cfgTok); err != nil {
+			t.Fatal(err)
+		}
+		waitStatus(t, cfgPath, sock, statePath, "srv2 succeeds with HBOTS_TOKEN", func(st daemon.ServiceStatus) bool {
+			return st.State == "running" && st.ServerURL == srv2.URL && st.Cursor == 1 && st.LastError == ""
+		})
+
+		_, err := execute(t, "client", "daemon", "stop", "--socket", sock, "--json")
+		mustExitCode(t, err, ExitOK)
+		if err := <-done; err != nil {
+			t.Fatalf("foreground daemon error: %v", err)
+		}
+		calls := stub.snapshot()
+		if len(calls) != 1 || calls[0][1] != "env-tok-kept" {
+			t.Fatalf("unexpected notifications: %+v", calls)
+		}
+	})
+
+	// Case 2: explicit --url flag takes precedence over config.yaml gateway_url,
+	// while access_token still hot-reloads from config.yaml.
+	t.Run("--url flag overrides config URL while token hot-reloads", func(t *testing.T) {
+		clearClientEnv(t)
+
+		tmp := t.TempDir()
+		cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+		sock := testSocketPath(t)
+		statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
+		if err := config.SaveClient(cfgPath, srv2.URL, "wrong_tok"); err != nil {
+			t.Fatal(err)
+		}
+
+		stub := &syncStubNotifier{}
+		orig := newClientDaemonNotifier
+		newClientDaemonNotifier = func() daemon.Notifier { return stub }
+		t.Cleanup(func() { newClientDaemonNotifier = orig })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		root := newRootCmd()
+		var daemonOut strings.Builder
+		root.SetOut(&daemonOut)
+		root.SetErr(&daemonOut)
+		root.SetArgs([]string{
+			"client", "daemon", "start", "--foreground",
+			"--config", cfgPath, "--url", srv1.URL,
+			"--socket", sock, "--state-file", statePath,
+			"--interval", "25ms",
+		})
+		done := make(chan error, 1)
+		go func() { done <- root.ExecuteContext(ctx) }()
+
+		waitStatus(t, cfgPath, sock, statePath, "srv1 rejects wrong_tok", func(st daemon.ServiceStatus) bool {
+			return st.State == "running" && st.ServerURL == srv1.URL && strings.Contains(st.LastError, "HTTP 401")
+		})
+
+		// Update config.yaml with srv2 URL and cfgTok -> --url keeps srv1 while token reloads to cfgTok!
+		_, err := execute(t, "client", "login", "--config", cfgPath, "--url", srv2.URL, "--token", cfgTok, "--json")
+		mustExitCode(t, err, ExitOK)
+
+		waitStatus(t, cfgPath, sock, statePath, "srv1 succeeds with reloaded cfgTok", func(st daemon.ServiceStatus) bool {
+			return st.State == "running" && st.ServerURL == srv1.URL && st.Cursor == 1 && st.LastError == ""
+		})
+
+		_, err = execute(t, "client", "daemon", "stop", "--socket", sock, "--json")
+		mustExitCode(t, err, ExitOK)
+		if err := <-done; err != nil {
+			t.Fatalf("foreground daemon error: %v", err)
+		}
+		calls := stub.snapshot()
+		if len(calls) != 1 || calls[0][1] != "url-flag-kept" {
+			t.Fatalf("unexpected notifications: %+v", calls)
+		}
+	})
+}
