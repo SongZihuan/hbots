@@ -268,3 +268,33 @@ func TestWebhookTestHonorsContextCancel(t *testing.T) {
 		t.Fatalf("err=%v elapsed=%s", err, time.Since(start))
 	}
 }
+
+func TestWebhookRoutingNormalizesDestinationAliases(t *testing.T) {
+	rec := newRecorder(t, 200)
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	upsert(t, svc, "u", "user:alice", rec.srv.URL+"/u", true)
+	upsert(t, svc, "r", "role:admin", rec.srv.URL+"/r", true)
+	runSvc(t, svc)
+	ctx := context.Background()
+	for _, to := range []string{"alice", "user: alice", "role: admin"} {
+		if err := svc.Notify(ctx, to, "k", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, func() bool { return rec.count("/u") == 2 && rec.count("/r") == 1 })
+}
+
+func TestWebhookLookupErrorsAreNotNotFound(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.GetWebhook(ctx, "x"); err == nil || errors.Is(err, notify.ErrWebhookNotFound) {
+		t.Fatalf("canceled GetWebhook err = %v", err)
+	}
+	if err := svc.TestWebhook(ctx, "x"); err == nil || errors.Is(err, notify.ErrWebhookNotFound) {
+		t.Fatalf("canceled TestWebhook err = %v", err)
+	}
+	if _, err := svc.GetWebhook(context.Background(), "missing"); !errors.Is(err, notify.ErrWebhookNotFound) {
+		t.Fatalf("missing id err = %v", err)
+	}
+}

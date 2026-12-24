@@ -247,8 +247,11 @@ func (s *Service) GetWebhook(ctx context.Context, id string) (WebhookInfo, error
 
 func (s *Service) webhookRow(ctx context.Context, id string) (webhookRow, error) {
 	rows, err := s.queryWebhooks(ctx, `WHERE id = ?`, strings.TrimSpace(id))
-	if err != nil || len(rows) == 0 {
-		return webhookRow{}, errors.Join(err, ErrWebhookNotFound)
+	if err != nil {
+		return webhookRow{}, err
+	}
+	if len(rows) == 0 {
+		return webhookRow{}, ErrWebhookNotFound
 	}
 	return rows[0], nil
 }
@@ -284,20 +287,29 @@ func (s *Service) TestWebhook(ctx context.Context, id string) error {
 	return s.post(ctx, cfg, "test-"+strconv.FormatInt(time.Now().UnixNano(), 10), body)
 }
 
-// hasDynamic reports whether an enabled persistent webhook matches to.
+// messageTarget maps a message recipient to the canonical webhook target form.
+func messageTarget(to string) string {
+	if t, err := ValidateTarget(to); err == nil {
+		return t
+	}
+	return "user:" + strings.TrimSpace(to)
+}
+
+// hasDynamic reports whether an enabled persistent webhook may match to. A
+// failed lookup counts as a match so the background stage retries and reports it.
 func (s *Service) hasDynamic(ctx context.Context, to string) bool {
-	rows, err := s.queryWebhooks(ctx, `WHERE enabled = 1 AND target IN (?, '*')`, to)
-	return err == nil && len(rows) > 0
+	rows, err := s.queryWebhooks(context.WithoutCancel(ctx), `WHERE enabled = 1 AND target IN (?, '*')`, messageTarget(to))
+	return err != nil || len(rows) > 0
 }
 
 // deliverDynamic posts item once to every enabled webhook whose target equals item.To or "*".
 func (s *Service) deliverDynamic(ctx context.Context, item Item) {
-	rows, err := s.queryWebhooks(ctx, `WHERE enabled = 1 AND target IN (?, '*')`, item.To)
+	rows, err := s.queryWebhooks(ctx, `WHERE enabled = 1 AND target IN (?, '*')`, messageTarget(item.To))
 	if err != nil {
 		s.fail(WebhookFailure{To: item.To, Kind: item.Kind, Error: err.Error()})
 		return
 	}
-	if strings.HasPrefix(item.To, "role:") {
+	if strings.HasPrefix(messageTarget(item.To), "role:") {
 		item.UserID = ""
 	}
 	body, _ := json.Marshal(item)
