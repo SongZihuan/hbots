@@ -113,7 +113,7 @@ func newOpsCmd() *cobra.Command {
 		return nil
 	})}
 
-	cmd.AddCommand(pair, status, newOpsUserCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f))
+	cmd.AddCommand(pair, status, newOpsUserCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f), newOpsWebhookCmd(f))
 	return cmd
 }
 

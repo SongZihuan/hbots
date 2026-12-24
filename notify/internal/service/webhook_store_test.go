@@ -298,3 +298,61 @@ func TestWebhookLookupErrorsAreNotNotFound(t *testing.T) {
 		t.Fatalf("missing id err = %v", err)
 	}
 }
+
+func TestWebhookUpdatePreservesOrClearsHeaders(t *testing.T) {
+	var mu sync.Mutex
+	var lastAuth, lastEnv string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastAuth, lastEnv = r.Header.Get("X-Auth"), r.Header.Get("X-Env")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey, WebhookRetryInitialInterval: time.Millisecond})
+	ctx := context.Background()
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "h1", Target: "user:alice", URL: srv.URL,
+		Headers: map[string]string{"X-Auth": "secret-val", "X-Env": "prod"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "h1", Target: "user:alice", URL: srv.URL, Headers: nil, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(info.HeaderNames, ","); got != "X-Auth,X-Env" {
+		t.Fatalf("preserved HeaderNames = %q, want X-Auth,X-Env", got)
+	}
+	if err := svc.TestWebhook(ctx, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotAuth, gotEnv := lastAuth, lastEnv
+	mu.Unlock()
+	if gotAuth != "secret-val" || gotEnv != "prod" {
+		t.Fatalf("delivered headers = (%q, %q), want (secret-val, prod)", gotAuth, gotEnv)
+	}
+
+	cleared, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "h1", Target: "user:alice", URL: srv.URL, Headers: map[string]string{}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cleared.HeaderNames) != 0 {
+		t.Fatalf("cleared HeaderNames = %v, want empty", cleared.HeaderNames)
+	}
+	if err := svc.TestWebhook(ctx, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotAuth, gotEnv = lastAuth, lastEnv
+	mu.Unlock()
+	if gotAuth != "" || gotEnv != "" {
+		t.Fatalf("headers after clear = (%q, %q), want empty", gotAuth, gotEnv)
+	}
+}

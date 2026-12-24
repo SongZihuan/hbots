@@ -1,0 +1,89 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
+)
+
+func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "webhook", Short: "远程管理出站 Webhook（set/list/delete/test）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	printWebhook := func(w io.Writer, wh ops.Webhook) {
+		_, _ = fmt.Fprintf(w, "id=%s target=%s url=%s enabled=%t has_secret=%t headers=%s\n", wh.ID, wh.Target, wh.URL, wh.Enabled, wh.HasSecret, strings.Join(wh.HeaderNames, ","))
+	}
+	var id, to, targetURL, secretFile string
+	var secretStdin, clearSecret, disabled bool
+	var rawHeaders []string
+	set := &cobra.Command{Use: "set", Short: "创建或更新出站 Webhook（密钥仅支持从 stdin 或文件读取）", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		hasFile := strings.TrimSpace(secretFile) != ""
+		if (secretStdin && hasFile) || (secretStdin && clearSecret) || (hasFile && clearSecret) {
+			return fmt.Errorf("--secret-stdin、--secret-file 与 --clear-secret 不能同时使用")
+		}
+		trimmedID := strings.TrimSpace(id)
+		if trimmedID == "" && (strings.TrimSpace(to) == "" || strings.TrimSpace(targetURL) == "") {
+			return fmt.Errorf("创建 Webhook 必须指定 --to 和 --url")
+		}
+		req := ops.WebhookUpsert{ID: trimmedID, Target: strings.TrimSpace(to), URL: strings.TrimSpace(targetURL), ClearSecret: clearSecret}
+		if secretStdin || hasFile {
+			var err error
+			if req.Secret, err = readSecretValue(c, secretFile); err != nil {
+				return err
+			}
+		}
+		if len(rawHeaders) > 0 {
+			req.Headers = make(map[string]string, len(rawHeaders))
+			for _, item := range rawHeaders {
+				k, v, ok := strings.Cut(item, "=")
+				if k = strings.TrimSpace(k); !ok || k == "" {
+					return fmt.Errorf("无效的请求头格式（应为 K=V）")
+				}
+				req.Headers[k] = v
+			}
+		}
+		if c.Flags().Changed("disabled") {
+			enabled := !disabled
+			req.Enabled = &enabled
+		}
+		wh, err := cl.UpsertWebhook(c.Context(), req)
+		if err == nil {
+			printWebhook(c.OutOrStdout(), wh)
+		}
+		return err
+	})}
+	set.Flags().StringVar(&id, "id", "", "Webhook ID（指定时更新已有配置，省略时自动生成）")
+	set.Flags().StringVar(&to, "to", "", "通知目标（user:<id>、role:<role> 或 *）")
+	set.Flags().StringVar(&targetURL, "url", "", "Webhook 接收地址（http:// 或 https://）")
+	set.Flags().BoolVar(&secretStdin, "secret-stdin", false, "从标准输入读取签名密钥（去掉末尾换行）")
+	set.Flags().StringVar(&secretFile, "secret-file", "", "从文件读取签名密钥（去掉末尾换行）")
+	set.Flags().BoolVar(&clearSecret, "clear-secret", false, "清除已保存的签名密钥")
+	set.Flags().StringArrayVar(&rawHeaders, "header", nil, "自定义请求头 K=V（可重复；更新时未传则保留原请求头）")
+	set.Flags().BoolVar(&disabled, "disabled", false, "禁用该 Webhook（创建默认启用；更新未传保留原状态；--disabled=false 可重新启用）")
+
+	list := &cobra.Command{Use: "list", Short: "列出所有出站 Webhook（脱敏）", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		items, err := cl.ListWebhooks(c.Context())
+		for _, wh := range items {
+			printWebhook(c.OutOrStdout(), wh)
+		}
+		return err
+	})}
+	del := f.oneArg("delete [id]", "删除出站 Webhook", "id", "Webhook ID", "Webhook ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, whID string) error {
+		if err := cl.DeleteWebhook(c.Context(), whID); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已删除 Webhook：%s\n", whID)
+		return nil
+	})
+	test := f.oneArg("test [id]", "触发单次 Webhook 测试投递", "id", "Webhook ID", "Webhook ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, whID string) error {
+		if err := cl.TestWebhook(c.Context(), whID); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "Webhook %s 测试投递成功\n", whID)
+		return nil
+	})
+	cmd.AddCommand(set, list, del, test)
+	return cmd
+}
