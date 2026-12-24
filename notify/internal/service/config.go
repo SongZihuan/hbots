@@ -19,6 +19,7 @@ type Config struct {
 	WebhookMaxRetries           int
 	WebhookRetryInitialInterval time.Duration
 	RoleResolver                RoleResolver
+	WebhookKey                  []byte // optional 32-byte master key encrypting stored webhook secrets
 	OnWebhookError              func(WebhookFailure)
 }
 
@@ -41,6 +42,9 @@ func (c Config) Validate() error {
 	}
 	if c.WebhookRetryInitialInterval < 0 {
 		return fmt.Errorf("webhook_retry_initial_interval must be >= 0, got %s", c.WebhookRetryInitialInterval)
+	}
+	if n := len(c.WebhookKey); n != 0 && n != 32 {
+		return fmt.Errorf("webhook_key must be 32 bytes, got %d", n)
 	}
 	for i, hook := range c.Webhooks {
 		if strings.TrimSpace(hook.URL) == "" {

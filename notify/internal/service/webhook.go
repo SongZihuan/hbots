@@ -28,9 +28,12 @@ func (s *Service) Run(ctx context.Context) error {
 			s.mu.Unlock()
 			body, _ := json.Marshal(item)
 			for _, hook := range s.hooks {
-				if err := s.post(ctx, hook, item, body); err != nil && s.onFail != nil {
-					s.onFail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
+				if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), body); err != nil {
+					s.fail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
 				}
+			}
+			if item.lead && ctx.Err() == nil {
+				s.deliverDynamic(ctx, item)
 			}
 		}
 		select {
@@ -41,11 +44,11 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Service) post(ctx context.Context, hook WebhookConfig, item Item, body []byte) error {
+func (s *Service) post(ctx context.Context, hook WebhookConfig, msgID string, body []byte) error {
 	bo := backoff.NewExponentialBackOff()
 	bo.InitialInterval = s.retryInitial
 	_, err := backoff.Retry(ctx, func() (struct{}, error) {
-		err := s.deliver(ctx, hook, item, body)
+		err := s.deliver(ctx, hook, msgID, body)
 		if err == nil {
 			return struct{}{}, nil
 		}
@@ -57,7 +60,7 @@ func (s *Service) post(ctx context.Context, hook WebhookConfig, item Item, body 
 	return err
 }
 
-func (s *Service) deliver(ctx context.Context, hook WebhookConfig, item Item, body []byte) error {
+func (s *Service) deliver(ctx context.Context, hook WebhookConfig, msgID string, body []byte) error {
 	reqCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, hook.URL, strings.NewReader(string(body)))
@@ -73,7 +76,7 @@ func (s *Service) deliver(ctx context.Context, hook WebhookConfig, item Item, bo
 		if err != nil {
 			return err
 		}
-		msgID, now := strconv.FormatInt(item.Seq, 10), time.Now()
+		now := time.Now()
 		sig, err := wh.Sign(msgID, now, body)
 		if err != nil {
 			return err
