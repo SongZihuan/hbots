@@ -74,6 +74,9 @@ func New(cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.HTTP.Transport != nil {
+		httpSvc.Transport = cfg.HTTP.Transport
+	}
 	if a.cron, err = cron.NewService(cron.Config{
 		DBPath:       cfg.Cron.DBPath,
 		SyncInterval: cfg.Cron.SyncInterval,
@@ -274,7 +277,13 @@ func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 			inputs[key] = value
 		}
 	}
-	req := botgate.ExecuteRequest{PipelineName: name, Inputs: inputs}
+	var secrets map[string]string
+	if cronSvc := a.Cron(); cronSvc != nil {
+		if tok := cronSvc.TriggerToken(); tok != "" {
+			secrets = map[string]string{"cron_token": tok}
+		}
+	}
+	req := botgate.ExecuteRequest{PipelineName: name, Inputs: inputs, Secrets: secrets}
 	_, err := gateAPI.Command(ctx, req)
 	if errors.Is(err, botgate.ErrInvalidKind) {
 		_, err = gateAPI.Query(ctx, req)

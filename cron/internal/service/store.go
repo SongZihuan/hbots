@@ -130,6 +130,21 @@ func (s *Service) syncJobs(jobs []JobSpec) error {
 	return tx.Commit()
 }
 
+func (s *Service) upsertJobLocked(rt *jobRuntime) error {
+	payload, err := json.Marshal(rt.spec.Payload)
+	if err != nil {
+		return err
+	}
+	imm := 0
+	if rt.spec.Immediate {
+		imm = 1
+	}
+	_, err = s.db.Exec(`INSERT INTO jobs (name, interval_ns, schedule, immediate, payload, last_run, last_finish, next_run, last_error, skip_count) VALUES (?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(name) DO UPDATE SET interval_ns=excluded.interval_ns, schedule=excluded.schedule, immediate=excluded.immediate, payload=excluded.payload, next_run=excluded.next_run`,
+		rt.spec.Name, int64(rt.spec.Interval), rt.spec.Schedule, imm, string(payload), fmtTime(rt.status.LastTrigger), fmtTime(rt.status.LastFinish), nextRun(rt), rt.status.LastError, rt.status.SkipCount)
+	return err
+}
+
 func nextRun(job *jobRuntime) string {
 	if job.schedule == nil {
 		return ""

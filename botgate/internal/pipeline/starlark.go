@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 
@@ -129,6 +130,7 @@ func ParseStarlark(fileName string, source string) (*core.Pipeline, error) {
 	}
 	predeclared := starlark.StringDict{
 		"pipeline": pipelineFn,
+		"json":     starlarkjson.Module,
 	}
 
 	globals, err := starlark.ExecFileOptions(&syntax.FileOptions{}, thread, fileName, source, predeclared)
@@ -242,6 +244,7 @@ func RunStarlarkStages(p *core.Pipeline, inputs map[string]any, bridge HostBridg
 	}
 	predeclared := starlark.StringDict{
 		"pipeline": noopPipeline,
+		"json":     starlarkjson.Module,
 	}
 
 	globals, err := starlark.ExecFileOptions(&syntax.FileOptions{}, thread, fileName, p.Script, predeclared)

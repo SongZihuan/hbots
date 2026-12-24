@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,19 +19,24 @@ type jobRuntime struct {
 	spec     JobSpec
 	schedule cronv3.Schedule
 	status   JobStatus
+	entryID  cronv3.EntryID
 	running  bool
-	done     chan struct{}
+	removed  bool
 }
 
 type Service struct {
-	db        *sql.DB
-	syncEvery time.Duration
-	loc       *time.Location
-	run       Runner
-	onError   func(JobSpec, error)
-	mu        sync.Mutex
-	jobs      []*jobRuntime
-	started   bool
+	db           *sql.DB
+	syncEvery    time.Duration
+	loc          *time.Location
+	run          Runner
+	onError      func(JobSpec, error)
+	triggerToken string
+	mu           sync.Mutex
+	jobs         []*jobRuntime
+	engine       *cronv3.Cron
+	runCtx       context.Context
+	wg           sync.WaitGroup
+	started      bool
 }
 
 // New constructs a Service and reloads persisted job status when present.
@@ -47,7 +55,12 @@ func New(cfg Config) (*Service, error) {
 	if loc == nil {
 		loc = time.Local
 	}
-	s := &Service{db: db, syncEvery: cfg.SyncInterval, loc: loc, run: cfg.Runner, onError: cfg.OnError}
+	tokBuf := make([]byte, 16)
+	if _, err := rand.Read(tokBuf); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	s := &Service{db: db, syncEvery: cfg.SyncInterval, loc: loc, run: cfg.Runner, onError: cfg.OnError, triggerToken: hex.EncodeToString(tokBuf)}
 	if err := s.syncJobs(cfg.Jobs); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -80,6 +93,99 @@ func (s *Service) Status() []JobStatus {
 	return out
 }
 
+// TriggerToken returns the process-local token attached to cron-initiated executions.
+func (s *Service) TriggerToken() string {
+	if s == nil {
+		return ""
+	}
+	return s.triggerToken
+}
+
+// VerifyTriggerToken verifies a token against this service's process-local trigger token.
+func (s *Service) VerifyTriggerToken(token string) bool {
+	if s == nil || s.triggerToken == "" || token == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.triggerToken)) == 1
+}
+
+// Register adds or updates a cron job at runtime and persists it in SQLite.
+func (s *Service) Register(spec JobSpec) error {
+	spec = cloneJob(spec)
+	if spec.Name == "" {
+		return fmt.Errorf("job name is required")
+	}
+	if s.run == nil {
+		return fmt.Errorf("runner is required")
+	}
+	sched, err := parseJobSchedule(spec, s.loc)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.db == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("cron store is closed")
+	}
+	var rt *jobRuntime
+	for _, existing := range s.jobs {
+		if existing.spec.Name == spec.Name {
+			rt = existing
+			break
+		}
+	}
+	if rt != nil {
+		if s.engine != nil && rt.entryID != 0 {
+			s.engine.Remove(rt.entryID)
+			rt.entryID = 0
+		}
+		rt.spec, rt.schedule, rt.removed = spec, sched, false
+	} else {
+		rt = &jobRuntime{spec: spec, schedule: sched, status: JobStatus{Name: spec.Name}}
+		s.jobs = append(s.jobs, rt)
+	}
+	if err := s.upsertJobLocked(rt); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	engine, runCtx := s.engine, s.runCtx
+	if engine != nil && runCtx != nil && runCtx.Err() == nil {
+		j := rt
+		j.entryID = engine.Schedule(j.schedule, cronv3.FuncJob(func() { s.tryStart(runCtx, j) }))
+	}
+	s.mu.Unlock()
+	if spec.Immediate && engine != nil && runCtx != nil && runCtx.Err() == nil {
+		s.tryStart(runCtx, rt)
+	}
+	return nil
+}
+
+// Unregister stops scheduling and deletes a job by name.
+func (s *Service) Unregister(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("job name is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("cron store is closed")
+	}
+	for i, rt := range s.jobs {
+		if rt.spec.Name == name {
+			rt.removed = true
+			if s.engine != nil && rt.entryID != 0 {
+				s.engine.Remove(rt.entryID)
+				rt.entryID = 0
+			}
+			s.jobs = append(s.jobs[:i], s.jobs[i+1:]...)
+			break
+		}
+	}
+	_, err := s.db.Exec(`DELETE FROM jobs WHERE name = ?`, name)
+	return err
+}
+
 // Run starts the cron engine until ctx is cancelled, then waits for in-flight jobs and returns nil.
 func (s *Service) Run(ctx context.Context) error {
 	s.mu.Lock()
@@ -87,46 +193,60 @@ func (s *Service) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("cron service already running")
 	}
-	s.started = true
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.started = false; s.mu.Unlock() }()
-
 	if ctx.Err() != nil {
+		s.mu.Unlock()
 		return nil
 	}
 	// Evaluate unspecified and CRON_TZ=Local schedules in the process local zone.
 	// Config.Location is applied only to schedules that do not name a timezone.
 	engine := cronv3.New(cronv3.WithLocation(time.Local), cronv3.WithLogger(cronv3.DiscardLogger))
-	for _, job := range s.jobs {
+	s.started = true
+	s.engine = engine
+	s.runCtx = ctx
+	initial := append([]*jobRuntime(nil), s.jobs...)
+	for _, job := range initial {
 		j := job
-		engine.Schedule(j.schedule, cronv3.FuncJob(func() { s.tryStart(ctx, j) }))
+		j.entryID = engine.Schedule(j.schedule, cronv3.FuncJob(func() { s.tryStart(ctx, j) }))
 	}
-	for _, job := range s.jobs {
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.engine = nil
+		s.runCtx = nil
+		s.started = false
+		s.mu.Unlock()
+	}()
+
+	for _, job := range initial {
 		if job.spec.Immediate {
 			s.tryStart(ctx, job)
 		}
 	}
 	if ctx.Err() != nil {
-		for _, job := range s.jobs {
-			s.waitIdle(job)
-		}
+		s.mu.Lock()
+		s.engine = nil
+		s.runCtx = nil
+		s.mu.Unlock()
+		s.wg.Wait()
 		_ = s.persist()
 		return nil
 	}
 	engine.Start()
 
-	var wg sync.WaitGroup
+	var syncWG sync.WaitGroup
 	if s.syncEvery > 0 {
-		wg.Add(1)
-		go func() { defer wg.Done(); s.syncLoop(ctx) }()
+		syncWG.Add(1)
+		go func() { defer syncWG.Done(); s.syncLoop(ctx) }()
 	}
 	<-ctx.Done()
 	stopped := engine.Stop()
-	for _, job := range s.jobs {
-		s.waitIdle(job)
-	}
+	s.mu.Lock()
+	s.engine = nil
+	s.runCtx = nil
+	s.mu.Unlock()
 	<-stopped.Done()
-	wg.Wait()
+	s.wg.Wait()
+	syncWG.Wait()
 	_ = s.persist()
 	return nil
 }
@@ -146,7 +266,7 @@ func (s *Service) syncLoop(ctx context.Context) {
 
 func (s *Service) tryStart(ctx context.Context, job *jobRuntime) {
 	s.mu.Lock()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || job.removed || s.engine == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -158,23 +278,23 @@ func (s *Service) tryStart(ctx context.Context, job *jobRuntime) {
 	}
 	prevTrigger := job.status.LastTrigger
 	job.running, job.status.Running, job.status.LastTrigger = true, true, time.Now().UTC()
-	job.done = make(chan struct{})
-	done, spec := job.done, job.spec
+	spec := cloneJob(job.spec)
+	s.wg.Add(1)
 	s.mu.Unlock()
 	_ = s.persist()
 	if ctx.Err() != nil {
 		s.mu.Lock()
 		job.running, job.status.Running, job.status.LastTrigger = false, false, prevTrigger
 		s.mu.Unlock()
-		close(done)
+		s.wg.Done()
 		_ = s.persist()
 		return
 	}
-	go s.invoke(ctx, job, spec, done)
+	go s.invoke(ctx, job, spec)
 }
 
-func (s *Service) invoke(ctx context.Context, job *jobRuntime, spec JobSpec, done chan struct{}) {
-	defer close(done)
+func (s *Service) invoke(ctx context.Context, job *jobRuntime, spec JobSpec) {
+	defer s.wg.Done()
 	err := s.call(ctx, spec)
 	interrupted := err != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 	if interrupted {
@@ -221,11 +341,4 @@ func cloneJob(job JobSpec) JobSpec {
 	return job
 }
 
-func (s *Service) waitIdle(job *jobRuntime) {
-	s.mu.Lock()
-	done := job.done
-	s.mu.Unlock()
-	if done != nil {
-		<-done
-	}
-}
+

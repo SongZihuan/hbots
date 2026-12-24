@@ -1,0 +1,41 @@
+workspace: .
+
+kernel:
+  db_path: ./data/botgate.db
+  workflows_db_path: ./data/workflows.db
+  pipelines_dir: ./pipelines
+
+auth:
+  db_path: ./data/auth.db
+  sign_key_file: ./keys/auth.sign
+
+secret:
+  db_path: ./data/secret.db
+  namespace: secret
+  master_key_file: ./keys/secret.master
+  private_key_file: ./keys/secret.private
+
+ticket:
+  db_path: ./data/ticket.db
+
+notify:
+  db_path: ./data/notify.db
+
+cron:
+  db_path: ./data/cron.db
+
+httpclient:
+  timeout: 30s
+  max_response_bytes: 2097152
+  secrets:
+    secret.github_token:
+      hosts:
+        - api.github.com
+      path_prefixes:
+        - /repos
+
+server:
+  http:
+    addr: "127.0.0.1:8080"
+    read_header_timeout: 10s
+    shutdown_timeout: 5s

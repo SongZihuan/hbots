@@ -765,3 +765,26 @@ def run(ctx, inputs, env):
 		t.Fatalf("starlark sys = %#v", out)
 	}
 }
+
+func TestStarlarkJSONModule(t *testing.T) {
+	runner := &pipeline.SyncScriptRunner{Registry: pipeline.NewRegistry()}
+	p, err := pipeline.ParseStarlark("json-demo.star", `pipeline(name = "json-demo", kind = "query", mode = "sync")
+def guard(ctx, inputs):
+    return True
+def run(ctx, inputs):
+    parsed = json.decode(inputs["raw"])
+    return {"sha": parsed["head"]["sha"], "encoded": json.encode({"ok": True})}
+`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	out, err := runner.RunSync(context.Background(), p, &contract.StepState{
+		Inputs: map[string]any{"raw": `{"head":{"sha":"abc123"}}`},
+	}, nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out["sha"] != "abc123" || out["encoded"] != `{"ok":true}` {
+		t.Fatalf("unexpected output: %#v", out)
+	}
+}
