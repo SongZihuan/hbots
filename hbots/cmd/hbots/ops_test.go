@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -422,6 +425,169 @@ func TestOpsCLIErrorExitCodeAndChineseMessage(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "缺少管理员 Token") {
 		t.Fatalf("expected clear Chinese error on stderr, got:\n%s", out)
+	}
+}
+
+func TestOpsPairFailsFastOnUnwritableDirWithoutConsumingCode(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping read-only directory test as root")
+	}
+
+	var pairHits atomic.Int32
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ops/pair" {
+			pairHits.Add(1)
+		}
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer mockSrv.Close()
+
+	roDir := filepath.Join(t.TempDir(), ".hbots")
+	if err := os.MkdirAll(roDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+
+	// 1. Real CLI binary returns non-zero exit code on read-only config dir and never calls /v1/ops/pair.
+	bin := filepath.Join(t.TempDir(), "hbots")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build hbots: %v\n%s", err, out)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(bin, "ops", "pair", "--config", filepath.Join(roDir, "config.yaml"), "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
+	cmd.Env = append(os.Environ(), "HBOTS_CONFIG=", "HBOTS_OPS_URL=", "HBOTS_OPS_TOKEN=")
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("expected non-zero exit code for read-only dir, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout on preflight failure, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "未消费配对码") {
+		t.Fatalf("expected clear Chinese preflight error on stderr, got:\n%s", stderr.String())
+	}
+	if hits := pairHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 /v1/ops/pair requests, got %d", hits)
+	}
+
+	// 2. Target path is a directory -> fails before calling /v1/ops/pair.
+	if _, err := execute(t, "ops", "pair", "--config", t.TempDir(), "--ops-url", mockSrv.URL, "ONE-TIME-CODE"); err == nil || !strings.Contains(err.Error(), "不能是目录") {
+		t.Fatalf("expected directory error, got %v", err)
+	}
+	if hits := pairHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 /v1/ops/pair requests for directory target, got %d", hits)
+	}
+
+	// 3. End-to-end proof against real server: failed read-only pair leaves one-time code valid for retry.
+	srv := startRemoteOpsServer(t, true)
+	t.Setenv("HBOTS_CONFIG", "")
+	t.Setenv("HBOTS_OPS_URL", "")
+	t.Setenv("HBOTS_OPS_TOKEN", "")
+	issued, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	if err != nil {
+		t.Fatalf("pair.Issue: %v", err)
+	}
+	if _, err := execute(t, "ops", "pair", "--config", filepath.Join(roDir, "config.yaml"), "--ops-url", srv.opsBase, issued.Code); err == nil {
+		t.Fatal("expected pair into read-only dir to fail")
+	}
+	writableCfg := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	out, err := execute(t, "ops", "pair", "--config", writableCfg, "--ops-url", srv.opsBase, "--name", "rootadmin", issued.Code)
+	if err != nil || !strings.Contains(out, "配对成功") {
+		t.Fatalf("retry with unconsumed pairing code failed: err=%v out=%s", err, out)
+	}
+}
+
+func TestOpsPairSaveFailurePrintsTokenAndRecoveryGuide(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping read-only directory test as root")
+	}
+
+	const issuedToken = "bg_admin_once_only_token_9527"
+	cfgDir := filepath.Join(t.TempDir(), "ops-cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/ops/pair" {
+			http.NotFound(w, r)
+			return
+		}
+		// Simulate disk/permission failure occurring after preflight check passed and server consumed the code.
+		if err := os.Chmod(cfgDir, 0o500); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"user": map[string]any{
+				"id":     "u-admin-1",
+				"name":   "rootadmin",
+				"status": "active",
+				"roles":  []string{"admin"},
+			},
+			"token":      issuedToken,
+			"token_id":   "tok-admin-1",
+			"created_at": time.Now().UTC().Format(time.RFC3339),
+		})
+	}))
+	defer mockSrv.Close()
+
+	t.Setenv("HBOTS_CONFIG", "")
+	t.Setenv("HBOTS_OPS_URL", "")
+	t.Setenv("HBOTS_OPS_TOKEN", "")
+
+	out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
+	if err == nil {
+		t.Fatalf("expected SaveOps failure error, got nil (out=%q)", out)
+	}
+	if strings.Contains(out, issuedToken) || out != "" {
+		t.Fatalf("expected empty stdout without token, got %q", out)
+	}
+	for _, want := range []string{
+		"服务端配对已成功，但写入本地配置文件失败",
+		issuedToken,
+		"ops_token",
+		"HBOTS_OPS_TOKEN",
+		"user_id=u-admin-1",
+		"token_id=tok-admin-1",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error missing %q:\n%v", want, err)
+		}
+	}
+
+	// Verify real CLI binary prints recovery prompt & token to stderr (not stdout) and exits non-zero.
+	if err := os.Chmod(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "hbots")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if buildOut, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build hbots: %v\n%s", err, buildOut)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(bin, "ops", "pair", "--config", cfgPath, "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
+	cmd.Env = append(os.Environ(), "HBOTS_CONFIG=", "HBOTS_OPS_URL=", "HBOTS_OPS_TOKEN=")
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("expected non-zero exit code when SaveOps fails, stderr=%q", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout when SaveOps fails, got %q", stdout.String())
+	}
+	for _, want := range []string{"服务端配对已成功，但写入本地配置文件失败", issuedToken, "ops_token", "HBOTS_OPS_TOKEN"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
+		}
 	}
 }
 
