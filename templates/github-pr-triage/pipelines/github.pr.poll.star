@@ -7,7 +7,7 @@ pipeline(
         "repo": "目标仓库（owner/name）",
         "pr_number": "Pull Request 编号",
         "head_sha": "待检验并锁定的提交 SHA",
-        "job_name": "登记的 cron 任务名（检查结束后自动注销）",
+        "job_name": "登记的 cron 任务名（分流最终动作成功后自动注销）",
         "api_base_url": "可选 GitHub API Base URL（默认 https://api.github.com）",
         "max_auto_merge_lines": "可选自动合并变更行数上限（默认 200）",
         "sensitive_paths": "可选敏感路径前缀列表",
@@ -27,6 +27,36 @@ DEFAULT_MERGE_METHOD = "squash"
 DEFAULT_APPROVAL_TIMEOUT = "24h"
 DEFAULT_APPROVER_ROLE = "admin"
 PASSING_CONCLUSIONS = ["success", "neutral", "skipped"]
+PAGE_SIZE = 100
+MAX_PAGES = 50
+
+REVIEW_THREADS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 10) {
+            nodes {
+              author {
+                login
+              }
+              body
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
 
 def guard(ctx, inputs, env):
     if inputs.get("manual", False):
@@ -67,16 +97,8 @@ def run(ctx, inputs, env):
         "Authorization": ctx.secret_format("Bearer {}", ctx.secret("secret", "github_token")),
     }
 
-    # 1. 检查该 head_sha 下全部 Checks 是否已经完成
-    checks_resp = env.http.request(
-        method = "GET",
-        url = base_url + "/repos/" + repo + "/commits/" + head_sha + "/check-runs",
-        headers = headers,
-        secret_headers = secret_headers,
-    )
-    ctx.assert(checks_resp["status"] == 200, "failed to fetch check-runs: HTTP " + str(checks_resp["status"]))
-    checks_data = json.decode(checks_resp["body"])
-    check_runs = checks_data.get("check_runs", [])
+    # 1. 分页检查该 head_sha 下全部 Checks 是否已经完成
+    check_runs = helper_fetch_check_runs(ctx, env, base_url, repo, head_sha, headers, secret_headers)
     if len(check_runs) == 0:
         return {
             "state": "pending",
@@ -89,6 +111,8 @@ def run(ctx, inputs, env):
     pending_checks = []
     failed_checks = []
     for cr in check_runs:
+        if type(cr) != "dict":
+            continue
         name = cr.get("name", "unknown")
         status = cr.get("status", "")
         if status != "completed":
@@ -117,11 +141,7 @@ def run(ctx, inputs, env):
             "pending_checks": pending_checks,
         }
 
-    # 2. 全部 Checks 已结束，先注销 cron 轮询任务，防止重复触发分流
-    if type(job_name) == "string" and job_name.strip() != "":
-        env.cron.unregister(name = job_name.strip())
-
-    # 3. 拉取 PR 详情、行级审查评论与 Review 状态
+    # 2. 拉取 PR 详情、GraphQL reviewThreads（分页）与 Review 状态（分页）
     pr_resp = env.http.request(
         method = "GET",
         url = base_url + "/repos/" + repo + "/pulls/" + pr_str,
@@ -131,27 +151,19 @@ def run(ctx, inputs, env):
     ctx.assert(pr_resp["status"] == 200, "failed to fetch pull request: HTTP " + str(pr_resp["status"]))
     pr_data = json.decode(pr_resp["body"])
 
-    comments_resp = env.http.request(
-        method = "GET",
-        url = base_url + "/repos/" + repo + "/pulls/" + pr_str + "/comments",
-        headers = headers,
-        secret_headers = secret_headers,
+    review_threads = helper_fetch_review_threads(ctx, env, base_url, repo, pr_number, secret_headers)
+    reviews_list = helper_fetch_paginated_list(
+        ctx,
+        env,
+        base_url + "/repos/" + repo + "/pulls/" + pr_str + "/reviews",
+        headers,
+        secret_headers,
+        "reviews",
     )
-    ctx.assert(comments_resp["status"] == 200, "failed to fetch review comments: HTTP " + str(comments_resp["status"]))
-    comments_list = json.decode(comments_resp["body"])
 
-    reviews_resp = env.http.request(
-        method = "GET",
-        url = base_url + "/repos/" + repo + "/pulls/" + pr_str + "/reviews",
-        headers = headers,
-        secret_headers = secret_headers,
-    )
-    ctx.assert(reviews_resp["status"] == 200, "failed to fetch reviews: HTTP " + str(reviews_resp["status"]))
-    reviews_list = json.decode(reviews_resp["body"])
+    unresolved_comments = helper_collect_unresolved_feedback(review_threads, reviews_list)
 
-    unresolved_comments = helper_collect_unresolved_feedback(comments_list, reviews_list)
-
-    # 4. 路径 (b)：Checks 有失败项或存在未解决审查评论 -> 一次性打包退回 Bot
+    # 3. 路径 (b)：Checks 有失败项或存在未解决审查讨论 -> 一次性打包退回 Bot，成功后再注销轮询
     if len(failed_checks) > 0 or len(unresolved_comments) > 0:
         payload = {
             "repo": repo,
@@ -169,6 +181,7 @@ def run(ctx, inputs, env):
             kind = "pr.triage.returned",
             payload = payload,
         )
+        helper_unregister_job(env, job_name)
         return {
             "action": "returned",
             "repo": repo,
@@ -178,7 +191,7 @@ def run(ctx, inputs, env):
             "unresolved_comment_count": len(unresolved_comments),
         }
 
-    # 5. 路径 (c)：Checks 全部通过且无未解决评论，先核对 PR 当前 head_sha 未漂移
+    # 4. 路径 (c)：Checks 全部通过且无未解决讨论，先核对 PR 当前 head_sha 未漂移
     current_sha = ""
     head_obj = pr_data.get("head")
     if type(head_obj) == "dict":
@@ -197,6 +210,7 @@ def run(ctx, inputs, env):
             kind = "pr.triage.merge_rejected",
             payload = reject_payload,
         )
+        helper_unregister_job(env, job_name)
         return {
             "action": "merge_rejected",
             "reason": "head_sha_changed",
@@ -204,20 +218,22 @@ def run(ctx, inputs, env):
             "actual_head_sha": current_sha,
         }
 
-    # 6. 拉取变更文件清单，计算总变更行数与敏感路径命中情况
-    files_resp = env.http.request(
-        method = "GET",
-        url = base_url + "/repos/" + repo + "/pulls/" + pr_str + "/files",
-        headers = headers,
-        secret_headers = secret_headers,
+    # 5. 分页拉取变更文件清单，计算总变更行数与敏感路径命中情况
+    files_list = helper_fetch_paginated_list(
+        ctx,
+        env,
+        base_url + "/repos/" + repo + "/pulls/" + pr_str + "/files",
+        headers,
+        secret_headers,
+        "pull request files",
     )
-    ctx.assert(files_resp["status"] == 200, "failed to fetch pull request files: HTTP " + str(files_resp["status"]))
-    files_list = json.decode(files_resp["body"])
 
     total_changes = 0
     changed_files = []
     touched_sensitive = []
     for f in files_list:
+        if type(f) != "dict":
+            continue
         fname = f.get("filename", "")
         if fname != "":
             changed_files.append(fname)
@@ -237,7 +253,7 @@ def run(ctx, inputs, env):
     if len(touched_sensitive) > 0:
         reasons.append("sensitive_path_touched")
 
-    # 7. 低风险小改动 -> 直接执行 Merge 并发送回执
+    # 6. 低风险小改动 -> 直接执行 Merge 并发送回执，全部成功后再注销轮询
     if len(reasons) == 0:
         merge_resp = env.http.request(
             method = "PUT",
@@ -270,6 +286,7 @@ def run(ctx, inputs, env):
                     "changed_files": changed_files,
                 },
             )
+            helper_unregister_job(env, job_name)
             return {
                 "action": "merged",
                 "auto_merged": True,
@@ -289,13 +306,14 @@ def run(ctx, inputs, env):
                 "message": merge_data.get("message", "merge failed"),
             },
         )
+        helper_unregister_job(env, job_name)
         return {
             "action": "merge_failed",
             "http_status": merge_resp["status"],
             "message": merge_data.get("message", "merge failed"),
         }
 
-    # 8. 高风险改动或触及敏感路径 -> 转入持久化审批合并流水线
+    # 7. 高风险改动或触及敏感路径 -> 转入持久化审批合并流水线，成功触发后再注销轮询
     sub = ctx.command("github.pr.approval_merge", {
         "repo": repo,
         "pr_number": pr_number,
@@ -315,6 +333,7 @@ def run(ctx, inputs, env):
         "reasons": reasons,
         "manual": inputs.get("manual", False),
     })
+    helper_unregister_job(env, job_name)
     return {
         "action": "approval_requested",
         "approval_run_id": sub.get("run_id", ""),
@@ -326,26 +345,150 @@ def run(ctx, inputs, env):
         "touched_sensitive": touched_sensitive,
     }
 
-def helper_collect_unresolved_feedback(comments_list, reviews_list):
+def helper_unregister_job(env, job_name):
+    if type(job_name) == "string" and job_name.strip() != "":
+        env.cron.unregister(name = job_name.strip())
+
+def helper_fetch_check_runs(ctx, env, base_url, repo, head_sha, headers, secret_headers):
+    all_runs = []
+    for page in range(1, MAX_PAGES + 1):
+        resp = env.http.request(
+            method = "GET",
+            url = base_url + "/repos/" + repo + "/commits/" + head_sha + "/check-runs?per_page=" + str(PAGE_SIZE) + "&page=" + str(page),
+            headers = headers,
+            secret_headers = secret_headers,
+        )
+        ctx.assert(resp["status"] == 200, "failed to fetch check-runs: HTTP " + str(resp["status"]))
+        data = json.decode(resp["body"])
+        ctx.assert(type(data) == "dict", "invalid check-runs response")
+        page_runs = data.get("check_runs", [])
+        if type(page_runs) != "list" or len(page_runs) == 0:
+            break
+        for cr in page_runs:
+            all_runs.append(cr)
+        total_count = helper_parse_int(data.get("total_count", 0), 0)
+        if total_count > 0:
+            if len(all_runs) >= total_count:
+                break
+        elif len(page_runs) < PAGE_SIZE:
+            break
+    return all_runs
+
+def helper_fetch_paginated_list(ctx, env, url_base, headers, secret_headers, label):
+    items = []
+    for page in range(1, MAX_PAGES + 1):
+        resp = env.http.request(
+            method = "GET",
+            url = url_base + "?per_page=" + str(PAGE_SIZE) + "&page=" + str(page),
+            headers = headers,
+            secret_headers = secret_headers,
+        )
+        ctx.assert(resp["status"] == 200, "failed to fetch " + label + ": HTTP " + str(resp["status"]))
+        page_items = json.decode(resp["body"])
+        if type(page_items) != "list" or len(page_items) == 0:
+            break
+        for item in page_items:
+            items.append(item)
+        if len(page_items) < PAGE_SIZE:
+            break
+    return items
+
+def helper_fetch_review_threads(ctx, env, base_url, repo, pr_number, secret_headers):
+    parts = repo.split("/")
+    owner = parts[0]
+    name = parts[1]
+    graphql_headers = {
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "hbots-github-pr-triage",
+    }
+    threads = []
+    cursor = None
+    for _ in range(MAX_PAGES):
+        variables = {
+            "owner": owner,
+            "name": name,
+            "number": pr_number,
+        }
+        if cursor != None:
+            variables["cursor"] = cursor
+        resp = env.http.request(
+            method = "POST",
+            url = base_url + "/graphql",
+            headers = graphql_headers,
+            secret_headers = secret_headers,
+            body = {
+                "query": REVIEW_THREADS_QUERY,
+                "variables": variables,
+            },
+        )
+        ctx.assert(resp["status"] == 200, "failed to fetch review threads via GraphQL: HTTP " + str(resp["status"]))
+        payload = json.decode(resp["body"])
+        ctx.assert(type(payload) == "dict", "invalid GraphQL response")
+        errs = payload.get("errors")
+        ctx.assert(errs == None or (type(errs) == "list" and len(errs) == 0), "GraphQL query returned errors")
+        data_obj = payload.get("data")
+        repo_obj = data_obj.get("repository") if type(data_obj) == "dict" else None
+        pr_obj = repo_obj.get("pullRequest") if type(repo_obj) == "dict" else None
+        rt_obj = pr_obj.get("reviewThreads") if type(pr_obj) == "dict" else None
+        ctx.assert(type(rt_obj) == "dict", "GraphQL response missing pullRequest.reviewThreads")
+        nodes = rt_obj.get("nodes", [])
+        if type(nodes) == "list":
+            for node in nodes:
+                if type(node) == "dict":
+                    threads.append(node)
+        page_info = rt_obj.get("pageInfo")
+        if type(page_info) == "dict" and page_info.get("hasNextPage", False) == True:
+            next_cursor = page_info.get("endCursor", "")
+            if type(next_cursor) == "string" and next_cursor != "" and next_cursor != cursor:
+                cursor = next_cursor
+                continue
+        break
+    return threads
+
+def helper_collect_unresolved_feedback(review_threads, reviews_list):
     unresolved = []
-    if type(comments_list) == "list":
-        for c in comments_list:
-            if type(c) != "dict":
+    if type(review_threads) == "list":
+        for t in review_threads:
+            if type(t) != "dict":
                 continue
-            if c.get("resolved", False) == True:
+            if t.get("isResolved", False) == True:
                 continue
-            user = c.get("user")
-            author = ""
-            if type(user) == "dict":
-                author = user.get("login", "")
+            comments_conn = t.get("comments")
+            comment_nodes = []
+            if type(comments_conn) == "dict":
+                cn = comments_conn.get("nodes")
+                if type(cn) == "list":
+                    comment_nodes = cn
+            first_author = ""
+            first_body = ""
+            comment_items = []
+            for cn in comment_nodes:
+                if type(cn) != "dict":
+                    continue
+                author_obj = cn.get("author")
+                author = ""
+                if type(author_obj) == "dict":
+                    author = author_obj.get("login", "")
+                body = cn.get("body", "")
+                if first_author == "" and author != "":
+                    first_author = author
+                if first_body == "" and body != "":
+                    first_body = body
+                if body != "":
+                    comment_items.append({
+                        "author": author,
+                        "body": body,
+                    })
             unresolved.append({
-                "source": "review_comment",
-                "id": c.get("id", 0),
-                "path": c.get("path", ""),
-                "line": c.get("line", c.get("original_line", 0)),
-                "author": author,
-                "body": c.get("body", ""),
-                "url": c.get("html_url", ""),
+                "source": "review_thread",
+                "id": t.get("id", ""),
+                "path": t.get("path", ""),
+                "line": t.get("line", 0),
+                "outdated": t.get("isOutdated", False),
+                "author": first_author,
+                "body": first_body,
+                "comments": comment_items,
             })
     if type(reviews_list) == "list":
         latest_by_reviewer = {}

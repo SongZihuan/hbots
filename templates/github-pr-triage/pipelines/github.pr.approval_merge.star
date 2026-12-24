@@ -2,7 +2,7 @@ pipeline(
     name = "github.pr.approval_merge",
     kind = "command",
     mode = "async",
-    description = "高风险 PR 创建审批工单、等待 ticket.approved、二次核对 head_sha 后执行合并",
+    description = "高风险 PR 创建审批工单、等待 ticket.decided 决策事件、批准后二次核对 head_sha 执行合并",
     inputs = {
         "repo": "目标仓库（owner/name）",
         "pr_number": "Pull Request 编号",
@@ -101,9 +101,9 @@ def run(ctx, inputs, env):
         },
     )
 
-    # 2. 持久化挂起，等待人类通过 TUI/客户端执行审批并触发 ticket.approved
+    # 2. 持久化挂起，等待人类通过 TUI/客户端执行审批（批准或驳回均触发 ticket.decided）
     ev = ctx.wait_event(
-        event = "ticket.approved",
+        event = "ticket.decided",
         match_key = ticket_id,
         timeout = approval_timeout,
     )
@@ -124,6 +124,36 @@ def run(ctx, inputs, env):
             "repo": repo,
             "pr_number": pr_number,
             "head_sha": head_sha,
+        }
+
+    decision = ev.get("decision", "")
+    if decision == "":
+        decision = ev.get("status", "")
+    if decision != "approved":
+        reason = ev.get("reason", "")
+        if reason == "":
+            reason = ev.get("note", "")
+        env.notify.send(
+            to = notify_to,
+            kind = "pr.triage.approval_rejected",
+            payload = {
+                "ticket_id": ticket_id,
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "decided_by": ev.get("decided_by", ""),
+                "reason": reason,
+                "note": reason,
+            },
+        )
+        return {
+            "action": "approval_rejected",
+            "ticket_id": ticket_id,
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "decided_by": ev.get("decided_by", ""),
+            "reason": reason,
         }
 
     headers = {

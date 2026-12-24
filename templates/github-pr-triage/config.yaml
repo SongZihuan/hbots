@@ -33,6 +33,7 @@ httpclient:
         - api.github.com
       path_prefixes:
         - /repos
+        - /graphql
 
 server:
   http:
