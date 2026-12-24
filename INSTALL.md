@@ -133,7 +133,7 @@ hbots server status             # 输出 JSON 状态
 hbots server config             # 查看已解析的非敏感配置（含监听地址）
 ```
 
-默认监听 `127.0.0.1:8080`。如需作为用户级系统服务托管，可用 `hbots server service install|start|stop|status|uninstall`。
+默认监听 `127.0.0.1:8080`。如需让其他机器访问，把 `server.http.addr` 改为 `0.0.0.0:8080` 或具体的非回环地址；macOS 上首次跨机访问可能被应用防火墙挂起，见文末「常见问题」。如需作为用户级系统服务托管，可用 `hbots server service install|start|stop|status|uninstall`。
 
 ### 3. 管理员配对
 
@@ -162,6 +162,12 @@ read -rs GITHUB_TOKEN && printf '%s' "$GITHUB_TOKEN" | hbots ops secret set gith
 hbots ops secret list
 ```
 
+可选：若使用 1Password CLI，可管道直传，不落盘、不进命令历史：
+
+```bash
+op read "op://<保险库>/<条目>/<字段>" | hbots ops secret set github_token
+```
+
 ### 5. 流水线管理（可选热更新）
 
 第 1 步已经把流水线复制进了服务端目录。服务端运行后，也可以通过 Ops 接口远程校验与热加载：
@@ -181,6 +187,8 @@ hbots ops user issue-token <bot_user_id>
 ```
 
 `issue-token` 输出的明文 Token 只显示一次，请本人妥善保存，并配置到 Bot 的 MCP 客户端（接入方式见 [SKILL.md](./SKILL.md)）。
+
+若远程 MCP 客户端要求 HTTPS（例如仅在私有内网 / Tailnet 内访问），可在服务端机器上用 `tailscale serve --bg --https=<port> http://127.0.0.1:8080` 提供 TLS 反代，Bot 连接 `https://<host>:<port>/mcp` 即可，无需暴露到公网。
 
 ### 7. 人类审批人登录
 
@@ -239,6 +247,7 @@ unset HBOTS_TOKEN
 | `缺少管理员 Token` | 先完成 `hbots ops pair`，或通过 `--ops-token` / `HBOTS_OPS_TOKEN` 指定 |
 | `未登录或缺少用户凭据` / 401、403 | 重新执行 `hbots client login`，或通过 `--token` / `HBOTS_TOKEN` 指定；确认 Token 对应用户未被冻结且角色正确 |
 | `hbots server validate` 失败 | 确认已执行 `hbots server init`，且复制的 `config.yaml` 与 `pipelines/*.star` 完整 |
+| macOS 上其他机器能连上端口，但请求一直无响应 / 超时，本机 `127.0.0.1` 正常 | 开启了 macOS 应用防火墙，且服务端监听 `0.0.0.0` 或其他非回环地址（`server.http.addr`）。未签名的 `~/.local/bin/hbots` 首次被外部访问时，连接会被系统挂起等待确认。请在系统弹窗中点「允许」，或在「系统设置 → 网络 → 防火墙 → 选项」中添加 `~/.local/bin/hbots` 并设为「允许传入连接」 |
 | TUI 没有打开 | 需要交互终端且已登录；否则请使用 `hbots client tui` 并查看报错 |
 
 常用环境变量：`HBOTS_CONFIG`（配置路径）、`HBOTS_OPS_URL`、`HBOTS_OPS_TOKEN`、`HBOTS_URL`、`HBOTS_TOKEN`。优先级为命令行参数、环境变量、配置文件。
