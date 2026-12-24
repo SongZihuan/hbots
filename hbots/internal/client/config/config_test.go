@@ -513,3 +513,68 @@ func TestResolveClientPrecedence(t *testing.T) {
 		t.Fatalf("expected 0600 permission error, got %v", err)
 	}
 }
+
+func TestShouldCheckPOSIXPerms(t *testing.T) {
+	if shouldCheckPOSIXPerms("windows") {
+		t.Fatal("shouldCheckPOSIXPerms(windows) = true, want false")
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		if !shouldCheckPOSIXPerms(goos) {
+			t.Fatalf("shouldCheckPOSIXPerms(%q) = false, want true", goos)
+		}
+	}
+}
+
+func TestCheckPermsForOSWindowsSkipsPOSIXBits(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".hbots")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+
+	// Missing file still fails on Windows.
+	if err := checkPermsForOS(path, "windows"); !os.IsNotExist(err) {
+		t.Fatalf("checkPermsForOS(missing, windows) = %v, want os.IsNotExist", err)
+	}
+
+	// Directory path still fails on Windows.
+	if err := checkPermsForOS(dir, "windows"); err == nil || !strings.Contains(err.Error(), "不能是目录") {
+		t.Fatalf("checkPermsForOS(dir, windows) = %v, want directory error", err)
+	}
+
+	// Loose file and directory permissions are skipped on Windows but rejected on Linux.
+	if err := os.WriteFile(path, []byte("gateway_url: http://127.0.0.1:8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPermsForOS(path, "windows"); err != nil {
+		t.Fatalf("checkPermsForOS(0644 file in 0755 dir, windows) = %v, want nil", err)
+	}
+	if err := checkPermsForOS(path, "linux"); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("checkPermsForOS(0644 file, linux) = %v, want 0600 error", err)
+	}
+
+	// Tight file with loose .hbots directory is skipped on Windows but rejected on Linux.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPermsForOS(path, "windows"); err != nil {
+		t.Fatalf("checkPermsForOS(0600 file in 0755 dir, windows) = %v, want nil", err)
+	}
+	if err := checkPermsForOS(path, "linux"); err == nil || !strings.Contains(err.Error(), "0700") {
+		t.Fatalf("checkPermsForOS(0755 dir, linux) = %v, want 0700 error", err)
+	}
+
+	// Tight file and tight .hbots directory pass on Linux.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPermsForOS(path, "linux"); err != nil {
+		t.Fatalf("checkPermsForOS(0600 file in 0700 dir, linux) = %v, want nil", err)
+	}
+}

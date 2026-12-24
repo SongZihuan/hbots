@@ -1,0 +1,48 @@
+name: 发布多平台单二进制
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  release:
+    name: 构建并发布多平台单二进制
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码仓库
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 设置 Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: botgate/go.mod
+          cache-dependency-path: |
+            botgate/go.sum
+            hbots/go.sum
+            contract/go.mod
+            auth/go.mod
+            secret/go.mod
+            httpclient/go.mod
+            notify/go.mod
+            ticket/go.mod
+            cron/go.mod
+      - name: 运行 GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
