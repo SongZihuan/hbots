@@ -1,0 +1,367 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
+)
+
+type opsFlags struct {
+	configPath, opsURL, opsToken string
+	timeout                      time.Duration
+}
+
+func (f *opsFlags) withClient(requireToken bool, fn func(*cobra.Command, []string, *ops.Client, string, string) error) func(*cobra.Command, []string) error {
+	return func(c *cobra.Command, args []string) error {
+		cfgPath, opsURL, opsToken, err := config.ResolveOps(f.configPath, f.opsURL, f.opsToken)
+		if err != nil {
+			return err
+		}
+		if requireToken && opsToken == "" {
+			return fmt.Errorf("缺少管理员 Token：请先运行 hbots ops pair，或通过 --ops-token / HBOTS_OPS_TOKEN 指定")
+		}
+		cl, err := ops.New(opsURL, opsToken, f.timeout)
+		if err != nil {
+			return err
+		}
+		return fn(c, args, cl, cfgPath, opsURL)
+	}
+}
+
+func (f *opsFlags) run(fn func(*cobra.Command, []string, *ops.Client) error) func(*cobra.Command, []string) error {
+	return f.withClient(true, func(c *cobra.Command, args []string, cl *ops.Client, _, _ string) error { return fn(c, args, cl) })
+}
+
+func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn func(*cobra.Command, *ops.Client, string) error) *cobra.Command {
+	var val string
+	sub := &cobra.Command{Use: use, Short: short, Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
+		v, err := pickArg(args, val, missing)
+		if err != nil {
+			return err
+		}
+		return fn(c, cl, v)
+	})}
+	sub.Flags().StringVar(&val, flagName, "", flagUsage)
+	return sub
+}
+
+func newOpsCmd() *cobra.Command {
+	f := &opsFlags{timeout: ops.DefaultTimeout}
+	cmd := &cobra.Command{Use: "ops", Short: "通过 Ops HTTP 接口远程管理服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	cmd.PersistentFlags().StringVarP(&f.configPath, "config", "c", "", "共享客户端配置路径（默认 ~/.hbots/config.yaml，可用 HBOTS_CONFIG 覆盖）")
+	cmd.PersistentFlags().StringVar(&f.opsURL, "ops-url", "", "服务端 Ops 地址（优先级高于 HBOTS_OPS_URL 与配置文件）")
+	cmd.PersistentFlags().StringVar(&f.opsToken, "ops-token", "", "管理员 Ops Token（优先级高于 HBOTS_OPS_TOKEN 与配置文件）")
+	cmd.PersistentFlags().DurationVar(&f.timeout, "timeout", f.timeout, "HTTP 请求超时时间")
+
+	var pairCode, pairName string
+	pair := &cobra.Command{Use: "pair [code]", Short: "提交配对码换取管理员 Token 并写入共享配置", Args: cobra.MaximumNArgs(1), RunE: f.withClient(false, func(c *cobra.Command, args []string, cl *ops.Client, cfgPath, opsURL string) error {
+		code, err := pickArg(args, pairCode, "配对码（请传入位置参数或 --code）")
+		if err != nil {
+			return err
+		}
+		res, err := cl.Pair(c.Context(), code, pairName)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(res.Token) == "" {
+			return fmt.Errorf("服务端未返回有效管理员 Token")
+		}
+		if err := config.SaveOps(cfgPath, opsURL, res.Token); err != nil {
+			return fmt.Errorf("保存客户端配置失败：%w", err)
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "配对成功：user_id=%s name=%s token_id=%s\n已保存管理员凭据到 %s（权限 0600）\n", res.User.ID, res.User.Name, res.TokenID, cfgPath)
+		if res.RevokedOldTokens > 0 {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "已吊销旧 Token 数量：%d\n", res.RevokedOldTokens)
+		}
+		return nil
+	})}
+	pair.Flags().StringVar(&pairCode, "code", "", "一次性配对码")
+	pair.Flags().StringVar(&pairName, "name", "", "首次配对管理员名称（可选）")
+
+	status := &cobra.Command{Use: "status", Short: "查看远端服务端状态", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		st, err := cl.Status(c.Context())
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "status=%s\nversion=%s\nstarted_at=%s\naddr=%s\n", st.Status, st.Version, st.StartedAt.UTC().Format(time.RFC3339), st.Addr)
+		if st.OpsAddr != "" {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "ops_addr=%s\n", st.OpsAddr)
+		}
+		if st.SealPublicKey != "" {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "seal_public_key=%s\n", st.SealPublicKey)
+		}
+		return nil
+	})}
+
+	cmd.AddCommand(pair, status, newOpsUserCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f))
+	return cmd
+}
+
+func newOpsUserCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "user", Short: "远程管理用户与 Token", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	printUser := func(w io.Writer, u ops.User, err error) error {
+		if err == nil {
+			_, _ = fmt.Fprintf(w, "id=%s name=%s status=%s roles=%s\n", u.ID, u.Name, u.Status, strings.Join(u.Roles, ","))
+		}
+		return err
+	}
+	var createName, revokeUID, revokeTID string
+	var createRoles, setRolesList []string
+	create := &cobra.Command{Use: "create", Short: "创建用户", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		roles := cleanRoles(createRoles)
+		if strings.TrimSpace(createName) == "" || len(roles) == 0 {
+			return fmt.Errorf("创建用户必须指定 --name 和至少一个 --role")
+		}
+		u, err := cl.CreateUser(c.Context(), createName, roles)
+		return printUser(c.OutOrStdout(), u, err)
+	})}
+	create.Flags().StringVar(&createName, "name", "", "用户名")
+	create.Flags().StringSliceVar(&createRoles, "role", nil, "角色（可重复）")
+
+	list := &cobra.Command{Use: "list", Short: "列出用户", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		users, err := cl.ListUsers(c.Context())
+		for _, u := range users {
+			_ = printUser(c.OutOrStdout(), u, nil)
+		}
+		return err
+	})}
+	setRoles := f.oneArg("set-roles [user_id]", "设置用户角色", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, id string) error {
+		roles := cleanRoles(setRolesList)
+		if len(roles) == 0 {
+			return fmt.Errorf("设置角色必须指定至少一个 --role")
+		}
+		u, err := cl.SetUserRoles(c.Context(), id, roles)
+		return printUser(c.OutOrStdout(), u, err)
+	})
+	setRoles.Flags().StringSliceVar(&setRolesList, "role", nil, "角色（可重复）")
+
+	revoke := &cobra.Command{Use: "revoke-token [user_id] [token_id]", Short: "吊销指定用户的 Token", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
+		uid, tid := strings.TrimSpace(revokeUID), strings.TrimSpace(revokeTID)
+		for _, a := range args {
+			if uid == "" {
+				uid = strings.TrimSpace(a)
+			} else if tid == "" {
+				tid = strings.TrimSpace(a)
+			}
+		}
+		if uid == "" || tid == "" {
+			return fmt.Errorf("吊销 Token 必须提供用户 ID 与 Token ID（位置参数或 --user-id / --token-id）")
+		}
+		if err := cl.RevokeToken(c.Context(), uid, tid); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已吊销 Token %s（user_id=%s）。\n", tid, uid)
+		return nil
+	})}
+	revoke.Flags().StringVar(&revokeUID, "user-id", "", "用户 ID")
+	revoke.Flags().StringVar(&revokeTID, "token-id", "", "Token ID")
+
+	cmd.AddCommand(create, list, setRoles,
+		f.oneArg("freeze [user_id]", "冻结用户", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, id string) error {
+			u, err := cl.FreezeUser(c.Context(), id)
+			return printUser(c.OutOrStdout(), u, err)
+		}),
+		f.oneArg("unfreeze [user_id]", "解冻用户", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, id string) error {
+			u, err := cl.UnfreezeUser(c.Context(), id)
+			return printUser(c.OutOrStdout(), u, err)
+		}),
+		f.oneArg("issue-token [user_id]", "为用户签发 Token（明文仅显示一次）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, id string) error {
+			tok, err := cl.IssueToken(c.Context(), id)
+			if err == nil {
+				_, _ = fmt.Fprintf(c.OutOrStdout(), "已签发 Token（仅显示一次，请立即保存）：\n  id=%s user_id=%s\n%s\n", tok.ID, tok.UserID, tok.Token)
+			}
+			return err
+		}),
+		f.oneArg("list-tokens [user_id]", "列出用户 Token 元信息（不含明文）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, id string) error {
+			items, err := cl.ListTokens(c.Context(), id)
+			for _, it := range items {
+				_, _ = fmt.Fprintf(c.OutOrStdout(), "id=%s user_id=%s created_at=%s revoked=%t\n", it.ID, it.UserID, it.CreatedAt.UTC().Format(time.RFC3339), it.Revoked)
+			}
+			return err
+		}),
+		revoke,
+	)
+	return cmd
+}
+
+func newOpsSecretCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "secret", Short: "远程管理密钥（客户端公钥密封上传，不回显明文）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	var valueFile string
+	set := f.oneArg("set [name]", "用服务端公钥密封并写入密钥（值来自 stdin 或 --value-file）", "name", "密钥名", "密钥名（请传入位置参数或 --name）", func(c *cobra.Command, cl *ops.Client, name string) error {
+		val, err := readSecretValue(c, valueFile)
+		if err != nil {
+			return err
+		}
+		if err := cl.SetSecret(c.Context(), name, val); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已密封并写入密钥 %s\n", name)
+		return nil
+	})
+	set.Flags().StringVar(&valueFile, "value-file", "", "从文件读取密钥值")
+	list := &cobra.Command{Use: "list", Short: "列出密钥名", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		names, err := cl.ListSecrets(c.Context())
+		for _, item := range names {
+			_, _ = fmt.Fprintln(c.OutOrStdout(), item)
+		}
+		return err
+	})}
+	del := f.oneArg("delete [name]", "删除密钥", "name", "密钥名", "密钥名（请传入位置参数或 --name）", func(c *cobra.Command, cl *ops.Client, name string) error {
+		if err := cl.DeleteSecret(c.Context(), name); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已删除密钥 %s\n", name)
+		return nil
+	})
+	cmd.AddCommand(set, list, del)
+	return cmd
+}
+
+func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "pipeline", Short: "远程管理流水线（list/check/push/get/delete）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	list := &cobra.Command{Use: "list", Short: "列出远端已加载流水线", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		items, err := cl.ListPipelines(c.Context())
+		for _, p := range items {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "name=%s kind=%s mode=%s file=%s\n", p.Name, p.Kind, p.Mode, p.FileName)
+		}
+		return err
+	})}
+	var chkName, chkFile, pushName, pushFile, getOut string
+	check := &cobra.Command{Use: "check [file]", Short: "远端校验流水线脚本（不落盘、不热加载）", Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
+		filePath := strings.TrimSpace(chkFile)
+		if filePath == "" && len(args) == 1 {
+			filePath = strings.TrimSpace(args[0])
+		}
+		content, fileName, err := readPipelineSource(c, filePath)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(chkName) != "" || !strings.EqualFold(filepath.Ext(fileName), ".star") {
+			fileName = ""
+		}
+		p, err := cl.CheckPipeline(c.Context(), chkName, fileName, content)
+		if err == nil {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "流水线检查通过：name=%s kind=%s mode=%s\n", p.Name, p.Kind, p.Mode)
+		}
+		return err
+	})}
+	check.Flags().StringVar(&chkName, "name", "", "期望的流水线名称（可选）")
+	check.Flags().StringVarP(&chkFile, "file", "f", "", "本地 Starlark 流水线文件路径（默认为 stdin）")
+
+	push := &cobra.Command{Use: "push [name] [file]", Short: "推送并热加载流水线脚本", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
+		name, filePath := resolvePushTarget(pushName, pushFile, args)
+		if name == "" {
+			return fmt.Errorf("缺少流水线名称：请传入位置参数、--name 或 .star 文件路径")
+		}
+		content, _, err := readPipelineSource(c, filePath)
+		if err != nil {
+			return err
+		}
+		p, err := cl.PushPipeline(c.Context(), name, content)
+		if err == nil {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "已推送流水线：name=%s kind=%s mode=%s file=%s\n", p.Name, p.Kind, p.Mode, p.FileName)
+		}
+		return err
+	})}
+	push.Flags().StringVar(&pushName, "name", "", "流水线名称")
+	push.Flags().StringVarP(&pushFile, "file", "f", "", "本地 Starlark 流水线文件路径（默认为 stdin）")
+
+	get := f.oneArg("get [name]", "获取远端流水线脚本内容", "name", "流水线名称", "流水线名称（请传入位置参数或 --name）", func(c *cobra.Command, cl *ops.Client, name string) error {
+		p, err := cl.GetPipeline(c.Context(), name)
+		if err != nil {
+			return err
+		}
+		if outPath := strings.TrimSpace(getOut); outPath != "" {
+			if err := os.WriteFile(outPath, []byte(p.Content), 0o644); err != nil {
+				return fmt.Errorf("写入流水线文件失败：%w", err)
+			}
+			return nil
+		}
+		_, err = io.WriteString(c.OutOrStdout(), p.Content)
+		return err
+	})
+	get.Flags().StringVarP(&getOut, "output", "o", "", "输出到指定本地文件")
+
+	del := f.oneArg("delete [name]", "删除远端流水线并热卸载", "name", "流水线名称", "流水线名称（请传入位置参数或 --name）", func(c *cobra.Command, cl *ops.Client, name string) error {
+		if err := cl.DeletePipeline(c.Context(), name); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已删除流水线：%s\n", name)
+		return nil
+	})
+	cmd.AddCommand(list, check, push, get, del)
+	return cmd
+}
+
+func resolvePushTarget(flagName, flagFile string, args []string) (string, string) {
+	name, filePath := strings.TrimSpace(flagName), strings.TrimSpace(flagFile)
+	switch len(args) {
+	case 2:
+		if name == "" {
+			name = strings.TrimSpace(args[0])
+		}
+		if filePath == "" {
+			filePath = strings.TrimSpace(args[1])
+		}
+	case 1:
+		a := strings.TrimSpace(args[0])
+		if name == "" && filePath == "" && strings.EqualFold(filepath.Ext(a), ".star") {
+			return strings.TrimSuffix(filepath.Base(a), filepath.Ext(a)), a
+		}
+		if name == "" {
+			name = a
+		} else if filePath == "" {
+			filePath = a
+		}
+	}
+	return name, filePath
+}
+
+func cleanRoles(roles []string) []string {
+	out := make([]string, 0, len(roles))
+	for _, r := range roles {
+		if s := strings.TrimSpace(r); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func pickArg(args []string, flagVal, label string) (string, error) {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v, nil
+	}
+	if len(args) > 0 {
+		if v := strings.TrimSpace(args[0]); v != "" {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("缺少%s", label)
+}
+
+func readPipelineSource(c *cobra.Command, filePath string) (string, string, error) {
+	var raw []byte
+	var err error
+	fileName := ""
+	if filePath != "" && filePath != "-" {
+		raw, err = os.ReadFile(filePath)
+		fileName = filepath.Base(filePath)
+	} else {
+		raw, err = io.ReadAll(c.InOrStdin())
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("读取流水线脚本失败：%w", err)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return "", "", fmt.Errorf("流水线脚本内容不能为空")
+	}
+	return string(raw), fileName, nil
+}

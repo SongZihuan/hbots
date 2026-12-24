@@ -19,12 +19,55 @@ const (
 
 var forbiddenKeys = []string{"github_token", "notify_signing_secret", "github_webhook_secret"}
 
-// Config is the human client configuration persisted at ~/.hbots/config.yaml.
+// Config is the shared human/ops client configuration persisted at ~/.hbots/config.yaml.
 type Config struct {
-	GatewayURL  string `yaml:"gateway_url"`
-	AccessToken string `yaml:"access_token"`
+	GatewayURL  string `yaml:"gateway_url,omitempty"`
+	AccessToken string `yaml:"access_token,omitempty"`
+	OpsURL      string `yaml:"ops_url,omitempty"`
+	OpsToken    string `yaml:"ops_token,omitempty"`
 	Profile     string `yaml:"profile,omitempty"`
 	Subject     string `yaml:"subject,omitempty"`
+}
+
+// ResolveOps resolves config path, Ops URL, and Ops Token with priority: flag > env > config file.
+func ResolveOps(configFlag, urlFlag, tokenFlag string) (string, string, string, error) {
+	path, err := ResolvePath(configFlag)
+	if err != nil {
+		return "", "", "", fmt.Errorf("解析客户端配置路径失败：%w", err)
+	}
+	cfg, err := loadOptional(path)
+	if err != nil {
+		return "", "", "", fmt.Errorf("读取客户端配置失败：%w", err)
+	}
+	opsURL := strings.TrimRight(firstNonEmpty(urlFlag, os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL, cfg.GatewayURL, DefaultGatewayURL), "/")
+	return path, opsURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_OPS_TOKEN"), cfg.OpsToken), nil
+}
+
+// SaveOps updates ops_url and ops_token atomically while preserving existing client fields.
+func SaveOps(path, opsURL, opsToken string) error {
+	cfg, err := loadOptional(path)
+	if err != nil {
+		return fmt.Errorf("读取已有客户端配置失败：%w", err)
+	}
+	cfg.OpsURL, cfg.OpsToken = strings.TrimRight(strings.TrimSpace(opsURL), "/"), strings.TrimSpace(opsToken)
+	return Save(path, cfg)
+}
+
+func loadOptional(path string) (Config, error) {
+	cfg, err := Load(path)
+	if os.IsNotExist(err) {
+		return Config{}, nil
+	}
+	return cfg, err
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // ResolvePath returns --config, then HBOTS_CONFIG, then ~/.hbots/config.yaml.
@@ -98,6 +141,10 @@ func Save(path string, cfg Config) error {
 		return err
 	}
 	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

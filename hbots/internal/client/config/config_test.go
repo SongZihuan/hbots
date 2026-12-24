@@ -118,3 +118,79 @@ func TestResolvePathPrefersFlagThenEnv(t *testing.T) {
 		t.Fatalf("env path = %q err=%v", got, err)
 	}
 }
+
+func TestSaveOpsPreservesClientFieldsAndPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".hbots")
+	path := filepath.Join(dir, "config.yaml")
+	if err := Save(path, Config{
+		GatewayURL:  "http://10.0.0.1:8080",
+		AccessToken: "human_tok",
+		Profile:     "prod",
+		Subject:     "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveOps(path, "http://10.0.0.1:9090/", "ops_admin_tok"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v err=%v, want 0700", info, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v err=%v, want 0600", info, err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GatewayURL != "http://10.0.0.1:8080" || cfg.AccessToken != "human_tok" || cfg.Profile != "prod" || cfg.Subject != "alice" {
+		t.Fatalf("existing client fields clobbered: %+v", cfg)
+	}
+	if cfg.OpsURL != "http://10.0.0.1:9090" || cfg.OpsToken != "ops_admin_tok" {
+		t.Fatalf("ops fields = %+v", cfg)
+	}
+}
+
+func TestResolveOpsPrecedenceAndMissingOrBadPermConfig(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".hbots")
+	path := filepath.Join(dir, "config.yaml")
+
+	// Missing config file still works with env/flag/default.
+	t.Setenv("HBOTS_OPS_URL", "")
+	t.Setenv("HBOTS_OPS_TOKEN", "")
+	_, u, tok, err := ResolveOps(path, "", "")
+	if err != nil || u != DefaultGatewayURL || tok != "" {
+		t.Fatalf("missing config = (%q, %q, %v)", u, tok, err)
+	}
+
+	// Config file values.
+	if err := SaveOps(path, "http://cfg:9090", "tok-cfg"); err != nil {
+		t.Fatal(err)
+	}
+	_, u, tok, err = ResolveOps(path, "", "")
+	if err != nil || u != "http://cfg:9090" || tok != "tok-cfg" {
+		t.Fatalf("config values = (%q, %q, %v)", u, tok, err)
+	}
+
+	// Env overrides config.
+	t.Setenv("HBOTS_OPS_URL", "http://env:9090/")
+	t.Setenv("HBOTS_OPS_TOKEN", "tok-env")
+	_, u, tok, err = ResolveOps(path, "", "")
+	if err != nil || u != "http://env:9090" || tok != "tok-env" {
+		t.Fatalf("env override = (%q, %q, %v)", u, tok, err)
+	}
+
+	// Flag overrides env and config.
+	_, u, tok, err = ResolveOps(path, "http://flag:9090/", "tok-flag")
+	if err != nil || u != "http://flag:9090" || tok != "tok-flag" {
+		t.Fatalf("flag override = (%q, %q, %v)", u, tok, err)
+	}
+
+	// Loose permissions on existing config file must fail.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := ResolveOps(path, "", ""); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("expected 0600 permission error, got %v", err)
+	}
+}
