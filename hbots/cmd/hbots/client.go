@@ -9,13 +9,22 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"golang.org/x/term"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
+)
+
+// Package-level seams overridden in unit tests.
+var (
+	readPassword     = term.ReadPassword
+	saveClientConfig = config.SaveClient
 )
 
 // Stable CLI exit codes for hbots client.
@@ -66,10 +75,20 @@ type clientFlags struct {
 func newClientCmd() *cobra.Command {
 	f := &clientFlags{timeout: httpapi.DefaultTimeout}
 	cmd := &cobra.Command{
-		Use:   "client",
-		Short: "普通用户执行面基础命令行（login / logout / health / query / cmd）",
-		Args:  cobra.NoArgs,
-		RunE:  func(c *cobra.Command, _ []string) error { return c.Help() },
+		Use:                "client",
+		Short:              "普通用户执行面基础命令行（login / logout / health / query / cmd）",
+		Args:               cobra.ArbitraryArgs,
+		DisableFlagParsing: true,
+		RunE: func(c *cobra.Command, rawArgs []string) error {
+			args, shownHelp, err := f.parseFlags(c, rawArgs, c.Name())
+			if err != nil || shownHelp {
+				return err
+			}
+			if len(args) > 0 {
+				return f.emitError(c, c.Name(), errCLI(ExitUsage, "invalid_argument", fmt.Sprintf("未知子命令 %q，请运行 hbots client --help 查看可用子命令", args[0])))
+			}
+			return c.Help()
+		},
 	}
 	cmd.PersistentFlags().StringVarP(&f.configPath, "config", "c", "", "共享客户端配置路径（默认 ~/.hbots/config.yaml，可用 HBOTS_CONFIG 覆盖）")
 	cmd.PersistentFlags().StringVar(&f.url, "url", "", "服务端地址（优先级高于 HBOTS_URL / BOTGATE_URL 与配置文件）")
@@ -80,9 +99,9 @@ func newClientCmd() *cobra.Command {
 		return f.emitError(c, c.Name(), errCLI(ExitUsage, "invalid_argument", fmt.Sprintf("参数错误：%v", err)))
 	})
 	cmd.AddCommand(
-		&cobra.Command{Use: "login", Short: "保存服务端地址与普通用户凭据到共享配置（0600）", Args: cobra.ArbitraryArgs, RunE: f.run("login", f.doLogin)},
-		&cobra.Command{Use: "logout", Short: "清除本地保存的普通用户凭据（保留 ops 等其他配置）", Args: cobra.ArbitraryArgs, RunE: f.run("logout", f.doLogout)},
-		&cobra.Command{Use: "health", Short: "调用 /healthz 检查服务端可用性", Args: cobra.ArbitraryArgs, RunE: f.run("health", f.doHealth)},
+		&cobra.Command{Use: "login", Short: "保存服务端地址与普通用户凭据到共享配置（0600）", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("login", f.doLogin)},
+		&cobra.Command{Use: "logout", Short: "清除本地保存的普通用户凭据（保留 ops 等其他配置）", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("logout", f.doLogout)},
+		&cobra.Command{Use: "health", Short: "调用 /healthz 检查服务端可用性", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("health", f.doHealth)},
 		newClientExecCmd(f, true),
 		newClientExecCmd(f, false),
 	)
@@ -97,6 +116,7 @@ func newClientExecCmd(f *clientFlags, isQuery bool) *cobra.Command {
 	var input, inputFile string
 	cmd := &cobra.Command{
 		Use: name + " <pipeline>", Aliases: aliases, Short: short, Args: cobra.ArbitraryArgs,
+		DisableFlagParsing: true,
 		RunE: f.run(name, func(c *cobra.Command, args []string) (any, string, error) {
 			return f.doExec(c, args, name, isQuery, input, inputFile)
 		}),
@@ -107,7 +127,11 @@ func newClientExecCmd(f *clientFlags, isQuery bool) *cobra.Command {
 }
 
 func (f *clientFlags) run(name string, fn func(*cobra.Command, []string) (any, string, error)) func(*cobra.Command, []string) error {
-	return func(c *cobra.Command, args []string) error {
+	return func(c *cobra.Command, rawArgs []string) error {
+		args, shownHelp, err := f.parseFlags(c, rawArgs, name)
+		if err != nil || shownHelp {
+			return err
+		}
 		data, text, err := fn(c, args)
 		if err != nil {
 			return f.emitError(c, name, err)
@@ -123,6 +147,53 @@ func (f *clientFlags) run(name string, fn func(*cobra.Command, []string) (any, s
 		_, _ = fmt.Fprintln(c.OutOrStdout(), text)
 		return nil
 	}
+}
+
+func (f *clientFlags) parseFlags(c *cobra.Command, rawArgs []string, name string) ([]string, bool, error) {
+	c.DisableFlagParsing = false
+	err := c.ParseFlags(rawArgs)
+	c.DisableFlagParsing = true
+	if err != nil {
+		if seen, val := scanJSONFlag(rawArgs, c.Flags()); seen {
+			f.jsonOut = val
+		}
+		return nil, false, f.emitError(c, name, errCLI(ExitUsage, "invalid_argument", fmt.Sprintf("参数错误：%v", err)))
+	}
+	if help, _ := c.Flags().GetBool("help"); help {
+		return nil, true, c.Help()
+	}
+	return c.Flags().Args(), false, nil
+}
+
+func scanJSONFlag(args []string, flags *pflag.FlagSet) (seen bool, val bool) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" {
+			seen, val = true, true
+			continue
+		}
+		if strings.HasPrefix(arg, "--json=") {
+			if b, err := strconv.ParseBool(arg[len("--json="):]); err == nil {
+				seen, val = true, b
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--") && !strings.Contains(arg, "=") {
+			if fl := flags.Lookup(arg[2:]); fl != nil && fl.NoOptDefVal == "" {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) == 2 && !strings.Contains(arg, "=") {
+			if fl := flags.ShorthandLookup(arg[1:]); fl != nil && fl.NoOptDefVal == "" {
+				i++
+			}
+		}
+	}
+	return seen, val
 }
 
 func (f *clientFlags) emitError(c *cobra.Command, subcmd string, err error) error {
@@ -157,8 +228,8 @@ func (f *clientFlags) doLogin(c *cobra.Command, args []string) (any, string, err
 	if err := config.CheckWritable(cfgPath); err != nil {
 		return nil, "", errCLI(ExitUsage, "config_error", fmt.Sprintf("检查客户端配置路径失败：%v", err))
 	}
-	if err := config.SaveClient(cfgPath, serverURL, token); err != nil {
-		return nil, "", errCLI(ExitError, "config_error", fmt.Sprintf("保存客户端配置失败：%v", err))
+	if err := saveClientConfig(cfgPath, serverURL, token); err != nil {
+		return nil, "", errCLI(ExitUsage, "config_error", fmt.Sprintf("保存客户端配置失败：%v", err))
 	}
 	return map[string]any{"config_path": cfgPath, "server_url": serverURL},
 		fmt.Sprintf("登录成功：已保存服务端地址（%s）与用户凭据到 %s（权限 0600）", serverURL, cfgPath), nil
@@ -237,11 +308,11 @@ func (f *clientFlags) doExec(c *cobra.Command, args []string, name string, isQue
 	}
 	body := redactSecret(clientJSONBody(resp), token)
 	var data struct {
-		Pipeline   string `json:"pipeline"`
-		HTTPStatus int    `json:"http_status"`
-		RunID      string `json:"run_id,omitempty"`
-		Status     string `json:"status,omitempty"`
-		Output     any    `json:"output,omitempty"`
+		Pipeline   string          `json:"pipeline"`
+		HTTPStatus int             `json:"http_status"`
+		RunID      string          `json:"run_id,omitempty"`
+		Status     string          `json:"status,omitempty"`
+		Output     json.RawMessage `json:"output,omitempty"`
 	}
 	_ = json.Unmarshal([]byte(body), &data)
 	if strings.EqualFold(strings.TrimSpace(data.Status), "failed") {
@@ -262,19 +333,25 @@ func (f *clientFlags) resolveLoginInput(c *cobra.Command, defaultURL string) (st
 		token = strings.TrimSpace(f.token)
 	} else if token == "" {
 		if inFile, ok := c.InOrStdin().(*os.File); ok && isTerminal(inFile.Fd()) {
-			br := bufio.NewReader(c.InOrStdin())
 			if !urlSet && firstNonEmpty(os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL")) == "" {
 				_, _ = fmt.Fprintf(c.ErrOrStderr(), "服务端地址 [%s]: ", defaultURL)
-				if line, _ := br.ReadString('\n'); strings.TrimSpace(line) != "" {
+				if line, err := readLineUnbuffered(inFile, 4<<10); err == nil && strings.TrimSpace(line) != "" {
 					serverURL = strings.TrimSpace(line)
 				}
 			}
 			_, _ = fmt.Fprint(c.ErrOrStderr(), "用户 Token: ")
-			line, _ := br.ReadString('\n')
-			token = strings.TrimSpace(line)
-		} else if raw, err := io.ReadAll(io.LimitReader(c.InOrStdin(), 64<<10)); err != nil {
-			return "", "", fmt.Errorf("从标准输入读取用户凭据失败：%w", err)
+			rawTok, err := readPassword(int(inFile.Fd()))
+			_, _ = fmt.Fprintln(c.ErrOrStderr())
+			if err != nil {
+				return "", "", fmt.Errorf("从终端读取用户凭据失败：%w", err)
+			}
+			token = strings.TrimSpace(string(rawTok))
 		} else {
+			br := bufio.NewReader(io.LimitReader(c.InOrStdin(), 64<<10))
+			raw, err := io.ReadAll(br)
+			if err != nil {
+				return "", "", fmt.Errorf("从标准输入读取用户凭据失败：%w", err)
+			}
 			token = strings.TrimSpace(string(raw))
 		}
 	}
@@ -365,19 +442,56 @@ func parseJSONInputs(c *cobra.Command, raw, file string) (map[string]any, error)
 	if raw == "" {
 		return map[string]any{}, nil
 	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
 	var inputs map[string]any
-	if err := json.Unmarshal([]byte(raw), &inputs); err != nil || inputs == nil {
+	if err := dec.Decode(&inputs); err != nil || inputs == nil {
+		return nil, fmt.Errorf("无效的输入参数：必须是合法的 JSON 对象")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("无效的输入参数：必须是合法的 JSON 对象")
 	}
 	return inputs, nil
 }
 
+func readLineUnbuffered(r io.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	var one [1]byte
+	for len(buf) < maxBytes {
+		n, err := r.Read(one[:])
+		if n > 0 {
+			if one[0] == '\n' {
+				return string(buf), nil
+			}
+			buf = append(buf, one[0])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return string(buf), nil
+			}
+			return "", err
+		}
+	}
+	return string(buf), nil
+}
+
 func validateServerURL(raw string) (string, error) {
-	u := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if p, err := url.Parse(u); err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
+	trimmed := strings.TrimSpace(raw)
+	p, err := url.Parse(trimmed)
+	if err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" || p.Hostname() == "" {
 		return "", fmt.Errorf("无效的服务端地址 %q：必须为合法的 http:// 或 https:// 地址", raw)
 	}
-	return u, nil
+	if p.User != nil {
+		return "", fmt.Errorf("无效的服务端地址：不允许包含用户信息（userinfo）")
+	}
+	if p.RawQuery != "" || p.ForceQuery {
+		return "", fmt.Errorf("无效的服务端地址 %q：不允许包含查询参数（query）", raw)
+	}
+	if p.Fragment != "" || p.RawFragment != "" || strings.Contains(trimmed, "#") {
+		return "", fmt.Errorf("无效的服务端地址 %q：不允许包含片段标识（fragment）", raw)
+	}
+	return strings.TrimRight(trimmed, "/"), nil
 }
 
 func clientJSONBody(resp *httpapi.Response) string {
