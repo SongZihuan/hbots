@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -373,13 +374,24 @@ func walkForbidden(v any) error {
 	return nil
 }
 
+func shouldCheckPOSIXPerms(goos string) bool {
+	return goos != "windows"
+}
+
 func checkPerms(path string) error {
+	return checkPermsForOS(path, runtime.GOOS)
+}
+
+func checkPermsForOS(path, goos string) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
 	if info.IsDir() {
 		return fmt.Errorf("客户端配置路径不能是目录：%s", path)
+	}
+	if !shouldCheckPOSIXPerms(goos) {
+		return nil
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("客户端配置文件权限必须为 0600：%s", path)
