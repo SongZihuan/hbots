@@ -405,3 +405,111 @@ func TestConfigPathValidationAndNormalization(t *testing.T) {
 		t.Fatalf("loaded config mismatch: %+v", cfg)
 	}
 }
+
+func TestSaveAndClearClientPreservesOpsAndPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".hbots")
+	path := filepath.Join(dir, "config.yaml")
+	if err := SaveOps(path, "http://10.0.0.1:9090/", "ops_admin_tok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveClient(path, "http://10.0.0.1:8080/", "user_tok_96"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %v err=%v, want 0700", info, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %v err=%v, want 0600", info, err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GatewayURL != "http://10.0.0.1:8080" || cfg.AccessToken != "user_tok_96" {
+		t.Fatalf("client fields = %+v", cfg)
+	}
+	if cfg.OpsURL != "http://10.0.0.1:9090" || cfg.OpsToken != "ops_admin_tok" {
+		t.Fatalf("ops fields clobbered: %+v", cfg)
+	}
+
+	cleared, err := ClearClient(path)
+	if err != nil || !cleared {
+		t.Fatalf("ClearClient first = (%v, %v), want (true, nil)", cleared, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm after clear = %v err=%v, want 0600", info, err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccessToken != "" {
+		t.Fatalf("access_token not cleared: %+v", cfg)
+	}
+	if cfg.OpsURL != "http://10.0.0.1:9090" || cfg.OpsToken != "ops_admin_tok" {
+		t.Fatalf("ops fields clobbered after ClearClient: %+v", cfg)
+	}
+
+	// Second ClearClient is idempotent.
+	cleared, err = ClearClient(path)
+	if err != nil || cleared {
+		t.Fatalf("ClearClient second = (%v, %v), want (false, nil)", cleared, err)
+	}
+
+	// Missing config file is idempotent and does not create a file.
+	missing := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	cleared, err = ClearClient(missing)
+	if err != nil || cleared {
+		t.Fatalf("ClearClient missing = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("ClearClient unexpectedly created missing config file: %v", err)
+	}
+}
+
+func TestResolveClientPrecedence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	t.Setenv("HBOTS_URL", "")
+	t.Setenv("HBOTS_TOKEN", "")
+	t.Setenv("BOTGATE_URL", "")
+	t.Setenv("BOTGATE_TOKEN", "")
+
+	_, u, tok, err := ResolveClient(path, "", "")
+	if err != nil || u != DefaultGatewayURL || tok != "" {
+		t.Fatalf("missing config = (%q, %q, %v)", u, tok, err)
+	}
+
+	if err := SaveClient(path, "http://cfg:8080", "tok-cfg"); err != nil {
+		t.Fatal(err)
+	}
+	_, u, tok, err = ResolveClient(path, "", "")
+	if err != nil || u != "http://cfg:8080" || tok != "tok-cfg" {
+		t.Fatalf("config = (%q, %q, %v)", u, tok, err)
+	}
+
+	t.Setenv("BOTGATE_URL", "http://bg:8080/")
+	t.Setenv("BOTGATE_TOKEN", "tok-bg")
+	_, u, tok, err = ResolveClient(path, "", "")
+	if err != nil || u != "http://bg:8080" || tok != "tok-bg" {
+		t.Fatalf("BOTGATE env = (%q, %q, %v)", u, tok, err)
+	}
+
+	t.Setenv("HBOTS_URL", "http://hbots:8080/")
+	t.Setenv("HBOTS_TOKEN", "tok-hbots")
+	_, u, tok, err = ResolveClient(path, "", "")
+	if err != nil || u != "http://hbots:8080" || tok != "tok-hbots" {
+		t.Fatalf("HBOTS env = (%q, %q, %v)", u, tok, err)
+	}
+
+	_, u, tok, err = ResolveClient(path, "http://flag:8080/", "tok-flag")
+	if err != nil || u != "http://flag:8080" || tok != "tok-flag" {
+		t.Fatalf("flag = (%q, %q, %v)", u, tok, err)
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := ResolveClient(path, "", ""); err == nil || !strings.Contains(err.Error(), "0600") {
+		t.Fatalf("expected 0600 permission error, got %v", err)
+	}
+}
