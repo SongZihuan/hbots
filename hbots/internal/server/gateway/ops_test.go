@@ -221,6 +221,11 @@ func TestOpsAuthEnforcementAndStatus(t *testing.T) {
 		{http.MethodGet, "/v1/ops/secrets", ""},
 		{http.MethodPut, "/v1/ops/secrets/k", `{"sealed":"AAAA"}`},
 		{http.MethodDelete, "/v1/ops/secrets/k", ""},
+		{http.MethodGet, "/v1/ops/pipelines", ""},
+		{http.MethodPost, "/v1/ops/pipelines/check", `{"content":"pipeline(name=\"x\", kind=\"query\")\ndef guard(ctx, inputs): return True\ndef run(ctx, inputs): return {}"}`},
+		{http.MethodGet, "/v1/ops/pipelines/auth.me", ""},
+		{http.MethodPut, "/v1/ops/pipelines/demo.p", `{"content":"pipeline(name=\"demo.p\", kind=\"query\")\ndef guard(ctx, inputs): return True\ndef run(ctx, inputs): return {}"}`},
+		{http.MethodDelete, "/v1/ops/pipelines/auth.me", ""},
 		{http.MethodGet, "/v1/ops/nonexistent", ""},
 	}
 	for _, ep := range endpoints {
@@ -548,7 +553,7 @@ func TestOpsNeverExposedViaMCP(t *testing.T) {
 	}
 
 	tools := listTools(t, gw.execBase, gw.adminToken, init.session)
-	for _, forbidden := range []string{"/v1/ops", "ops.status", "ops.users", "ops.secrets", "ops/pair", "secrets", "users"} {
+	for _, forbidden := range []string{"/v1/ops", "ops.status", "ops.users", "ops.secrets", "ops.pipelines", "ops/pair", "secrets", "users"} {
 		if strings.Contains(tools, forbidden) {
 			t.Fatalf("MCP tools/list leaked %q: %s", forbidden, tools)
 		}
@@ -564,6 +569,10 @@ func TestOpsNeverExposedViaMCP(t *testing.T) {
 		{"cmd", "/v1/ops/users"},
 		{"query", "/v1/ops/secrets"},
 		{"cmd", "/v1/ops/secrets"},
+		{"query", "/v1/ops/pipelines"},
+		{"cmd", "/v1/ops/pipelines"},
+		{"cmd", "/v1/ops/pipelines/check"},
+		{"cmd", "/v1/ops/pipelines/demo"},
 		{"cmd", "/v1/ops/pair"},
 	} {
 		resp := postMCP(t, gw.execBase, gw.adminToken, init.session, map[string]any{
@@ -602,6 +611,10 @@ func TestOpsPortIsolationWithOpsAddr(t *testing.T) {
 		{http.MethodGet, "/v1/ops/status", ""},
 		{http.MethodGet, "/v1/ops/users", ""},
 		{http.MethodGet, "/v1/ops/secrets", ""},
+		{http.MethodGet, "/v1/ops/pipelines", ""},
+		{http.MethodPost, "/v1/ops/pipelines/check", `{"content":"x"}`},
+		{http.MethodPut, "/v1/ops/pipelines/demo", `{"content":"x"}`},
+		{http.MethodDelete, "/v1/ops/pipelines/auth.me", ""},
 		{http.MethodPost, "/v1/ops/pair", `{"code":"abc"}`},
 	} {
 		if resp := doOpsReq(t, ep.method, gw.execBase+ep.path, gw.adminToken, ep.body); resp.status != http.StatusNotFound {
@@ -643,5 +656,284 @@ func TestOpsPortIsolationWithOpsAddr(t *testing.T) {
 	}
 	if resp := postMCP(t, gw.opsBase, gw.adminToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); resp.status != http.StatusNotFound {
 		t.Fatalf("ops port /mcp = %d, want 404", resp.status)
+	}
+	// Pipelines endpoint works on ops port for admin.
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/pipelines", gw.adminToken, ""); resp.status != http.StatusOK || !strings.Contains(resp.body, `"auth.me"`) {
+		t.Fatalf("ops port GET /v1/ops/pipelines = %d %s", resp.status, resp.body)
+	}
+}
+
+func TestOpsPipelinesLifecycleAndValidation(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+	jsonBody := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	// List initial pipelines and verify Cache-Control: no-store.
+	req, err := http.NewRequest(http.MethodGet, gw.opsBase+"/v1/ops/pipelines", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+gw.adminToken)
+	rawList, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawList.Body.Close() }()
+	if rawList.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ops/pipelines = %d", rawList.StatusCode)
+	}
+	if rawList.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", rawList.Header.Get("Cache-Control"))
+	}
+	var listed struct {
+		Pipelines []struct {
+			Name     string `json:"name"`
+			Kind     string `json:"kind"`
+			Mode     string `json:"mode"`
+			FileName string `json:"file_name"`
+		} `json:"pipelines"`
+	}
+	if err := json.NewDecoder(rawList.Body).Decode(&listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Pipelines) != 3 || listed.Pipelines[0].Name != "admin.action" || listed.Pipelines[1].Name != "auth.me" || listed.Pipelines[2].Name != "pipeline.list" {
+		t.Fatalf("unexpected initial pipelines: %+v", listed.Pipelines)
+	}
+
+	// Check valid pipeline: returns 200 valid=true, does NOT write to disk or load into runtime.
+	validV1 := `pipeline(name = "demo.greet", kind = "query", mode = "sync", description = "greeting query")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return {"version": "v1", "msg": "hello " + inputs.get("who", "world")}
+`
+	chkOK := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/pipelines/check", gw.adminToken, jsonBody(map[string]string{
+		"name":    "demo.greet",
+		"content": validV1,
+	}))
+	if chkOK.status != http.StatusOK || !strings.Contains(chkOK.body, `"valid":true`) || !strings.Contains(chkOK.body, `"demo.greet"`) {
+		t.Fatalf("check valid = %d %s", chkOK.status, chkOK.body)
+	}
+	if _, err := os.Stat(filepath.Join(gw.cfg.Kernel.PipelinesDir, "demo.greet.star")); !os.IsNotExist(err) {
+		t.Fatalf("check must not write to disk, stat err = %v", err)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, ""); resp.status != http.StatusNotFound {
+		t.Fatalf("checked-only pipeline must not be loaded: %d %s", resp.status, resp.body)
+	}
+
+	// Check invalid syntax -> rejected with clear line/column/reason.
+	syntaxErrScript := "pipeline(name = \"demo.bad\", kind = \"query\")\ndef guard(ctx, inputs:\n    return True\n"
+	chkSyn := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/pipelines/check", gw.adminToken, jsonBody(map[string]string{
+		"name":    "demo.bad",
+		"content": syntaxErrScript,
+	}))
+	if chkSyn.status != http.StatusBadRequest {
+		t.Fatalf("check syntax error = %d %s, want 400", chkSyn.status, chkSyn.body)
+	}
+	var errDetail struct {
+		Valid  *bool  `json:"valid"`
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
+		File   string `json:"file"`
+		Line   int    `json:"line"`
+		Column int    `json:"column"`
+	}
+	if err := json.Unmarshal([]byte(chkSyn.body), &errDetail); err != nil {
+		t.Fatal(err)
+	}
+	if errDetail.Valid == nil || *errDetail.Valid || errDetail.Line != 2 || errDetail.Column == 0 || errDetail.Reason == "" || errDetail.File != "demo.bad.star" {
+		t.Fatalf("unexpected syntax error detail: %+v (body=%s)", errDetail, chkSyn.body)
+	}
+
+	// Check invalid schema (invalid kind) -> rejected with line & reason.
+	schemaErrScript := "pipeline(name = \"demo.bad\", kind = \"bogus\", mode = \"sync\")\ndef guard(ctx, inputs): return True\ndef run(ctx, inputs): return {}\n"
+	chkSchema := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/pipelines/check", gw.adminToken, jsonBody(map[string]string{
+		"name":    "demo.bad",
+		"content": schemaErrScript,
+	}))
+	if chkSchema.status != http.StatusBadRequest {
+		t.Fatalf("check schema error = %d %s, want 400", chkSchema.status, chkSchema.body)
+	}
+	if err := json.Unmarshal([]byte(chkSchema.body), &errDetail); err != nil {
+		t.Fatal(err)
+	}
+	if errDetail.Line != 1 || !strings.Contains(errDetail.Reason, "kind=") {
+		t.Fatalf("unexpected schema error detail: %+v", errDetail)
+	}
+
+	// Check stage-order violation -> rejected with exact line & reason.
+	stageErrScript := "pipeline(name = \"demo.bad\", kind = \"query\")\ndef run(ctx, inputs): return {}\n"
+	chkStage := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/pipelines/check", gw.adminToken, jsonBody(map[string]string{
+		"name":    "demo.bad",
+		"content": stageErrScript,
+	}))
+	if chkStage.status != http.StatusBadRequest {
+		t.Fatalf("check stage error = %d %s, want 400", chkStage.status, chkStage.body)
+	}
+	if err := json.Unmarshal([]byte(chkStage.body), &errDetail); err != nil {
+		t.Fatal(err)
+	}
+	if errDetail.Line != 2 || !strings.Contains(errDetail.Reason, "expected guard* stage") {
+		t.Fatalf("unexpected stage error detail: %+v", errDetail)
+	}
+
+	// Push valid v1 -> hot reloaded immediately without restart.
+	pushV1 := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, jsonBody(map[string]string{
+		"content": validV1,
+	}))
+	if pushV1.status != http.StatusOK || !strings.Contains(pushV1.body, `"demo.greet"`) {
+		t.Fatalf("PUT demo.greet = %d %s", pushV1.status, pushV1.body)
+	}
+	// Immediately executable via /v1/query without restart.
+	q1 := postREST(t, gw.execBase+"/v1/query", gw.adminToken, map[string]any{"pipeline": "demo.greet", "inputs": map[string]any{"who": "ops"}})
+	if q1.status != http.StatusOK || !strings.Contains(q1.body, `"v1"`) || !strings.Contains(q1.body, `"hello ops"`) {
+		t.Fatalf("query demo.greet v1 = %d %s", q1.status, q1.body)
+	}
+	// Get returns pipeline metadata and full content.
+	getV1 := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, "")
+	if getV1.status != http.StatusOK {
+		t.Fatalf("GET demo.greet = %d %s", getV1.status, getV1.body)
+	}
+	var got struct {
+		Name    string `json:"name"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(getV1.body), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "demo.greet" || got.Content != validV1 {
+		t.Fatalf("unexpected GET payload: %+v", got)
+	}
+
+	// Push invalid update over existing demo.greet -> rejected; disk and running v1 stay intact.
+	pushBad := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, jsonBody(map[string]string{
+		"content": syntaxErrScript,
+	}))
+	if pushBad.status != http.StatusBadRequest || !strings.Contains(pushBad.body, `"line":2`) {
+		t.Fatalf("invalid push should return 400 with line: %d %s", pushBad.status, pushBad.body)
+	}
+	// Push with mismatched declared pipeline name -> rejected; v1 stays intact.
+	mismatchScript := strings.Replace(validV1, `"demo.greet"`, `"other.name"`, 1)
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, jsonBody(map[string]string{"content": mismatchScript})); resp.status != http.StatusBadRequest {
+		t.Fatalf("mismatched name push = %d %s, want 400", resp.status, resp.body)
+	}
+	// Verify disk & runtime are completely unchanged (still v1).
+	diskBytes, err := os.ReadFile(filepath.Join(gw.cfg.Kernel.PipelinesDir, "demo.greet.star"))
+	if err != nil || string(diskBytes) != validV1 {
+		t.Fatalf("disk content mutated after failed push: err=%v content=%q", err, string(diskBytes))
+	}
+	if qStillV1 := postREST(t, gw.execBase+"/v1/query", gw.adminToken, map[string]any{"pipeline": "demo.greet"}); qStillV1.status != http.StatusOK || !strings.Contains(qStillV1.body, `"v1"`) {
+		t.Fatalf("runtime state changed after failed push: %d %s", qStillV1.status, qStillV1.body)
+	}
+
+	// Push valid v2 -> hot reloaded immediately.
+	validV2 := strings.Replace(validV1, `"v1"`, `"v2"`, 1)
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, jsonBody(map[string]string{"content": validV2})); resp.status != http.StatusOK {
+		t.Fatalf("PUT demo.greet v2 = %d %s", resp.status, resp.body)
+	}
+	if q2 := postREST(t, gw.execBase+"/v1/query", gw.adminToken, map[string]any{"pipeline": "demo.greet"}); q2.status != http.StatusOK || !strings.Contains(q2.body, `"v2"`) {
+		t.Fatalf("query demo.greet v2 = %d %s", q2.status, q2.body)
+	}
+
+	// Delete demo.greet -> file removed, list/get/query no longer see it.
+	if resp := doOpsReq(t, http.MethodDelete, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, ""); resp.status != http.StatusOK || !strings.Contains(resp.body, `"deleted":true`) {
+		t.Fatalf("DELETE demo.greet = %d %s", resp.status, resp.body)
+	}
+	if _, err := os.Stat(filepath.Join(gw.cfg.Kernel.PipelinesDir, "demo.greet.star")); !os.IsNotExist(err) {
+		t.Fatalf("deleted pipeline file still exists: %v", err)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, ""); resp.status != http.StatusNotFound {
+		t.Fatalf("GET after delete = %d %s, want 404", resp.status, resp.body)
+	}
+	if resp := postREST(t, gw.execBase+"/v1/query", gw.adminToken, map[string]any{"pipeline": "demo.greet"}); resp.status != http.StatusNotFound {
+		t.Fatalf("query after delete = %d %s, want 404", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodDelete, gw.opsBase+"/v1/ops/pipelines/demo.greet", gw.adminToken, ""); resp.status != http.StatusNotFound {
+		t.Fatalf("second DELETE = %d %s, want 404", resp.status, resp.body)
+	}
+}
+
+func TestOpsPipelinesPathTraversalRejected(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+	validScript := `pipeline(name = "safe.pipe", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"ok": True}
+`
+	bodyBytes, err := json.Marshal(map[string]string{"content": validScript})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(bodyBytes)
+
+	// Path-traversal and disallowed names in URL path must never succeed or write files.
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, rawName := range []string{
+		"..%2Fevil",
+		"..%5Cevil",
+		"%2Fetc%2Fpasswd",
+		"sub%2Fpipe",
+		"sub%5Cpipe",
+		"a..b",
+		".hidden",
+		"safe.pipe.star",
+	} {
+		for _, method := range []string{http.MethodPut, http.MethodGet, http.MethodDelete} {
+			var rdr io.Reader
+			if method == http.MethodPut {
+				rdr = strings.NewReader(body)
+			}
+			req, reqErr := http.NewRequest(method, gw.opsBase+"/v1/ops/pipelines/"+rawName, rdr)
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			req.Header.Set("Authorization", "Bearer "+gw.adminToken)
+			if method == http.MethodPut {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				t.Fatal(doErr)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				t.Fatalf("%s /v1/ops/pipelines/%s unexpectedly succeeded with %d", method, rawName, resp.StatusCode)
+			}
+		}
+	}
+
+	// Path-traversal in JSON body of check endpoint must return 400.
+	for _, payload := range []map[string]string{
+		{"name": "../evil", "content": validScript},
+		{"name": `..\evil`, "content": validScript},
+		{"name": "/etc/passwd", "content": validScript},
+		{"file_name": "../evil.star", "content": validScript},
+		{"file_name": `sub\evil.star`, "content": validScript},
+		{"file_name": "/tmp/evil.star", "content": validScript},
+	} {
+		raw, _ := json.Marshal(payload)
+		if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/pipelines/check", gw.adminToken, string(raw)); resp.status != http.StatusBadRequest {
+			t.Fatalf("check traversal %v = %d %s, want 400", payload, resp.status, resp.body)
+		}
+	}
+
+	// Ensure no unexpected file was created in pipelines dir or parent workspace dir.
+	entries, err := os.ReadDir(gw.cfg.Kernel.PipelinesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("unexpected files in pipelines dir after traversal attempts: %d", len(entries))
+	}
+	if _, err := os.Stat(filepath.Join(gw.cfg.Workspace, "evil.star")); !os.IsNotExist(err) {
+		t.Fatalf("traversal created file outside pipelines dir: %v", err)
 	}
 }

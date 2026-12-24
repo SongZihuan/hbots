@@ -27,6 +27,7 @@ const (
 type (
 	ExecuteRequest = core.ExecuteRequest
 	ExecuteResult  = core.ExecuteResult
+	Pipeline       = core.Pipeline
 )
 
 // Standard sentinel errors returned by Command and Query.

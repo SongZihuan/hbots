@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 
 	"github.com/SongZihuan/hbots/botgate/internal/core"
@@ -24,6 +25,7 @@ const (
 // Instance is an assembled BotGate kernel.
 type Instance struct {
 	store      *store.SQLiteStore
+	pipelines  *store.FSPipelineStore
 	workflow   *workflow.Runner
 	engine     *core.Engine
 	supervisor *supervisor.Supervisor
@@ -120,11 +122,45 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 
 	return &Instance{
 		store:      st,
+		pipelines:  fsStore,
 		workflow:   wf,
 		engine:     eng,
 		supervisor: sup,
 		ready:      make(chan struct{}),
 	}, nil
+}
+
+// ValidatePipeline parses and validates a Starlark pipeline without modifying runtime state.
+func ValidatePipeline(fileName, source string) (*Pipeline, error) {
+	return pipeline.ParseStarlark(fileName, source)
+}
+
+// ListPipelines returns all currently loaded pipelines sorted by name.
+func (i *Instance) ListPipelines(ctx context.Context) ([]*Pipeline, error) {
+	if i == nil || i.pipelines == nil {
+		return nil, fmt.Errorf("botgate instance is nil")
+	}
+	pipes, err := i.pipelines.List(ctx)
+	if err == nil {
+		sort.Slice(pipes, func(a, b int) bool { return pipes[a].Name < pipes[b].Name })
+	}
+	return pipes, err
+}
+
+// GetPipeline returns a currently loaded pipeline by name.
+func (i *Instance) GetPipeline(ctx context.Context, name string) (*Pipeline, error) {
+	if i == nil || i.pipelines == nil {
+		return nil, fmt.Errorf("botgate instance is nil")
+	}
+	return i.pipelines.Get(ctx, name)
+}
+
+// ReloadPipelines atomically reloads all *.star pipelines from the configured directory.
+func (i *Instance) ReloadPipelines() error {
+	if i == nil || i.pipelines == nil {
+		return fmt.Errorf("botgate instance is nil")
+	}
+	return i.pipelines.Reload()
 }
 
 // Command executes a state-mutating pipeline (sync fast-path or durable async).
