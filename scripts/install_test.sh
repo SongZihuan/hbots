@@ -167,6 +167,77 @@ check_syntax() {
 	fi
 }
 
+check_ps1_no_bom() {
+	if [ ! -s "$INSTALL_PS1" ]; then
+		fail "install.ps1 无 UTF-8 BOM" "文件不存在或为空"
+		return
+	fi
+	_bom_hex="$(head -c 3 "$INSTALL_PS1" | od -An -tx1 | tr -d ' \n\r\t')"
+	if [ "$_bom_hex" = "efbbbf" ]; then
+		fail "install.ps1 无 UTF-8 BOM" "检测到文件头为 UTF-8 BOM（ef bb bf）"
+	else
+		pass "install.ps1 无 UTF-8 BOM"
+	fi
+}
+
+run_case_signal_term_exits() {
+	_mock_bin="${TEST_TMP}/mock-bin-term"
+	_log="${TEST_TMP}/mock-curl-term.log"
+	_tmpdir_file="${TEST_TMP}/mock-curl-tmpdir.txt"
+	_dir="${TEST_TMP}/term-install-dir"
+	mkdir -p "$_mock_bin"
+	cat >"${_mock_bin}/curl" <<'EOF'
+#!/bin/sh
+_out=""
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "-o" ] && [ "$#" -ge 2 ]; then
+		_out="$2"
+		shift 2
+	else
+		shift
+	fi
+done
+printf 'called\n' >>"$MOCK_CURL_LOG"
+if [ -n "$_out" ]; then
+	dirname "$_out" >"$MOCK_CURL_TMPDIR_FILE"
+	: >"$_out"
+fi
+kill -TERM "$PPID"
+exit 0
+EOF
+	chmod 0755 "${_mock_bin}/curl"
+
+	_rc=0
+	PATH="${_mock_bin}:${PATH}" MOCK_CURL_LOG="$_log" MOCK_CURL_TMPDIR_FILE="$_tmpdir_file" \
+		sh "$INSTALL_SH" --version v0.1.0 --base-url "$BASE_URL" --install-dir "$_dir" >"${TEST_TMP}/term.out" 2>&1 || _rc=$?
+
+	if [ "$_rc" -ne 143 ]; then
+		fail "收到 TERM 信号时立即退出并清理临时目录" "期望退出码 143，实际 ${_rc}"
+		return
+	fi
+	_calls=0
+	if [ -f "$_log" ]; then
+		_calls="$(wc -l <"$_log" | tr -d '[:space:]')"
+	fi
+	if [ "$_calls" != "1" ]; then
+		fail "收到 TERM 信号时立即退出并清理临时目录" "期望 curl 仅被调用 1 次，实际 ${_calls}"
+		return
+	fi
+	_install_tmp=""
+	if [ -f "$_tmpdir_file" ]; then
+		_install_tmp="$(cat "$_tmpdir_file")"
+	fi
+	if [ -z "$_install_tmp" ] || [ -e "$_install_tmp" ]; then
+		fail "收到 TERM 信号时立即退出并清理临时目录" "临时目录未清理：${_install_tmp}"
+		return
+	fi
+	if [ -e "$_dir" ]; then
+		fail "收到 TERM 信号时立即退出并清理临时目录" "不应创建目标目录：${_dir}"
+		return
+	fi
+	pass "收到 TERM 信号时立即退出并清理临时目录"
+}
+
 run_case_help_and_unknown() {
 	if sh "$INSTALL_SH" --help >"${TEST_TMP}/help.out" 2>&1 && grep -q '用法' "${TEST_TMP}/help.out"; then
 		pass "--help 退出 0 并输出中文用法"
@@ -252,10 +323,14 @@ main() {
 		exit 0
 	fi
 
-	trap cleanup EXIT HUP INT TERM
+	trap cleanup EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 	TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hbots-install-test.XXXXXX")"
 
 	check_syntax
+	check_ps1_no_bom
 	build_fixtures "$OS" "$ARCH"
 	start_server "$WWW_DIR"
 
@@ -266,6 +341,7 @@ main() {
 	run_case_fail_clean "篡改归档失败且不创建目标目录" "${BASE_URL}/tampered-archive" "${TEST_TMP}/bad-archive-dir"
 	run_case_fail_preserve_existing
 	run_case_fail_clean "checksums.txt 缺少条目失败且不创建目标目录" "${BASE_URL}/missing-entry" "${TEST_TMP}/missing-entry-dir"
+	run_case_signal_term_exits
 
 	printf '\n汇总：通过 %d，失败 %d，跳过 %d\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
 	if [ "$FAIL_COUNT" -ne 0 ]; then

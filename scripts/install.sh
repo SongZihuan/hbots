@@ -211,7 +211,10 @@ main() {
 	ARCH="$(detect_arch)"
 	DOWNLOADER="$(detect_downloader)"
 
-	trap cleanup EXIT HUP INT TERM
+	trap cleanup EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 	TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hbots-install.XXXXXX")"
 
 	if [ "$VERSION_INPUT" = "latest" ]; then

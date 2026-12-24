@@ -1,4 +1,4 @@
-﻿# hbots Windows 一键安装脚本（兼容 PowerShell 5.1+ 与 PowerShell 7+）
+# hbots Windows 一键安装脚本（兼容 PowerShell 5.1+ 与 PowerShell 7+）
 # 用法：
 #   irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version v0.1.0
@@ -174,6 +174,8 @@ $BaseUrl = $BaseUrl.TrimEnd('/')
 $arch = Get-WindowsArch
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hbots-install-" + [guid]::NewGuid().ToString('N'))
 $stagedPath = $null
+$targetPath = $null
+$backupPath = $null
 
 try {
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
@@ -201,15 +203,29 @@ try {
     if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
-    $targetPath = Join-Path $InstallDir 'hbots.exe'
-    $stagedPath = Join-Path $InstallDir (".hbots.exe.tmp." + [guid]::NewGuid().ToString('N'))
+    $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath
+    $targetPath = Join-Path $resolvedInstallDir 'hbots.exe'
+    $stagedPath = Join-Path $resolvedInstallDir (".hbots.exe.tmp." + [guid]::NewGuid().ToString('N'))
     Copy-Item -LiteralPath $extractedExe -Destination $stagedPath -Force
     if (Test-Path -LiteralPath $targetPath -PathType Leaf) {
-        [System.IO.File]::Replace($stagedPath, $targetPath, $null)
+        $backupPath = Join-Path $resolvedInstallDir (".hbots.exe.bak." + [guid]::NewGuid().ToString('N'))
+        try {
+            [System.IO.File]::Replace($stagedPath, $targetPath, $backupPath)
+            $stagedPath = $null
+        } catch {
+            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf) -and (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+                Move-Item -LiteralPath $backupPath -Destination $targetPath -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+        $backupPath = $null
     } else {
         Move-Item -LiteralPath $stagedPath -Destination $targetPath -Force
+        $stagedPath = $null
     }
-    $stagedPath = $null
 
     $installedVer = (& $targetPath version 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "安装后执行核验失败：$installedVer" }
@@ -227,6 +243,9 @@ try {
 } finally {
     if ($stagedPath -and (Test-Path -LiteralPath $stagedPath)) {
         Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($backupPath -and (Test-Path -LiteralPath $backupPath) -and ($targetPath -and (Test-Path -LiteralPath $targetPath -PathType Leaf))) {
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
