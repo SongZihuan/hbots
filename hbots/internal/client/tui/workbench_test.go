@@ -659,6 +659,122 @@ func TestWorkbenchDaemonFeedbackIsolatedFromTicketStatus(t *testing.T) {
 	}
 }
 
+func TestWorkbenchDaemonActionErrorPersistsAcrossProbes(t *testing.T) {
+	api := &fakeWorkbenchAPI{}
+	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 4}}
+	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
+	}))
+	m.pollInterval = 20 * time.Millisecond
+
+	// User-triggered daemon action fails ('t' while stopped) -> sets action daemonErr.
+	m = wbKey(t, m, tea.KeyRunes, 't')
+	if !m.daemonErrFromAction || !strings.Contains(m.daemonErr, "请先按 s 启动") {
+		t.Fatalf("expected action daemonErr, got err=%q fromAction=%v", m.daemonErr, m.daemonErrFromAction)
+	}
+
+	// Subsequent successful periodic probe refreshes status without clearing action daemonErr.
+	dc.status.Cursor = 9
+	nextModel, tickCmd := m.Update(wbTickMsg{})
+	m = nextModel.(WorkbenchModel)
+	pollMsg := extractDaemonMsg(t, tickCmd)
+	nextModel, _ = m.Update(pollMsg)
+	m = nextModel.(WorkbenchModel)
+	view := m.View()
+	if m.daemonStatus.Cursor != 9 || !strings.Contains(view, "游标 9") {
+		t.Fatalf("expected probe to refresh daemon status:\n%s", view)
+	}
+	if !m.daemonErrFromAction || !strings.Contains(view, "请先按 s 启动") {
+		t.Fatalf("successful daemon probe cleared action daemonErr (err=%q fromAction=%v):\n%s", m.daemonErr, m.daemonErrFromAction, view)
+	}
+
+	// Manual refresh ('r') also runs a daemon probe and must not clear action daemonErr.
+	m = wbKey(t, m, tea.KeyRunes, 'r')
+	if !m.daemonErrFromAction || !strings.Contains(m.View(), "请先按 s 启动") {
+		t.Fatalf("manual refresh probe cleared action daemonErr:\n%s", m.View())
+	}
+
+	// A new user-triggered daemon control ('s') clears the previous action error once initiated/succeeded.
+	m = wbKey(t, m, tea.KeyRunes, 's')
+	view = m.View()
+	if m.daemonErr != "" || m.daemonErrFromAction || strings.Contains(view, "请先按 s 启动") || !strings.Contains(view, "后台守护进程已启动（PID 9001）") {
+		t.Fatalf("new daemon action did not clear previous action error (err=%q fromAction=%v):\n%s", m.daemonErr, m.daemonErrFromAction, view)
+	}
+
+	// By contrast, a probe-originated error IS cleared once a later probe succeeds.
+	dc.statusErr = errors.New("probe socket timeout")
+	nextModel, tickCmd = m.Update(wbTickMsg{})
+	m = nextModel.(WorkbenchModel)
+	nextModel, _ = m.Update(extractDaemonMsg(t, tickCmd))
+	m = nextModel.(WorkbenchModel)
+	if m.daemonErrFromAction || !strings.Contains(m.View(), "probe socket timeout") {
+		t.Fatalf("expected probe error, got err=%q fromAction=%v:\n%s", m.daemonErr, m.daemonErrFromAction, m.View())
+	}
+	dc.statusErr = nil
+	nextModel, tickCmd = m.Update(wbTickMsg{})
+	m = nextModel.(WorkbenchModel)
+	nextModel, _ = m.Update(extractDaemonMsg(t, tickCmd))
+	m = nextModel.(WorkbenchModel)
+	if m.daemonErr != "" || strings.Contains(m.View(), "probe socket timeout") {
+		t.Fatalf("successful probe did not clear probe error:\n%s", m.View())
+	}
+}
+
+func TestWorkbenchAsyncApprovalNoticeClearedOnRefresh(t *testing.T) {
+	api := &fakeWorkbenchAPI{
+		tickets: []Ticket{
+			{ID: "tk-async-1", Status: "pending", ApproverRole: "approver", Summary: "异步审批 202"},
+			{ID: "tk-async-2", Status: "pending", ApproverRole: "approver", Summary: "异步驳回 pending"},
+			{ID: "tk-sync-3", Status: "pending", ApproverRole: "approver", Summary: "同步审批"},
+		},
+		approveErr: &AsyncCommandError{Pipeline: "ticket.approve", Status: "pending", RunID: "run-202"},
+	}
+	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+		ServerURL: "http://127.0.0.1:8080", API: api,
+	}))
+
+	// 1. Async approve (HTTP 202 / AsyncCommandError) sets async waiting notice.
+	m = wbKey(t, m, tea.KeyRunes, 'a')
+	m = wbKey(t, m, tea.KeyRunes, 'y')
+	if !m.asyncNotice || !strings.Contains(m.View(), "正在后台异步执行，请按 r 刷新查看最终结果") {
+		t.Fatalf("expected async waiting notice after 202 approve:\n%s", m.View())
+	}
+
+	// Manual refresh ('r') succeeds -> clears stale async waiting notice and reflects updated ticket list.
+	api.approveErr = nil
+	api.drop("tk-async-1")
+	m = wbKey(t, m, tea.KeyRunes, 'r')
+	view := m.View()
+	if m.asyncNotice || m.notice != "" || strings.Contains(view, "正在后台异步执行") || strings.Contains(view, "请按 r 刷新查看最终结果") {
+		t.Fatalf("async waiting notice survived refresh (notice=%q async=%v):\n%s", m.notice, m.asyncNotice, view)
+	}
+	if strings.Contains(view, "tk-async-1") || !strings.Contains(view, "tk-async-2") {
+		t.Fatalf("expected refreshed ticket list:\n%s", view)
+	}
+
+	// 2. Async reject returning non-terminal pending ticket status also clears on refresh.
+	api.rejectRes = &Ticket{ID: "tk-async-2", Status: "pending"}
+	m = wbKey(t, m, tea.KeyRunes, 'x')
+	m = wbType(t, m, "异步核查")
+	m = wbKey(t, m, tea.KeyEnter)
+	if !m.asyncNotice || !strings.Contains(m.View(), "正在后台异步执行，请按 r 刷新查看最终结果") {
+		t.Fatalf("expected async waiting notice after pending reject:\n%s", m.View())
+	}
+	api.rejectRes = nil
+	api.drop("tk-async-2")
+	m = wbKey(t, m, tea.KeyRunes, 'r')
+	if m.asyncNotice || m.notice != "" || strings.Contains(m.View(), "正在后台异步执行") {
+		t.Fatalf("pending reject async notice survived refresh (notice=%q async=%v):\n%s", m.notice, m.asyncNotice, m.View())
+	}
+
+	// 3. Synchronous approval notice is preserved and not marked async.
+	m = wbKey(t, m, tea.KeyRunes, 'a')
+	m = wbKey(t, m, tea.KeyRunes, 'y')
+	if m.asyncNotice || !strings.Contains(m.View(), "已批准工单 tk-sync-3 → approved") {
+		t.Fatalf("sync approve notice broken (notice=%q async=%v):\n%s", m.notice, m.asyncNotice, m.View())
+	}
+}
+
 func extractDaemonMsg(t *testing.T, cmd tea.Cmd) wbDaemonMsg {
 	t.Helper()
 	if cmd == nil {
@@ -693,6 +809,7 @@ type fakeWorkbenchAPI struct {
 	listErr      error
 	inboxErr     error
 	approveErr   error
+	rejectRes    *Ticket
 }
 
 func (f *fakeWorkbenchAPI) ListPendingTickets(context.Context) ([]Ticket, error) {
@@ -727,6 +844,9 @@ func (f *fakeWorkbenchAPI) ApproveTicket(_ context.Context, id, _ string) (Ticke
 func (f *fakeWorkbenchAPI) RejectTicket(_ context.Context, id, note string) (Ticket, error) {
 	f.rejectedID = id
 	f.rejectedNote = note
+	if f.rejectRes != nil {
+		return *f.rejectRes, nil
+	}
 	f.drop(id)
 	return Ticket{ID: id, Status: "rejected", DecidedBy: "approver-1", DecisionNote: note}, nil
 }
@@ -749,10 +869,14 @@ func (f *fakeWorkbenchAPI) drop(id string) {
 }
 
 type fakeDaemonControl struct {
-	status daemon.ServiceStatus
+	status    daemon.ServiceStatus
+	statusErr error
 }
 
 func (d *fakeDaemonControl) Status(context.Context) (daemon.ServiceStatus, error) {
+	if d.statusErr != nil {
+		return daemon.ServiceStatus{}, d.statusErr
+	}
 	return d.status, nil
 }
 func (d *fakeDaemonControl) Start(context.Context) (daemon.ServiceStatus, error) {

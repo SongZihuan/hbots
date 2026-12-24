@@ -203,8 +203,10 @@ type WorkbenchModel struct {
 	tickets                        []Ticket
 	inbox                          []daemon.InboxItem
 	reason, notice, errText        string
+	asyncNotice                    bool
 	daemonStatus                   daemon.ServiceStatus
 	daemonNotice, daemonErr        string
+	daemonErrFromAction            bool
 	daemonLoaded, busy, daemonBusy bool
 	reqID                          int
 	daemonGen                      uint64
@@ -217,6 +219,7 @@ type (
 		inbox              []daemon.InboxItem
 		ticketsOK, inboxOK bool
 		notice, actedID    string
+		asyncNotice        bool
 		err                error
 	}
 	wbDetailMsg struct {
@@ -276,12 +279,14 @@ func (m WorkbenchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.selTicket, m.selInbox = clampIdx(m.selTicket, len(m.tickets)), clampIdx(m.selInbox, len(m.inbox))
 		if msg.notice != "" {
-			m.mode, m.reason, m.notice = modeBrowse, "", msg.notice
+			m.mode, m.reason, m.notice, m.asyncNotice = modeBrowse, "", msg.notice, msg.asyncNotice
+		} else if m.asyncNotice && msg.ticketsOK && msg.err == nil {
+			m.notice, m.asyncNotice = "", false
 		}
 		if msg.err != nil {
 			m.errText = msg.err.Error()
 			if msg.notice == "" {
-				m.mode, m.reason, m.notice = modeBrowse, "", ""
+				m.mode, m.reason, m.notice, m.asyncNotice = modeBrowse, "", "", false
 			}
 		} else {
 			m.errText = ""
@@ -307,22 +312,30 @@ func (m WorkbenchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if !msg.isPoll {
 			m.daemonBusy = false
-		}
-		if msg.hasStatus {
-			m.daemonStatus, m.daemonLoaded = msg.status, true
-			if msg.err == nil {
-				m.daemonErr = ""
+			if msg.hasStatus {
+				m.daemonStatus, m.daemonLoaded = msg.status, true
 			}
-		}
-		if !msg.isPoll {
 			m.daemonNotice = msg.notice
 			if msg.err != nil {
 				m.daemonErr = msg.err.Error()
+				m.daemonErrFromAction = true
 			} else {
 				m.daemonErr = ""
+				m.daemonErrFromAction = false
 			}
-		} else if msg.err != nil {
-			m.daemonErr, m.daemonLoaded = msg.err.Error(), true
+		} else {
+			if msg.hasStatus {
+				m.daemonStatus, m.daemonLoaded = msg.status, true
+				if msg.err == nil && !m.daemonErrFromAction {
+					m.daemonErr = ""
+				}
+			}
+			if msg.err != nil {
+				m.daemonLoaded = true
+				if !m.daemonErrFromAction {
+					m.daemonErr = msg.err.Error()
+				}
+			}
 		}
 	case wbTickMsg:
 		if m.daemon != nil && m.pollInterval > 0 {
@@ -375,11 +388,11 @@ func (m WorkbenchModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.refreshAll()
 	case "a":
 		if t := m.currentTicket(); m.tab == tabTickets && t != nil && t.Status == "pending" && !m.busy {
-			m.mode, m.notice, m.errText = modeConfirmApprove, "", ""
+			m.mode, m.notice, m.asyncNotice, m.errText = modeConfirmApprove, "", false, ""
 		}
 	case "x":
 		if t := m.currentTicket(); m.tab == tabTickets && t != nil && t.Status == "pending" && !m.busy {
-			m.mode, m.reason, m.notice, m.errText = modeRejectReason, "", "", ""
+			m.mode, m.reason, m.notice, m.asyncNotice, m.errText = modeRejectReason, "", "", false, ""
 		}
 	case "s":
 		return m.controlDaemon("start")
@@ -472,8 +485,9 @@ func (m WorkbenchModel) submitDecision(approve bool) (tea.Model, tea.Cmd) {
 				inbox, iErr := m.api.ListInbox(m.ctx)
 				return wbDataMsg{
 					reqID: reqID, tickets: tickets, ticketsOK: tErr == nil, inbox: inbox, inboxOK: iErr == nil,
-					notice: formatAsyncDecisionNotice(id, asyncErr.Status, asyncErr.RunID),
-					err:    joinErrors(tErr, iErr),
+					notice:      formatAsyncDecisionNotice(id, asyncErr.Status, asyncErr.RunID),
+					asyncNotice: true,
+					err:         joinErrors(tErr, iErr),
 				}
 			}
 			return wbDataMsg{reqID: reqID, err: err}
@@ -484,8 +498,9 @@ func (m WorkbenchModel) submitDecision(approve bool) (tea.Model, tea.Cmd) {
 			inbox, iErr := m.api.ListInbox(m.ctx)
 			return wbDataMsg{
 				reqID: reqID, tickets: tickets, ticketsOK: tErr == nil, inbox: inbox, inboxOK: iErr == nil,
-				notice: formatAsyncDecisionNotice(cmp.Or(res.ID, id), cmp.Or(resStatus, "pending"), ""),
-				err:    joinErrors(tErr, iErr),
+				notice:      formatAsyncDecisionNotice(cmp.Or(res.ID, id), cmp.Or(resStatus, "pending"), ""),
+				asyncNotice: true,
+				err:         joinErrors(tErr, iErr),
 			}
 		}
 		tickets, tErr := m.api.ListPendingTickets(m.ctx)
@@ -528,6 +543,8 @@ func (m WorkbenchModel) controlDaemon(action string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.daemonBusy = true
+	m.daemonErr = ""
+	m.daemonErrFromAction = false
 	m.daemonGen++
 	gen := m.daemonGen
 	return m, func() tea.Msg {
