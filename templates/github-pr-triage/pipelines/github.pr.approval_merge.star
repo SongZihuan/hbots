@@ -101,12 +101,24 @@ def run(ctx, inputs, env):
         },
     )
 
-    # 2. 持久化挂起，等待人类通过 TUI/客户端执行审批（批准或驳回均触发 ticket.decided）
-    ev = ctx.wait_event(
-        event = "ticket.decided",
-        match_key = ticket_id,
-        timeout = approval_timeout,
-    )
+    # 2. 发起 wait 前先通过 ticket.get 复核工单状态，防止决策事件早于 wait 到达而丢失
+    ev = None
+    pre_ticket = env.ticket.get(id = ticket_id)
+    if type(pre_ticket) == "dict" and pre_ticket.get("status", "") in ["approved", "rejected"]:
+        ev = pre_ticket
+    else:
+        # 持久化挂起，等待人类通过 TUI/客户端执行审批（批准或驳回均触发 ticket.decided）
+        ev = ctx.wait_event(
+            event = "ticket.decided",
+            match_key = ticket_id,
+            timeout = approval_timeout,
+        )
+        if ev == None:
+            # 超时分支再次复核工单状态：若工单已决，按实际决策走合并或驳回，绝不误发超时回执
+            post_ticket = env.ticket.get(id = ticket_id)
+            if type(post_ticket) == "dict" and post_ticket.get("status", "") in ["approved", "rejected"]:
+                ev = post_ticket
+
     if ev == None:
         env.notify.send(
             to = notify_to,
@@ -288,10 +300,7 @@ def helper_valid_sha(sha):
 def helper_normalize_base_url(raw):
     if type(raw) != "string" or raw.strip() == "":
         return DEFAULT_API_BASE_URL
-    s = raw.strip()
-    if s.endswith("/"):
-        s = s[:-1]
-    return s
+    return raw.strip().rstrip("/")
 
 def helper_parse_int(val, fallback):
     t = type(val)
