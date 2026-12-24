@@ -37,23 +37,17 @@ func main() {
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "hbots",
-		Short:         "HBots — human-facing CLI and TUI for collaborating with BotGate",
+		Short:         "HBots — 面向人与 AI 协同的命令行与审批工作台",
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
 
 	root.AddCommand(
-		newVersionCmd(),
 		newServerCmd(),
 		newOpsCmd(),
-		newUserCmd(),
-		newSecretCmd(),
-		newPipelineCmd(),
-		newValidateCmd(),
 		newClientCmd(),
-		newTUICmd(),
-		newDaemonCmd(),
+		newVersionCmd(),
 	)
 
 	return root

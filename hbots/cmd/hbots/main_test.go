@@ -25,14 +25,69 @@ func executeIn(t *testing.T, stdin string, args ...string) (string, error) {
 	return buf.String(), err
 }
 
+func parseAvailableCommands(out string) []string {
+	var cmds []string
+	inSection := false
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "Available Commands:" {
+			inSection = true
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+		if fields := strings.Fields(line); len(fields) > 0 {
+			cmds = append(cmds, fields[0])
+		}
+	}
+	return cmds
+}
+
 func TestHelp(t *testing.T) {
 	out, err := execute(t, "--help")
 	if err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, want := range []string{"hbots", "version", "server", "ops", "user", "secret", "pipeline", "validate", "client", "tui", "daemon", "help"} {
+	for _, want := range []string{
+		"HBots — 面向人与 AI 协同的命令行与审批工作台",
+		"server", "管理装配层服务端",
+		"ops", "远程运维与管理服务端",
+		"client", "普通用户执行面客户端命令行",
+		"version", "查看 hbots 版本",
+		"help",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--help output missing %q:\n%s", want, out)
+		}
+	}
+
+	gotCmds := parseAvailableCommands(out)
+	wantCmds := map[string]bool{
+		"client":     true,
+		"completion": true,
+		"help":       true,
+		"ops":        true,
+		"server":     true,
+		"version":    true,
+	}
+	gotSet := make(map[string]bool, len(gotCmds))
+	for _, name := range gotCmds {
+		gotSet[name] = true
+		if !wantCmds[name] {
+			t.Errorf("--help listed unexpected top-level command %q:\n%s", name, out)
+		}
+	}
+	for name := range wantCmds {
+		if !gotSet[name] {
+			t.Errorf("--help missing expected top-level command %q (got %v):\n%s", name, gotCmds, out)
+		}
+	}
+	for _, removed := range []string{"user", "secret", "pipeline", "validate", "tui", "daemon"} {
+		if gotSet[removed] {
+			t.Errorf("--help still exposes removed top-level command %q:\n%s", removed, out)
 		}
 	}
 }
@@ -64,14 +119,10 @@ func TestUnknownCommand(t *testing.T) {
 	}
 }
 
-func TestTUIHelp(t *testing.T) {
-	out, err := execute(t, "tui", "--help")
-	if err != nil {
-		t.Fatalf("tui --help: %v", err)
-	}
-	for _, want := range []string{"tui", "--config", "--gateway-url"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("tui --help output missing %q:\n%s", want, out)
+func TestRemovedLegacyTopLevelCommands(t *testing.T) {
+	for _, name := range []string{"user", "secret", "pipeline", "validate", "tui", "daemon"} {
+		if _, err := execute(t, name); err == nil {
+			t.Errorf("expected removed top-level command %q to return an error", name)
 		}
 	}
 }
