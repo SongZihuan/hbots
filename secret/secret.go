@@ -22,6 +22,11 @@ func NewService(cfg Config) (*Service, error) {
 	return service.New(cfg)
 }
 
+// Seal encrypts plaintext to serverPubKey using X25519 + HKDF-SHA256 + AES-256-GCM.
+func Seal(serverPubKey []byte, plaintext string) ([]byte, error) {
+	return service.Seal(serverPubKey, plaintext)
+}
+
 // NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
 func NewPlugin(svc *Service, namespace string) contract.Plugin {
 	if svc == nil {

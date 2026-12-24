@@ -36,6 +36,7 @@ func newServerCmd() *cobra.Command {
 	})
 	var foreground bool
 	start := &cobra.Command{Use: "start", Short: "启动装配层服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		host.SetVersion(version)
 		dir, err := resolveServerHome(home)
 		if err != nil {
 			return err
@@ -104,6 +105,9 @@ func newServerCmd() *cobra.Command {
 			return err
 		}
 		_, err = fmt.Fprintf(c.OutOrStdout(), "workspace=%s\naddr=%s\npipelines_dir=%s\nauth_db=%s\nsecret_db=%s\nsecret_namespace=%s\n", sum.Workspace, sum.Addr, sum.PipelinesDir, sum.AuthDBPath, sum.SecretDBPath, sum.SecretNamespace)
+		if err == nil && sum.OpsAddr != "" {
+			_, err = fmt.Fprintf(c.OutOrStdout(), "ops_addr=%s\n", sum.OpsAddr)
+		}
 		return err
 	})
 	svc := &cobra.Command{Use: "service", Short: "管理系统服务托管"}

@@ -30,6 +30,7 @@ type Status struct {
 	StartedAt time.Time `json:"started_at,omitzero"`
 	Home      string    `json:"home"`
 	Addr      string    `json:"addr,omitempty"`
+	OpsAddr   string    `json:"ops_addr,omitempty"`
 }
 
 // ConfigView is the non-sensitive resolved server configuration.
@@ -134,6 +135,13 @@ func Pair(ctx context.Context, home string, req PairRequest) (PairResult, error)
 	return res, client(home).DoJSON(ctx, http.MethodPost, "/pair", req, &res)
 }
 
+// SetVersion sets the build version reported by the Ops HTTP status endpoint.
+func SetVersion(v string) {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		gateway.Version = trimmed
+	}
+}
+
 func Run(ctx context.Context, home, configPath string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -142,7 +150,7 @@ func Run(ctx context.Context, home, configPath string) error {
 	if err != nil {
 		return err
 	}
-	startedAt, state, addr := time.Now().UTC(), "starting", cfg.Server.HTTP.Addr
+	startedAt, state, addr, opsAddr := time.Now().UTC(), "starting", cfg.Server.HTTP.Addr, cfg.Server.HTTP.OpsAddr
 	var mu sync.Mutex
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -153,7 +161,7 @@ func Run(ctx context.Context, home, configPath string) error {
 	ipc, err := localipc.Listen(localipc.Options{SocketPath: SocketPath(home), Handler: controlMux, StatusFunc: func() any {
 		mu.Lock()
 		defer mu.Unlock()
-		return Status{OK: state == "running", State: state, PID: os.Getpid(), StartedAt: startedAt, Home: home, Addr: addr}
+		return Status{OK: state == "running", State: state, PID: os.Getpid(), StartedAt: startedAt, Home: home, Addr: addr, OpsAddr: opsAddr}
 	}, OnShutdown: func(context.Context) error {
 		cancel()
 		<-appDone

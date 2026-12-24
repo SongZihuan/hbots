@@ -59,6 +59,7 @@ type ServerStatus struct {
 type ServerConfigSummary struct {
 	Workspace       string
 	Addr            string
+	OpsAddr         string
 	PipelinesDir    string
 	AuthDBPath      string
 	SecretDBPath    string
@@ -145,6 +146,7 @@ func (s *Service) ConfigSummary() ServerConfigSummary {
 	return ServerConfigSummary{
 		Workspace:       s.cfg.Workspace,
 		Addr:            s.cfg.Server.HTTP.Addr,
+		OpsAddr:         s.cfg.Server.HTTP.OpsAddr,
 		PipelinesDir:    s.cfg.Kernel.PipelinesDir,
 		AuthDBPath:      s.cfg.Auth.DBPath,
 		SecretDBPath:    s.cfg.Secret.DBPath,

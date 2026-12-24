@@ -18,7 +18,7 @@ func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
 	dir := t.TempDir()
 	writeKeys(t, dir)
 	cfgPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte("workspace: .\nkernel:\n  pipelines_dir: ./pipelines\n"), 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    ops_addr: \" 127.0.0.1:9090 \"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := app.Load(cfgPath)
@@ -27,6 +27,9 @@ func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
 	}
 	if cfg.Kernel.DBPath != filepath.Join(dir, "data", "botgate.db") {
 		t.Fatalf("db_path = %q", cfg.Kernel.DBPath)
+	}
+	if cfg.Server.HTTP.OpsAddr != "127.0.0.1:9090" {
+		t.Fatalf("ops_addr = %q, want 127.0.0.1:9090", cfg.Server.HTTP.OpsAddr)
 	}
 	if len(cfg.Auth.SignKey) == 0 || len(cfg.Secret.MasterKey) != 32 || len(cfg.Secret.PrivateKey) != 32 {
 		t.Fatal("expected key files to be injected as bytes")

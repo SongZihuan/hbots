@@ -1,0 +1,647 @@
+package gateway_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	"github.com/SongZihuan/hbots/secret"
+)
+
+func doOpsReq(t *testing.T, method, url, token, body string) httpResp {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	return httpResp{status: resp.StatusCode, body: string(raw), contentType: resp.Header.Get("Content-Type")}
+}
+
+type startedGateway struct {
+	execBase   string
+	opsBase    string
+	adminID    string
+	adminToken string
+	botID      string
+	botToken   string
+	cfg        app.Config
+	pair       *gateway.PairManager
+}
+
+func startGatewayWithOptions(t *testing.T, splitOps bool) startedGateway {
+	t.Helper()
+	dir := t.TempDir()
+	for _, sub := range []string{"data", "keys", "pipelines"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"auth.sign", "secret.master", "secret.private"} {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"pipeline.list.star": `pipeline(name = "pipeline.list", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`,
+		"admin.action.star": `pipeline(name = "admin.action", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    return {"ok": True}
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, "pipelines", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allocAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+	execAddr := allocAddr()
+	opsAddr := ""
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + execAddr + "\"\n"
+	if splitOps {
+		opsAddr = allocAddr()
+		cfgYAML += "    ops_addr: \"" + opsAddr + "\"\n"
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authSvc, err := auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminUser, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authSvc.IssueToken(adminUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	botUser, err := authSvc.CreateUser("worker-bot", []string{"bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botToken, _, err := authSvc.IssueToken(botUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
+	pm := gateway.NewPairManager()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gateway.ServeApp(ctx, cfg, pm) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("gateway ServeApp: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("gateway did not stop")
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get("http://" + execAddr + "/healthz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				opsBase := "http://" + execAddr
+				if opsAddr != "" {
+					opsBase = "http://" + opsAddr
+				}
+				return startedGateway{
+					execBase:   "http://" + execAddr,
+					opsBase:    opsBase,
+					adminID:    adminUser.ID,
+					adminToken: adminToken,
+					botID:      botUser.ID,
+					botToken:   botToken,
+					cfg:        cfg,
+					pair:       pm,
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("gateway healthz timeout")
+	return startedGateway{}
+}
+
+func TestOpsAuthEnforcementAndStatus(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+
+	endpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/ops/status", ""},
+		{http.MethodGet, "/v1/ops/users", ""},
+		{http.MethodPost, "/v1/ops/users", `{"name":"x","roles":["bot"]}`},
+		{http.MethodPut, "/v1/ops/users/" + gw.botID + "/roles", `{"roles":["bot"]}`},
+		{http.MethodPost, "/v1/ops/users/" + gw.botID + "/freeze", ""},
+		{http.MethodPost, "/v1/ops/users/" + gw.botID + "/unfreeze", ""},
+		{http.MethodPost, "/v1/ops/users/" + gw.botID + "/tokens", ""},
+		{http.MethodGet, "/v1/ops/users/" + gw.botID + "/tokens", ""},
+		{http.MethodDelete, "/v1/ops/users/" + gw.botID + "/tokens/nonexistent", ""},
+		{http.MethodGet, "/v1/ops/secrets/public-key", ""},
+		{http.MethodGet, "/v1/ops/secrets", ""},
+		{http.MethodPut, "/v1/ops/secrets/k", `{"sealed":"AAAA"}`},
+		{http.MethodDelete, "/v1/ops/secrets/k", ""},
+		{http.MethodGet, "/v1/ops/nonexistent", ""},
+	}
+	for _, ep := range endpoints {
+		// No token -> 401.
+		if resp := doOpsReq(t, ep.method, gw.opsBase+ep.path, "", ep.body); resp.status != http.StatusUnauthorized {
+			t.Fatalf("%s %s unauthenticated = %d %s, want 401", ep.method, ep.path, resp.status, resp.body)
+		}
+		// Invalid token -> 401.
+		if resp := doOpsReq(t, ep.method, gw.opsBase+ep.path, "invalid-token", ep.body); resp.status != http.StatusUnauthorized {
+			t.Fatalf("%s %s invalid token = %d %s, want 401", ep.method, ep.path, resp.status, resp.body)
+		}
+		// Query-string token without Authorization header -> 401.
+		if resp := doOpsReq(t, ep.method, gw.opsBase+ep.path+"?token="+gw.adminToken, "", ep.body); resp.status != http.StatusUnauthorized {
+			t.Fatalf("%s %s query token = %d %s, want 401", ep.method, ep.path, resp.status, resp.body)
+		}
+		// Authenticated non-admin -> 403.
+		if resp := doOpsReq(t, ep.method, gw.opsBase+ep.path, gw.botToken, ep.body); resp.status != http.StatusForbidden {
+			t.Fatalf("%s %s non-admin = %d %s, want 403", ep.method, ep.path, resp.status, resp.body)
+		}
+	}
+
+	// Admin status check.
+	req, err := http.NewRequest(http.MethodGet, gw.opsBase+"/v1/ops/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+gw.adminToken)
+	rawResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawResp.Body.Close() }()
+	if rawResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/ops/status = %d", rawResp.StatusCode)
+	}
+	if rawResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", rawResp.Header.Get("Cache-Control"))
+	}
+	var st gateway.OpsStatusResponse
+	if err := json.NewDecoder(rawResp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != "running" || st.Version == "" || st.StartedAt.IsZero() || st.Addr == "" || st.OpsAddr != "" {
+		t.Fatalf("unexpected status payload: %+v", st)
+	}
+	pubBytes, err := base64.StdEncoding.DecodeString(st.SealPublicKey)
+	if err != nil || len(pubBytes) != 32 {
+		t.Fatalf("invalid seal_public_key in status: %q (len=%d err=%v)", st.SealPublicKey, len(pubBytes), err)
+	}
+}
+
+func TestOpsUserAndTokenLifecycle(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+
+	// Validation errors on create.
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users", gw.adminToken, `{bad`); resp.status != http.StatusBadRequest {
+		t.Fatalf("bad json create = %d", resp.status)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users", gw.adminToken, `{"name":"","roles":["bot"]}`); resp.status != http.StatusBadRequest {
+		t.Fatalf("empty name create = %d", resp.status)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users", gw.adminToken, `{"name":"alice","roles":[]}`); resp.status != http.StatusBadRequest {
+		t.Fatalf("empty roles create = %d", resp.status)
+	}
+
+	// Create user.
+	createdResp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users", gw.adminToken, `{"name":"alice","roles":["ops"]}`)
+	if createdResp.status != http.StatusCreated {
+		t.Fatalf("create user = %d %s", createdResp.status, createdResp.body)
+	}
+	var alice struct {
+		ID     string   `json:"id"`
+		Name   string   `json:"name"`
+		Status string   `json:"status"`
+		Roles  []string `json:"roles"`
+	}
+	if err := json.Unmarshal([]byte(createdResp.body), &alice); err != nil {
+		t.Fatal(err)
+	}
+	if alice.ID == "" || alice.Name != "alice" || alice.Status != "active" || !slices.Equal(alice.Roles, []string{"ops"}) {
+		t.Fatalf("unexpected created user: %+v", alice)
+	}
+
+	// List users includes alice.
+	listResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/users", gw.adminToken, "")
+	if listResp.status != http.StatusOK || !strings.Contains(listResp.body, alice.ID) {
+		t.Fatalf("list users = %d %s", listResp.status, listResp.body)
+	}
+
+	// Issue token for alice.
+	issueResp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users/"+alice.ID+"/tokens", gw.adminToken, "")
+	if issueResp.status != http.StatusCreated {
+		t.Fatalf("issue token = %d %s", issueResp.status, issueResp.body)
+	}
+	var issued struct {
+		ID      string `json:"id"`
+		UserID  string `json:"user_id"`
+		Token   string `json:"token"`
+		Revoked bool   `json:"revoked"`
+	}
+	if err := json.Unmarshal([]byte(issueResp.body), &issued); err != nil {
+		t.Fatal(err)
+	}
+	if issued.ID == "" || issued.UserID != alice.ID || issued.Token == "" || issued.Revoked {
+		t.Fatalf("unexpected issued token: %+v", issued)
+	}
+
+	// List tokens for alice: metadata only, never plaintext or hash.
+	listTokResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/users/"+alice.ID+"/tokens", gw.adminToken, "")
+	if listTokResp.status != http.StatusOK || !strings.Contains(listTokResp.body, issued.ID) {
+		t.Fatalf("list tokens = %d %s", listTokResp.status, listTokResp.body)
+	}
+	if strings.Contains(listTokResp.body, issued.Token) || strings.Contains(strings.ToLower(listTokResp.body), "hash") {
+		t.Fatalf("list tokens leaked sensitive material: %s", listTokResp.body)
+	}
+
+	// Alice lacks admin role -> 403 on /v1/ops/status.
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", issued.Token, ""); resp.status != http.StatusForbidden {
+		t.Fatalf("alice before promotion status = %d, want 403", resp.status)
+	}
+
+	// Promote alice to admin -> 200 on /v1/ops/status.
+	rolesResp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/users/"+alice.ID+"/roles", gw.adminToken, `{"roles":["admin","ops"]}`)
+	if rolesResp.status != http.StatusOK || !strings.Contains(rolesResp.body, `"admin"`) {
+		t.Fatalf("set roles = %d %s", rolesResp.status, rolesResp.body)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", issued.Token, ""); resp.status != http.StatusOK {
+		t.Fatalf("alice after promotion status = %d %s, want 200", resp.status, resp.body)
+	}
+
+	// Freeze alice -> her token immediately fails with 401; issuing a new token fails with 409.
+	freezeResp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users/"+alice.ID+"/freeze", gw.adminToken, "")
+	if freezeResp.status != http.StatusOK || !strings.Contains(freezeResp.body, `"frozen"`) {
+		t.Fatalf("freeze = %d %s", freezeResp.status, freezeResp.body)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", issued.Token, ""); resp.status != http.StatusUnauthorized {
+		t.Fatalf("frozen alice status = %d, want 401", resp.status)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users/"+alice.ID+"/tokens", gw.adminToken, ""); resp.status != http.StatusConflict {
+		t.Fatalf("issue token for frozen user = %d, want 409", resp.status)
+	}
+
+	// Last active admin protection: admin cannot be frozen or demoted while alice is frozen.
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users/"+gw.adminID+"/freeze", gw.adminToken, ""); resp.status != http.StatusConflict {
+		t.Fatalf("freeze last active admin = %d, want 409", resp.status)
+	}
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/users/"+gw.adminID+"/roles", gw.adminToken, `{"roles":["ops"]}`); resp.status != http.StatusConflict {
+		t.Fatalf("demote last active admin = %d, want 409", resp.status)
+	}
+
+	// Unfreeze alice -> her token works again.
+	unfreezeResp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users/"+alice.ID+"/unfreeze", gw.adminToken, "")
+	if unfreezeResp.status != http.StatusOK || !strings.Contains(unfreezeResp.body, `"active"`) {
+		t.Fatalf("unfreeze = %d %s", unfreezeResp.status, unfreezeResp.body)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", issued.Token, ""); resp.status != http.StatusOK {
+		t.Fatalf("unfrozen alice status = %d, want 200", resp.status)
+	}
+
+	// Demote alice back to ops -> 403 on /v1/ops/status.
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/users/"+alice.ID+"/roles", gw.adminToken, `{"roles":["ops"]}`); resp.status != http.StatusOK {
+		t.Fatalf("demote alice = %d %s", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", issued.Token, ""); resp.status != http.StatusForbidden {
+		t.Fatalf("demoted alice status = %d, want 403", resp.status)
+	}
+
+	// Revoking alice's token under a different user ID fails with 404.
+	if resp := doOpsReq(t, http.MethodDelete, gw.opsBase+"/v1/ops/users/"+gw.botID+"/tokens/"+issued.ID, gw.adminToken, ""); resp.status != http.StatusNotFound {
+		t.Fatalf("mismatched user token revoke = %d, want 404", resp.status)
+	}
+
+	// Revoke alice's token -> immediately fails auth with 401 and shows revoked=true in token list.
+	revokeResp := doOpsReq(t, http.MethodDelete, gw.opsBase+"/v1/ops/users/"+alice.ID+"/tokens/"+issued.ID, gw.adminToken, "")
+	if revokeResp.status != http.StatusOK || !strings.Contains(revokeResp.body, `"revoked":true`) {
+		t.Fatalf("revoke token = %d %s", revokeResp.status, revokeResp.body)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", issued.Token, ""); resp.status != http.StatusUnauthorized {
+		t.Fatalf("revoked token status = %d, want 401", resp.status)
+	}
+	afterList := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/users/"+alice.ID+"/tokens", gw.adminToken, "")
+	if afterList.status != http.StatusOK || !strings.Contains(afterList.body, `"revoked":true`) {
+		t.Fatalf("list tokens after revoke = %d %s", afterList.status, afterList.body)
+	}
+
+	// Unknown user ID returns 404.
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/users/no-such-user/tokens", gw.adminToken, ""); resp.status != http.StatusNotFound {
+		t.Fatalf("unknown user list tokens = %d, want 404", resp.status)
+	}
+}
+
+func TestOpsSecretsSealedWriteOnlyNoPlaintextReadback(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+
+	// Fetch public key from dedicated endpoint and verify it matches /v1/ops/status.
+	pkResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/secrets/public-key", gw.adminToken, "")
+	if pkResp.status != http.StatusOK {
+		t.Fatalf("GET /v1/ops/secrets/public-key = %d %s", pkResp.status, pkResp.body)
+	}
+	var pk struct {
+		Algorithm string `json:"algorithm"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal([]byte(pkResp.body), &pk); err != nil {
+		t.Fatal(err)
+	}
+	statusResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", gw.adminToken, "")
+	var st gateway.OpsStatusResponse
+	if err := json.Unmarshal([]byte(statusResp.body), &st); err != nil {
+		t.Fatal(err)
+	}
+	if pk.PublicKey == "" || pk.PublicKey != st.SealPublicKey {
+		t.Fatalf("public key mismatch: endpoint=%q status=%q", pk.PublicKey, st.SealPublicKey)
+	}
+	pubKey, err := base64.StdEncoding.DecodeString(pk.PublicKey)
+	if err != nil || len(pubKey) != 32 {
+		t.Fatalf("decoded public key len=%d err=%v", len(pubKey), err)
+	}
+
+	// Reject plaintext upload, invalid base64, tampered payload, and wrong-key ciphertext.
+	plaintext := "super-secret-value-never-echo-93"
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, `{"value":"`+plaintext+`"}`); resp.status != http.StatusBadRequest || strings.Contains(resp.body, plaintext) {
+		t.Fatalf("plaintext upload = %d %s", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, `{"sealed":"%%%not-base64"}`); resp.status != http.StatusBadRequest {
+		t.Fatalf("bad base64 = %d %s", resp.status, resp.body)
+	}
+	otherPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongSealed, err := secret.Seal(otherPriv.PublicKey().Bytes(), plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, `{"sealed":"`+base64.StdEncoding.EncodeToString(wrongSealed)+`"}`); resp.status != http.StatusBadRequest || strings.Contains(resp.body, plaintext) {
+		t.Fatalf("wrong-key sealed = %d %s", resp.status, resp.body)
+	}
+
+	// Seal with server's X25519 public key and upload.
+	sealed, err := secret.Seal(pubKey, plaintext)
+	if err != nil {
+		t.Fatalf("secret.Seal: %v", err)
+	}
+	if bytes.Contains(sealed, []byte(plaintext)) {
+		t.Fatal("sealed bytes contain plaintext")
+	}
+	tampered := append([]byte(nil), sealed...)
+	tampered[len(tampered)-1] ^= 0xff
+	if resp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, `{"sealed":"`+base64.StdEncoding.EncodeToString(tampered)+`"}`); resp.status != http.StatusBadRequest {
+		t.Fatalf("tampered sealed = %d %s", resp.status, resp.body)
+	}
+
+	encoded := base64.StdEncoding.EncodeToString(sealed)
+	putResp := doOpsReq(t, http.MethodPut, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, `{"sealed":"`+encoded+`"}`)
+	if putResp.status != http.StatusOK || !strings.Contains(putResp.body, `"api_token"`) {
+		t.Fatalf("PUT secret = %d %s", putResp.status, putResp.body)
+	}
+	if strings.Contains(putResp.body, plaintext) || strings.Contains(putResp.body, encoded) {
+		t.Fatalf("PUT secret echoed secret material: %s", putResp.body)
+	}
+
+	// List returns name only, never plaintext.
+	listResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/secrets", gw.adminToken, "")
+	if listResp.status != http.StatusOK {
+		t.Fatalf("GET /v1/ops/secrets = %d %s", listResp.status, listResp.body)
+	}
+	if strings.Contains(listResp.body, plaintext) {
+		t.Fatalf("list secrets leaked plaintext: %s", listResp.body)
+	}
+	var listed struct {
+		Secrets []string `json:"secrets"`
+	}
+	if err := json.Unmarshal([]byte(listResp.body), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(listed.Secrets, []string{"api_token"}) {
+		t.Fatalf("listed secrets = %v, want [api_token]", listed.Secrets)
+	}
+
+	// Attempt to read secret value back via GET /v1/ops/secrets/{name} must fail and never return plaintext.
+	readBack := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, "")
+	if readBack.status != http.StatusMethodNotAllowed && readBack.status != http.StatusNotFound {
+		t.Fatalf("GET /v1/ops/secrets/api_token = %d %s, want 405 or 404", readBack.status, readBack.body)
+	}
+	if strings.Contains(readBack.body, plaintext) {
+		t.Fatalf("readback leaked plaintext: %s", readBack.body)
+	}
+
+	// Verify server decrypted and persisted the real plaintext in the encrypted store.
+	store, err := secret.NewService(secret.Config{
+		DBPath:     gw.cfg.Secret.DBPath,
+		MasterKey:  gw.cfg.Secret.MasterKey,
+		PrivateKey: gw.cfg.Secret.PrivateKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	resolved, err := store.Resolver().Get(context.Background(), "api_token")
+	if err != nil || resolved != plaintext {
+		t.Fatalf("store.Resolver().Get = %q, %v; want %q", resolved, err, plaintext)
+	}
+
+	// Delete secret.
+	delResp := doOpsReq(t, http.MethodDelete, gw.opsBase+"/v1/ops/secrets/api_token", gw.adminToken, "")
+	if delResp.status != http.StatusOK || strings.Contains(delResp.body, plaintext) {
+		t.Fatalf("DELETE secret = %d %s", delResp.status, delResp.body)
+	}
+	afterDel := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/secrets", gw.adminToken, "")
+	if afterDel.status != http.StatusOK || strings.Contains(afterDel.body, "api_token") {
+		t.Fatalf("secrets after delete = %d %s", afterDel.status, afterDel.body)
+	}
+}
+
+func TestOpsNeverExposedViaMCP(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+
+	init := postMCP(t, gw.execBase, gw.adminToken, "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-11-25"},
+	})
+	if init.status != http.StatusOK || init.session == "" {
+		t.Fatalf("mcp initialize = %d %s", init.status, init.body)
+	}
+
+	tools := listTools(t, gw.execBase, gw.adminToken, init.session)
+	for _, forbidden := range []string{"/v1/ops", "ops.status", "ops.users", "ops.secrets", "ops/pair", "secrets", "users"} {
+		if strings.Contains(tools, forbidden) {
+			t.Fatalf("MCP tools/list leaked %q: %s", forbidden, tools)
+		}
+	}
+
+	for i, target := range []struct {
+		tool     string
+		pipeline string
+	}{
+		{"query", "/v1/ops/status"},
+		{"query", "ops.status"},
+		{"query", "/v1/ops/users"},
+		{"cmd", "/v1/ops/users"},
+		{"query", "/v1/ops/secrets"},
+		{"cmd", "/v1/ops/secrets"},
+		{"cmd", "/v1/ops/pair"},
+	} {
+		resp := postMCP(t, gw.execBase, gw.adminToken, init.session, map[string]any{
+			"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
+			"params": map[string]any{"name": target.tool, "arguments": map[string]any{"pipeline": target.pipeline}},
+		})
+		if resp.status != http.StatusOK || !strings.Contains(resp.body, `"isError":true`) || !strings.Contains(resp.body, "pipeline not found") {
+			t.Fatalf("MCP call %s(%s) should be rejected: %d %s", target.tool, target.pipeline, resp.status, resp.body)
+		}
+	}
+}
+
+func TestOpsPortIsolationWithOpsAddr(t *testing.T) {
+	gw := startGatewayWithOptions(t, true)
+	if gw.execBase == gw.opsBase {
+		t.Fatal("expected distinct execution and ops base URLs")
+	}
+
+	// Execution port serves /healthz, /v1/query, /mcp, and MUST NOT serve any /v1/ops/*.
+	health, err := http.Get(gw.execBase + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = health.Body.Close()
+	if health.StatusCode != http.StatusOK {
+		t.Fatalf("exec /healthz = %d", health.StatusCode)
+	}
+	if resp := postREST(t, gw.execBase+"/v1/query", gw.adminToken, map[string]any{"pipeline": "auth.me"}); resp.status != http.StatusOK {
+		t.Fatalf("exec /v1/query = %d %s", resp.status, resp.body)
+	}
+	for _, ep := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/ops/status", ""},
+		{http.MethodGet, "/v1/ops/users", ""},
+		{http.MethodGet, "/v1/ops/secrets", ""},
+		{http.MethodPost, "/v1/ops/pair", `{"code":"abc"}`},
+	} {
+		if resp := doOpsReq(t, ep.method, gw.execBase+ep.path, gw.adminToken, ep.body); resp.status != http.StatusNotFound {
+			t.Fatalf("exec port %s %s = %d %s, want 404", ep.method, ep.path, resp.status, resp.body)
+		}
+	}
+
+	// Ops port serves /v1/ops/* (with auth enforced) and /v1/ops/pair, and MUST NOT serve execution routes.
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", "", ""); resp.status != http.StatusUnauthorized {
+		t.Fatalf("ops port unauth status = %d, want 401", resp.status)
+	}
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", gw.botToken, ""); resp.status != http.StatusForbidden {
+		t.Fatalf("ops port non-admin status = %d, want 403", resp.status)
+	}
+	stResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", gw.adminToken, "")
+	if stResp.status != http.StatusOK {
+		t.Fatalf("ops port admin status = %d %s", stResp.status, stResp.body)
+	}
+	var st gateway.OpsStatusResponse
+	if err := json.Unmarshal([]byte(stResp.body), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.OpsAddr != gw.cfg.Server.HTTP.OpsAddr || st.Addr != gw.cfg.Server.HTTP.Addr {
+		t.Fatalf("unexpected split status addrs: %+v", st)
+	}
+
+	// Pairing redemption works on ops port without admin token.
+	pairIssued, err := gw.pair.Issue(gateway.PairIssueRequest{Recover: gw.adminID})
+	if err != nil {
+		t.Fatalf("pair.Issue recover: %v", err)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/pair", "", `{"code":"`+pairIssued.Code+`"}`); resp.status != http.StatusOK {
+		t.Fatalf("ops port POST /v1/ops/pair = %d %s", resp.status, resp.body)
+	}
+
+	// Execution endpoints must not exist on ops port.
+	if resp := postREST(t, gw.opsBase+"/v1/query", gw.adminToken, map[string]any{"pipeline": "auth.me"}); resp.status != http.StatusNotFound {
+		t.Fatalf("ops port /v1/query = %d, want 404", resp.status)
+	}
+	if resp := postMCP(t, gw.opsBase, gw.adminToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); resp.status != http.StatusNotFound {
+		t.Fatalf("ops port /mcp = %d, want 404", resp.status)
+	}
+}
