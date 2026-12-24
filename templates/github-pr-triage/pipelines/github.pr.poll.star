@@ -356,6 +356,8 @@ def run(ctx, inputs, env):
         merge_data = {}
         if merge_resp["body"].strip() != "":
             merge_data = json.decode(merge_resp["body"])
+            if type(merge_data) != "dict":
+                merge_data = {}
         if merge_resp["status"] == 200 and merge_data.get("merged", False) == True:
             env.notify.send(
                 to = notify_to,
@@ -379,6 +381,48 @@ def run(ctx, inputs, env):
                 "head_sha": head_sha,
                 "merge_sha": merge_data.get("sha", ""),
             }
+        # 合并返回非 2xx（如 405/409）时，先重新 GET PR 状态做 TOCTOU 复查，避免并发合并已成功时误发 merge_failed
+        if merge_resp["status"] < 200 or merge_resp["status"] >= 300:
+            recheck = helper_recheck_merged_pr(env, base_url, repo, pr_str, head_sha, headers, secret_headers)
+            if recheck != None:
+                if recheck["state"] == "already_merged":
+                    helper_unregister_job(env, job_name)
+                    return {
+                        "action": "already_merged",
+                        "merged": True,
+                        "already_merged": True,
+                        "auto_merged": False,
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "merge_sha": recheck["merge_sha"],
+                    }
+                env.notify.send(
+                    to = notify_to,
+                    kind = "pr.triage.merged_different_sha",
+                    payload = {
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "locked_head_sha": head_sha,
+                        "current_head_sha": recheck["current_head_sha"],
+                        "merge_sha": recheck["merge_sha"],
+                        "already_merged": True,
+                        "reason": "head_changed",
+                    },
+                )
+                helper_unregister_job(env, job_name)
+                return {
+                    "action": "head_changed",
+                    "merged": True,
+                    "already_merged": True,
+                    "reason": "head_changed",
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "locked_head_sha": head_sha,
+                    "current_head_sha": recheck["current_head_sha"],
+                    "merge_sha": recheck["merge_sha"],
+                }
         env.notify.send(
             to = notify_to,
             kind = "pr.triage.merge_failed",
@@ -440,6 +484,8 @@ def run(ctx, inputs, env):
             merge_data = {}
             if merge_resp["body"].strip() != "":
                 merge_data = json.decode(merge_resp["body"])
+                if type(merge_data) != "dict":
+                    merge_data = {}
             if merge_resp["status"] == 200 and merge_data.get("merged", False) == True:
                 env.notify.send(
                     to = notify_to,
@@ -467,6 +513,54 @@ def run(ctx, inputs, env):
                     "head_sha": head_sha,
                     "merge_sha": merge_data.get("sha", ""),
                 }
+            # 合并返回非 2xx（如 405/409）时，先重新 GET PR 状态做 TOCTOU 复查，避免并发合并已成功时误发 merge_failed
+            if merge_resp["status"] < 200 or merge_resp["status"] >= 300:
+                recheck = helper_recheck_merged_pr(env, base_url, repo, pr_str, head_sha, headers, secret_headers)
+                if recheck != None:
+                    if recheck["state"] == "already_merged":
+                        helper_unregister_job(env, job_name)
+                        return {
+                            "action": "already_merged",
+                            "merged": True,
+                            "already_merged": True,
+                            "auto_merged": False,
+                            "ticket_id": approved_id,
+                            "approved_by": decided_by,
+                            "repo": repo,
+                            "pr_number": pr_number,
+                            "head_sha": head_sha,
+                            "merge_sha": recheck["merge_sha"],
+                        }
+                    env.notify.send(
+                        to = notify_to,
+                        kind = "pr.triage.merged_different_sha",
+                        payload = {
+                            "ticket_id": approved_id,
+                            "approved_by": decided_by,
+                            "repo": repo,
+                            "pr_number": pr_number,
+                            "head_sha": head_sha,
+                            "locked_head_sha": head_sha,
+                            "current_head_sha": recheck["current_head_sha"],
+                            "merge_sha": recheck["merge_sha"],
+                            "already_merged": True,
+                            "reason": "head_changed",
+                        },
+                    )
+                    helper_unregister_job(env, job_name)
+                    return {
+                        "action": "head_changed",
+                        "merged": True,
+                        "already_merged": True,
+                        "reason": "head_changed",
+                        "ticket_id": approved_id,
+                        "approved_by": decided_by,
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "locked_head_sha": head_sha,
+                        "current_head_sha": recheck["current_head_sha"],
+                        "merge_sha": recheck["merge_sha"],
+                    }
             env.notify.send(
                 to = notify_to,
                 kind = "pr.triage.merge_failed",
@@ -524,6 +618,40 @@ def run(ctx, inputs, env):
 def helper_unregister_job(env, job_name):
     if type(job_name) == "string" and job_name.strip() != "":
         env.cron.unregister(name = job_name.strip())
+
+def helper_recheck_merged_pr(env, base_url, repo, pr_str, head_sha, headers, secret_headers):
+    resp = env.http.request(
+        method = "GET",
+        url = base_url + "/repos/" + repo + "/pulls/" + pr_str,
+        headers = headers,
+        secret_headers = secret_headers,
+    )
+    if resp["status"] != 200 or resp["body"].strip() == "":
+        return None
+    pr_after = json.decode(resp["body"])
+    if type(pr_after) != "dict":
+        return None
+    if pr_after.get("merged", False) != True:
+        return None
+    after_sha = ""
+    head_obj = pr_after.get("head")
+    if type(head_obj) == "dict":
+        raw_sha = head_obj.get("sha", "")
+        if type(raw_sha) == "string":
+            after_sha = raw_sha.strip()
+    raw_merge_sha = pr_after.get("merge_commit_sha", "")
+    merge_sha = raw_merge_sha if type(raw_merge_sha) == "string" else ""
+    if head_sha != "" and after_sha != head_sha:
+        return {
+            "state": "head_changed",
+            "current_head_sha": after_sha,
+            "merge_sha": merge_sha,
+        }
+    return {
+        "state": "already_merged",
+        "current_head_sha": after_sha,
+        "merge_sha": merge_sha,
+    }
 
 def helper_find_latest_ticket(env, repo, pr_number, head_sha):
     listed = env.ticket.list(status = "", approver_role = "")
