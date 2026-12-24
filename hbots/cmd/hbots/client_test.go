@@ -618,15 +618,21 @@ func TestValidateServerURLRejectsUnsafeForms(t *testing.T) {
 		wantSub   string
 		forbidSub string
 	}{
+		{"url parse failure with secret", "http://user:secret@[::1", "http:// 或 https://", "secret"},
+		{"non-http scheme with secret", "ftp://user:secret@host", "http:// 或 https://", "secret"},
+		{"empty host with secret", "http://user:secret@", "http:// 或 https://", "secret"},
 		{"userinfo with password", "http://user:s3cr3t@127.0.0.1:8080", "用户信息", "s3cr3t"},
+		{"userinfo with secret", "http://user:secret@example.com", "用户信息", "secret"},
 		{"userinfo username only", "https://alice@example.com", "用户信息", "alice"},
-		{"empty userinfo", "http://@127.0.0.1:8080", "用户信息", ""},
-		{"query params", "http://127.0.0.1:8080?foo=bar", "查询参数", ""},
-		{"force empty query", "http://127.0.0.1:8080/?", "查询参数", ""},
-		{"fragment", "http://127.0.0.1:8080#frag", "片段标识", ""},
-		{"empty trailing fragment", "http://127.0.0.1:8080/#", "片段标识", ""},
-		{"non-http scheme", "ftp://127.0.0.1:8080", "http:// 或 https://", ""},
-		{"empty host", "http://:8080", "http:// 或 https://", ""},
+		{"empty userinfo", "http://@127.0.0.1:8080", "用户信息", "127.0.0.1"},
+		{"query params with secret", "http://example.com?token=secret", "查询参数", "secret"},
+		{"query params", "http://127.0.0.1:8080?foo=bar", "查询参数", "foo=bar"},
+		{"force empty query", "http://127.0.0.1:8080/?", "查询参数", "127.0.0.1"},
+		{"fragment with secret", "http://example.com#secret", "片段标识", "secret"},
+		{"fragment", "http://127.0.0.1:8080#frag", "片段标识", "#frag"},
+		{"empty trailing fragment", "http://127.0.0.1:8080/#", "片段标识", "127.0.0.1"},
+		{"non-http scheme", "ftp://127.0.0.1:8080", "http:// 或 https://", "127.0.0.1"},
+		{"empty host", "http://:8080", "http:// 或 https://", ":8080"},
 	}
 
 	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
@@ -644,9 +650,20 @@ func TestValidateServerURLRejectsUnsafeForms(t *testing.T) {
 			}
 			out, err := execute(t, "client", "login", "--config", cfgPath, "--url", tc.raw, "--token", "tok", "--json")
 			mustExitCode(t, err, ExitUsage)
+			if tc.forbidSub != "" && strings.Contains(out+err.Error(), tc.forbidSub) {
+				t.Fatalf("login with %q leaked %q: out=%s err=%v", tc.raw, tc.forbidSub, out, err)
+			}
 			env := decodeEnvelope(t, out)
 			if env.OK || env.ExitCode != ExitUsage || env.Error == nil || !strings.Contains(env.Error.Message, tc.wantSub) {
 				t.Fatalf("login with %q unexpected envelope: %+v errBody=%+v", tc.raw, env, env.Error)
+			}
+			healthOut, healthErr := execute(t, "client", "health", "--config", cfgPath, "--url", tc.raw)
+			mustExitCode(t, healthErr, ExitUsage)
+			if !strings.Contains(healthErr.Error(), tc.wantSub) {
+				t.Fatalf("health with %q err = %q, want substring %q", tc.raw, healthErr.Error(), tc.wantSub)
+			}
+			if tc.forbidSub != "" && strings.Contains(healthOut+healthErr.Error(), tc.forbidSub) {
+				t.Fatalf("health with %q leaked %q: out=%s err=%v", tc.raw, tc.forbidSub, healthOut, healthErr)
 			}
 		})
 	}
