@@ -180,6 +180,21 @@ check_ps1_no_bom() {
 	fi
 }
 
+check_ps1_ascii_only() {
+	if [ ! -s "$INSTALL_PS1" ]; then
+		fail "install.ps1 为纯 ASCII" "文件不存在或为空"
+		return
+	fi
+	# 删除所有 ASCII 字节（0x00-0x7F），若仍有剩余则说明含非 ASCII 字节；LC_ALL=C 保证与 locale 无关
+	_non_ascii="$(LC_ALL=C tr -d '\000-\177' <"$INSTALL_PS1" | wc -c | tr -d ' \n\r\t')"
+	if [ "$_non_ascii" != "0" ]; then
+		_first="$(LC_ALL=C grep -n '[^ -~	]' "$INSTALL_PS1" | LC_ALL=C grep -n -v '^$' | head -n 1)"
+		fail "install.ps1 为纯 ASCII" "检测到 ${_non_ascii} 个非 ASCII 字节（Windows PowerShell 5.1 本地执行会乱码），首个可疑行：${_first}"
+	else
+		pass "install.ps1 为纯 ASCII"
+	fi
+}
+
 run_case_signal_term_exits() {
 	_mock_bin="${TEST_TMP}/mock-bin-term"
 	_log="${TEST_TMP}/mock-curl-term.log"
@@ -331,6 +346,7 @@ main() {
 
 	check_syntax
 	check_ps1_no_bom
+	check_ps1_ascii_only
 	build_fixtures "$OS" "$ARCH"
 	start_server "$WWW_DIR"
 
