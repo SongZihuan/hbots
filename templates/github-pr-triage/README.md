@@ -30,7 +30,8 @@ templates/github-pr-triage/
 3. **全绿 + 高风险大改动或触及敏感路径**：进入异步持久化流水线 `github.pr.approval_merge`（触发成功后再注销轮询任务），创建带结构化快照的 `ticket` 并通知 `role:admin`；人类管理员在 TUI/客户端审批后触发 `ticket.decided`：
    - 若驳回（`decision: "rejected"`）：立即唤醒流水线，向提交方投递 `pr.triage.approval_rejected` 并正常结束（不等待超时）；
    - 若批准（`decision: "approved"`）且 `head_sha` 未变化：执行 Merge 并向提交方投递 `pr.triage.merged`（`auto_merged: false`）；
-   - 若批准后 `head_sha` 已变化：拒绝合并并向提交方及审批角色投递 `pr.triage.merge_rejected`（`reason: "head_sha_changed"`）。
+   - 若批准后 `head_sha` 已变化：拒绝合并并向提交方及审批角色投递 `pr.triage.merge_rejected`（`reason: "head_sha_changed"`）；
+   - **最新工单权威与重试幂等**：同一 `(repo, pr_number, head_sha)` 下 `github.pr.poll` 仅以最新一张工单作为唯一权威状态（`pending` 不重复建单、`approved` 直接执行幂等合并、`rejected` 等终态允许发起新一轮审批且不被历史旧工单阻塞）；任何被更新工单取代的旧 `github.pr.approval_merge` 实例均直接以 `superseded` 退出，不触发合并也不发送过期回执。
 
 ## 所需密钥与配置
 
