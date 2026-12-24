@@ -120,6 +120,20 @@ def run(ctx, inputs, env):
             if type(post_ticket) == "dict" and post_ticket.get("status", "") in ["approved", "rejected"]:
                 ev = post_ticket
 
+    # 在执行合并或发送任何回执前，检查同 (repo, pr_number, head_sha) 是否已出现更新的审批工单；
+    # 若已被新一轮审批取代，直接以 superseded 退出，绝不调用合并 API 或发送过期回执。
+    newer_ticket = helper_find_newer_ticket(env, ticket_id, repo, pr_number, head_sha)
+    if newer_ticket != None:
+        return {
+            "action": "superseded",
+            "ticket_id": ticket_id,
+            "superseded_by": newer_ticket.get("id", ""),
+            "superseded_status": newer_ticket.get("status", ""),
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+        }
+
     if ev == None:
         env.notify.send(
             to = notify_to,
@@ -224,7 +238,19 @@ def run(ctx, inputs, env):
             "actual_head_sha": current_sha,
         }
 
-    # 4. 二次核对一致，带 sha 乐观锁执行 Merge 并发送回执
+    # 4. 合并前再次确认未被同 (repo, pr_number, head_sha) 的更新工单取代，再带 sha 乐观锁执行 Merge
+    newer_before_merge = helper_find_newer_ticket(env, ticket_id, repo, pr_number, head_sha)
+    if newer_before_merge != None:
+        return {
+            "action": "superseded",
+            "ticket_id": ticket_id,
+            "superseded_by": newer_before_merge.get("id", ""),
+            "superseded_status": newer_before_merge.get("status", ""),
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+        }
+
     merge_resp = env.http.request(
         method = "PUT",
         url = base_url + "/repos/" + repo + "/pulls/" + pr_str + "/merge",
@@ -286,6 +312,47 @@ def run(ctx, inputs, env):
         "http_status": merge_resp["status"],
         "message": merge_data.get("message", "merge failed"),
     }
+
+def helper_find_newer_ticket(env, ticket_id, repo, pr_number, head_sha):
+    listed = env.ticket.list(status = "", approver_role = "")
+    if type(listed) != "dict":
+        return None
+    tickets = listed.get("tickets", [])
+    if type(tickets) != "list":
+        return None
+    matching = []
+    current_idx = -1
+    current_created_at = ""
+    for tk in tickets:
+        if type(tk) != "dict":
+            continue
+        snap = tk.get("snapshot")
+        if type(snap) != "dict":
+            continue
+        if snap.get("repo", "") == repo and helper_parse_int(snap.get("pr_number", 0), 0) == pr_number and snap.get("head_sha", "") == head_sha:
+            idx = len(matching)
+            matching.append(tk)
+            if tk.get("id", "") == ticket_id:
+                current_idx = idx
+                raw_created = tk.get("created_at", "")
+                if type(raw_created) == "string":
+                    current_created_at = raw_created
+    if current_idx < 0:
+        return None
+    newer = None
+    for idx in range(len(matching)):
+        tk = matching[idx]
+        if tk.get("id", "") == ticket_id:
+            continue
+        cand_created = tk.get("created_at", "")
+        if current_created_at != "" and type(cand_created) == "string" and cand_created != "":
+            if cand_created > current_created_at:
+                newer = tk
+            elif cand_created == current_created_at and idx > current_idx:
+                newer = tk
+        elif idx > current_idx:
+            newer = tk
+    return newer
 
 def helper_valid_repo(repo):
     if type(repo) != "string":

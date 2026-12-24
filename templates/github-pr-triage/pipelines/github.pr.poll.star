@@ -397,15 +397,51 @@ def run(ctx, inputs, env):
             "message": merge_data.get("message", "merge failed"),
         }
 
-    # 7. 高风险改动或触及敏感路径 -> 仅检查是否存在待审批（pending）的同 (repo, pr_number, head_sha) 工单（重试幂等且不阻塞终态后重新发起审批）
-    existing_ticket = helper_find_existing_ticket(env, repo, pr_number, head_sha)
-    if existing_ticket != None:
+    # 7. 高风险改动或触及敏感路径 -> 检查同 (repo, pr_number, head_sha) 的既有审批工单：
+    #    - 存在 pending 工单：重试幂等，不重复建单，注销 cron 并返回 already_requested；
+    #    - 存在 approved 工单：不重复建单，补发一次 ticket.decided 以唤醒可能漏收事件的旧 approval_merge，注销 cron 并返回已批准状态；
+    #    - 仅当不存在 pending 且不存在 approved 工单（例如之前只有 rejected/expired）时，才允许新建审批工单。
+    pending_ticket, approved_ticket = helper_find_existing_tickets(env, repo, pr_number, head_sha)
+    if pending_ticket != None:
         helper_unregister_job(env, job_name)
         return {
             "action": "approval_requested",
             "already_requested": True,
-            "ticket_id": existing_ticket.get("id", ""),
-            "ticket_status": existing_ticket.get("status", ""),
+            "ticket_id": pending_ticket.get("id", ""),
+            "ticket_status": pending_ticket.get("status", ""),
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "reasons": reasons,
+            "total_changes": total_changes,
+            "touched_sensitive": touched_sensitive,
+        }
+    if approved_ticket != None:
+        approved_id = approved_ticket.get("id", "")
+        decided_by = approved_ticket.get("decided_by", "")
+        decision_note = approved_ticket.get("decision_note", "")
+        if approved_id != "":
+            env.sys.emit_event(
+                event = "ticket.decided",
+                match_key = approved_id,
+                payload = {
+                    "id": approved_id,
+                    "ticket_id": approved_id,
+                    "status": "approved",
+                    "decision": "approved",
+                    "decided_by": decided_by,
+                    "decision_note": decision_note,
+                },
+            )
+        helper_unregister_job(env, job_name)
+        return {
+            "action": "already_approved",
+            "already_approved": True,
+            "already_requested": True,
+            "ticket_id": approved_id,
+            "ticket_status": "approved",
+            "decided_by": decided_by,
+            "decision_note": decision_note,
             "repo": repo,
             "pr_number": pr_number,
             "head_sha": head_sha,
@@ -450,24 +486,30 @@ def helper_unregister_job(env, job_name):
     if type(job_name) == "string" and job_name.strip() != "":
         env.cron.unregister(name = job_name.strip())
 
-def helper_find_existing_ticket(env, repo, pr_number, head_sha):
-    listed = env.ticket.list(status = "pending", approver_role = "")
+def helper_find_existing_tickets(env, repo, pr_number, head_sha):
+    listed = env.ticket.list(status = "", approver_role = "")
     if type(listed) != "dict":
-        return None
+        return (None, None)
     tickets = listed.get("tickets", [])
     if type(tickets) != "list":
-        return None
+        return (None, None)
+    pending_ticket = None
+    approved_ticket = None
     for tk in tickets:
         if type(tk) != "dict":
             continue
-        if tk.get("status", "") != "pending":
+        status = tk.get("status", "")
+        if status != "pending" and status != "approved":
             continue
         snap = tk.get("snapshot")
         if type(snap) != "dict":
             continue
         if snap.get("repo", "") == repo and helper_parse_int(snap.get("pr_number", 0), 0) == pr_number and snap.get("head_sha", "") == head_sha:
-            return tk
-    return None
+            if status == "pending":
+                pending_ticket = tk
+            elif status == "approved":
+                approved_ticket = tk
+    return (pending_ticket, approved_ticket)
 
 def helper_resolve_graphql_url(base_url, explicit_graphql_url):
     if type(explicit_graphql_url) == "string" and explicit_graphql_url.strip() != "":
