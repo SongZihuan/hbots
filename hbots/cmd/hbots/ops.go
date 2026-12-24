@@ -55,7 +55,7 @@ func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn fu
 
 func newOpsCmd() *cobra.Command {
 	f := &opsFlags{timeout: ops.DefaultTimeout}
-	cmd := &cobra.Command{Use: "ops", Short: "通过 Ops HTTP 接口远程管理服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	cmd := &cobra.Command{Use: "ops", Short: "远程运维与管理服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	cmd.PersistentFlags().StringVarP(&f.configPath, "config", "c", "", "共享客户端配置路径（默认 ~/.hbots/config.yaml，可用 HBOTS_CONFIG 覆盖）")
 	cmd.PersistentFlags().StringVar(&f.opsURL, "ops-url", "", "服务端 Ops 地址（优先级高于 HBOTS_OPS_URL 与配置文件）")
 	cmd.PersistentFlags().StringVar(&f.opsToken, "ops-token", "", "管理员 Ops Token（优先级高于 HBOTS_OPS_TOKEN 与配置文件）")
@@ -376,4 +376,23 @@ func readPipelineSource(c *cobra.Command, filePath string) (string, string, erro
 		return "", "", fmt.Errorf("流水线脚本内容不能为空")
 	}
 	return string(raw), fileName, nil
+}
+
+func readSecretValue(cmd *cobra.Command, valueFile string) (string, error) {
+	var raw []byte
+	var err error
+	switch {
+	case strings.TrimSpace(valueFile) != "":
+		raw, err = os.ReadFile(valueFile)
+	default:
+		raw, err = io.ReadAll(cmd.InOrStdin())
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取密钥失败")
+	}
+	value := strings.TrimRight(string(raw), "\r\n")
+	if value == "" {
+		return "", fmt.Errorf("密钥值不能为空：请通过 stdin 或 --value-file 提供")
+	}
+	return value, nil
 }

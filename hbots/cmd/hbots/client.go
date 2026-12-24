@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"golang.org/x/term"
@@ -23,6 +24,7 @@ import (
 
 // Package-level seams overridden in unit tests.
 var (
+	isTerminal       = isatty.IsTerminal
 	readPassword     = term.ReadPassword
 	saveClientConfig = config.SaveClient
 )
@@ -76,7 +78,7 @@ func newClientCmd() *cobra.Command {
 	f := &clientFlags{timeout: httpapi.DefaultTimeout}
 	cmd := &cobra.Command{
 		Use:                "client",
-		Short:              "普通用户执行面基础命令行（login / logout / health / query / cmd / daemon）",
+		Short:              "普通用户执行面客户端命令行",
 		Args:               cobra.ArbitraryArgs,
 		DisableFlagParsing: true,
 		RunE: func(c *cobra.Command, rawArgs []string) error {

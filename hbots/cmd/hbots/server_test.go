@@ -118,6 +118,41 @@ func TestServerUnknownSubcommand(t *testing.T) {
 	}
 }
 
+func TestServerValidateRejectsBadPipelineAndMissingKey(t *testing.T) {
+	home := t.TempDir()
+	if out, err := execute(t, "server", "init", "--home", home); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(home, "pipelines", "broken.star"), []byte("def (\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := execute(t, "server", "validate", "--home", home); err == nil {
+		t.Fatalf("expected server validate to reject broken pipeline, got:\n%s", out)
+	}
+	if err := os.Remove(filepath.Join(home, "pipelines", "broken.star")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(home, "keys", "secret.master")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execute(t, "server", "validate", "--home", home); err == nil {
+		t.Fatal("expected server validate to reject missing secret.master key")
+	}
+}
+
+func TestServerValidateAcceptsDefaultedConfig(t *testing.T) {
+	home := t.TempDir()
+	if out, err := execute(t, "server", "init", "--home", home); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := execute(t, "server", "validate", "--home", home); err != nil {
+		t.Fatalf("server validate defaulted config: %v\n%s", err, out)
+	}
+}
+
 func TestServerPairFlagValidation(t *testing.T) {
 	if _, err := execute(t, "server", "pair", "--revoke-old"); err == nil || !strings.Contains(err.Error(), "--recover") {
 		t.Fatalf("pair --revoke-old err = %v", err)

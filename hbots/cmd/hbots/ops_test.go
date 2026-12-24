@@ -632,3 +632,40 @@ func queryRemotePipeline(t *testing.T, execBase, token, pipeline string, inputs 
 	}
 	return string(body)
 }
+
+func extractPlainToken(t *testing.T, out string) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	token := strings.TrimSpace(lines[len(lines)-1])
+	if token == "" || strings.Contains(token, " ") {
+		t.Fatalf("no token in output:\n%s", out)
+	}
+	return token
+}
+
+func fieldValue(t *testing.T, out, prefix string) string {
+	t.Helper()
+	for _, field := range strings.Fields(out) {
+		if strings.HasPrefix(field, prefix) {
+			return strings.TrimPrefix(field, prefix)
+		}
+	}
+	t.Fatalf("missing %s in %s", prefix, out)
+	return ""
+}
+
+func waitHTTP(t *testing.T, url string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(url)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", url)
+}

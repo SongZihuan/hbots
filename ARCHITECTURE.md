@@ -62,7 +62,7 @@ contract/ （零业务依赖的统一插件与步骤契约）
 ├── ticket/                 # 通用工单状态机与状态变更事件
 ├── cron/                   # 进程内定时轮询调度
 └── hbots/                  # 唯一装配层与宿主二进制
-    ├── cmd/hbots/          # CLI 入口（init/serve/server/user/secret/pipeline/validate/client/token/tui/demo）
+    ├── cmd/hbots/          # CLI 入口（server/ops/client/version）
     └── internal/
         ├── server/
         │   ├── app/        # 装配 6 个子系统并挂载到 botgate.Instance
