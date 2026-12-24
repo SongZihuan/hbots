@@ -284,3 +284,124 @@ func TestCheckWritable(t *testing.T) {
 		t.Fatalf("CheckWritable(nested under ro dir) = %v, want mkdir error", err)
 	}
 }
+
+func TestCheckWritablePreservesDanglingSymlinkParent(t *testing.T) {
+	base := t.TempDir()
+	danglingTarget := filepath.Join(base, "does-not-exist-target")
+	danglingDir := filepath.Join(base, ".hbots")
+	if err := os.Symlink(danglingTarget, danglingDir); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	// Direct child under dangling symlink parent directory.
+	if err := CheckWritable(filepath.Join(danglingDir, "config.yaml")); err == nil || !strings.Contains(err.Error(), "悬空符号链接") {
+		t.Fatalf("CheckWritable(dangling parent) = %v, want dangling symlink error", err)
+	}
+	linfo, err := os.Lstat(danglingDir)
+	if err != nil {
+		t.Fatalf("dangling symlink was unexpectedly deleted or inaccessible: %v", err)
+	}
+	if linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %s to remain a symlink, got mode %v", danglingDir, linfo.Mode())
+	}
+	if gotTarget, err := os.Readlink(danglingDir); err != nil || gotTarget != danglingTarget {
+		t.Fatalf("dangling symlink target = %q err=%v, want %q", gotTarget, err, danglingTarget)
+	}
+
+	// Nested descendant under dangling symlink ancestor directory.
+	if err := CheckWritable(filepath.Join(danglingDir, "nested", "config.yaml")); err == nil || !strings.Contains(err.Error(), "悬空符号链接") {
+		t.Fatalf("CheckWritable(nested under dangling parent) = %v, want dangling symlink error", err)
+	}
+	if linfo, err := os.Lstat(danglingDir); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dangling symlink altered after nested check: info=%v err=%v", linfo, err)
+	}
+
+	// Symlink pointing to a regular file must also fail without being deleted.
+	regFile := filepath.Join(base, "regular-file")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkToFile := filepath.Join(base, "link-to-file")
+	if err := os.Symlink(regFile, linkToFile); err != nil {
+		t.Fatalf("os.Symlink(file): %v", err)
+	}
+	if err := CheckWritable(filepath.Join(linkToFile, "config.yaml")); err == nil {
+		t.Fatal("expected error when parent is a symlink to a regular file")
+	}
+	if linfo, err := os.Lstat(linkToFile); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink to file altered: info=%v err=%v", linfo, err)
+	}
+
+	// Valid symlink pointing to an existing writable directory succeeds and is preserved.
+	realDir := filepath.Join(base, "real-dir")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	validLink := filepath.Join(base, "valid-link")
+	if err := os.Symlink(realDir, validLink); err != nil {
+		t.Fatalf("os.Symlink(dir): %v", err)
+	}
+	if err := CheckWritable(filepath.Join(validLink, "sub", "config.yaml")); err != nil {
+		t.Fatalf("CheckWritable(valid symlink parent): %v", err)
+	}
+	if linfo, err := os.Lstat(validLink); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("valid symlink altered: info=%v err=%v", linfo, err)
+	}
+	if _, err := os.Lstat(filepath.Join(realDir, "sub")); !os.IsNotExist(err) {
+		t.Fatalf("expected temporary subdir under symlink target to be cleaned up, lstat err = %v", err)
+	}
+}
+
+func TestConfigPathValidationAndNormalization(t *testing.T) {
+	base := t.TempDir()
+	sep := string(os.PathSeparator)
+
+	invalidPaths := []string{
+		"",
+		"   ",
+		sep,
+		".",
+		"..",
+		sep + ".",
+		sep + "..",
+		base + sep,
+		base + sep + ".",
+		base + sep + "..",
+		filepath.Join(base, "missing") + sep,
+		filepath.Join(base, "missing") + sep + ".",
+		filepath.Join(base, "missing") + sep + "..",
+		filepath.Join(base, "missing") + sep + "." + sep,
+		filepath.Join(base, "missing") + sep + ".." + sep,
+	}
+	for _, p := range invalidPaths {
+		if err := CheckWritable(p); err == nil {
+			t.Errorf("CheckWritable(%q) = nil, want error", p)
+		}
+		if err := Save(p, Config{AccessToken: "tok"}); err == nil {
+			t.Errorf("Save(%q) = nil, want error", p)
+		}
+		if _, err := Load(p); err == nil {
+			t.Errorf("Load(%q) = nil, want error", p)
+		}
+	}
+
+	// Non-canonical but valid file paths must normalize consistently across CheckWritable, Save, and Load.
+	uncleanPath := base + sep + "nonexistent-sub" + sep + ".." + sep + "config.yaml"
+	cleanPath := filepath.Join(base, "config.yaml")
+	if err := CheckWritable(uncleanPath); err != nil {
+		t.Fatalf("CheckWritable(%q): %v", uncleanPath, err)
+	}
+	if err := Save(uncleanPath, Config{AccessToken: "norm_tok", OpsURL: "http://127.0.0.1:9090"}); err != nil {
+		t.Fatalf("Save(%q): %v", uncleanPath, err)
+	}
+	if _, err := os.Stat(cleanPath); err != nil {
+		t.Fatalf("expected Save to write cleaned path %q: %v", cleanPath, err)
+	}
+	cfg, err := Load(uncleanPath)
+	if err != nil {
+		t.Fatalf("Load(%q): %v", uncleanPath, err)
+	}
+	if cfg.AccessToken != "norm_tok" || cfg.OpsURL != "http://127.0.0.1:9090" {
+		t.Fatalf("loaded config mismatch: %+v", cfg)
+	}
+}

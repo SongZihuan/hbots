@@ -35,6 +35,10 @@ func ResolveOps(configFlag, urlFlag, tokenFlag string) (string, string, string, 
 	if err != nil {
 		return "", "", "", fmt.Errorf("解析客户端配置路径失败：%w", err)
 	}
+	path, err = normalizeConfigPath(path)
+	if err != nil {
+		return "", "", "", fmt.Errorf("解析客户端配置路径失败：%w", err)
+	}
 	cfg, err := loadOptional(path)
 	if err != nil {
 		return "", "", "", fmt.Errorf("读取客户端配置失败：%w", err)
@@ -43,25 +47,45 @@ func ResolveOps(configFlag, urlFlag, tokenFlag string) (string, string, string, 
 	return path, opsURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_OPS_TOKEN"), cfg.OpsToken), nil
 }
 
+func normalizeConfigPath(path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", fmt.Errorf("客户端配置路径不能为空")
+	}
+	if os.IsPathSeparator(trimmed[len(trimmed)-1]) {
+		return "", fmt.Errorf("客户端配置路径不能是目录：%s", trimmed)
+	}
+	lastSep := strings.LastIndexFunc(trimmed, func(r rune) bool {
+		return r <= 0x7f && os.IsPathSeparator(uint8(r))
+	})
+	rawBase := trimmed[lastSep+1:]
+	if rawBase == "." || rawBase == ".." {
+		return "", fmt.Errorf("客户端配置路径不能是目录：%s", trimmed)
+	}
+	clean := filepath.Clean(trimmed)
+	base := filepath.Base(clean)
+	if clean == "." || clean == ".." || base == "." || base == ".." || base == "" || os.IsPathSeparator(base[len(base)-1]) || (filepath.VolumeName(clean) != "" && clean == filepath.VolumeName(clean)) {
+		return "", fmt.Errorf("客户端配置路径不能是目录：%s", trimmed)
+	}
+	return clean, nil
+}
+
 // CheckWritable verifies that path can be parsed (if it already exists) and
 // that its parent directory can be created and written to before consuming
 // one-time credentials such as pairing codes.
 func CheckWritable(path string) error {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return fmt.Errorf("客户端配置路径不能为空")
+	cleanPath, err := normalizeConfigPath(path)
+	if err != nil {
+		return err
 	}
-	if strings.HasSuffix(path, string(os.PathSeparator)) {
-		return fmt.Errorf("客户端配置路径不能是目录：%s", path)
-	}
-	if info, err := os.Stat(path); err == nil {
+	if info, err := os.Stat(cleanPath); err == nil {
 		if info.IsDir() {
-			return fmt.Errorf("客户端配置路径不能是目录：%s", path)
+			return fmt.Errorf("客户端配置路径不能是目录：%s", cleanPath)
 		}
-		if _, err := Load(path); err != nil {
+		if _, err := Load(cleanPath); err != nil {
 			return fmt.Errorf("读取已有客户端配置失败：%w", err)
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		f, err := os.OpenFile(cleanPath, os.O_WRONLY|os.O_APPEND, 0)
 		if err != nil {
 			return fmt.Errorf("客户端配置文件不可写：%w", err)
 		}
@@ -70,20 +94,22 @@ func CheckWritable(path string) error {
 		return fmt.Errorf("检查客户端配置文件失败：%w", err)
 	}
 
-	dir := filepath.Dir(path)
+	dir := filepath.Dir(cleanPath)
 	missing, err := missingAncestors(dir)
 	if err != nil {
 		return err
 	}
-	if len(missing) > 0 {
-		defer func() {
-			for _, d := range missing {
-				_ = os.Remove(d)
-			}
-		}()
-		if err := os.MkdirAll(dir, dirMode); err != nil {
+	var created []string
+	defer func() {
+		for i := len(created) - 1; i >= 0; i-- {
+			_ = os.Remove(created[i])
+		}
+	}()
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], dirMode); err != nil {
 			return fmt.Errorf("创建客户端配置目录失败：%w", err)
 		}
+		created = append(created, missing[i])
 	}
 
 	tmp, err := os.CreateTemp(dir, ".config-check-*.tmp")
@@ -106,9 +132,22 @@ func missingAncestors(dir string) ([]string, error) {
 	var missing []string
 	cur := filepath.Clean(dir)
 	for {
-		info, err := os.Stat(cur)
+		linfo, err := os.Lstat(cur)
 		if err == nil {
-			if !info.IsDir() {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				sinfo, serr := os.Stat(cur)
+				if serr != nil {
+					if os.IsNotExist(serr) {
+						return nil, fmt.Errorf("客户端配置父目录是悬空符号链接：%s", cur)
+					}
+					return nil, fmt.Errorf("检查客户端配置目录失败：%w", serr)
+				}
+				if !sinfo.IsDir() {
+					return nil, fmt.Errorf("客户端配置父路径不是目录：%s", cur)
+				}
+				return missing, nil
+			}
+			if !linfo.IsDir() {
 				return nil, fmt.Errorf("客户端配置父路径不是目录：%s", cur)
 			}
 			return missing, nil
@@ -169,10 +208,14 @@ func ResolvePath(explicit string) (string, error) {
 
 // Load reads a client config, rejecting out-of-band secrets and overly open permissions.
 func Load(path string) (Config, error) {
-	if err := checkPerms(path); err != nil {
+	cleanPath, err := normalizeConfigPath(path)
+	if err != nil {
 		return Config{}, err
 	}
-	raw, err := os.ReadFile(path)
+	if err := checkPerms(cleanPath); err != nil {
+		return Config{}, err
+	}
+	raw, err := os.ReadFile(cleanPath)
 	if err != nil {
 		return Config{}, err
 	}
@@ -191,6 +234,10 @@ func Load(path string) (Config, error) {
 
 // Save writes cfg atomically with directory 0700 and file 0600.
 func Save(path string, cfg Config) error {
+	cleanPath, err := normalizeConfigPath(path)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(cfg.GatewayURL) == "" {
 		cfg.GatewayURL = DefaultGatewayURL
 	}
@@ -201,7 +248,7 @@ func Save(path string, cfg Config) error {
 	if err := rejectForbidden(raw); err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
+	dir := filepath.Dir(cleanPath)
 	_, statErr := os.Stat(dir)
 	created := os.IsNotExist(statErr)
 	if err := os.MkdirAll(dir, dirMode); err != nil {
@@ -233,10 +280,10 @@ func Save(path string, cfg Config) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := os.Rename(name, cleanPath); err != nil {
 		return err
 	}
-	return os.Chmod(path, fileMode)
+	return os.Chmod(cleanPath, fileMode)
 }
 
 func rejectForbidden(raw []byte) error {

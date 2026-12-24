@@ -475,12 +475,33 @@ func TestOpsPairFailsFastOnUnwritableDirWithoutConsumingCode(t *testing.T) {
 		t.Fatalf("expected 0 /v1/ops/pair requests, got %d", hits)
 	}
 
-	// 2. Target path is a directory -> fails before calling /v1/ops/pair.
+	// 2. Target path is a directory or unusable path (trailing /, /., /..) or under a dangling symlink -> fails before calling /v1/ops/pair.
 	if _, err := execute(t, "ops", "pair", "--config", t.TempDir(), "--ops-url", mockSrv.URL, "ONE-TIME-CODE"); err == nil || !strings.Contains(err.Error(), "不能是目录") {
 		t.Fatalf("expected directory error, got %v", err)
 	}
+	badPathBase := t.TempDir()
+	sep := string(os.PathSeparator)
+	for _, badCfg := range []string{
+		filepath.Join(badPathBase, "missing") + sep,
+		filepath.Join(badPathBase, "missing") + sep + ".",
+		filepath.Join(badPathBase, "missing") + sep + "..",
+	} {
+		if _, err := execute(t, "ops", "pair", "--config", badCfg, "--ops-url", mockSrv.URL, "ONE-TIME-CODE"); err == nil || !strings.Contains(err.Error(), "不能是目录") {
+			t.Fatalf("ops pair --config %q = %v, want directory/unusable path error", badCfg, err)
+		}
+	}
+	danglingDir := filepath.Join(badPathBase, ".hbots")
+	if err := os.Symlink(filepath.Join(badPathBase, "missing-target"), danglingDir); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+	if _, err := execute(t, "ops", "pair", "--config", filepath.Join(danglingDir, "config.yaml"), "--ops-url", mockSrv.URL, "ONE-TIME-CODE"); err == nil || !strings.Contains(err.Error(), "悬空符号链接") {
+		t.Fatalf("ops pair with dangling symlink parent = %v, want dangling symlink error", err)
+	}
+	if linfo, err := os.Lstat(danglingDir); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dangling symlink was altered by ops pair preflight: info=%v err=%v", linfo, err)
+	}
 	if hits := pairHits.Load(); hits != 0 {
-		t.Fatalf("expected 0 /v1/ops/pair requests for directory target, got %d", hits)
+		t.Fatalf("expected 0 /v1/ops/pair requests for invalid/dangling targets, got %d", hits)
 	}
 
 	// 3. End-to-end proof against real server: failed read-only pair leaves one-time code valid for retry.
