@@ -242,7 +242,7 @@ server:
 	}
 	botToken := botTok.Token
 
-	// 5. Initialize Bot MCP session and verify role-scoped tool visibility.
+	// 5. Initialize Bot MCP session and verify tools/list and guard enforcement.
 	botMCP := newMCPClient(t, execBase, botToken)
 	toolsBody := botMCP.listTools(t)
 	for _, want := range []string{"github.pr.submit", "notify.pull", "auth.me"} {
@@ -250,10 +250,13 @@ server:
 			t.Fatalf("bot MCP tools/list missing %q: %s", want, toolsBody)
 		}
 	}
-	for _, forbidden := range []string{"github.pr.poll", "github.pr.approval_merge", "ticket.approve", "ticket.list"} {
-		if strings.Contains(toolsBody, forbidden) {
-			t.Fatalf("bot MCP tools/list leaked privileged pipeline %q: %s", forbidden, toolsBody)
-		}
+	// tools/list is not role-filtered; the execution-layer guard rejects unauthorized calls.
+	status, denied, _ := botMCP.post(t, map[string]any{
+		"jsonrpc": "2.0", "id": botMCP.nextID(), "method": "tools/call",
+		"params": map[string]any{"name": "cmd", "arguments": map[string]any{"pipeline": "ticket.approve", "inputs": map[string]any{}}},
+	})
+	if status != http.StatusOK || !strings.Contains(denied, `"isError":true`) {
+		t.Fatalf("bot cmd ticket.approve must be rejected by guard: %d %s", status, denied)
 	}
 
 	// Prepare human TUI workbench client using admin token against Execution HTTP.

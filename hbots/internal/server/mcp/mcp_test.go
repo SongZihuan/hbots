@@ -1,94 +1,88 @@
 package mcp
 
 import (
-	"os"
-	"path/filepath"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/SongZihuan/hbots/botgate"
 )
 
-func TestPipelineVisibleParsesGuardQuotesAndIgnoresComments(t *testing.T) {
-	dir := t.TempDir()
-	h := New(nil, dir)
-	src := `pipeline(name = "admin.only", kind = "command", description = "allowed = ['role:bot']")
-# role = "bot"
-def helper_note():
-    allowed = ["role:bot"]
-def guard(ctx, inputs, env):
-    env.auth.verify(token = ctx.secret("runner", "token"), allowed = ['role:admin'])
-    return True
-def run(ctx, inputs, env):
-    return {}
-`
-	if err := os.WriteFile(filepath.Join(dir, "admin.only.star"), []byte(src), 0o644); err != nil {
-		t.Fatal(err)
+type fakeGate struct{}
+
+func (fakeGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	switch req.PipelineName {
+	case "pipeline.list":
+		return &botgate.ExecuteResult{Output: map[string]any{"pipelines": []any{
+			map[string]any{"name": "pub.query", "kind": "query"},
+			map[string]any{"name": "admin.only", "kind": "command"},
+		}}}, nil
+	default:
+		return &botgate.ExecuteResult{Output: map[string]any{}}, nil
 	}
-	if h.pipelineVisible("admin.only", "admin.only.star", "bot", []string{"bot"}) {
-		t.Fatal("bot must not see admin-only command")
+}
+
+func (fakeGate) Command(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	if req.PipelineName == "admin.only" {
+		return nil, errors.New("guard denied: role admin required")
 	}
-	if !h.pipelineVisible("admin.only", "admin.only.star", "admin", []string{"admin"}) {
-		t.Fatal("admin should see admin-only command")
+	return &botgate.ExecuteResult{Output: map[string]any{}}, nil
+}
+
+func rpc(t *testing.T, h *Handler, session, body string) map[string]any {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer tok")
+	r.Header.Set("Accept", "application/json")
+	if session != "" {
+		r.Header.Set("MCP-Session-Id", session)
 	}
-	if h.pipelineVisible("missing", "missing.star", "admin", []string{"admin"}) {
-		t.Fatal("unreadable pipeline source must fail closed")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if sid := w.Header().Get("MCP-Session-Id"); sid != "" {
+		return map[string]any{"session": sid}
 	}
-	spaced := "def guard (ctx, inputs, env):\n    env.auth.verify(allowed = [\"role:admin\"])\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "spaced.star"), []byte(spaced), 0o644); err != nil {
-		t.Fatal(err)
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %q: %v", w.Body.String(), err)
 	}
-	if h.pipelineVisible("spaced", "spaced.star", "bot", []string{"bot"}) {
-		t.Fatal("spaced guard definition must still hide admin-only pipeline")
+	return out
+}
+
+func TestToolsListReportsPipelinesByKind(t *testing.T) {
+	h := New(fakeGate{})
+	sid := rpc(t, h, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)["session"].(string)
+	out := rpc(t, h, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	tools := out["result"].(map[string]any)["tools"].([]any)
+	enums := map[string][]any{}
+	for _, tool := range tools {
+		m := tool.(map[string]any)
+		props := m["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		enums[m["name"].(string)] = props["pipeline"].(map[string]any)["enum"].([]any)
 	}
-	dynamic := "def guard(ctx, inputs, env):\n    env.auth.verify(allowed = [needed])\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "dynamic.star"), []byte(dynamic), 0o644); err != nil {
-		t.Fatal(err)
+	if len(enums["query"]) != 1 || enums["query"][0] != "pub.query" {
+		t.Fatalf("query enum = %v", enums["query"])
 	}
-	if !h.pipelineVisible("dynamic", "dynamic.star", "bot", []string{"bot"}) {
-		t.Fatal("dynamic allow list should remain callable and be enforced by the gate")
+	if len(enums["cmd"]) != 1 || enums["cmd"][0] != "admin.only" {
+		t.Fatalf("cmd enum = %v", enums["cmd"])
 	}
-	later := "def guard(ctx, inputs, env):\n    env.auth.verify(allowed = [needed])\n    env.auth.verify(allowed = [\"role:admin\"])\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "later.star"), []byte(later), 0o644); err != nil {
-		t.Fatal(err)
+}
+
+func TestToolsCallDeferredToGuard(t *testing.T) {
+	h := New(fakeGate{})
+	sid := rpc(t, h, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)["session"].(string)
+	out := rpc(t, h, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmd","arguments":{"pipeline":"admin.only"}}}`)
+	res := out["result"].(map[string]any)
+	if res["isError"] != true {
+		t.Fatalf("expected isError, got %v", res)
 	}
-	if h.pipelineVisible("later", "later.star", "bot", []string{"bot"}) {
-		t.Fatal("later static allow list must still hide the pipeline")
-	}
-	branch := "def guard(ctx, inputs, env):\n    if True:\n        env.auth.verify(allowed = [\"role:admin\"])\n    else:\n        env.auth.verify(allowed = [\"role:bot\"])\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "branch.star"), []byte(branch), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !h.pipelineVisible("branch", "branch.star", "bot", []string{"bot"}) {
-		t.Fatal("caller matching one guard branch should still see the pipeline")
-	}
-	commented := "def guard(ctx, inputs, env):\n    env.auth.verify(token = ctx.secret(\"runner\", \"token\"))\n    # allowed = [\"role:admin\"]\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "commented.star"), []byte(commented), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !h.pipelineVisible("commented", "commented.star", "bot", []string{"bot"}) {
-		t.Fatal("commented allow list must not hide the pipeline")
-	}
-	seq := "def guard(ctx, inputs, env):\n    env.auth.verify(role = \"admin\")\n    env.auth.verify(allowed = [\"role:ops-approver\"])\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "seq.star"), []byte(seq), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if h.pipelineVisible("seq", "seq.star", "admin", []string{"admin"}) {
-		t.Fatal("sequential guard checks must all match")
-	}
-	if !h.pipelineVisible("seq", "seq.star", "lead", []string{"admin", "ops-approver"}) {
-		t.Fatal("identity matching every sequential check should see the pipeline")
-	}
-	msg := "def guard(ctx, inputs, env):\n    env.auth.verify(role = \"admin\")\n    env.auth.verify(allowed = [\"role:ops-approver\"])\n    ctx.assert(True, \"if admin else bot\")\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "msg.star"), []byte(msg), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if h.pipelineVisible("msg", "msg.star", "admin", []string{"admin"}) {
-		t.Fatal("message text must not turn sequential checks into alternatives")
-	}
-	inline := "def guard(ctx, inputs, env):\n    env.auth.verify(allowed = [\"role:admin\"]) if True else env.auth.verify(allowed = [\"role:bot\"])\n    return True\n"
-	if err := os.WriteFile(filepath.Join(dir, "inline.star"), []byte(inline), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !h.pipelineVisible("inline", "inline.star", "bot", []string{"bot"}) {
-		t.Fatal("inline conditional alternatives should keep a matching caller visible")
+	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "guard denied") {
+		t.Fatalf("expected guard denial, got %q", text)
 	}
 }
 

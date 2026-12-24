@@ -74,8 +74,8 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 
 	botInit := postMCP(t, base, botToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
 	botTools := listTools(t, base, botToken, botInit.session)
-	if strings.Contains(botTools, "admin.action") {
-		t.Fatalf("bot must not see admin.action: %s", botTools)
+	if !strings.Contains(botTools, "admin.action") {
+		t.Fatalf("tools/list must list pipelines by kind without role filtering: %s", botTools)
 	}
 	if !strings.Contains(botTools, "auth.me") {
 		t.Fatalf("bot should see auth.me: %s", botTools)

@@ -51,7 +51,7 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	rest := newRESTHandler(hosted.Gate())
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
-	mux.Handle("/mcp", mcp.New(hosted.Gate(), cfg.Kernel.PipelinesDir))
+	mux.Handle("/mcp", mcp.New(hosted.Gate()))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 		mux.Handle("/v1/ops/", ops)
