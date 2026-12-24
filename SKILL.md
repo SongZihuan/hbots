@@ -1,0 +1,133 @@
+---
+name: hbots-bot-access
+description: 通过 MCP（Streamable HTTP）接入已运行的 hbots 实例，以受控流水线的方式提交动作，高风险动作进入人工审批后再执行。适用于任何支持 MCP 的 AI Bot 或编码 Agent。
+---
+
+# 接入 hbots（Bot 接入说明书）
+
+本文面向任意支持 MCP（Streamable HTTP）的 AI Bot 或编码 Agent，说明如何接入一个已经运行的 `hbots` 实例。服务端的安装与启动见 [INSTALL.md](./INSTALL.md)。
+
+hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` 与 `cmd`）调用服务端已加载的流水线；真实密钥、审批卡点与审计都在服务端完成。
+
+## 一、接入信息（由人类管理员提供）
+
+| 项 | 值 |
+| --- | --- |
+| MCP 端点 | `POST http://127.0.0.1:8080/mcp`（地址以服务端 `server.http.addr` 为准，路径固定为 `/mcp`） |
+| 鉴权 | `Authorization: Bearer <bot_token>`（也兼容 URL 查询参数 `?token=<bot_token>`，但不推荐，易进入日志） |
+| 传输 | Streamable HTTP，JSON-RPC 2.0；`Accept` 仅含 `text/event-stream` 时以 SSE 单事件返回，否则返回 JSON |
+| 协议版本 | `2025-11-25` |
+
+`<bot_token>` 由管理员用 `hbots ops user create --name <名称> --role bot` 与 `hbots ops user issue-token <user_id>` 签发，明文只显示一次。Bot 应把它放进自己的密钥存储，不要写入日志、提示词或代码库。
+
+通用 MCP 客户端配置示意（字段名因客户端而异）：
+
+```json
+{
+  "url": "http://127.0.0.1:8080/mcp",
+  "headers": { "Authorization": "Bearer <bot_token>" }
+}
+```
+
+## 二、会话流程
+
+1. `initialize`：服务端在响应头返回 `MCP-Session-Id`。
+2. 之后所有请求都必须携带 `MCP-Session-Id`，否则返回 HTTP 400；会话空闲 30 分钟过期，过期后重新 `initialize`。
+3. `tools/list`：发现当前身份可见的流水线。
+4. `tools/call`：调用 `query` 或 `cmd`。
+5. 结束时可 `DELETE /mcp`（带 `MCP-Session-Id`）释放会话。
+
+其他行为：`GET /mcp` 返回 405（不提供 SSE 监听）；缺少 Token 返回 401；Token 无效返回 401，权限不足返回 403。
+
+## 三、暴露的 MCP 工具
+
+服务端只暴露两个工具，不为每条流水线单独建工具：
+
+| 工具 | 用途 | 适用流水线类型 |
+| --- | --- | --- |
+| `query` | 只读查询，如身份、通知收件箱 | `query` |
+| `cmd` | 有副作用的命令，如提交交付请求 | `command` |
+
+两个工具的入参结构相同：
+
+```json
+{
+  "name": "cmd",
+  "arguments": {
+    "pipeline": "github.pr.submit",
+    "inputs": { "repo": "owner/repo", "pr_number": 1, "head_sha": "<head_sha>" }
+  }
+}
+```
+
+- `pipeline`（必填）：流水线名称。`tools/list` 返回的每个工具描述里，`inputSchema.properties.pipeline.enum` 列出了当前 Bot 可见的该类流水线。
+- `inputs`（可选对象）：流水线入参，字段以各流水线声明为准。
+- 用错工具（对 `command` 流水线调 `query`，或反之）会返回 `isError: true`。
+
+**返回结构**：`result.content[0].text` 是一段 JSON 字符串，解析后为：
+
+```json
+{ "run_id": "...", "status": "completed", "output": { } }
+```
+
+`status` 取值：`pending`、`running`、`waiting`、`completed`、`cancelled`、`failed`。`output` 是流水线返回的对象。业务错误（流水线不存在、守卫拒绝、入参校验失败等）以 `isError: true` 与错误文本返回，不是 JSON-RPC 错误。
+
+### 可见性
+
+`tools/list` 按调用者身份与角色过滤：Bot 只能看到其角色被流水线守卫（`guard`）允许的流水线。例如 `github-pr-triage` 模板中，Bot 可见 `github.pr.submit`、`notify.pull`、`auth.me`，看不到仅限 `admin` 的 `ticket.*`，也看不到仅供内部 cron 使用的 `github.pr.poll`。
+
+## 四、样板流水线：`github-pr-triage`
+
+模板见 [templates/github-pr-triage/README.md](./templates/github-pr-triage/README.md)。Bot 常用的三条：
+
+| 流水线 | 工具 | 说明 |
+| --- | --- | --- |
+| `auth.me` | `query` | 返回当前身份与角色，用来自检 Token 是否有效 |
+| `github.pr.submit` | `cmd` | 提交 PR 交付请求，服务端登记轮询任务 |
+| `notify.pull` | `query` | 拉取收件箱回执，可选入参 `to` |
+
+`github.pr.submit` 必填入参：`repo`（`owner/name`）、`pr_number`（正整数）、`head_sha`。可选入参包括 `max_auto_merge_lines`、`sensitive_paths`、`poll_interval`、`merge_method`、`approval_timeout`、`approver_role`、`notify_to`，默认值见模板 README。
+
+同步返回（`status: completed`）只表示**请求已被接受**，不代表 PR 已合并：
+
+```json
+{ "accepted": true, "job_name": "github-pr-triage:owner/repo#1:<head_sha>", "repo": "owner/repo", "pr_number": 1, "head_sha": "<head_sha>", "poll_interval": "30s", "notify_to": "user:<bot_user_id>" }
+```
+
+## 五、高风险动作与人工审批
+
+流水线可以在执行中途挂起，等待人类审批。在本模板里：
+
+1. 提交后，网关自行轮询 GitHub，并按风险分流：Checks 失败或有未解决审查讨论则退回；全绿且低风险则自动合并；全绿但变更较大或命中敏感路径，则**创建审批工单**并通知 `role:admin`，对应流水线 `github.pr.approval_merge` 进入等待状态。
+2. **Bot 不会在 `github.pr.submit` 的返回里看到审批状态**，因为提交本身是同步接受。审批进展与结果统一通过收件箱回执获得：Bot 反复调用 `query` 工具的 `notify.pull`，读取回执事件。
+3. 人类管理员在 `hbots client tui` 中批准或驳回；Bot 无权也无法调用 `ticket.*`。
+
+`notify.pull` 可能收到的回执类型：
+
+| 回执 | 含义 |
+| --- | --- |
+| `pr.triage.returned` | Checks 失败或存在未解决审查，已退回，Bot 应修复后用新的 `head_sha` 重新提交 |
+| `pr.triage.merged` | 已合并（`auto_merged: true` 为自动合并，`false` 为审批后合并或已被合并） |
+| `pr.triage.merged_different_sha` | 目标已用不同 SHA 合并 |
+| `pr.triage.merge_rejected` | 审批通过后 `head_sha` 已变化，拒绝合并（`reason: "head_sha_changed"`） |
+| `pr.triage.approval_rejected` | 人类驳回，流程结束 |
+
+各回执的具体字段以收到的 JSON 为准。
+
+## 六、推荐的 Bot 工作流
+
+1. **自检**：`query` → `auth.me`，确认身份与角色为 `bot`。
+2. **发现**：`tools/list`，只调用清单里存在的流水线，不要猜测流水线名称。
+3. **提交一次**：`cmd` → `github.pr.submit`，记下返回的 `job_name`。
+4. **等待回执**：按合理间隔（如 30 秒到数分钟，并设置总超时）调用 `notify.pull`，直到收到该 `(repo, pr_number, head_sha)` 对应的终态回执。若处于审批态，先告知负责的人类「PR 正在等待审批」，不要自行重试或绕过。
+5. **按回执行动**：`returned` 则修复后换新 `head_sha` 提交；`merge_rejected` 则确认新提交并重新提交；`approval_rejected` 则停止并把结果回报给人类。
+
+**避免重复提交**：服务端以 `repo`、`pr_number`、`head_sha` 三元组生成轮询任务名（`job_name`）；审批工单也按该三元组关联最新工单。Bot 侧应遵循同样的幂等习惯：同一三元组只提交一次，并在本地记录已提交的 `job_name`；网络超时后先通过 `notify.pull` 确认，而不是立即重发。`head_sha` 变化代表新的交付，属于新的一次提交。
+
+## 七、安全边界
+
+- Bot **不持有管理员凭据**：不要向 Bot 提供 `ops_token`、配对码或审批人 Token。
+- Bot **不接触真实上游密钥**：GitHub Token 等密钥只存在于服务端密钥库，由网关在出站请求时注入；Bot 无需也无法读取。
+- Bot **只能通过受控流水线执行动作**：能做什么由流水线守卫与角色决定，高风险动作由人类审批；审批界面展示的是网关采集的不可篡改快照，而非 Bot 自拟的摘要。
+- Bot 的提示词与日志中不要出现 `<bot_token>`；怀疑泄露时，管理员用 `hbots ops user revoke-token <user_id> <token_id>` 吊销并重新签发，必要时用 `hbots ops user freeze <user_id>` 冻结账号。
+- 示例中的地址与 Token 均为占位符，请以管理员提供的真实值替换，且不要把真实值提交到任何仓库。
