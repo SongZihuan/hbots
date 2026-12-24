@@ -121,7 +121,8 @@ def run(ctx, inputs, env):
                 ev = post_ticket
 
     # 在执行合并或发送任何回执前，检查同 (repo, pr_number, head_sha) 是否已出现更新的审批工单；
-    # 若已被新一轮审批取代，直接以 superseded 退出，绝不调用合并 API 或发送过期回执。
+    # 此处刻意不调用 env.ticket.reject（保持 ticket 权限模型纯净，且避免 cron 链路无人类 actor 报错）：
+    # poll 只以最新工单为权威状态，历史旧工单不会阻塞后续审批，旧审批流退出后也不会触发合并或发送过期回执。
     newer_ticket = helper_find_newer_ticket(env, ticket_id, repo, pr_number, head_sha)
     if newer_ticket != None:
         return {
@@ -238,7 +239,8 @@ def run(ctx, inputs, env):
             "actual_head_sha": current_sha,
         }
 
-    # 4. 合并前再次确认未被同 (repo, pr_number, head_sha) 的更新工单取代，再带 sha 乐观锁执行 Merge
+    # 4. 合并前再次确认未被同 (repo, pr_number, head_sha) 的更新工单取代，再带 sha 乐观锁执行 Merge；
+    # 同样不调用 env.ticket.reject：poll 只以最新工单为权威状态，历史旧工单不会阻塞后续审批，旧审批流退出后也不会触发合并。
     newer_before_merge = helper_find_newer_ticket(env, ticket_id, repo, pr_number, head_sha)
     if newer_before_merge != None:
         return {
@@ -249,6 +251,19 @@ def run(ctx, inputs, env):
             "repo": repo,
             "pr_number": pr_number,
             "head_sha": head_sha,
+        }
+
+    # 若同 head_sha 已被 github.pr.poll 幂等合并完成，直接退出以避免重复调用 merge 产生误报
+    if pr_now.get("merged", False) == True:
+        return {
+            "action": "merged",
+            "auto_merged": False,
+            "already_merged": True,
+            "ticket_id": ticket_id,
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "merge_sha": pr_now.get("merge_commit_sha", ""),
         }
 
     merge_resp = env.http.request(

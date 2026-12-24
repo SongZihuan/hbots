@@ -1145,14 +1145,14 @@ server:
 		}
 	})
 
-	// --- Branch 5e: Approved ticket poll retry re-emits ticket.decided + superseded approval_merge exits cleanly ---
-	t.Run("branch5e_approved_poll_reemit_and_superseded_approval_merge", func(t *testing.T) {
-		// 1) Existing approved ticket for (repo, pr_number, head_sha) with lost ticket.decided:
-		//    github.pr.poll retry MUST NOT create a duplicate ticket and MUST re-emit ticket.decided
-		//    to wake the parked github.pr.approval_merge workflow.
+	// --- Branch 5e: Latest-ticket authority: poll direct merge for approved, old pending non-blocking, superseded approval_merge ---
+	t.Run("branch5e_latest_ticket_authority_and_superseded_approval_merge", func(t *testing.T) {
+		// (a) Latest ticket is approved and no active github.pr.approval_merge is running:
+		//     github.pr.poll retry MUST directly execute idempotent merge and return merged
+		//     (rather than relying on re-emitting ticket.decided to a possibly dead workflow).
 		gh.setPR(testRepo, 117, &mockPR{
 			Number:  117,
-			Title:   "feat(auth): approved ticket poll retry wakes old approval_merge",
+			Title:   "feat(auth): approved ticket poll retry merges directly without active workflow",
 			HeadSHA: "sha-approved-poll-117",
 			CheckPolls: [][]mockCheckRun{
 				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
@@ -1168,16 +1168,31 @@ server:
 			"api_base_url":         gh.server.URL,
 			"max_auto_merge_lines": 200,
 			"sensitive_paths":      []string{"auth/"},
-			"approval_timeout":     "24h",
+			"approval_timeout":     "200ms",
 			"poll_interval":        "40ms",
 		})
+		// Wait until the initial approval_merge workflow times out and exits completely,
+		// leaving zero active approval_merge workflows while the ticket remains pending.
+		waitBotInboxMessage(t, botMCP, "pr.triage.approval_timeout", 117, testGitHubToken)
+		waitForApprovalMergeCompleted(t, cfg.Kernel.DBPath, "sha-approved-poll-117")
 		tk117 := waitPendingTicketForPR(t, workbenchAPI, 117)
-		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk117.ID)
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", tk117.ID)
 
-		// Mark ticket approved out-of-band without delivering ticket.decided.
-		forceTicketStatusInDB(t, cfg.Ticket.DBPath, tk117.ID, "approved", "ops-admin", "approved out-of-band")
+		// Approve the ticket after approval_merge has already exited: no workflow is listening,
+		// so PR #117 remains unmerged until github.pr.poll runs again.
+		approved117, err := workbenchAPI.ApproveTicket(context.Background(), tk117.ID, "late approve after workflow exit")
+		if err != nil {
+			t.Fatalf("ApproveTicket(PR #117): %v", err)
+		}
+		if approved117.Status != "approved" || approved117.DecidedBy == "" {
+			t.Fatalf("unexpected approved ticket(PR #117): %+v", approved117)
+		}
+		if got := gh.mergeCalls(testRepo, 117); len(got) != 0 {
+			t.Fatalf("PR #117 should not merge without active approval_merge before poll retry, got %#v", got)
+		}
 
-		// Retry github.pr.poll for the same (repo, pr_number, head_sha).
+		// Retry github.pr.poll for the same (repo, pr_number, head_sha):
+		// must directly execute idempotent merge and emit pr.triage.merged.
 		resp117, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
 			"repo":                 testRepo,
 			"pr_number":            117,
@@ -1185,6 +1200,8 @@ server:
 			"api_base_url":         gh.server.URL,
 			"max_auto_merge_lines": 200,
 			"sensitive_paths":      []string{"auth/"},
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
 			"manual":               true,
 		})
 		if err != nil {
@@ -1196,29 +1213,138 @@ server:
 		if err := resp117.Decode(&poll117); err != nil {
 			t.Fatalf("decode poll retry output(PR #117): %v", err)
 		}
-		if poll117.Output["action"] != "already_approved" ||
-			poll117.Output["already_approved"] != true ||
+		if poll117.Output["action"] != "merged" ||
+			poll117.Output["auto_merged"] != false ||
 			poll117.Output["ticket_id"] != tk117.ID ||
-			poll117.Output["ticket_status"] != "approved" {
-			t.Fatalf("unexpected poll output for existing approved ticket: %#v", poll117.Output)
+			poll117.Output["approved_by"] != approved117.DecidedBy {
+			t.Fatalf("unexpected poll direct-merge output(PR #117): %#v", poll117.Output)
 		}
 		if got := countTicketsForPR(t, adminAPI, testRepo, 117, "sha-approved-poll-117"); got != 1 {
 			t.Fatalf("ticket count for PR #117 = %d, want 1 (must not create duplicate ticket)", got)
 		}
-		// Re-emitted ticket.decided must wake the parked approval_merge and merge once.
-		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", tk117.ID)
 		msg117 := waitBotInboxMessage(t, botMCP, "pr.triage.merged", 117, testGitHubToken)
 		payload117, _ := msg117["payload"].(map[string]any)
-		if payload117["ticket_id"] != tk117.ID || payload117["approved_by"] != "ops-admin" || payload117["auto_merged"] != false {
-			t.Fatalf("unexpected merged receipt after poll re-emit(PR #117): %#v", payload117)
+		if payload117["ticket_id"] != tk117.ID || payload117["approved_by"] != approved117.DecidedBy || payload117["auto_merged"] != false {
+			t.Fatalf("unexpected merged receipt after poll direct merge(PR #117): %#v", payload117)
 		}
+		assertNoBotInboxMessage(t, botMCP, "pr.triage.merge_failed", 117)
 		if got := gh.mergeCalls(testRepo, 117); len(got) != 1 || got[0] != "sha-approved-poll-117" {
 			t.Fatalf("merge calls for PR #117 = %#v, want [sha-approved-poll-117]", got)
 		}
 
-		// 2) Timeout recheck path when old rejected ticket is superseded by a newer ticket for the
-		//    same (repo, pr_number, head_sha): old github.pr.approval_merge exits as superseded and
-		//    MUST NOT emit stale pr.triage.approval_rejected or pr.triage.approval_timeout.
+		// (b) Historical older pending ticket MUST NOT block github.pr.poll when the latest
+		//     ticket for the same (repo, pr_number, head_sha) is already rejected.
+		gh.setPR(testRepo, 120, &mockPR{
+			Number:  120,
+			Title:   "feat(auth): latest rejected ticket unblocks new round despite old pending ticket",
+			HeadSHA: "sha-old-pending-new-rejected-120",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "auth/old_pending_unblocked.go", Additions: 10, Deletions: 2, Changes: 12},
+			},
+		})
+		if _, err := adminAPI.Command(context.Background(), "github.pr.approval_merge", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            120,
+			"head_sha":             "sha-old-pending-new-rejected-120",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"approval_timeout":     "24h",
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		}); err != nil {
+			t.Fatalf("start old approval_merge(PR #120): %v", err)
+		}
+		tk120Old := waitPendingTicketForPR(t, workbenchAPI, 120)
+		oldRunID120 := waitForEventWatchRunID(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk120Old.ID)
+
+		if _, err := adminAPI.Command(context.Background(), "github.pr.approval_merge", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            120,
+			"head_sha":             "sha-old-pending-new-rejected-120",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"approval_timeout":     "24h",
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		}); err != nil {
+			t.Fatalf("start second approval_merge(PR #120): %v", err)
+		}
+		tk120Mid := waitPendingTicketForPRExcluding(t, workbenchAPI, 120, tk120Old.ID)
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk120Mid.ID)
+
+		// Reject the latest ticket while tk120Old remains pending in the store.
+		if _, err := workbenchAPI.RejectTicket(context.Background(), tk120Mid.ID, "reject latest round"); err != nil {
+			t.Fatalf("RejectTicket(PR #120 mid): %v", err)
+		}
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", tk120Mid.ID)
+		waitBotInboxMessage(t, botMCP, "pr.triage.approval_rejected", 120, testGitHubToken)
+
+		// github.pr.poll only considers the latest ticket (tk120Mid, rejected), so it MUST
+		// open a fresh approval round instead of being blocked by historical pending tk120Old.
+		resp120, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            120,
+			"head_sha":             "sha-old-pending-new-rejected-120",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"sensitive_paths":      []string{"auth/"},
+			"approval_timeout":     "24h",
+			"notify_to":            "user:" + botUser.ID,
+			"submitted_by":         botUser.ID,
+			"manual":               true,
+		})
+		if err != nil {
+			t.Fatalf("manual github.pr.poll(PR #120): %v", err)
+		}
+		var poll120 struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := resp120.Decode(&poll120); err != nil {
+			t.Fatalf("decode poll output(PR #120): %v", err)
+		}
+		if poll120.Output["action"] != "approval_requested" || poll120.Output["already_requested"] == true {
+			t.Fatalf("poll MUST open a new approval round when latest ticket is rejected, got: %#v", poll120.Output)
+		}
+		tk120Latest := waitPendingTicketForPRExcluding(t, workbenchAPI, 120, tk120Old.ID)
+		if tk120Latest.ID == tk120Old.ID || tk120Latest.ID == tk120Mid.ID {
+			t.Fatalf("expected fresh 3rd ticket for PR #120, got %s", tk120Latest.ID)
+		}
+		if got := countTicketsForPR(t, adminAPI, testRepo, 120, "sha-old-pending-new-rejected-120"); got != 3 {
+			t.Fatalf("ticket count for PR #120 = %d, want 3", got)
+		}
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk120Latest.ID)
+
+		if _, err := workbenchAPI.ApproveTicket(context.Background(), tk120Latest.ID, "approved third round"); err != nil {
+			t.Fatalf("ApproveTicket(PR #120 latest): %v", err)
+		}
+		msg120 := waitBotInboxMessage(t, botMCP, "pr.triage.merged", 120, testGitHubToken)
+		payload120, _ := msg120["payload"].(map[string]any)
+		if payload120["ticket_id"] != tk120Latest.ID || payload120["auto_merged"] != false {
+			t.Fatalf("unexpected merged receipt(PR #120): %#v", payload120)
+		}
+		if got := gh.mergeCalls(testRepo, 120); len(got) != 1 || got[0] != "sha-old-pending-new-rejected-120" {
+			t.Fatalf("merge calls for PR #120 = %#v, want [sha-old-pending-new-rejected-120]", got)
+		}
+
+		// Cleanly wake historical tk120Old so its superseded approval_merge exits before shutdown
+		// without calling merge again.
+		if _, err := workbenchAPI.ApproveTicket(context.Background(), tk120Old.ID, "late approve on historical ticket"); err != nil {
+			t.Fatalf("ApproveTicket(PR #120 old): %v", err)
+		}
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", tk120Old.ID)
+		waitForRunCompleted(t, cfg.Kernel.DBPath, oldRunID120)
+		if got := gh.mergeCalls(testRepo, 120); len(got) != 1 {
+			t.Fatalf("superseded old approval_merge(PR #120) MUST NOT merge again, got %#v", got)
+		}
+
+		// (c-1) Timeout recheck path when old rejected ticket is superseded by a newer ticket for the
+		//       same (repo, pr_number, head_sha): old github.pr.approval_merge exits as superseded and
+		//       MUST NOT emit stale pr.triage.approval_rejected or pr.triage.approval_timeout.
 		gh.setPR(testRepo, 118, &mockPR{
 			Number:  118,
 			Title:   "feat(auth): superseded rejected ticket does not emit stale receipt",
@@ -1237,7 +1363,7 @@ server:
 			"api_base_url":         gh.server.URL,
 			"max_auto_merge_lines": 200,
 			"sensitive_paths":      []string{"auth/"},
-			"approval_timeout":     "500ms",
+			"approval_timeout":     "2s",
 			"poll_interval":        "40ms",
 		})
 		tk118Old := waitPendingTicketForPR(t, workbenchAPI, 118)
@@ -1287,9 +1413,9 @@ server:
 			t.Fatalf("merge calls for PR #118 = %#v, want [sha-superseded-reject-118]", got)
 		}
 
-		// 3) Wait-event wakeup path when old ticket is superseded by a newer ticket for the same
-		//    (repo, pr_number, head_sha): approving the old ticket wakes old github.pr.approval_merge,
-		//    which MUST exit as superseded without calling GitHub GET/merge or emitting any receipt.
+		// (c-2) Wait-event wakeup path when old ticket is superseded by a newer ticket for the same
+		//       (repo, pr_number, head_sha): approving the old ticket wakes old github.pr.approval_merge,
+		//       which MUST exit as superseded without calling GitHub GET/merge or emitting any receipt.
 		gh.setPR(testRepo, 119, &mockPR{
 			Number:  119,
 			Title:   "feat(auth): superseded approved ticket never merges",

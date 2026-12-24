@@ -397,58 +397,97 @@ def run(ctx, inputs, env):
             "message": merge_data.get("message", "merge failed"),
         }
 
-    # 7. 高风险改动或触及敏感路径 -> 检查同 (repo, pr_number, head_sha) 的既有审批工单：
-    #    - 存在 pending 工单：重试幂等，不重复建单，注销 cron 并返回 already_requested；
-    #    - 存在 approved 工单：不重复建单，补发一次 ticket.decided 以唤醒可能漏收事件的旧 approval_merge，注销 cron 并返回已批准状态；
-    #    - 仅当不存在 pending 且不存在 approved 工单（例如之前只有 rejected/expired）时，才允许新建审批工单。
-    pending_ticket, approved_ticket = helper_find_existing_tickets(env, repo, pr_number, head_sha)
-    if pending_ticket != None:
-        helper_unregister_job(env, job_name)
-        return {
-            "action": "approval_requested",
-            "already_requested": True,
-            "ticket_id": pending_ticket.get("id", ""),
-            "ticket_status": pending_ticket.get("status", ""),
-            "repo": repo,
-            "pr_number": pr_number,
-            "head_sha": head_sha,
-            "reasons": reasons,
-            "total_changes": total_changes,
-            "touched_sensitive": touched_sensitive,
-        }
-    if approved_ticket != None:
-        approved_id = approved_ticket.get("id", "")
-        decided_by = approved_ticket.get("decided_by", "")
-        decision_note = approved_ticket.get("decision_note", "")
-        if approved_id != "":
-            env.sys.emit_event(
-                event = "ticket.decided",
-                match_key = approved_id,
-                payload = {
-                    "id": approved_id,
-                    "ticket_id": approved_id,
-                    "status": "approved",
-                    "decision": "approved",
-                    "decided_by": decided_by,
-                    "decision_note": decision_note,
+    # 7. 高风险改动或触及敏感路径 -> 同一 (repo, pr_number, head_sha) 只以最新一张工单为唯一权威状态：
+    #    - 最新工单为 pending：当前轮次仍在等待审批，不重复建单，注销 cron 并返回 already_requested；
+    #    - 最新工单为 approved（且 PR 仍 open、当前 head.sha == locked head_sha，已在步骤 2 与步骤 4 核验）：
+    #      不依赖旧审批流进程是否存活，直接在 github.pr.poll 中执行幂等合并并发送回执，再注销 cron；
+    #    - 无历史工单，或最新工单为 rejected / 其他终态：忽略所有更早的历史旧工单（即使曾有旧 pending），
+    #      允许创建新一轮审批工单并触发 github.pr.approval_merge。
+    latest_ticket = helper_find_latest_ticket(env, repo, pr_number, head_sha)
+    if latest_ticket != None:
+        latest_status = latest_ticket.get("status", "")
+        if latest_status == "pending":
+            helper_unregister_job(env, job_name)
+            return {
+                "action": "approval_requested",
+                "already_requested": True,
+                "ticket_id": latest_ticket.get("id", ""),
+                "ticket_status": latest_status,
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "reasons": reasons,
+                "total_changes": total_changes,
+                "touched_sensitive": touched_sensitive,
+            }
+        if latest_status == "approved":
+            approved_id = latest_ticket.get("id", "")
+            decided_by = latest_ticket.get("decided_by", "")
+            merge_resp = env.http.request(
+                method = "PUT",
+                url = base_url + "/repos/" + repo + "/pulls/" + pr_str + "/merge",
+                headers = {
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "hbots-github-pr-triage",
+                },
+                secret_headers = secret_headers,
+                body = {
+                    "sha": head_sha,
+                    "merge_method": merge_method,
                 },
             )
-        helper_unregister_job(env, job_name)
-        return {
-            "action": "already_approved",
-            "already_approved": True,
-            "already_requested": True,
-            "ticket_id": approved_id,
-            "ticket_status": "approved",
-            "decided_by": decided_by,
-            "decision_note": decision_note,
-            "repo": repo,
-            "pr_number": pr_number,
-            "head_sha": head_sha,
-            "reasons": reasons,
-            "total_changes": total_changes,
-            "touched_sensitive": touched_sensitive,
-        }
+            merge_data = {}
+            if merge_resp["body"].strip() != "":
+                merge_data = json.decode(merge_resp["body"])
+            if merge_resp["status"] == 200 and merge_data.get("merged", False) == True:
+                env.notify.send(
+                    to = notify_to,
+                    kind = "pr.triage.merged",
+                    payload = {
+                        "ticket_id": approved_id,
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "head_sha": head_sha,
+                        "merge_sha": merge_data.get("sha", ""),
+                        "auto_merged": False,
+                        "approved_by": decided_by,
+                        "total_changes": total_changes,
+                        "touched_sensitive": touched_sensitive,
+                    },
+                )
+                helper_unregister_job(env, job_name)
+                return {
+                    "action": "merged",
+                    "auto_merged": False,
+                    "ticket_id": approved_id,
+                    "approved_by": decided_by,
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                    "merge_sha": merge_data.get("sha", ""),
+                }
+            env.notify.send(
+                to = notify_to,
+                kind = "pr.triage.merge_failed",
+                payload = {
+                    "ticket_id": approved_id,
+                    "repo": repo,
+                    "pr_number": pr_number,
+                    "head_sha": head_sha,
+                    "approved_by": decided_by,
+                    "http_status": merge_resp["status"],
+                    "message": merge_data.get("message", "merge failed"),
+                },
+            )
+            helper_unregister_job(env, job_name)
+            return {
+                "action": "merge_failed",
+                "ticket_id": approved_id,
+                "approved_by": decided_by,
+                "http_status": merge_resp["status"],
+                "message": merge_data.get("message", "merge failed"),
+            }
 
     # 转入持久化审批合并流水线，成功触发后再注销轮询
     sub = ctx.command("github.pr.approval_merge", {
@@ -486,30 +525,37 @@ def helper_unregister_job(env, job_name):
     if type(job_name) == "string" and job_name.strip() != "":
         env.cron.unregister(name = job_name.strip())
 
-def helper_find_existing_tickets(env, repo, pr_number, head_sha):
+def helper_find_latest_ticket(env, repo, pr_number, head_sha):
     listed = env.ticket.list(status = "", approver_role = "")
     if type(listed) != "dict":
-        return (None, None)
+        return None
     tickets = listed.get("tickets", [])
     if type(tickets) != "list":
-        return (None, None)
-    pending_ticket = None
-    approved_ticket = None
+        return None
+    latest = None
+    latest_created = ""
     for tk in tickets:
         if type(tk) != "dict":
-            continue
-        status = tk.get("status", "")
-        if status != "pending" and status != "approved":
             continue
         snap = tk.get("snapshot")
         if type(snap) != "dict":
             continue
         if snap.get("repo", "") == repo and helper_parse_int(snap.get("pr_number", 0), 0) == pr_number and snap.get("head_sha", "") == head_sha:
-            if status == "pending":
-                pending_ticket = tk
-            elif status == "approved":
-                approved_ticket = tk
-    return (pending_ticket, approved_ticket)
+            cand_created = tk.get("created_at", "")
+            if type(cand_created) != "string":
+                cand_created = ""
+            if latest == None:
+                latest = tk
+                latest_created = cand_created
+            elif latest_created != "" and cand_created != "":
+                if cand_created >= latest_created:
+                    latest = tk
+                    latest_created = cand_created
+            else:
+                # ticket.list 按 created_at 升序返回；未提供 created_at 时以列表后者为最新工单
+                latest = tk
+                latest_created = cand_created
+    return latest
 
 def helper_resolve_graphql_url(base_url, explicit_graphql_url):
     if type(explicit_graphql_url) == "string" and explicit_graphql_url.strip() != "":
