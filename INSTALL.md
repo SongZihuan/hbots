@@ -218,12 +218,14 @@ hbots client tui                # 打开审批工作台
 3. 人类审批人在 `hbots client tui` 的待审工单中查看网关采集的不可篡改快照（仓库、PR 号、`head_sha`、变更行数、命中敏感路径），按 `a` 批准。
 4. 网关二次核对 `head_sha` 后执行合并，并向 Bot 的收件箱投递回执（`pr.triage.merged` 等）。Bot 通过 `query` 工具调用 `notify.pull` 拉取回执。
 
-无 Bot 客户端时，也可以用 `hbots client` 以 Bot 身份快速自测（先用 `--token` 指定 Bot Token）：
+无 Bot 客户端时，也可以用 `hbots client` 以 Bot 身份快速自测（通过 `HBOTS_TOKEN` 环境变量传入 Bot Token，避免令牌留在命令历史和进程列表中）：
 
 ```bash
-hbots client cmd github.pr.submit --token <bot_token> \
+read -rs HBOTS_TOKEN && export HBOTS_TOKEN   # 粘贴 Bot Token 后回车，不会回显
+hbots client cmd github.pr.submit \
   --input '{"repo":"owner/repo","pr_number":1,"head_sha":"<head_sha>"}'
-hbots client query notify.pull --token <bot_token> --input '{}'
+hbots client query notify.pull --input '{}'
+unset HBOTS_TOKEN
 ```
 
 ## 四、常见问题

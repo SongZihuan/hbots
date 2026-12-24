@@ -111,6 +111,9 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 | `pr.triage.merged_different_sha` | 目标已用不同 SHA 合并 |
 | `pr.triage.merge_rejected` | 审批通过后 `head_sha` 已变化，拒绝合并（`reason: "head_sha_changed"`） |
 | `pr.triage.approval_rejected` | 人类驳回，流程结束 |
+| `pr.triage.approval_timeout` | 审批等待超时仍无结果，需由人类跟进；Bot 不要自行重试或绕过 |
+| `pr.triage.merge_failed` | 调用 GitHub 合并接口失败（payload 含 `http_status`、`message`），且复查确认并非已被合并 |
+| `pr.triage.closed` | 轮询时发现 PR 已关闭但未合并（`state` 为当前状态），不再继续处理 |
 
 各回执的具体字段以收到的 JSON 为准。
 
