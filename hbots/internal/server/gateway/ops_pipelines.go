@@ -24,6 +24,8 @@ type opsPipelineStore interface {
 
 var (
 	reloadPipelines     = func(s opsPipelineStore) error { return s.ReloadPipelines() }
+	writePipelineFile   = writeFileAtomic
+	removePipelineFile  = os.Remove
 	validPipelineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
@@ -34,6 +36,51 @@ type pipelineErrorResponse struct {
 	File   string `json:"file,omitempty"`
 	Line   int    `json:"line,omitempty"`
 	Column int    `json:"column,omitempty"`
+}
+
+type pipelineReloadErrorResponse struct {
+	Error          string `json:"error"`
+	RolledBack     bool   `json:"rolled_back"`
+	RollbackStatus string `json:"rollback_status"`
+	ReloadError    string `json:"reload_error"`
+	RollbackError  string `json:"rollback_error,omitempty"`
+}
+
+type pipelineReloadError struct {
+	ReloadErr         error
+	RestoreErr        error
+	RollbackReloadErr error
+	Existed           bool
+}
+
+func (e *pipelineReloadError) Error() string {
+	switch {
+	case e.RestoreErr != nil:
+		action := "remove newly created file"
+		if e.Existed {
+			action = "revert previous file on disk"
+		}
+		return fmt.Sprintf("reload error (%v); rollback failed to %s (%v)", e.ReloadErr, action, e.RestoreErr)
+	case e.RollbackReloadErr != nil:
+		action := "newly created file removed"
+		if e.Existed {
+			action = "previous file reverted on disk"
+		}
+		return fmt.Sprintf("reload error (%v); rollback partially failed (%s, but rollback reload failed: %v)", e.ReloadErr, action, e.RollbackReloadErr)
+	default:
+		return e.ReloadErr.Error()
+	}
+}
+
+func (e *pipelineReloadError) Unwrap() []error {
+	errs := []error{e.ReloadErr}
+	if e.RestoreErr != nil {
+		errs = append(errs, e.RestoreErr)
+	}
+	if e.RollbackReloadErr != nil {
+		errs = append(errs, e.RollbackReloadErr)
+	}
+	return errs
 }
 
 func newPipeErr(file, msg string) *pipelineErrorResponse {
@@ -118,23 +165,68 @@ func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) 
 	}
 	h.pipelineMu.Lock()
 	defer h.pipelineMu.Unlock()
-	if existing, err := h.pipelines.GetPipeline(r.Context(), name); err == nil && existing.FileName != "" {
-		fileName = existing.FileName
-	}
-	if targetPath, orig, perm, existed, err := h.snapshotTarget(fileName); err != nil {
-		writeOpsErr(w, http.StatusInternalServerError, err.Error())
-	} else if err := writeFileAtomic(h.pipelinesDir, targetPath, []byte(req.Content), perm); err != nil {
-		writeOpsErr(w, http.StatusInternalServerError, "failed to write pipeline")
-	} else if err := h.reloadOrRollback(targetPath, orig, perm, existed); err != nil {
-		status := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "duplicate pipeline") {
-			status = http.StatusConflict
+
+	existing, err := h.pipelines.GetPipeline(r.Context(), name)
+	isExisting := false
+	switch {
+	case err == nil:
+		isExisting = true
+		if existing.FileName != "" {
+			fileName = existing.FileName
 		}
-		writeOpsErr(w, status, "failed to reload pipelines; rolled back previous configuration: "+err.Error())
-	} else {
-		parsed.FileName = fileName
-		writeJSON(w, http.StatusOK, parsed)
+	case errors.Is(err, botgate.ErrNotFound):
+		// Creating a new pipeline: use the strict <name>.star filename and reject collisions on disk.
+	default:
+		writeOpsErr(w, http.StatusInternalServerError, "failed to get pipeline")
+		return
 	}
+
+	var (
+		targetPath string
+		orig       []byte
+		perm       os.FileMode = 0o644
+		existed    bool
+	)
+	if isExisting {
+		if existing.FileName != "" {
+			targetPath, err = safeExistingPipelinePath(h.pipelinesDir, fileName)
+		} else {
+			targetPath, err = safePipelinePath(h.pipelinesDir, fileName)
+		}
+		if err != nil {
+			writeOpsErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		orig, perm, existed, err = snapshotFile(targetPath)
+		if err != nil {
+			writeOpsErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		targetPath, err = safePipelinePath(h.pipelinesDir, fileName)
+		if err != nil {
+			writeOpsErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if _, err := os.Lstat(targetPath); err == nil {
+			writeOpsErr(w, http.StatusConflict, fmt.Sprintf("pipeline file %q already exists", fileName))
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			writeOpsErr(w, http.StatusInternalServerError, "failed to inspect pipeline target file")
+			return
+		}
+	}
+
+	if err := writePipelineFile(h.pipelinesDir, targetPath, []byte(req.Content), perm); err != nil {
+		writeOpsErr(w, http.StatusInternalServerError, "failed to write pipeline")
+		return
+	}
+	if err := h.reloadOrRollback(targetPath, orig, perm, existed); err != nil {
+		writePipelineReloadError(w, "failed to reload pipelines", "rolled back previous configuration", true, err)
+		return
+	}
+	parsed.FileName = fileName
+	writeJSON(w, http.StatusOK, parsed)
 }
 
 func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request) {
@@ -153,53 +245,100 @@ func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request
 		writeOpsErr(w, http.StatusInternalServerError, "failed to get pipeline")
 		return
 	}
-	fileName := existing.FileName
-	if fileName == "" {
-		fileName = name + ".star"
+	var targetPath string
+	if existing.FileName != "" {
+		targetPath, err = safeExistingPipelinePath(h.pipelinesDir, existing.FileName)
+	} else {
+		targetPath, err = safePipelinePath(h.pipelinesDir, name+".star")
 	}
-	if targetPath, orig, perm, existed, err := h.snapshotTarget(fileName); err != nil {
+	if err != nil {
 		writeOpsErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	orig, perm, existed, err := snapshotFile(targetPath)
+	if err != nil {
+		writeOpsErr(w, http.StatusInternalServerError, err.Error())
+		return
 	} else if !existed {
 		writeOpsErr(w, http.StatusNotFound, "pipeline file not found")
-	} else if err := os.Remove(targetPath); err != nil {
-		writeOpsErr(w, http.StatusInternalServerError, "failed to delete pipeline")
-	} else if err := h.reloadOrRollback(targetPath, orig, perm, true); err != nil {
-		writeOpsErr(w, http.StatusInternalServerError, "failed to reload pipelines after delete; restored previous configuration: "+err.Error())
-	} else {
-		writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
+		return
 	}
+	if err := removePipelineFile(targetPath); err != nil {
+		writeOpsErr(w, http.StatusInternalServerError, "failed to delete pipeline")
+		return
+	}
+	if err := h.reloadOrRollback(targetPath, orig, perm, true); err != nil {
+		writePipelineReloadError(w, "failed to reload pipelines after delete", "restored previous configuration", false, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
 }
 
-func (h *opsHandler) snapshotTarget(fileName string) (string, []byte, os.FileMode, bool, error) {
-	targetPath, err := safePipelinePath(h.pipelinesDir, fileName)
-	if err != nil {
-		return "", nil, 0, false, err
-	}
+func snapshotFile(targetPath string) ([]byte, os.FileMode, bool, error) {
 	info, err := os.Stat(targetPath)
 	if os.IsNotExist(err) {
-		return targetPath, nil, 0o644, false, nil
+		return nil, 0o644, false, nil
 	} else if err != nil {
-		return "", nil, 0, false, err
+		return nil, 0, false, err
 	}
 	data, err := os.ReadFile(targetPath)
 	perm := info.Mode().Perm()
 	if perm == 0 {
 		perm = 0o644
 	}
-	return targetPath, data, perm, true, err
+	return data, perm, true, err
 }
 
 func (h *opsHandler) reloadOrRollback(targetPath string, orig []byte, perm os.FileMode, existed bool) error {
-	err := reloadPipelines(h.pipelines)
-	if err != nil {
-		if existed {
-			_ = writeFileAtomic(h.pipelinesDir, targetPath, orig, perm)
-		} else {
-			_ = os.Remove(targetPath)
-		}
-		_ = reloadPipelines(h.pipelines)
+	reloadErr := reloadPipelines(h.pipelines)
+	if reloadErr == nil {
+		return nil
 	}
-	return err
+	rbErr := &pipelineReloadError{
+		ReloadErr: reloadErr,
+		Existed:   existed,
+	}
+	if existed {
+		rbErr.RestoreErr = writePipelineFile(h.pipelinesDir, targetPath, orig, perm)
+	} else {
+		rbErr.RestoreErr = removePipelineFile(targetPath)
+	}
+	if rbErr.RestoreErr == nil {
+		rbErr.RollbackReloadErr = reloadPipelines(h.pipelines)
+	}
+	return rbErr
+}
+
+func writePipelineReloadError(w http.ResponseWriter, prefix, successNotice string, allowConflict bool, err error) {
+	var rbErr *pipelineReloadError
+	if !errors.As(err, &rbErr) {
+		writeOpsErr(w, http.StatusInternalServerError, prefix+": "+err.Error())
+		return
+	}
+	status := http.StatusInternalServerError
+	resp := pipelineReloadErrorResponse{
+		ReloadError: rbErr.ReloadErr.Error(),
+	}
+	switch {
+	case rbErr.RestoreErr != nil:
+		resp.RolledBack = false
+		resp.RollbackStatus = "failed"
+		resp.RollbackError = rbErr.RestoreErr.Error()
+		resp.Error = fmt.Sprintf("%s; %s", prefix, rbErr.Error())
+	case rbErr.RollbackReloadErr != nil:
+		resp.RolledBack = false
+		resp.RollbackStatus = "partial"
+		resp.RollbackError = rbErr.RollbackReloadErr.Error()
+		resp.Error = fmt.Sprintf("%s; %s", prefix, rbErr.Error())
+	default:
+		if allowConflict && strings.Contains(rbErr.ReloadErr.Error(), "duplicate pipeline") {
+			status = http.StatusConflict
+		}
+		resp.RolledBack = true
+		resp.RollbackStatus = "rolled_back"
+		resp.Error = fmt.Sprintf("%s; %s: %s", prefix, successNotice, rbErr.ReloadErr.Error())
+	}
+	writeJSON(w, status, resp)
 }
 
 func validatePipelineSource(fileName, expectedName, content string) (*botgate.Pipeline, *pipelineErrorResponse) {
@@ -228,15 +367,33 @@ func validatePipelineName(name string) error {
 
 func safePipelinePath(dir, fileName string) (string, error) {
 	ext := filepath.Ext(fileName)
-	if strings.TrimSpace(dir) == "" || filepath.Base(fileName) != fileName || !strings.EqualFold(ext, ".star") || validatePipelineName(strings.TrimSuffix(fileName, ext)) != nil {
+	if !strings.EqualFold(ext, ".star") || validatePipelineName(strings.TrimSuffix(fileName, ext)) != nil {
+		return "", fmt.Errorf("invalid pipeline file name %q", fileName)
+	}
+	return safeExistingPipelinePath(dir, fileName)
+}
+
+func safeExistingPipelinePath(dir, fileName string) (string, error) {
+	if strings.TrimSpace(dir) == "" || fileName == "" || fileName == "." || fileName == ".." ||
+		strings.ContainsAny(fileName, "/\\\x00") || filepath.Base(fileName) != fileName ||
+		!strings.EqualFold(filepath.Ext(fileName), ".star") {
 		return "", fmt.Errorf("invalid pipeline file name %q", fileName)
 	}
 	cleanDir := filepath.Clean(dir)
-	if target := filepath.Join(cleanDir, fileName); filepath.Dir(target) != cleanDir {
-		return "", fmt.Errorf("pipeline path escapes pipelines directory")
-	} else {
-		return target, nil
+	absDir, err := filepath.Abs(cleanDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve pipelines directory: %w", err)
 	}
+	target := filepath.Join(cleanDir, fileName)
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("resolve pipeline path: %w", err)
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil || rel != fileName || filepath.Dir(absTarget) != absDir {
+		return "", fmt.Errorf("pipeline path escapes pipelines directory")
+	}
+	return target, nil
 }
 
 func parsePipelineError(fileName string, err error) *pipelineErrorResponse {
