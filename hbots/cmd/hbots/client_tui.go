@@ -76,10 +76,18 @@ func launchBareTUI(c *cobra.Command) error {
 	}
 	_, serverURL, token, err := config.ResolveClient("", "", "")
 	if err != nil {
+		return errCLI(ExitUsage, "config_error", err.Error())
+	}
+	serverURL = strings.TrimSpace(serverURL)
+	token = strings.TrimSpace(token)
+	if serverURL == "" {
 		return c.Help()
 	}
 	cleanURL, err := validateServerURL(serverURL)
-	if err != nil || strings.TrimSpace(token) == "" {
+	if err != nil {
+		return errCLI(ExitUsage, "invalid_argument", err.Error())
+	}
+	if token == "" {
 		return c.Help()
 	}
 	df := &clientDaemonFlags{pipeline: daemon.DefaultPipeline, interval: daemon.DefaultInterval}
@@ -87,7 +95,7 @@ func launchBareTUI(c *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	return launchClientWorkbench(c.Context(), "", cleanURL, "", strings.TrimSpace(token), false, sock, state, df.pipeline, "", df.interval, httpapi.DefaultTimeout)
+	return launchClientWorkbench(c.Context(), "", cleanURL, "", token, false, sock, state, df.pipeline, "", df.interval, httpapi.DefaultTimeout)
 }
 
 func launchClientWorkbench(ctx context.Context, cfgPath, serverURL, spawnURL, token string, tokenSet bool, sock, state, pipeline, to string, interval, timeout time.Duration) error {

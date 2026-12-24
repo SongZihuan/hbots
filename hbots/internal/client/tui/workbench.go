@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -90,6 +91,21 @@ func (c *HTTPWorkbenchClient) callTicket(ctx context.Context, isCmd bool, pipeli
 	return out, c.call(ctx, isCmd, pipeline, inputs, &out)
 }
 
+// AsyncCommandError indicates the server accepted a request asynchronously without a final result yet.
+type AsyncCommandError struct {
+	Pipeline string
+	Status   string
+	RunID    string
+}
+
+func (e *AsyncCommandError) Error() string {
+	status := cmp.Or(strings.TrimSpace(e.Status), "pending")
+	if runID := strings.TrimSpace(e.RunID); runID != "" {
+		return fmt.Sprintf("流水线 %s 请求已提交（run_id=%s，status=%s），正在后台异步执行，请按 r 刷新查看最终结果", e.Pipeline, runID, status)
+	}
+	return fmt.Sprintf("流水线 %s 请求已提交（status=%s），正在后台异步执行，请按 r 刷新查看最终结果", e.Pipeline, status)
+}
+
 func (c *HTTPWorkbenchClient) call(ctx context.Context, isCmd bool, pipeline string, inputs map[string]any, dst any) error {
 	if c == nil || c.API == nil {
 		return fmt.Errorf("缺少服务端 HTTP 客户端")
@@ -106,14 +122,27 @@ func (c *HTTPWorkbenchClient) call(ctx context.Context, isCmd bool, pipeline str
 		return fmt.Errorf("%s 返回异常响应", pipeline)
 	}
 	var env struct {
+		RunID  string          `json:"run_id"`
 		Status string          `json:"status"`
 		Output json.RawMessage `json:"output"`
 	}
-	if err := resp.Decode(&env); err != nil {
-		return fmt.Errorf("解析 %s 响应失败: %w", pipeline, err)
+	if len(strings.TrimSpace(string(resp.Body))) > 0 {
+		if err := resp.Decode(&env); err != nil {
+			return fmt.Errorf("解析 %s 响应失败: %w", pipeline, err)
+		}
+	} else if resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("解析 %s 响应失败: 响应体为空", pipeline)
 	}
-	if strings.EqualFold(strings.TrimSpace(env.Status), "failed") {
+	status := strings.ToLower(strings.TrimSpace(env.Status))
+	if status == "failed" {
 		return fmt.Errorf("流水线执行失败（%s）", pipeline)
+	}
+	if resp.StatusCode == http.StatusAccepted || (status != "" && status != "completed" && status != "ok") {
+		return &AsyncCommandError{
+			Pipeline: pipeline,
+			Status:   cmp.Or(status, "pending"),
+			RunID:    strings.TrimSpace(env.RunID),
+		}
 	}
 	if dst != nil && len(env.Output) > 0 && string(env.Output) != "null" {
 		if err := json.Unmarshal(env.Output, dst); err != nil {
@@ -175,9 +204,10 @@ type WorkbenchModel struct {
 	inbox                          []daemon.InboxItem
 	reason, notice, errText        string
 	daemonStatus                   daemon.ServiceStatus
-	daemonErr                      string
+	daemonNotice, daemonErr        string
 	daemonLoaded, busy, daemonBusy bool
 	reqID                          int
+	daemonGen                      uint64
 }
 
 type (
@@ -195,6 +225,7 @@ type (
 		err    error
 	}
 	wbDaemonMsg struct {
+		gen               uint64
 		status            daemon.ServiceStatus
 		hasStatus, isPoll bool
 		notice            string
@@ -214,13 +245,13 @@ func NewWorkbench(ctx context.Context, opts WorkbenchOptions) WorkbenchModel {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return WorkbenchModel{ctx: ctx, api: opts.API, daemon: opts.Daemon, serverURL: opts.ServerURL, pollInterval: opts.PollInterval, busy: true, reqID: 1}
+	return WorkbenchModel{ctx: ctx, api: opts.API, daemon: opts.Daemon, serverURL: opts.ServerURL, pollInterval: opts.PollInterval, busy: true, reqID: 1, daemonGen: 1}
 }
 
 func (m WorkbenchModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.pullAllCmd(m.reqID)}
 	if m.daemon != nil {
-		cmds = append(cmds, m.probeDaemonCmd(true))
+		cmds = append(cmds, m.probeDaemonCmd(m.daemonGen, true))
 		if m.pollInterval > 0 {
 			cmds = append(cmds, tickDaemon(m.pollInterval))
 		}
@@ -271,30 +302,35 @@ func (m WorkbenchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case wbDaemonMsg:
+		if msg.gen < m.daemonGen {
+			return m, nil
+		}
 		if !msg.isPoll {
 			m.daemonBusy = false
 		}
 		if msg.hasStatus {
-			m.daemonStatus, m.daemonLoaded, m.daemonErr = msg.status, true, ""
-		}
-		if msg.notice != "" {
-			m.notice = msg.notice
-		}
-		if msg.err != nil {
-			if msg.isPoll {
-				m.daemonErr, m.daemonLoaded = msg.err.Error(), true
-			} else {
-				m.errText = msg.err.Error()
-				if msg.notice == "" {
-					m.notice = ""
-				}
+			m.daemonStatus, m.daemonLoaded = msg.status, true
+			if msg.err == nil {
+				m.daemonErr = ""
 			}
-		} else if !msg.isPoll {
-			m.errText = ""
+		}
+		if !msg.isPoll {
+			m.daemonNotice = msg.notice
+			if msg.err != nil {
+				m.daemonErr = msg.err.Error()
+			} else {
+				m.daemonErr = ""
+			}
+		} else if msg.err != nil {
+			m.daemonErr, m.daemonLoaded = msg.err.Error(), true
 		}
 	case wbTickMsg:
 		if m.daemon != nil && m.pollInterval > 0 {
-			return m, tea.Batch(m.probeDaemonCmd(true), tickDaemon(m.pollInterval))
+			if m.daemonBusy {
+				return m, tickDaemon(m.pollInterval)
+			}
+			m.daemonGen++
+			return m, tea.Batch(m.probeDaemonCmd(m.daemonGen, true), tickDaemon(m.pollInterval))
 		}
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -394,8 +430,9 @@ func (m WorkbenchModel) refreshAll() (tea.Model, tea.Cmd) {
 	}
 	m.busy, m.reqID = true, m.reqID+1
 	cmds := []tea.Cmd{m.pullAllCmd(m.reqID)}
-	if m.daemon != nil {
-		cmds = append(cmds, m.probeDaemonCmd(true))
+	if m.daemon != nil && !m.daemonBusy {
+		m.daemonGen++
+		cmds = append(cmds, m.probeDaemonCmd(m.daemonGen, true))
 	}
 	return m, tea.Batch(cmds...)
 }
@@ -429,7 +466,27 @@ func (m WorkbenchModel) submitDecision(approve bool) (tea.Model, tea.Cmd) {
 			res, err = m.api.RejectTicket(m.ctx, id, reason)
 		}
 		if err != nil {
+			var asyncErr *AsyncCommandError
+			if errors.As(err, &asyncErr) {
+				tickets, tErr := m.api.ListPendingTickets(m.ctx)
+				inbox, iErr := m.api.ListInbox(m.ctx)
+				return wbDataMsg{
+					reqID: reqID, tickets: tickets, ticketsOK: tErr == nil, inbox: inbox, inboxOK: iErr == nil,
+					notice: formatAsyncDecisionNotice(id, asyncErr.Status, asyncErr.RunID),
+					err:    joinErrors(tErr, iErr),
+				}
+			}
 			return wbDataMsg{reqID: reqID, err: err}
+		}
+		resStatus := strings.ToLower(strings.TrimSpace(res.Status))
+		if resStatus == "" || resStatus == "pending" || resStatus == "running" || resStatus == "waiting" {
+			tickets, tErr := m.api.ListPendingTickets(m.ctx)
+			inbox, iErr := m.api.ListInbox(m.ctx)
+			return wbDataMsg{
+				reqID: reqID, tickets: tickets, ticketsOK: tErr == nil, inbox: inbox, inboxOK: iErr == nil,
+				notice: formatAsyncDecisionNotice(cmp.Or(res.ID, id), cmp.Or(resStatus, "pending"), ""),
+				err:    joinErrors(tErr, iErr),
+			}
 		}
 		tickets, tErr := m.api.ListPendingTickets(m.ctx)
 		inbox, iErr := m.api.ListInbox(m.ctx)
@@ -438,6 +495,14 @@ func (m WorkbenchModel) submitDecision(approve bool) (tea.Model, tea.Cmd) {
 			notice: fmt.Sprintf("%s工单 %s → %s", verb, cmp.Or(res.ID, id), res.Status), actedID: id, err: joinErrors(tErr, iErr),
 		}
 	}
+}
+
+func formatAsyncDecisionNotice(id, status, runID string) string {
+	meta := fmt.Sprintf("status=%s", cmp.Or(strings.TrimSpace(status), "pending"))
+	if runID = strings.TrimSpace(runID); runID != "" {
+		meta = fmt.Sprintf("run_id=%s，%s", runID, meta)
+	}
+	return fmt.Sprintf("工单 %s：审批请求已提交，正在后台异步执行，请按 r 刷新查看最终结果（%s）", id, meta)
 }
 
 func (m WorkbenchModel) pullAllCmd(reqID int) tea.Cmd {
@@ -451,10 +516,10 @@ func (m WorkbenchModel) pullAllCmd(reqID int) tea.Cmd {
 	}
 }
 
-func (m WorkbenchModel) probeDaemonCmd(isPoll bool) tea.Cmd {
+func (m WorkbenchModel) probeDaemonCmd(gen uint64, isPoll bool) tea.Cmd {
 	return func() tea.Msg {
 		st, err := m.daemon.Status(m.ctx)
-		return wbDaemonMsg{status: st, hasStatus: err == nil, err: err, isPoll: isPoll}
+		return wbDaemonMsg{gen: gen, status: st, hasStatus: err == nil, err: err, isPoll: isPoll}
 	}
 }
 
@@ -463,38 +528,40 @@ func (m WorkbenchModel) controlDaemon(action string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.daemonBusy = true
+	m.daemonGen++
+	gen := m.daemonGen
 	return m, func() tea.Msg {
 		switch action {
 		case "start":
 			st, err := m.daemon.Start(m.ctx)
 			if errors.Is(err, localipc.ErrAlreadyRunning) {
 				cur, pErr := m.daemon.Status(m.ctx)
-				return wbDaemonMsg{status: cur, hasStatus: pErr == nil, notice: "通知守护进程已在运行"}
+				return wbDaemonMsg{gen: gen, status: cur, hasStatus: pErr == nil, notice: "通知守护进程已在运行"}
 			}
 			if err != nil {
-				return wbDaemonMsg{err: fmt.Errorf("启动守护进程失败: %w", err)}
+				return wbDaemonMsg{gen: gen, err: fmt.Errorf("启动守护进程失败: %w", err)}
 			}
-			return wbDaemonMsg{status: st, hasStatus: true, notice: fmt.Sprintf("后台守护进程已启动（PID %d）", st.PID)}
+			return wbDaemonMsg{gen: gen, status: st, hasStatus: true, notice: fmt.Sprintf("后台守护进程已启动（PID %d）", st.PID)}
 		case "stop":
 			err := m.daemon.Stop(m.ctx)
 			cur, pErr := m.daemon.Status(m.ctx)
 			if errors.Is(err, localipc.ErrNotRunning) {
-				return wbDaemonMsg{status: cur, hasStatus: pErr == nil, notice: "通知守护进程未运行"}
+				return wbDaemonMsg{gen: gen, status: cur, hasStatus: pErr == nil, notice: "通知守护进程未运行"}
 			}
 			if err != nil {
-				return wbDaemonMsg{err: fmt.Errorf("停止守护进程失败: %w", err)}
+				return wbDaemonMsg{gen: gen, err: fmt.Errorf("停止守护进程失败: %w", err)}
 			}
-			return wbDaemonMsg{status: cur, hasStatus: pErr == nil, notice: "后台守护进程已停止"}
+			return wbDaemonMsg{gen: gen, status: cur, hasStatus: pErr == nil, notice: "后台守护进程已停止"}
 		default:
 			res, err := m.daemon.Test(m.ctx)
 			if errors.Is(err, localipc.ErrNotRunning) {
 				cur, pErr := m.daemon.Status(m.ctx)
-				return wbDaemonMsg{status: cur, hasStatus: pErr == nil, err: fmt.Errorf("通知守护进程未运行，请先按 s 启动")}
+				return wbDaemonMsg{gen: gen, status: cur, hasStatus: pErr == nil, err: fmt.Errorf("通知守护进程未运行，请先按 s 启动")}
 			}
 			if err != nil {
-				return wbDaemonMsg{err: fmt.Errorf("发送测试弹窗失败: %w", err)}
+				return wbDaemonMsg{gen: gen, err: fmt.Errorf("发送测试弹窗失败: %w", err)}
 			}
-			return wbDaemonMsg{notice: fmt.Sprintf("已发送测试弹窗：%s", res.Title)}
+			return wbDaemonMsg{gen: gen, notice: fmt.Sprintf("已发送测试弹窗：%s", res.Title)}
 		}
 	}
 }
@@ -530,26 +597,35 @@ func (m WorkbenchModel) View() string {
 }
 
 func (m WorkbenchModel) renderDaemonBar() string {
-	switch {
-	case m.daemon == nil:
+	if m.daemon == nil {
 		return "Daemon: 未配置"
-	case !m.daemonLoaded:
-		return "Daemon: 检查中…"
-	case m.daemonErr != "":
-		return fmt.Sprintf("Daemon: 状态异常（%s）", m.daemonErr)
+	}
+	var base string
+	switch {
+	case !m.daemonLoaded && m.daemonErr == "":
+		base = "Daemon: 检查中…"
 	case m.daemonStatus.State == "running":
 		poll := "-"
 		if !m.daemonStatus.LastPollAt.IsZero() {
 			poll = m.daemonStatus.LastPollAt.Local().Format("15:04:05")
 		}
-		line := fmt.Sprintf("Daemon: 运行中 | PID %d | 游标 %d | 上次轮询 %s", m.daemonStatus.PID, m.daemonStatus.Cursor, poll)
+		base = fmt.Sprintf("Daemon: 运行中 | PID %d | 游标 %d | 上次轮询 %s", m.daemonStatus.PID, m.daemonStatus.Cursor, poll)
 		if m.daemonStatus.LastError != "" {
-			line += " | 错误: " + m.daemonStatus.LastError
+			base += " | 错误: " + m.daemonStatus.LastError
 		}
-		return line
+	case m.daemonStatus.State != "":
+		base = fmt.Sprintf("Daemon: 未运行 | 游标 %d", m.daemonStatus.Cursor)
+	case m.daemonErr != "":
+		base = "Daemon: 状态异常"
 	default:
-		return fmt.Sprintf("Daemon: 未运行 | 游标 %d", m.daemonStatus.Cursor)
+		base = fmt.Sprintf("Daemon: 未运行 | 游标 %d", m.daemonStatus.Cursor)
 	}
+	if m.daemonErr != "" {
+		base += " | 异常: " + m.daemonErr
+	} else if m.daemonNotice != "" {
+		base += " | " + m.daemonNotice
+	}
+	return base
 }
 
 func (m WorkbenchModel) renderTickets(b *strings.Builder) {

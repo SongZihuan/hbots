@@ -145,6 +145,87 @@ func TestBareHbotsQuickEntryBranches(t *testing.T) {
 		}
 	})
 
+	t.Run("TTY + valid config without token prints help and exits 0", func(t *testing.T) {
+		clearClientEnv(t)
+		cfgDir := filepath.Join(t.TempDir(), ".hbots")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("gateway_url: http://127.0.0.1:8080\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HBOTS_CONFIG", cfgPath)
+		calls := stubClientTUI(t, true, nil)
+
+		out, err := execute(t)
+		mustExitCode(t, err, ExitOK)
+		if *calls != 0 || !strings.Contains(out, "Usage:") {
+			t.Fatalf("expected help exit 0 when logged out, calls=%d out=%s", *calls, out)
+		}
+	})
+
+	t.Run("TTY + corrupted YAML config returns ExitUsage instead of help", func(t *testing.T) {
+		clearClientEnv(t)
+		cfgDir := filepath.Join(t.TempDir(), ".hbots")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("gateway_url: [broken\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HBOTS_CONFIG", cfgPath)
+		calls := stubClientTUI(t, true, nil)
+
+		out, err := execute(t)
+		mustExitCode(t, err, ExitUsage)
+		if *calls != 0 {
+			t.Fatalf("should not open TUI on broken config, calls=%d", *calls)
+		}
+		if strings.Contains(out, "Usage:") {
+			t.Fatalf("should not swallow config error into help:\n%s", out)
+		}
+		if !strings.Contains(err.Error(), "读取客户端配置失败") {
+			t.Fatalf("unexpected error message: %v", err)
+		}
+	})
+
+	t.Run("TTY + overly open config permissions returns ExitUsage instead of help", func(t *testing.T) {
+		clearClientEnv(t)
+		cfgDir := filepath.Join(t.TempDir(), ".hbots")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("gateway_url: http://127.0.0.1:8080\naccess_token: "+testClientToken+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HBOTS_CONFIG", cfgPath)
+		calls := stubClientTUI(t, true, nil)
+
+		out, err := execute(t)
+		mustExitCode(t, err, ExitUsage)
+		if *calls != 0 || strings.Contains(out, "Usage:") || !strings.Contains(err.Error(), "0600") {
+			t.Fatalf("expected 0600 ExitUsage error: err=%v calls=%d out=%s", err, *calls, out)
+		}
+	})
+
+	t.Run("TTY + invalid server URL returns ExitUsage instead of help", func(t *testing.T) {
+		for _, tok := range []string{"", testClientToken} {
+			clearClientEnv(t)
+			t.Setenv("HBOTS_URL", "ftp://invalid.example.com")
+			t.Setenv("HBOTS_TOKEN", tok)
+			calls := stubClientTUI(t, true, nil)
+
+			out, err := execute(t)
+			mustExitCode(t, err, ExitUsage)
+			if *calls != 0 || strings.Contains(out, "Usage:") || !strings.Contains(err.Error(), "无效的服务端地址") {
+				t.Fatalf("tok=%q: expected invalid URL ExitUsage error, err=%v calls=%d out=%s", tok, err, *calls, out)
+			}
+		}
+	})
+
 	t.Run("TTY + logged in still honors --help and --version and rejects unknown cmd", func(t *testing.T) {
 		clearClientEnv(t)
 		t.Setenv("HBOTS_URL", "http://127.0.0.1:8080")

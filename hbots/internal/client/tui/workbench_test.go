@@ -415,6 +415,273 @@ func TestHTTPWorkbenchClientContractAndRedaction(t *testing.T) {
 	}
 }
 
+func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		failList    bool
+		approveMode = "202_pending"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Pipeline string         `json:"pipeline"`
+			Inputs   map[string]any `json:"inputs"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		fl, am := failList, approveMode
+		mu.Unlock()
+		switch req.Pipeline {
+		case "ticket.list":
+			if fl {
+				http.Error(w, `{"error":"list temporarily unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "completed",
+				"output": map[string]any{"tickets": []map[string]any{{"id": "tk-async", "status": "pending", "approver_role": "approver", "summary": "异步发布"}}},
+			})
+		case "notify.pull":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "completed",
+				"output": map[string]any{"messages": []any{}},
+			})
+		case "ticket.approve":
+			switch am {
+			case "202_empty":
+				w.WriteHeader(http.StatusAccepted)
+			default:
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"run_id": "run-202", "status": "pending"})
+			}
+		case "ticket.reject":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"run_id": "run-running", "status": "running"})
+		}
+	}))
+	defer srv.Close()
+
+	cl := &HTTPWorkbenchClient{API: httpapi.New(httpapi.Config{BaseURL: srv.URL, Token: "tok"}), Token: "tok"}
+
+	// Direct client call: HTTP 202 + status=pending must return AsyncCommandError.
+	_, err := cl.ApproveTicket(context.Background(), "tk-async", "")
+	var asyncErr *AsyncCommandError
+	if !errors.As(err, &asyncErr) || asyncErr.Status != "pending" || asyncErr.RunID != "run-202" {
+		t.Fatalf("ApproveTicket err = %v, want *AsyncCommandError(pending, run-202)", err)
+	}
+	if strings.Contains(err.Error(), "已批准") {
+		t.Fatalf("async error must not report completed: %v", err)
+	}
+
+	// Direct client call: HTTP 200 + status=running must return AsyncCommandError.
+	_, err = cl.RejectTicket(context.Background(), "tk-async", "wait")
+	asyncErr = nil
+	if !errors.As(err, &asyncErr) || asyncErr.Status != "running" || asyncErr.RunID != "run-running" {
+		t.Fatalf("RejectTicket err = %v, want *AsyncCommandError(running, run-running)", err)
+	}
+
+	// Direct client call: bare HTTP 202 with empty body must also return AsyncCommandError.
+	mu.Lock()
+	approveMode = "202_empty"
+	mu.Unlock()
+	_, err = cl.ApproveTicket(context.Background(), "tk-async", "")
+	asyncErr = nil
+	if !errors.As(err, &asyncErr) || asyncErr.Status != "pending" {
+		t.Fatalf("empty 202 err = %v, want *AsyncCommandError(pending)", err)
+	}
+	mu.Lock()
+	approveMode = "202_pending"
+	mu.Unlock()
+
+	// WorkbenchModel: HTTP 202 approve must NOT claim 已批准 and must keep ticket in list.
+	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{ServerURL: srv.URL, API: cl}))
+	m = wbKey(t, m, tea.KeyRunes, 'a')
+	m = wbKey(t, m, tea.KeyRunes, 'y')
+	view := m.View()
+	if strings.Contains(view, "已批准") {
+		t.Fatalf("async approve falsely reported completed:\n%s", view)
+	}
+	for _, want := range []string{"审批请求已提交，正在后台异步执行，请按 r 刷新查看最终结果", "run-202", "status=pending", "tk-async"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("async approve view missing %q:\n%s", want, view)
+		}
+	}
+	if len(m.tickets) != 1 || m.tickets[0].ID != "tk-async" {
+		t.Fatalf("async approve should not drop pending ticket: %+v", m.tickets)
+	}
+
+	// Even when follow-up refresh fails, async approve must NOT optimistically delete ticket.
+	mu.Lock()
+	failList = true
+	mu.Unlock()
+	m = wbKey(t, m, tea.KeyRunes, 'a')
+	m = wbKey(t, m, tea.KeyEnter)
+	view = m.View()
+	if strings.Contains(view, "已批准") || len(m.tickets) != 1 || !strings.Contains(view, "list temporarily unavailable") {
+		t.Fatalf("async approve + refresh failure mishandled (tickets=%+v):\n%s", m.tickets, view)
+	}
+	mu.Lock()
+	failList = false
+	mu.Unlock()
+
+	// WorkbenchModel: HTTP 200 status=running reject must NOT claim 已驳回.
+	m = wbKey(t, m, tea.KeyRunes, 'x')
+	m = wbType(t, m, "核查")
+	m = wbKey(t, m, tea.KeyEnter)
+	view = m.View()
+	if strings.Contains(view, "已驳回") {
+		t.Fatalf("async reject falsely reported completed:\n%s", view)
+	}
+	if !strings.Contains(view, "审批请求已提交，正在后台异步执行，请按 r 刷新查看最终结果") || !strings.Contains(view, "status=running") {
+		t.Fatalf("async reject view missing pending feedback:\n%s", view)
+	}
+}
+
+func TestWorkbenchStaleDaemonProbeIgnoredAfterControl(t *testing.T) {
+	api := &fakeWorkbenchAPI{}
+	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 3}}
+	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
+	}))
+	m.pollInterval = 20 * time.Millisecond
+
+	// 1. Trigger a periodic poll while daemon is stopped, capture its probe result BEFORE starting daemon.
+	nextModel, tickCmd := m.Update(wbTickMsg{})
+	m = nextModel.(WorkbenchModel)
+	staleStoppedMsg := extractDaemonMsg(t, tickCmd)
+	if staleStoppedMsg.status.State != "stopped" || !staleStoppedMsg.isPoll {
+		t.Fatalf("expected stopped poll msg, got %+v", staleStoppedMsg)
+	}
+
+	// User starts daemon via 's' -> advances daemonGen and updates state to running.
+	m = wbKey(t, m, tea.KeyRunes, 's')
+	if !strings.Contains(m.View(), "Daemon: 运行中 | PID 9001") || !strings.Contains(m.View(), "后台守护进程已启动（PID 9001）") {
+		t.Fatalf("expected running daemon after s:\n%s", m.View())
+	}
+
+	// Late-arriving stale stopped poll (and stale poll error) must be dropped!
+	nextModel, _ = m.Update(staleStoppedMsg)
+	m = nextModel.(WorkbenchModel)
+	nextModel, _ = m.Update(wbDaemonMsg{gen: staleStoppedMsg.gen, isPoll: true, err: errors.New("stale socket timeout")})
+	m = nextModel.(WorkbenchModel)
+	view := m.View()
+	if !strings.Contains(view, "Daemon: 运行中 | PID 9001") || !strings.Contains(view, "后台守护进程已启动（PID 9001）") || strings.Contains(view, "stale socket timeout") {
+		t.Fatalf("stale poll overwrote start result:\n%s", view)
+	}
+
+	// 2. Reverse direction: capture running poll BEFORE stopping daemon via 'S'.
+	nextModel, tickCmd = m.Update(wbTickMsg{})
+	m = nextModel.(WorkbenchModel)
+	staleRunningMsg := extractDaemonMsg(t, tickCmd)
+	if staleRunningMsg.status.State != "running" {
+		t.Fatalf("expected running poll msg, got %+v", staleRunningMsg)
+	}
+	m = wbKey(t, m, tea.KeyRunes, 'S')
+	if !strings.Contains(m.View(), "Daemon: 未运行") || !strings.Contains(m.View(), "后台守护进程已停止") {
+		t.Fatalf("expected stopped daemon after S:\n%s", m.View())
+	}
+	nextModel, _ = m.Update(staleRunningMsg)
+	m = nextModel.(WorkbenchModel)
+	if !strings.Contains(m.View(), "Daemon: 未运行") || !strings.Contains(m.View(), "后台守护进程已停止") {
+		t.Fatalf("stale running poll overwrote stop result:\n%s", m.View())
+	}
+
+	// 3. A tick arriving while a daemon control operation is in-flight must NOT invalidate its gen.
+	nextModel, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = nextModel.(WorkbenchModel)
+	if !m.daemonBusy || startCmd == nil {
+		t.Fatalf("expected in-flight daemon start: busy=%v cmd=%v", m.daemonBusy, startCmd)
+	}
+	genDuringStart := m.daemonGen
+	nextModel, _ = m.Update(wbTickMsg{})
+	m = nextModel.(WorkbenchModel)
+	if m.daemonGen != genDuringStart {
+		t.Fatalf("tick while daemonBusy bumped daemonGen from %d to %d", genDuringStart, m.daemonGen)
+	}
+	m = drainWB(t, m, startCmd)
+	if m.daemonBusy || !strings.Contains(m.View(), "Daemon: 运行中 | PID 9001") {
+		t.Fatalf("in-flight start did not settle cleanly: busy=%v\n%s", m.daemonBusy, m.View())
+	}
+}
+
+func TestWorkbenchDaemonFeedbackIsolatedFromTicketStatus(t *testing.T) {
+	api := &fakeWorkbenchAPI{
+		tickets:    []Ticket{{ID: "tk-1", Status: "pending", ApproverRole: "approver", Summary: "核心变更"}},
+		approveErr: errors.New("工单审批权限不足"),
+	}
+	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 4}}
+	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
+	}))
+
+	// Create an unresolved ticket error in main workspace status bar.
+	m = wbKey(t, m, tea.KeyRunes, 'a')
+	m = wbKey(t, m, tea.KeyEnter)
+	if !strings.Contains(m.View(), "错误: 工单审批权限不足") {
+		t.Fatalf("expected ticket error:\n%s", m.View())
+	}
+
+	// Daemon error ('t' while stopped) renders in daemon bar without overwriting ticket error.
+	m = wbKey(t, m, tea.KeyRunes, 't')
+	view := m.View()
+	if !strings.Contains(view, "错误: 工单审批权限不足") || !strings.Contains(view, "请先按 s 启动") {
+		t.Fatalf("daemon error clobbered ticket error:\n%s", view)
+	}
+
+	// Daemon start ('s') renders notice in daemon bar without clearing unresolved ticket error.
+	m = wbKey(t, m, tea.KeyRunes, 's')
+	view = m.View()
+	if !strings.Contains(view, "错误: 工单审批权限不足") || !strings.Contains(view, "后台守护进程已启动（PID 9001）") {
+		t.Fatalf("daemon start clobbered unresolved ticket error:\n%s", view)
+	}
+
+	// Daemon test ('t') renders notice in daemon bar without clearing ticket error.
+	m = wbKey(t, m, tea.KeyRunes, 't')
+	view = m.View()
+	if !strings.Contains(view, "错误: 工单审批权限不足") || !strings.Contains(view, "已发送测试弹窗：HBots 测试通知") {
+		t.Fatalf("daemon test clobbered unresolved ticket error:\n%s", view)
+	}
+
+	// Ticket approval succeeds: updates main workspace notice/errText without clearing daemon bar notice.
+	api.approveErr = nil
+	m = wbKey(t, m, tea.KeyRunes, 'a')
+	m = wbKey(t, m, tea.KeyRunes, 'y')
+	view = m.View()
+	if strings.Contains(view, "错误: 工单审批权限不足") || !strings.Contains(view, "状态: 已批准工单 tk-1 → approved") || !strings.Contains(view, "已发送测试弹窗：HBots 测试通知") {
+		t.Fatalf("ticket success clobbered daemon notice or failed to clear ticket error:\n%s", view)
+	}
+
+	// Daemon stop ('S') updates daemon bar without overwriting ticket notice.
+	m = wbKey(t, m, tea.KeyRunes, 'S')
+	view = m.View()
+	if !strings.Contains(view, "状态: 已批准工单 tk-1 → approved") || !strings.Contains(view, "后台守护进程已停止") {
+		t.Fatalf("daemon stop clobbered ticket notice:\n%s", view)
+	}
+}
+
+func extractDaemonMsg(t *testing.T, cmd tea.Cmd) wbDaemonMsg {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("expected non-nil tea.Cmd")
+	}
+	msg := cmd()
+	if dm, ok := msg.(wbDaemonMsg); ok {
+		return dm
+	}
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, c := range batch {
+			if c == nil {
+				continue
+			}
+			if dm, ok := c().(wbDaemonMsg); ok {
+				return dm
+			}
+		}
+	}
+	t.Fatalf("no wbDaemonMsg found in cmd result %T", msg)
+	return wbDaemonMsg{}
+}
+
 type fakeWorkbenchAPI struct {
 	tickets      []Ticket
 	detailByID   map[string]Ticket
