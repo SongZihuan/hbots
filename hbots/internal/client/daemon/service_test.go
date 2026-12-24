@@ -106,8 +106,9 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 		})
 	}()
 
+	scope := CursorScopeKey(srv.URL, tok)
 	waitUntil(t, 3*time.Second, "initial unread notifications", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath)
+		st, err := Probe(context.Background(), sockPath, statePath, scope)
 		return err == nil && st.State == "running" && st.Cursor == 3
 	})
 
@@ -136,7 +137,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	}
 
 	// Verify /status and /test IPC controls.
-	st, err := Probe(context.Background(), sockPath, statePath)
+	st, err := Probe(context.Background(), sockPath, statePath, scope)
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -171,7 +172,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 		t.Fatalf("expected daemon.sock removed after stop, got err=%v", err)
 	}
 
-	stoppedSt, err := Probe(context.Background(), sockPath, statePath)
+	stoppedSt, err := Probe(context.Background(), sockPath, statePath, scope)
 	if err != nil {
 		t.Fatalf("Probe after stop: %v", err)
 	}
@@ -191,12 +192,14 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 			Notifier:   notifier2,
 			SocketPath: sockPath,
 			StatePath:  statePath,
+			ServerURL:  srv.URL,
+			Token:      tok,
 			Interval:   20 * time.Millisecond,
 			Stderr:     &stderr,
 		})
 	}()
 	waitUntil(t, 3*time.Second, "restart cursor 4", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath)
+		st, err := Probe(context.Background(), sockPath, statePath, scope)
 		return err == nil && st.Cursor == 4
 	})
 	if err := Stop(context.Background(), sockPath); err != nil {
@@ -261,8 +264,9 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 	}()
 
 	// Wait for round 1 error or round 2 partial cursor=10, then round 3 recovery to cursor=12.
+	scope := CursorScopeKey("", secretTok)
 	waitUntil(t, 4*time.Second, "recovery to cursor 12", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath)
+		st, err := Probe(context.Background(), sockPath, statePath, scope)
 		return err == nil && st.State == "running" && st.Cursor == 12 && st.LastError == ""
 	})
 
@@ -281,9 +285,9 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 		t.Fatalf("unexpected notification order (cursor must not skip seq 11): %+v", notes)
 	}
 
-	saved, err := LoadCursor(statePath)
-	if err != nil || saved.Cursor != 12 {
-		t.Fatalf("saved cursor = %+v err=%v, want 12", saved, err)
+	saved, err := LoadCursor(statePath, scope)
+	if err != nil || saved != 12 {
+		t.Fatalf("saved cursor = %d err=%v, want 12", saved, err)
 	}
 
 	if err := Stop(context.Background(), sockPath); err != nil {
@@ -320,11 +324,11 @@ func TestServiceNotifyFailureKeepsCursorUnchangedOnDisk(t *testing.T) {
 	}()
 
 	waitUntil(t, 3*time.Second, "last_error recorded", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath)
+		st, err := Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && strings.Contains(st.LastError, "toast failed")
 	})
 
-	st, err := Probe(context.Background(), sockPath, statePath)
+	st, err := Probe(context.Background(), sockPath, statePath, "")
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -383,7 +387,7 @@ func TestServiceSingleInstanceAndStaleSocketRecovery(t *testing.T) {
 	}()
 
 	waitUntil(t, 3*time.Second, "daemon recovered stale socket", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath)
+		st, err := Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running"
 	})
 
@@ -434,10 +438,17 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	if err := xml.Unmarshal(macBytes, new(any)); err != nil {
 		t.Fatalf("darwin plist is not valid XML: %v\n%s", err, macBytes)
 	}
-	for _, want := range []string{LaunchAgentLabel, "client", "daemon", "start", "--foreground", "--interval", "30s", "LimitLoadToSessionType", "Aqua", "config &amp; prod.yaml"} {
+	for _, want := range []string{
+		LaunchAgentLabel, "client", "daemon", "start", "--foreground", "--interval", "30s",
+		"<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>",
+		"LimitLoadToSessionType", "Aqua", "config &amp; prod.yaml",
+	} {
 		if !strings.Contains(string(macBytes), want) {
 			t.Fatalf("darwin plist missing %q:\n%s", want, macBytes)
 		}
+	}
+	if strings.Contains(string(macBytes), "<key>KeepAlive</key>\n  <true/>") {
+		t.Fatalf("darwin plist must not unconditionally KeepAlive=true:\n%s", macBytes)
 	}
 
 	// Linux systemd --user
@@ -494,10 +505,13 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	if err := xml.Unmarshal(winBytes, new(any)); err != nil {
 		t.Fatalf("windows task XML invalid: %v\n%s", err, winBytes)
 	}
-	for _, want := range []string{"<LogonTrigger>", "<LogonType>InteractiveToken</LogonType>", "hbots.exe", "client daemon start --foreground"} {
+	for _, want := range []string{"<LogonTrigger>", "<LogonType>InteractiveToken</LogonType>", "<Hidden>true</Hidden>", "hbots.exe", "client daemon start"} {
 		if !strings.Contains(string(winBytes), want) {
 			t.Fatalf("windows task XML missing %q:\n%s", want, winBytes)
 		}
+	}
+	if strings.Contains(string(winBytes), "--foreground") {
+		t.Fatalf("windows task XML must not pass --foreground:\n%s", winBytes)
 	}
 
 	// Unsupported OS rejected.
@@ -512,15 +526,18 @@ func TestLoadCursorAndFormatInboxItem(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("{bad"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadCursor(bad); err == nil {
+	if _, err := LoadCursor(bad, "scope"); err == nil {
 		t.Fatal("expected corrupt cursor JSON error")
 	}
 	neg := filepath.Join(t.TempDir(), "neg.json")
-	if err := os.WriteFile(neg, []byte(`{"cursor":-1}`), 0o600); err != nil {
+	if err := os.WriteFile(neg, []byte(`{"client_cursors":{"scope":-1}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadCursor(neg); err == nil {
+	if _, err := LoadCursor(neg, "scope"); err == nil {
 		t.Fatal("expected negative cursor error")
+	}
+	if err := SaveCursor(filepath.Join(t.TempDir(), "neg-save.json"), "scope", -2); err == nil {
+		t.Fatal("expected negative cursor save error")
 	}
 
 	title, body := FormatInboxItem(InboxItem{Seq: 7, Kind: "alert", Payload: map[string]any{"subject": "Disk\x00Full", "message": "95%\x00used"}})
@@ -530,5 +547,414 @@ func TestLoadCursorAndFormatInboxItem(t *testing.T) {
 	title2, body2 := FormatInboxItem(InboxItem{Seq: 8, Kind: "cron"})
 	if title2 != "HBots 通知（cron）" || body2 != "#8 cron" {
 		t.Fatalf("FormatInboxItem fallback = (%q, %q)", title2, body2)
+	}
+}
+
+func TestDaemonStateCoexistsWithLegacyEntriesAndScopes(t *testing.T) {
+	t.Parallel()
+	stateDir := filepath.Join(t.TempDir(), ".hbots")
+	statePath := filepath.Join(stateDir, "daemon-state.json")
+
+	// Seed with legacy `hbots daemon` dedup state and an unknown top-level field.
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyTS := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	seed := `{
+  "msg-legacy-1": "2026-06-01T12:00:00Z",
+  "custom_extra": {"keep": true}
+}
+`
+	if err := os.WriteFile(statePath, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		tokA = "hbots_plaintext_secret_token_alpha"
+		tokB = "hbots_plaintext_secret_token_beta"
+		url1 = "https://srv1.example.com"
+		url2 = "https://srv2.example.com"
+	)
+	scope1A := CursorScopeKey(url1, tokA)
+	scope1B := CursorScopeKey(url1, tokB)
+	scope2A := CursorScopeKey(url2, tokA)
+	if scope1A == scope1B || scope1A == scope2A || scope1B == scope2A {
+		t.Fatalf("expected distinct scope keys, got %q, %q, %q", scope1A, scope1B, scope2A)
+	}
+	if scope1A != CursorScopeKey(url1+"/", tokA) {
+		t.Fatal("trailing slash should normalize to same scope key")
+	}
+
+	if err := SaveCursor(statePath, scope1A, 42); err != nil {
+		t.Fatalf("SaveCursor scope1A: %v", err)
+	}
+	if err := SaveCursor(statePath, scope2A, 7); err != nil {
+		t.Fatalf("SaveCursor scope2A: %v", err)
+	}
+
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	if strings.Contains(string(raw), tokA) || strings.Contains(string(raw), tokB) {
+		t.Fatalf("daemon-state.json must never contain plaintext token:\n%s", raw)
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	if _, ok := top["msg-legacy-1"]; !ok {
+		t.Fatalf("legacy dedup entry overwritten:\n%s", raw)
+	}
+	if _, ok := top["custom_extra"]; !ok {
+		t.Fatalf("unknown top-level key overwritten:\n%s", raw)
+	}
+	if _, ok := top[clientCursorsKey]; !ok {
+		t.Fatalf("missing client_cursors namespace:\n%s", raw)
+	}
+
+	if got, err := LoadCursor(statePath, scope1A); err != nil || got != 42 {
+		t.Fatalf("LoadCursor(scope1A) = %d, %v; want 42", got, err)
+	}
+	if got, err := LoadCursor(statePath, scope2A); err != nil || got != 7 {
+		t.Fatalf("LoadCursor(scope2A) = %d, %v; want 7", got, err)
+	}
+	if got, err := LoadCursor(statePath, scope1B); err != nil || got != 0 {
+		t.Fatalf("LoadCursor(scope1B) = %d, %v; want 0", got, err)
+	}
+
+	// Verify legacy StateStore can still read & save alongside client_cursors without clobbering it.
+	legacyOnlyPath := filepath.Join(t.TempDir(), "legacy-coexist.json")
+	store, err := LoadState(legacyOnlyPath)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	store.Mark("msg-legacy-1", legacyTS)
+	if err := store.Save(); err != nil {
+		t.Fatalf("legacy Save 1: %v", err)
+	}
+	if err := SaveCursor(legacyOnlyPath, scope1A, 99); err != nil {
+		t.Fatalf("SaveCursor on legacy file: %v", err)
+	}
+	store2, err := LoadState(legacyOnlyPath)
+	if err != nil {
+		t.Fatalf("legacy LoadState after SaveCursor: %v", err)
+	}
+	if !store2.Has("msg-legacy-1") {
+		t.Fatal("legacy StateStore lost msg-legacy-1")
+	}
+	store2.Mark("msg-legacy-2", legacyTS.Add(time.Minute))
+	if err := store2.Save(); err != nil {
+		t.Fatalf("legacy Save 2: %v", err)
+	}
+	if got, err := LoadCursor(legacyOnlyPath, scope1A); err != nil || got != 99 {
+		t.Fatalf("client cursor lost after legacy Save: got %d err=%v, want 99", got, err)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(statePath); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("state perm = %v err=%v, want 0600", info, err)
+		}
+	}
+}
+
+func TestRenderAutostartResolvesRelativeAndSymlinkExecutable(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	realDir := filepath.Join(work, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realBin := filepath.Join(realDir, "hbots")
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantReal, err := filepath.EvalSymlinks(realBin)
+	if err != nil {
+		t.Fatalf("EvalSymlinks realBin: %v", err)
+	}
+
+	// Relative path to non-existent binary falls back to filepath.Abs.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	relMissing := filepath.Join(".", "missing-bin", "hbots")
+	wantAbsMissing, err := filepath.Abs(relMissing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resMissing, err := RenderAutostart(AutostartSpec{
+		GOOS:       "darwin",
+		HomeDir:    home,
+		Executable: relMissing,
+	})
+	if err != nil {
+		t.Fatalf("RenderAutostart relative missing: %v", err)
+	}
+	if !strings.Contains(resMissing.Content, "<string>"+xmlEscape(wantAbsMissing)+"</string>") {
+		t.Fatalf("expected absolute path %q in plist:\n%s", wantAbsMissing, resMissing.Content)
+	}
+
+	// Relative symlink resolves to real absolute executable path via EvalSymlinks.
+	linkPath := filepath.Join(work, "hbots-link")
+	if err := os.Symlink(realBin, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	origExe := executablePath
+	executablePath = func() (string, error) { return filepath.Join(".", "hbots-link"), nil }
+	t.Cleanup(func() { executablePath = origExe })
+
+	resLink, err := RenderAutostart(AutostartSpec{
+		GOOS:    "linux",
+		HomeDir: home,
+	})
+	if err != nil {
+		t.Fatalf("RenderAutostart symlink executable: %v", err)
+	}
+	if !strings.Contains(resLink.Content, "ExecStart="+wantReal+" ") {
+		t.Fatalf("expected symlink-resolved path %q in systemd unit:\n%s", wantReal, resLink.Content)
+	}
+}
+
+func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
+	t.Parallel()
+	const (
+		tokA = "hbots_tok_user_alpha_secret"
+		tokB = "hbots_tok_user_beta_secret"
+	)
+
+	var (
+		srv1CallsA atomic.Int32
+		srv1BlockA atomic.Bool
+	)
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer " + tokA:
+			srv1CallsA.Add(1)
+			msgs := []InboxItem{
+				{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "A1", "body": "srv1-a1"}},
+				{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "A2", "body": "srv1-a2"}},
+			}
+			if srv1BlockA.Load() {
+				msgs = append(msgs, InboxItem{Seq: 3, Kind: "notice", Payload: map[string]any{"title": "A3", "body": "srv1-a3"}})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output": map[string]any{"messages": msgs}})
+		default:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tokB {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{
+				"messages": []InboxItem{
+					{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "B1", "body": "srv2-b1"}},
+				},
+			},
+		})
+	}))
+	defer srv2.Close()
+
+	var credMu sync.Mutex
+	curURL, curTok := srv1.URL, tokA
+	var curErr error
+
+	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
+	sockPath := shortSocketPath(t, "cred-reload.sock")
+	notifier := &fakeNotifier{}
+	var stderr bytes.Buffer
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunService(context.Background(), ServiceOptions{
+			PullerFactory: func(sURL, tok string) InboxClient {
+				return &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok}), Token: tok}
+			},
+			CredentialResolver: func() (string, string, error) {
+				credMu.Lock()
+				defer credMu.Unlock()
+				return curURL, curTok, curErr
+			},
+			Notifier:   notifier,
+			SocketPath: sockPath,
+			StatePath:  statePath,
+			Interval:   20 * time.Millisecond,
+			Stderr:     &stderr,
+		})
+	}()
+
+	// Phase 1: User A on srv1 receives seq 1 & 2.
+	waitUntil(t, 3*time.Second, "user A cursor 2", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.Cursor == 2 && st.ServerURL == srv1.URL
+	})
+
+	// Phase 2: Simulate logout -> daemon stops polling srv1 with old token A and records error.
+	credMu.Lock()
+	curTok = ""
+	curErr = errors.New("未登录或缺少用户凭据")
+	credMu.Unlock()
+	srv1BlockA.Store(true)
+
+	waitUntil(t, 3*time.Second, "logout error recorded", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && strings.Contains(st.LastError, "未登录") && st.Cursor == 0
+	})
+	callsAfterLogout := srv1CallsA.Load()
+	time.Sleep(70 * time.Millisecond)
+	if srv1CallsA.Load() != callsAfterLogout {
+		t.Fatalf("daemon kept polling old user A after logout: before=%d after=%d", callsAfterLogout, srv1CallsA.Load())
+	}
+	for _, n := range notifier.snapshot() {
+		if strings.Contains(n.Title, "A3") {
+			t.Fatalf("daemon must not notify old user A3 while logged out: %+v", notifier.snapshot())
+		}
+	}
+
+	// Phase 3: Switch to User B on srv2 -> cursor starts at 0 in a separate bucket, so seq 1 is notified!
+	credMu.Lock()
+	curURL, curTok, curErr = srv2.URL, tokB, nil
+	credMu.Unlock()
+
+	waitUntil(t, 3*time.Second, "user B on srv2 cursor 1", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.ServerURL == srv2.URL && st.Cursor == 1 && st.LastError == ""
+	})
+
+	// Phase 4: Switch back to User A on srv1 -> resumes at cursor 2 and notifies only seq 3 (not 1 & 2).
+	credMu.Lock()
+	curURL, curTok, curErr = srv1.URL, tokA, nil
+	credMu.Unlock()
+
+	waitUntil(t, 3*time.Second, "user A resumed to cursor 3", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, "")
+		return err == nil && st.State == "running" && st.ServerURL == srv1.URL && st.Cursor == 3 && st.LastError == ""
+	})
+
+	if err := Stop(context.Background(), sockPath); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunService returned %v", err)
+	}
+
+	notes := notifier.snapshot()
+	if len(notes) != 4 {
+		t.Fatalf("expected 4 notifications (A1, A2, B1, A3), got %+v", notes)
+	}
+	wantBodies := []string{"srv1-a1", "srv1-a2", "srv2-b1", "srv1-a3"}
+	for i, want := range wantBodies {
+		if notes[i].Body != want {
+			t.Fatalf("note[%d] = %+v, want body %q", i, notes[i], want)
+		}
+	}
+
+	// Verify state file has separate buckets and zero plaintext tokens.
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if strings.Contains(string(raw), tokA) || strings.Contains(string(raw), tokB) {
+		t.Fatalf("state file leaked plaintext token:\n%s", raw)
+	}
+	if got, err := LoadCursor(statePath, CursorScopeKey(srv1.URL, tokA)); err != nil || got != 3 {
+		t.Fatalf("scope(srv1, tokA) = %d, %v; want 3", got, err)
+	}
+	if got, err := LoadCursor(statePath, CursorScopeKey(srv2.URL, tokB)); err != nil || got != 1 {
+		t.Fatalf("scope(srv2, tokB) = %d, %v; want 1", got, err)
+	}
+}
+
+func TestServiceLoadsCursorAfterInstanceLock(t *testing.T) {
+	t.Parallel()
+	sockPath := shortSocketPath(t, "lock-order.sock")
+	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
+
+	// Write corrupt JSON to statePath while another instance already holds the socket lock.
+	if err := os.WriteFile(statePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := localipc.Listen(localipc.Options{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("holder Listen: %v", err)
+	}
+	defer func() { _ = holder.Close() }()
+
+	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) { return nil, nil })
+	err = RunService(context.Background(), ServiceOptions{
+		Puller:     puller,
+		Notifier:   &fakeNotifier{},
+		SocketPath: sockPath,
+		StatePath:  statePath,
+		Interval:   time.Hour,
+		Stderr:     &bytes.Buffer{},
+	})
+	if !errors.Is(err, localipc.ErrAlreadyRunning) {
+		t.Fatalf("expected ErrAlreadyRunning before touching state file, got %v", err)
+	}
+
+	// Once lock is released, RunService acquires lock, sees corrupt state, returns error AND cleans up lock/socket.
+	if err := holder.Close(); err != nil {
+		t.Fatalf("holder Close: %v", err)
+	}
+	err = RunService(context.Background(), ServiceOptions{
+		Puller:     puller,
+		Notifier:   &fakeNotifier{},
+		SocketPath: sockPath,
+		StatePath:  statePath,
+		Interval:   time.Hour,
+		Stderr:     &bytes.Buffer{},
+	})
+	if err == nil || errors.Is(err, localipc.ErrAlreadyRunning) {
+		t.Fatalf("expected cursor parse error after acquiring lock, got %v", err)
+	}
+	if _, statErr := os.Stat(sockPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected socket cleaned up after post-lock cursor load error, got %v", statErr)
+	}
+
+	// After fixing statePath, a new instance can acquire lock cleanly and read the updated cursor.
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove corrupt state: %v", err)
+	}
+	scope := CursorScopeKey("https://example.com", "tok")
+	if err := SaveCursor(statePath, scope, 5); err != nil {
+		t.Fatalf("SaveCursor: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- RunService(context.Background(), ServiceOptions{
+			Puller:     puller,
+			Notifier:   &fakeNotifier{},
+			SocketPath: sockPath,
+			StatePath:  statePath,
+			ServerURL:  "https://example.com",
+			Token:      "tok",
+			Interval:   time.Hour,
+			Stderr:     &bytes.Buffer{},
+		})
+	}()
+	waitUntil(t, 3*time.Second, "recovered daemon running with cursor 5", func() bool {
+		st, err := Probe(context.Background(), sockPath, statePath, scope)
+		return err == nil && st.State == "running" && st.Cursor == 5
+	})
+	if err := Stop(context.Background(), sockPath); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunService returned %v", err)
 	}
 }

@@ -252,4 +252,187 @@ func TestClientDaemonInstallCommand(t *testing.T) {
 	if !strings.Contains(string(raw), "--interval") || !strings.Contains(string(raw), "20s") {
 		t.Fatalf("installed config missing interval 20s:\n%s", raw)
 	}
+
+	// Non-default relative HBOTS_CONFIG must be converted to an absolute path and written to --config.
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	relCfg := filepath.Join(".", "custom-env-config.yaml")
+	wantAbsCfg, err := filepath.Abs(relCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HBOTS_CONFIG", relCfg)
+
+	envOut, err := execute(t, "client", "daemon", "install", "--json")
+	mustExitCode(t, err, ExitOK)
+	envResp := decodeEnvelope(t, envOut)
+	var envRes daemon.AutostartResult
+	if err := json.Unmarshal(envResp.Data, &envRes); err != nil {
+		t.Fatalf("decode env install result: %v", err)
+	}
+	envRaw, err := os.ReadFile(envRes.Path)
+	if err != nil {
+		t.Fatalf("read env installed autostart file: %v", err)
+	}
+	if !strings.Contains(string(envRaw), "--config") || !strings.Contains(string(envRaw), wantAbsCfg) {
+		t.Fatalf("expected HBOTS_CONFIG absolute path %q in autostart config:\n%s", wantAbsCfg, envRaw)
+	}
+
+	// Default HBOTS_CONFIG (empty) should not emit --config.
+	t.Setenv("HBOTS_CONFIG", "")
+	defOut, err := execute(t, "client", "daemon", "install", "--json")
+	mustExitCode(t, err, ExitOK)
+	defResp := decodeEnvelope(t, defOut)
+	var defRes daemon.AutostartResult
+	if err := json.Unmarshal(defResp.Data, &defRes); err != nil {
+		t.Fatalf("decode default install result: %v", err)
+	}
+	defRaw, err := os.ReadFile(defRes.Path)
+	if err != nil {
+		t.Fatalf("read default installed autostart file: %v", err)
+	}
+	if strings.Contains(string(defRaw), "--config") {
+		t.Fatalf("default config install should not emit --config:\n%s", defRaw)
+	}
+}
+
+func TestClientDaemonReloadsCredentialsOnLogoutAndLogin(t *testing.T) {
+	clearClientEnv(t)
+
+	const tok2 = "bg_user_secret_token_second"
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/query" || r.Header.Get("Authorization") != "Bearer "+testClientToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{
+				"messages": []map[string]any{{
+					"seq":     1,
+					"kind":    "notice",
+					"payload": map[string]any{"title": "用户A消息", "body": "from-srv1"},
+					"read":    false,
+				}},
+			},
+		})
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/query" || r.Header.Get("Authorization") != "Bearer "+tok2 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": map[string]any{
+				"messages": []map[string]any{{
+					"seq":     1,
+					"kind":    "notice",
+					"payload": map[string]any{"title": "用户B消息", "body": "from-srv2"},
+					"read":    false,
+				}},
+			},
+		})
+	}))
+	defer srv2.Close()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	if err := config.Save(cfgPath, config.Config{GatewayURL: srv1.URL, AccessToken: testClientToken}); err != nil {
+		t.Fatalf("save initial config: %v", err)
+	}
+	sock := testSocketPath(t)
+	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
+
+	stub := &syncStubNotifier{}
+	orig := newClientDaemonNotifier
+	newClientDaemonNotifier = func() daemon.Notifier { return stub }
+	t.Cleanup(func() { newClientDaemonNotifier = orig })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := newRootCmd()
+	var daemonOut strings.Builder
+	root.SetOut(&daemonOut)
+	root.SetErr(&daemonOut)
+	root.SetArgs([]string{
+		"client", "daemon", "start", "--foreground",
+		"--config", cfgPath, "--socket", sock, "--state-file", statePath,
+		"--interval", "25ms",
+	})
+	done := make(chan error, 1)
+	go func() { done <- root.ExecuteContext(ctx) }()
+
+	waitStatus := func(desc string, pred func(daemon.ServiceStatus) bool) daemon.ServiceStatus {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			out, err := execute(t, "client", "daemon", "status", "--config", cfgPath, "--socket", sock, "--state-file", statePath, "--json")
+			if err == nil {
+				env := decodeEnvelope(t, out)
+				var st daemon.ServiceStatus
+				if json.Unmarshal(env.Data, &st) == nil && pred(st) {
+					return st
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+		return daemon.ServiceStatus{}
+	}
+
+	waitStatus("initial srv1 cursor=1", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && st.ServerURL == srv1.URL && st.Cursor == 1 && st.LastError == ""
+	})
+
+	// Run `hbots client logout` while daemon is running.
+	_, err := execute(t, "client", "logout", "--config", cfgPath, "--json")
+	mustExitCode(t, err, ExitOK)
+
+	waitStatus("daemon picks up logout", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && strings.Contains(st.LastError, "未登录") && st.Cursor == 0
+	})
+
+	// Run `hbots client login` with a different server and token while daemon is running.
+	_, err = execute(t, "client", "login", "--config", cfgPath, "--url", srv2.URL, "--token", tok2, "--json")
+	mustExitCode(t, err, ExitOK)
+
+	waitStatus("daemon switches to srv2 and notifies seq=1", func(st daemon.ServiceStatus) bool {
+		return st.State == "running" && st.ServerURL == srv2.URL && st.Cursor == 1 && st.LastError == ""
+	})
+
+	_, err = execute(t, "client", "daemon", "stop", "--socket", sock, "--json")
+	mustExitCode(t, err, ExitOK)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("foreground daemon returned error: %v\n%s", err, daemonOut.String())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("foreground daemon did not exit after stop")
+	}
+
+	calls := stub.snapshot()
+	if len(calls) != 2 || calls[0][1] != "from-srv1" || calls[1][1] != "from-srv2" {
+		t.Fatalf("unexpected notification sequence across credential switch: %+v", calls)
+	}
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	if strings.Contains(string(rawState), testClientToken) || strings.Contains(string(rawState), tok2) {
+		t.Fatalf("state file leaked plaintext token:\n%s", rawState)
+	}
 }

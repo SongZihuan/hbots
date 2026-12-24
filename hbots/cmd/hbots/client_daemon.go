@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -90,7 +91,9 @@ func newClientDaemonCmd(f *clientFlags) *cobra.Command {
 	cmd.AddCommand(
 		startCmd,
 		&cobra.Command{Use: "stop", Short: "通过控制 Socket 优雅停止通知守护进程", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("daemon stop", df.doStop)},
-		&cobra.Command{Use: "status", Short: "通过控制 Socket 查询通知守护进程状态与游标位置", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("daemon status", df.doStatus)},
+		&cobra.Command{Use: "status", Short: "通过控制 Socket 查询通知守护进程状态与游标位置", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("daemon status", func(c *cobra.Command, args []string) (any, string, error) {
+			return df.doStatus(c, f, args)
+		})},
 		testCmd,
 		installCmd,
 	)
@@ -131,19 +134,40 @@ func (df *clientDaemonFlags) doStart(c *cobra.Command, f *clientFlags, args []st
 		return nil, "", err
 	}
 	if foreground {
-		api := httpapi.New(httpapi.Config{BaseURL: serverURL, Token: token, Timeout: f.timeout})
-		puller := &daemon.HTTPInboxClient{API: api, Pipeline: df.pipeline, To: df.to, Token: token}
+		cfgPath := f.configPath
+		urlFlag, urlSet := f.url, flagChanged(c, "url")
+		tokFlag, tokSet := f.token, flagChanged(c, "token")
+		timeout, pipeline, to := f.timeout, df.pipeline, df.to
+		resolveCreds := func() (string, string, error) {
+			return resolveClientRuntime(cfgPath, urlFlag, urlSet, tokFlag, tokSet, true)
+		}
 		if err := daemon.RunService(c.Context(), daemon.ServiceOptions{
-			Puller: puller, Notifier: newClientDaemonNotifier(),
-			SocketPath: sock, StatePath: state, ServerURL: serverURL, Token: token,
-			Interval: df.interval, Stderr: c.ErrOrStderr(),
+			PullerFactory: func(sURL, tok string) daemon.InboxClient {
+				api := httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok, Timeout: timeout})
+				return &daemon.HTTPInboxClient{API: api, Pipeline: pipeline, To: to, Token: tok}
+			},
+			CredentialResolver: resolveCreds,
+			Notifier:           newClientDaemonNotifier(),
+			SocketPath:         sock,
+			StatePath:          state,
+			ServerURL:          serverURL,
+			Token:              token,
+			Interval:           df.interval,
+			Stderr:             c.ErrOrStderr(),
 		}); err != nil {
 			return nil, "", classifyDaemonError(err)
 		}
 		return map[string]any{"state": "stopped", "socket_path": sock}, fmt.Sprintf("通知守护进程已退出（%s）", sock), nil
 	}
+	spawnURL := ""
+	if flagChanged(c, "url") {
+		spawnURL = serverURL
+	}
 	st, err := daemon.Spawn(c.Context(), daemon.SpawnOptions{
-		ConfigPath: f.configPath, ServerURL: serverURL, Token: token, TokenSet: flagChanged(c, "token"),
+		ConfigPath: effectiveConfigOverride(f.configPath),
+		ServerURL:  spawnURL,
+		Token:      token,
+		TokenSet:   flagChanged(c, "token"),
 		SocketPath: sock, StatePath: state, Pipeline: df.pipeline, To: df.to,
 		Interval: df.interval, Timeout: f.timeout,
 	})
@@ -167,7 +191,7 @@ func (df *clientDaemonFlags) doStop(c *cobra.Command, args []string) (any, strin
 	return map[string]any{"state": "stopped", "socket_path": sock}, fmt.Sprintf("通知守护进程已停止（%s）", sock), nil
 }
 
-func (df *clientDaemonFlags) doStatus(c *cobra.Command, args []string) (any, string, error) {
+func (df *clientDaemonFlags) doStatus(c *cobra.Command, f *clientFlags, args []string) (any, string, error) {
 	if len(args) > 0 {
 		return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon status 不接受位置参数")
 	}
@@ -175,7 +199,11 @@ func (df *clientDaemonFlags) doStatus(c *cobra.Command, args []string) (any, str
 	if err != nil {
 		return nil, "", err
 	}
-	st, err := daemon.Probe(c.Context(), sock, state)
+	scopeKey := ""
+	if serverURL, token, rerr := f.resolveRuntime(c, false); rerr == nil && token != "" {
+		scopeKey = daemon.CursorScopeKey(serverURL, token)
+	}
+	st, err := daemon.Probe(c.Context(), sock, state, scopeKey)
 	if err != nil {
 		return nil, "", classifyDaemonError(err)
 	}
@@ -215,7 +243,7 @@ func (df *clientDaemonFlags) doInstall(c *cobra.Command, f *clientFlags, args []
 		return nil, "", errCLI(ExitUsage, "invalid_argument", "--interval 必须大于 0")
 	}
 	spec := daemon.AutostartSpec{
-		ConfigPath: absIfSet(f.configPath), SocketPath: absIfSet(df.socketPath),
+		ConfigPath: effectiveConfigOverride(f.configPath), SocketPath: absIfSet(df.socketPath),
 		StatePath: absIfSet(df.statePath), Pipeline: df.pipeline, To: df.to, Interval: df.interval,
 	}
 	res, err := daemon.InstallAutostart(c.Context(), spec, daemonAutostartRunner)
@@ -238,6 +266,24 @@ func classifyDaemonError(err error) error {
 	default:
 		return errCLI(ExitError, "daemon_error", err.Error())
 	}
+}
+
+func effectiveConfigOverride(explicit string) string {
+	if p := strings.TrimSpace(explicit); p != "" {
+		return absIfSet(p)
+	}
+	envPath := strings.TrimSpace(os.Getenv("HBOTS_CONFIG"))
+	if envPath == "" {
+		return ""
+	}
+	absEnv := absIfSet(envPath)
+	if home, err := os.UserHomeDir(); err == nil {
+		defPath := absIfSet(filepath.Join(home, ".hbots", "config.yaml"))
+		if filepath.Clean(absEnv) == filepath.Clean(defPath) {
+			return ""
+		}
+	}
+	return absEnv
 }
 
 func absIfSet(path string) string {

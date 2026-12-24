@@ -1,8 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +27,7 @@ import (
 
 const (
 	DefaultPipeline  = "notify.pull"
+	clientCursorsKey = "client_cursors"
 	defaultTestTitle = "HBots 测试通知"
 	defaultTestBody  = "hbots client daemon 桌面通知工作正常"
 )
@@ -93,11 +97,11 @@ func (c *HTTPInboxClient) PullUnread(ctx context.Context, sinceSeq int64) ([]Inb
 	return res.Output.Messages, nil
 }
 
-// CursorState is atomically persisted to ~/.hbots/daemon-state.json (0600).
-type CursorState struct {
-	Cursor    int64     `json:"cursor"`
-	UpdatedAt time.Time `json:"updated_at,omitzero"`
-}
+// CredentialResolver reloads the active server URL and user token before each poll.
+type CredentialResolver func() (serverURL, token string, err error)
+
+// PullerFactory builds an InboxClient for the given server URL and user token.
+type PullerFactory func(serverURL, token string) InboxClient
 
 // ServiceStatus is returned by GET /status on daemon.sock and `daemon status`.
 type ServiceStatus struct {
@@ -126,11 +130,16 @@ type TestResult struct {
 }
 
 type ServiceOptions struct {
-	Puller                                  InboxClient
-	Notifier                                Notifier
-	SocketPath, StatePath, ServerURL, Token string
-	Interval                                time.Duration
-	Stderr                                  io.Writer
+	Puller             InboxClient
+	PullerFactory      PullerFactory
+	CredentialResolver CredentialResolver
+	Notifier           Notifier
+	SocketPath         string
+	StatePath          string
+	ServerURL          string
+	Token              string
+	Interval           time.Duration
+	Stderr             io.Writer
 }
 
 type SpawnOptions struct {
@@ -147,26 +156,88 @@ func DefaultSocketPath() (string, error) {
 	return filepath.Join(home, ".hbots", "daemon.sock"), nil
 }
 
-func LoadCursor(path string) (CursorState, error) {
+// CursorScopeKey returns the SHA-256 hex bucket key for a (serverURL, token) pair.
+// Plaintext tokens are never written to daemon-state.json.
+func CursorScopeKey(serverURL, token string) string {
+	u := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	t := strings.TrimSpace(token)
+	sum := sha256.Sum256([]byte(u + "\x00" + t))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeScopeKey(scopeKey string) string {
+	if s := strings.TrimSpace(scopeKey); s != "" {
+		return s
+	}
+	return CursorScopeKey("", "")
+}
+
+func readCursorState(path string) (map[string]json.RawMessage, map[string]int64, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return CursorState{}, nil
+			return map[string]json.RawMessage{}, map[string]int64{}, nil
 		}
-		return CursorState{}, err
+		return nil, nil, err
 	}
-	var st CursorState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return CursorState{}, fmt.Errorf("解析游标状态文件失败: %w", err)
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, nil, fmt.Errorf("解析游标状态文件失败: %w", err)
 	}
-	if st.Cursor < 0 {
-		return CursorState{}, fmt.Errorf("无效的游标位置: %d", st.Cursor)
+	if root == nil {
+		return nil, nil, fmt.Errorf("解析游标状态文件失败: 状态文件必须为 JSON 对象")
 	}
-	return st, nil
+	cursors := map[string]int64{}
+	if rawCursors, ok := root[clientCursorsKey]; ok {
+		trimmed := bytes.TrimSpace(rawCursors)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, &cursors); err != nil {
+				return nil, nil, fmt.Errorf("解析游标状态文件失败: %w", err)
+			}
+			for _, v := range cursors {
+				if v < 0 {
+					return nil, nil, fmt.Errorf("无效的游标位置: %d", v)
+				}
+			}
+		}
+	}
+	return root, cursors, nil
 }
 
-func SaveCursor(path string, cursor int64) error {
-	raw, err := json.MarshalIndent(CursorState{Cursor: cursor, UpdatedAt: time.Now().UTC()}, "", "  ")
+// LoadCursor reads the saved cursor for scopeKey from daemon-state.json while
+// tolerating legacy top-level keys written by `hbots daemon`.
+func LoadCursor(path, scopeKey string) (int64, error) {
+	_, cursors, err := readCursorState(path)
+	if err != nil {
+		return 0, err
+	}
+	return cursors[normalizeScopeKey(scopeKey)], nil
+}
+
+// SaveCursor atomically updates client_cursors[scopeKey] in daemon-state.json (0600)
+// while preserving all other top-level fields (including legacy daemon dedup keys).
+func SaveCursor(path, scopeKey string, cursor int64) error {
+	if cursor < 0 {
+		return fmt.Errorf("无效的游标位置: %d", cursor)
+	}
+	scopeKey = normalizeScopeKey(scopeKey)
+	lock, err := acquireFileLock(context.Background(), path+".lock", defaultLockTimeout)
+	if err != nil {
+		return fmt.Errorf("获取状态文件锁失败: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	root, cursors, err := readCursorState(path)
+	if err != nil {
+		return err
+	}
+	cursors[scopeKey] = cursor
+	cursorsRaw, err := json.Marshal(cursors)
+	if err != nil {
+		return err
+	}
+	root[clientCursorsKey] = cursorsRaw
+	raw, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -219,7 +290,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if opts.Puller == nil {
+	if opts.Puller == nil && opts.PullerFactory == nil {
 		return fmt.Errorf("缺少 notify 收件箱拉取器")
 	}
 	if opts.Interval == 0 {
@@ -244,15 +315,16 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 			return err
 		}
 	}
-	st, err := LoadCursor(opts.StatePath)
-	if err != nil {
-		return err
-	}
 
 	var mu sync.Mutex
-	startedAt, cursor := time.Now().UTC(), st.Cursor
-	var lastPollAt time.Time
-	var lastErr string
+	startedAt := time.Now().UTC()
+	var (
+		cursor           int64
+		lastPollAt       time.Time
+		lastErr          string
+		currentServerURL = strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/")
+		currentToken     = strings.TrimSpace(opts.Token)
+	)
 
 	pollCtx, pollCancel := context.WithCancel(ctx)
 	defer pollCancel()
@@ -284,7 +356,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 				OK: true, State: "running", PID: os.Getpid(), StartedAt: startedAt,
 				LastPollAt: lastPollAt, Cursor: cursor, LastError: lastErr,
 				SocketPath: opts.SocketPath, StatePath: opts.StatePath,
-				ServerURL: opts.ServerURL, Interval: opts.Interval.String(),
+				ServerURL: currentServerURL, Interval: opts.Interval.String(),
 			}
 		},
 		OnShutdown: func(shutdownCtx context.Context) error {
@@ -300,17 +372,135 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 		return err
 	}
 
-	pollOnce := func() {
+	// Load initial cursor only after acquiring the single-instance lock so concurrent
+	// restarts never observe a stale cursor before the previous instance finishes flushing.
+	var (
+		activeScope  string
+		activePuller InboxClient
+	)
+	buildPuller := func(sURL, tok string) InboxClient {
+		if opts.PullerFactory != nil {
+			return opts.PullerFactory(sURL, tok)
+		}
+		return opts.Puller
+	}
+	if opts.CredentialResolver == nil {
+		initialScope := CursorScopeKey(currentServerURL, currentToken)
+		loaded, loadErr := LoadCursor(opts.StatePath, initialScope)
+		if loadErr != nil {
+			close(pollDone)
+			_ = ipc.Close()
+			return loadErr
+		}
+		activeScope = initialScope
+		activePuller = buildPuller(currentServerURL, currentToken)
 		mu.Lock()
-		cur := cursor
+		cursor = loaded
 		mu.Unlock()
-		items, pullErr := opts.Puller.PullUnread(pollCtx, cur)
+	} else if sURL, tok, credErr := opts.CredentialResolver(); credErr == nil {
+		sURL = strings.TrimRight(strings.TrimSpace(sURL), "/")
+		tok = strings.TrimSpace(tok)
+		if sURL != "" && tok != "" {
+			initialScope := CursorScopeKey(sURL, tok)
+			loaded, loadErr := LoadCursor(opts.StatePath, initialScope)
+			if loadErr != nil {
+				close(pollDone)
+				_ = ipc.Close()
+				return loadErr
+			}
+			activeScope = initialScope
+			activePuller = buildPuller(sURL, tok)
+			mu.Lock()
+			cursor = loaded
+			currentServerURL = sURL
+			currentToken = tok
+			mu.Unlock()
+		}
+	}
+
+	pollOnce := func() {
+		var (
+			scope  string
+			puller InboxClient
+			tok    string
+			cur    int64
+		)
+		if opts.CredentialResolver != nil {
+			sURL, resolvedTok, credErr := opts.CredentialResolver()
+			now := time.Now().UTC()
+			sURL = strings.TrimRight(strings.TrimSpace(sURL), "/")
+			resolvedTok = strings.TrimSpace(resolvedTok)
+			if credErr != nil || sURL == "" || resolvedTok == "" {
+				if pollCtx.Err() != nil {
+					return
+				}
+				mu.Lock()
+				prevTok := currentToken
+				mu.Unlock()
+				var msg string
+				switch {
+				case credErr != nil:
+					msg = redactToken(redactToken(credErr.Error(), resolvedTok), prevTok)
+				case resolvedTok == "":
+					msg = "未登录或缺少用户凭据：请先运行 hbots client login"
+				default:
+					msg = "缺少服务端地址：请先运行 hbots client login"
+				}
+				activeScope = ""
+				activePuller = nil
+				mu.Lock()
+				lastPollAt, lastErr = now, msg
+				currentServerURL, currentToken, cursor = sURL, "", 0
+				mu.Unlock()
+				_, _ = fmt.Fprintf(opts.Stderr, "daemon: 凭据加载失败: %s\n", msg)
+				return
+			}
+			scope = CursorScopeKey(sURL, resolvedTok)
+			if scope != activeScope || activePuller == nil {
+				loaded, loadErr := LoadCursor(opts.StatePath, scope)
+				if loadErr != nil {
+					if pollCtx.Err() != nil {
+						return
+					}
+					msg := fmt.Sprintf("读取游标失败: %v", loadErr)
+					activeScope = ""
+					activePuller = nil
+					mu.Lock()
+					lastPollAt, lastErr = now, msg
+					currentServerURL, currentToken, cursor = sURL, resolvedTok, 0
+					mu.Unlock()
+					_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", msg)
+					return
+				}
+				activeScope = scope
+				activePuller = buildPuller(sURL, resolvedTok)
+				cur = loaded
+				mu.Lock()
+				currentServerURL, currentToken, cursor = sURL, resolvedTok, loaded
+				mu.Unlock()
+			} else {
+				mu.Lock()
+				cur = cursor
+				mu.Unlock()
+			}
+			puller = activePuller
+			tok = resolvedTok
+		} else {
+			scope = activeScope
+			puller = activePuller
+			mu.Lock()
+			cur = cursor
+			tok = currentToken
+			mu.Unlock()
+		}
+
+		items, pullErr := puller.PullUnread(pollCtx, cur)
 		now := time.Now().UTC()
 		if pullErr != nil {
 			if pollCtx.Err() != nil {
 				return
 			}
-			msg := redactToken(pullErr.Error(), opts.Token)
+			msg := redactToken(pullErr.Error(), tok)
 			mu.Lock()
 			lastPollAt, lastErr = now, msg
 			mu.Unlock()
@@ -341,7 +531,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", roundErr)
 				break // 先弹成功再落游标，失败时停止本轮等待下次重试
 			}
-			if err := SaveCursor(opts.StatePath, item.Seq); err != nil {
+			if err := SaveCursor(opts.StatePath, scope, item.Seq); err != nil {
 				roundErr = fmt.Sprintf("写入游标失败 (seq=%d): %v", item.Seq, err)
 				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", roundErr)
 				break
@@ -374,14 +564,14 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	return ipc.Serve(ctx)
 }
 
-func Probe(ctx context.Context, socketPath, statePath string) (ServiceStatus, error) {
+func Probe(ctx context.Context, socketPath, statePath, scopeKey string) (ServiceStatus, error) {
 	var st ServiceStatus
 	err := localipc.NewClient(socketPath, 0).DoJSON(ctx, http.MethodGet, "/status", nil, &st)
 	if errors.Is(err, localipc.ErrNotRunning) {
 		var cur int64
 		if statePath != "" {
-			if saved, serr := LoadCursor(statePath); serr == nil {
-				cur = saved.Cursor
+			if saved, serr := LoadCursor(statePath, scopeKey); serr == nil {
+				cur = saved
 			}
 		}
 		return ServiceStatus{State: "stopped", SocketPath: socketPath, StatePath: statePath, Cursor: cur}, nil
@@ -401,7 +591,7 @@ func Stop(ctx context.Context, socketPath string) error {
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := Probe(ctx, socketPath, ""); err == nil && st.State == "stopped" {
+		if st, err := Probe(ctx, socketPath, "", ""); err == nil && st.State == "stopped" {
 			return nil
 		}
 		select {
@@ -423,7 +613,7 @@ func Spawn(ctx context.Context, opts SpawnOptions) (ServiceStatus, error) {
 		ctx = context.Background()
 	}
 	sock, state := absPath(opts.SocketPath), absPath(opts.StatePath)
-	if st, err := Probe(ctx, sock, state); err == nil && st.State == "running" {
+	if st, err := Probe(ctx, sock, state, ""); err == nil && st.State == "running" {
 		return ServiceStatus{}, fmt.Errorf("%w: %s", localipc.ErrAlreadyRunning, sock)
 	}
 	exe, err := executablePath()
@@ -480,7 +670,7 @@ func Spawn(ctx context.Context, opts SpawnOptions) (ServiceStatus, error) {
 	go func() { waitErr <- cmd.Wait() }()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := Probe(ctx, sock, state); err == nil && st.State == "running" && st.PID == cmd.Process.Pid {
+		if st, err := Probe(ctx, sock, state, ""); err == nil && st.State == "running" && st.PID == cmd.Process.Pid {
 			return st, nil
 		}
 		select {
@@ -501,7 +691,7 @@ func Spawn(ctx context.Context, opts SpawnOptions) (ServiceStatus, error) {
 
 func stopSpawned(sock string, cmd *exec.Cmd, waitErr <-chan error) {
 	if cmd.Process != nil {
-		if st, err := Probe(context.Background(), sock, ""); err == nil && st.PID == cmd.Process.Pid {
+		if st, err := Probe(context.Background(), sock, "", ""); err == nil && st.PID == cmd.Process.Pid {
 			_ = Stop(context.Background(), sock)
 		}
 		_ = cmd.Process.Kill()
