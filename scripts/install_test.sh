@@ -1,0 +1,276 @@
+#!/bin/sh
+# hbots 安装脚本离线回归测试（POSIX sh 兼容）
+
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+INSTALL_SH="${SCRIPT_DIR}/install.sh"
+INSTALL_PS1="${SCRIPT_DIR}/install.ps1"
+SELF_SH="${SCRIPT_DIR}/install_test.sh"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+TEST_TMP=""
+SERVER_PID=""
+
+cleanup() {
+	if [ -n "${SERVER_PID:-}" ]; then
+		kill "$SERVER_PID" >/dev/null 2>&1 || true
+		wait "$SERVER_PID" >/dev/null 2>&1 || true
+	fi
+	if [ -n "${TEST_TMP:-}" ] && [ -d "$TEST_TMP" ]; then
+		rm -rf "$TEST_TMP" >/dev/null 2>&1 || true
+	fi
+}
+
+pass() {
+	PASS_COUNT=$((PASS_COUNT + 1))
+	printf '[PASS] %s\n' "$1"
+}
+
+fail() {
+	FAIL_COUNT=$((FAIL_COUNT + 1))
+	printf '[FAIL] %s\n' "$1" >&2
+	if [ "$#" -ge 2 ]; then
+		printf '       %s\n' "$2" >&2
+	fi
+}
+
+skip() {
+	SKIP_COUNT=$((SKIP_COUNT + 1))
+	printf '[SKIP] %s\n' "$1"
+}
+
+detect_os() {
+	case "$(uname -s)" in
+		Darwin) printf 'darwin' ;;
+		Linux)  printf 'linux' ;;
+		*)      printf 'unsupported' ;;
+	esac
+}
+
+detect_arch() {
+	case "$(uname -m)" in
+		x86_64|amd64)  printf 'amd64' ;;
+		arm64|aarch64) printf 'arm64' ;;
+		*)             printf 'unsupported' ;;
+	esac
+}
+
+sha256_file() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{ print $1 }'
+	else
+		shasum -a 256 "$1" | awk '{ print $1 }'
+	fi
+}
+
+start_server() {
+	_root="$1"
+	if ! command -v python3 >/dev/null 2>&1; then
+		BASE_URL="file://${_root}"
+		return 0
+	fi
+	_port_file="${TEST_TMP}/server.port"
+	python3 - "$_root" "$_port_file" <<'PY' >/dev/null 2>&1 &
+import functools, http.server, os, socketserver, sys
+root, port_file = sys.argv[1], sys.argv[2]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+class QuietServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    def handle_error(self, request, client_address):
+        pass
+httpd = QuietServer(("127.0.0.1", 0), handler)
+port = httpd.server_address[1]
+with open(port_file + ".tmp", "w", encoding="utf-8") as f:
+    f.write(str(port))
+os.replace(port_file + ".tmp", port_file)
+httpd.serve_forever()
+PY
+	SERVER_PID="$!"
+	_i=0
+	while [ ! -s "$_port_file" ] && [ "$_i" -lt 50 ]; do
+		sleep 0.1
+		_i=$((_i + 1))
+	done
+	if [ ! -s "$_port_file" ]; then
+		fail "启动本地 HTTP 服务失败"
+		exit 1
+	fi
+	_port="$(cat "$_port_file")"
+	BASE_URL="http://127.0.0.1:${_port}"
+}
+
+build_fixtures() {
+	_os="$1"
+	_arch="$2"
+	ARCHIVE_NAME="hbots_0.1.0_${_os}_${_arch}.tar.gz"
+	WWW_DIR="${TEST_TMP}/www"
+	PKG_DIR="${TEST_TMP}/pkg"
+	mkdir -p "$PKG_DIR" "${WWW_DIR}/v0.1.0" \
+		"${WWW_DIR}/tampered-archive/v0.1.0" \
+		"${WWW_DIR}/tampered-checksum/v0.1.0" \
+		"${WWW_DIR}/missing-entry/v0.1.0"
+
+	cat >"${PKG_DIR}/hbots" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "version" ]; then
+	echo "0.1.0"
+	exit 0
+fi
+echo "mock hbots"
+EOF
+	chmod 0755 "${PKG_DIR}/hbots"
+	printf '# hbots mock\n' >"${PKG_DIR}/README.md"
+
+	tar -czf "${WWW_DIR}/v0.1.0/${ARCHIVE_NAME}" -C "$PKG_DIR" hbots README.md
+	REAL_HASH="$(sha256_file "${WWW_DIR}/v0.1.0/${ARCHIVE_NAME}")"
+	printf '%s  %s\n' "$REAL_HASH" "$ARCHIVE_NAME" >"${WWW_DIR}/v0.1.0/checksums.txt"
+	printf 'v0.1.0\n' >"${WWW_DIR}/latest"
+
+	# 篡改归档：归档内容与 checksums.txt 不一致
+	cp "${WWW_DIR}/v0.1.0/checksums.txt" "${WWW_DIR}/tampered-archive/v0.1.0/checksums.txt"
+	cp "${WWW_DIR}/v0.1.0/${ARCHIVE_NAME}" "${WWW_DIR}/tampered-archive/v0.1.0/${ARCHIVE_NAME}"
+	printf 'tampered' >>"${WWW_DIR}/tampered-archive/v0.1.0/${ARCHIVE_NAME}"
+
+	# 篡改校验和：checksums.txt 哈希被修改
+	cp "${WWW_DIR}/v0.1.0/${ARCHIVE_NAME}" "${WWW_DIR}/tampered-checksum/v0.1.0/${ARCHIVE_NAME}"
+	printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$ARCHIVE_NAME" \
+		>"${WWW_DIR}/tampered-checksum/v0.1.0/checksums.txt"
+
+	# 缺失对应条目
+	cp "${WWW_DIR}/v0.1.0/${ARCHIVE_NAME}" "${WWW_DIR}/missing-entry/v0.1.0/${ARCHIVE_NAME}"
+	printf '%s  other_file.tar.gz\n' "$REAL_HASH" >"${WWW_DIR}/missing-entry/v0.1.0/checksums.txt"
+}
+
+check_syntax() {
+	if sh -n "$INSTALL_SH"; then
+		pass "sh -n install.sh"
+	else
+		fail "sh -n install.sh"
+	fi
+	if sh -n "$SELF_SH"; then
+		pass "sh -n install_test.sh"
+	else
+		fail "sh -n install_test.sh"
+	fi
+	if command -v pwsh >/dev/null 2>&1; then
+		if pwsh -NoProfile -NonInteractive -Command "\$e=\$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$INSTALL_PS1', [ref]\$null, [ref]\$e); if (\$e.Count -gt 0) { \$e | ForEach-Object { Write-Error \$_.Message }; exit 1 }"; then
+			pass "pwsh 语法检查 install.ps1"
+		else
+			fail "pwsh 语法检查 install.ps1"
+		fi
+	else
+		skip "pwsh 不可用，跳过 install.ps1 语法解析检查"
+	fi
+}
+
+run_case_help_and_unknown() {
+	if sh "$INSTALL_SH" --help >"${TEST_TMP}/help.out" 2>&1 && grep -q '用法' "${TEST_TMP}/help.out"; then
+		pass "--help 退出 0 并输出中文用法"
+	else
+		fail "--help 行为不符合预期"
+	fi
+	if sh "$INSTALL_SH" --unknown-flag >"${TEST_TMP}/unk.out" 2>&1; then
+		fail "未知参数应返回非 0"
+	else
+		pass "未知参数返回非 0"
+	fi
+}
+
+run_case_install_ok() {
+	_name="$1"
+	_ver="$2"
+	_dir="$3"
+	if ! sh "$INSTALL_SH" --version "$_ver" --base-url "$BASE_URL" --install-dir "$_dir" >"${TEST_TMP}/ok.out" 2>&1; then
+		fail "$_name" "$(cat "${TEST_TMP}/ok.out")"
+		return
+	fi
+	_bin="${_dir}/hbots"
+	if [ ! -x "$_bin" ]; then
+		fail "$_name" "安装文件不存在或不可执行：${_bin}"
+		return
+	fi
+	_mode="$(ls -l "$_bin" | awk '{ print substr($1, 1, 10) }')"
+	if [ "$_mode" != "-rwxr-xr-x" ]; then
+		fail "$_name" "文件权限非 0755：${_mode}"
+		return
+	fi
+	_out="$("$_bin" version)"
+	if [ "$_out" != "0.1.0" ]; then
+		fail "$_name" "hbots version 输出错误：${_out}"
+		return
+	fi
+	pass "$_name"
+}
+
+run_case_fail_clean() {
+	_name="$1"
+	_base="$2"
+	_dir="$3"
+	if sh "$INSTALL_SH" --version v0.1.0 --base-url "$_base" --install-dir "$_dir" >"${TEST_TMP}/fail.out" 2>&1; then
+		fail "$_name" "预期失败但返回 0"
+		return
+	fi
+	if [ -e "$_dir" ]; then
+		fail "$_name" "失败时不应创建目标目录：${_dir}"
+		return
+	fi
+	pass "$_name"
+}
+
+run_case_fail_preserve_existing() {
+	_dir="${TEST_TMP}/existing-bin"
+	mkdir -p "$_dir"
+	printf '#!/bin/sh\necho old-version\n' >"${_dir}/hbots"
+	chmod 0755 "${_dir}/hbots"
+
+	if sh "$INSTALL_SH" --version v0.1.0 --base-url "${BASE_URL}/tampered-checksum" --install-dir "$_dir" >"${TEST_TMP}/old.out" 2>&1; then
+		fail "篡改校验和应失败且保留旧文件" "预期失败但返回 0"
+		return
+	fi
+	_out="$("${_dir}/hbots")"
+	if [ "$_out" != "old-version" ]; then
+		fail "篡改校验和应失败且保留旧文件" "旧文件被破坏：${_out}"
+		return
+	fi
+	_leftover="$(ls -A "$_dir")"
+	if [ "$_leftover" != "hbots" ]; then
+		fail "篡改校验和应失败且保留旧文件" "目录出现残留文件：${_leftover}"
+		return
+	fi
+	pass "篡改校验和失败且保留已有旧文件无残留"
+}
+
+main() {
+	OS="$(detect_os)"
+	ARCH="$(detect_arch)"
+	if [ "$OS" = "unsupported" ] || [ "$ARCH" = "unsupported" ]; then
+		skip "当前平台不支持运行 install.sh 回归测试"
+		exit 0
+	fi
+
+	trap cleanup EXIT HUP INT TERM
+	TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hbots-install-test.XXXXXX")"
+
+	check_syntax
+	build_fixtures "$OS" "$ARCH"
+	start_server "$WWW_DIR"
+
+	run_case_help_and_unknown
+	run_case_install_ok "正常安装（--version v0.1.0，权限 755）" "v0.1.0" "${TEST_TMP}/install-v"
+	run_case_install_ok "正常安装（--version 0.1.0 无前导 v）" "0.1.0" "${TEST_TMP}/install-nov"
+	run_case_install_ok "正常安装（latest + --base-url）" "latest" "${TEST_TMP}/install-latest"
+	run_case_fail_clean "篡改归档失败且不创建目标目录" "${BASE_URL}/tampered-archive" "${TEST_TMP}/bad-archive-dir"
+	run_case_fail_preserve_existing
+	run_case_fail_clean "checksums.txt 缺少条目失败且不创建目标目录" "${BASE_URL}/missing-entry" "${TEST_TMP}/missing-entry-dir"
+
+	printf '\n汇总：通过 %d，失败 %d，跳过 %d\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+	if [ "$FAIL_COUNT" -ne 0 ]; then
+		exit 1
+	fi
+}
+
+main "$@"
