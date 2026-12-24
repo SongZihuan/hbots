@@ -39,8 +39,12 @@ func newRootCmd() *cobra.Command {
 		Use:           "hbots",
 		Short:         "HBots — 面向人与 AI 协同的命令行与审批工作台",
 		Version:       version,
+		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return launchBareTUI(cmd)
+		},
 	}
 
 	root.AddCommand(
