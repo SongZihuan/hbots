@@ -30,7 +30,7 @@ func TestHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, want := range []string{"hbots", "version", "server", "user", "secret", "pipeline", "validate", "client", "tui", "daemon", "help"} {
+	for _, want := range []string{"hbots", "version", "server", "ops", "user", "secret", "pipeline", "validate", "client", "tui", "daemon", "help"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("--help output missing %q:\n%s", want, out)
 		}
