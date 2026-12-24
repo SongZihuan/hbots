@@ -641,3 +641,137 @@ func TestDynamicRegisterSelfUnregisterAndTriggerToken(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 }
+
+func TestDynamicJobPersistsAcrossRestartAndDeletesOnUnregister(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cron.db")
+	staticSpec := cron.JobSpec{
+		Name:      "static-heartbeat",
+		Interval:  30 * time.Millisecond,
+		Immediate: true,
+		Payload:   map[string]any{"kind": "static"},
+	}
+
+	// 1. First lifecycle: register two dynamic jobs alongside one static job, then unregister one dynamic job.
+	var firstDynKeep, firstDynDrop atomic.Int32
+	svc1, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{staticSpec},
+		Runner: func(_ context.Context, job cron.JobSpec) error {
+			switch job.Name {
+			case "dyn-keep":
+				firstDynKeep.Add(1)
+			case "dyn-drop":
+				firstDynDrop.Add(1)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("svc1 New: %v", err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- svc1.Run(ctx1) }()
+
+	if err := svc1.Register(cron.JobSpec{
+		Name:      "dyn-keep",
+		Interval:  25 * time.Millisecond,
+		Immediate: true,
+		Payload:   map[string]any{"pipeline": "github.pr.poll", "repo": "acme/demo"},
+	}); err != nil {
+		t.Fatalf("Register dyn-keep: %v", err)
+	}
+	if err := svc1.Register(cron.JobSpec{
+		Name:      "dyn-drop",
+		Interval:  25 * time.Millisecond,
+		Immediate: true,
+		Payload:   map[string]any{"pipeline": "github.pr.poll", "repo": "acme/drop"},
+	}); err != nil {
+		t.Fatalf("Register dyn-drop: %v", err)
+	}
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return firstDynKeep.Load() >= 1 && firstDynDrop.Load() >= 1
+	})
+	if err := svc1.Unregister("dyn-drop"); err != nil {
+		t.Fatalf("Unregister dyn-drop: %v", err)
+	}
+	cancel1()
+	if err := <-done1; err != nil {
+		t.Fatalf("svc1 Run: %v", err)
+	}
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("svc1 Close: %v", err)
+	}
+
+	// 2. Restart with the same SQLite DB: dyn-keep must be restored and fire with its payload; dyn-drop must NOT be restored.
+	var secondStatic, secondDynKeep, secondDynDrop atomic.Int32
+	var gotRepo atomic.Value
+	svc2, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{staticSpec},
+		Runner: func(_ context.Context, job cron.JobSpec) error {
+			switch job.Name {
+			case "static-heartbeat":
+				secondStatic.Add(1)
+			case "dyn-keep":
+				if repo, ok := job.Payload["repo"].(string); ok {
+					gotRepo.Store(repo)
+				}
+				secondDynKeep.Add(1)
+			case "dyn-drop":
+				secondDynDrop.Add(1)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("svc2 New: %v", err)
+	}
+	if jobStatus(svc2, "dyn-keep").Name != "dyn-keep" {
+		t.Fatalf("expected dyn-keep to be restored in Status after restart, got %+v", svc2.Status())
+	}
+	if jobStatus(svc2, "dyn-drop").Name != "" {
+		t.Fatalf("expected unregistered dyn-drop to stay absent after restart, got %+v", svc2.Status())
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- svc2.Run(ctx2) }()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return secondStatic.Load() >= 1 && secondDynKeep.Load() >= 2
+	})
+	if gotRepo.Load() != "acme/demo" {
+		t.Fatalf("restored dyn-keep payload repo = %v, want acme/demo", gotRepo.Load())
+	}
+	if secondDynDrop.Load() != 0 {
+		t.Fatalf("unregistered dyn-drop fired %d times after restart", secondDynDrop.Load())
+	}
+
+	// 3. Unregister dyn-keep, restart again, and verify it no longer restores.
+	if err := svc2.Unregister("dyn-keep"); err != nil {
+		t.Fatalf("svc2 Unregister dyn-keep: %v", err)
+	}
+	cancel2()
+	if err := <-done2; err != nil {
+		t.Fatalf("svc2 Run: %v", err)
+	}
+	if err := svc2.Close(); err != nil {
+		t.Fatalf("svc2 Close: %v", err)
+	}
+
+	svc3, err := cron.New(cron.Config{
+		DBPath: path,
+		Jobs:   []cron.JobSpec{staticSpec},
+		Runner: func(context.Context, cron.JobSpec) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("svc3 New: %v", err)
+	}
+	t.Cleanup(func() { _ = svc3.Close() })
+	if jobStatus(svc3, "dyn-keep").Name != "" {
+		t.Fatalf("expected unregistered dyn-keep not to restore after second restart, got %+v", svc3.Status())
+	}
+}

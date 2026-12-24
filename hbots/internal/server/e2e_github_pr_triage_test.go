@@ -144,6 +144,7 @@ httpclient:
         - %q
       path_prefixes:
         - /repos
+        - /graphql
 server:
   http:
     addr: %q
@@ -259,7 +260,7 @@ server:
 		NotifyTo: "role:admin",
 	}
 
-	// --- Branch 1: Checks fail & unresolved review comments -> bundled return to Bot ---
+	// --- Branch 1: Checks fail & unresolved review threads -> bundled return to Bot ---
 	t.Run("branch1_failed_checks_and_unresolved_comments_returned", func(t *testing.T) {
 		gh.setPR(testRepo, 101, &mockPR{
 			Number:  101,
@@ -275,9 +276,23 @@ server:
 					{Name: "build", Status: "completed", Conclusion: "success", Summary: "ok"},
 				},
 			},
-			Comments: []mockComment{
-				{ID: 11, Path: "parser.go", Line: 42, Author: "reviewer-a", Body: "Please handle empty input", Resolved: false},
-				{ID: 12, Path: "parser.go", Line: 10, Author: "reviewer-a", Body: "Already fixed", Resolved: true},
+			ReviewThreads: []mockReviewThread{
+				{
+					ID:         "PRRT_unresolved_11",
+					IsResolved: false,
+					IsOutdated: false,
+					Path:       "parser.go",
+					Line:       42,
+					Comments:   []mockThreadComment{{Author: "reviewer-a", Body: "Please handle empty input"}},
+				},
+				{
+					ID:         "PRRT_resolved_12",
+					IsResolved: true,
+					IsOutdated: false,
+					Path:       "parser.go",
+					Line:       10,
+					Comments:   []mockThreadComment{{Author: "reviewer-a", Body: "Already fixed"}},
+				},
 			},
 			Reviews: []mockReview{
 				{ID: 21, Author: "reviewer-b", State: "CHANGES_REQUESTED", Body: "Add regression test"},
@@ -316,15 +331,28 @@ server:
 		}
 	})
 
-	// --- Branch 2: Low-risk small change all green -> automatic Merge & receipt ---
+	// --- Branch 2: Low-risk small change all green (with historical resolved thread + transient API error) -> automatic Merge & receipt ---
 	t.Run("branch2_low_risk_auto_merge", func(t *testing.T) {
 		gh.setPR(testRepo, 102, &mockPR{
 			Number:  102,
 			Title:   "docs: update quickstart",
 			HeadSHA: "sha-low-102",
+			// Inject one transient HTTP 500 on GET /pulls/102 after checks complete to verify
+			// polling is NOT unregistered before triage succeeds.
+			FailPRGetRemaining: 1,
 			CheckPolls: [][]mockCheckRun{
 				{{Name: "ci", Status: "queued", Conclusion: ""}},
 				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "all green"}},
+			},
+			ReviewThreads: []mockReviewThread{
+				{
+					ID:         "PRRT_hist_resolved_102",
+					IsResolved: true,
+					IsOutdated: true,
+					Path:       "docs/quickstart.md",
+					Line:       5,
+					Comments:   []mockThreadComment{{Author: "reviewer-a", Body: "Fixed typo in previous commit"}},
+				},
 			},
 			Files: []mockFile{
 				{Filename: "docs/quickstart.md", Additions: 12, Deletions: 4, Changes: 16},
@@ -349,6 +377,9 @@ server:
 		merges := gh.mergeCalls(testRepo, 102)
 		if len(merges) != 1 || merges[0] != "sha-low-102" {
 			t.Fatalf("merge calls for PR #102 = %#v, want [sha-low-102]", merges)
+		}
+		if gh.prGetCount(testRepo, 102) < 2 {
+			t.Fatalf("expected cron retry after transient GET /pulls/102 failure, got %d requests", gh.prGetCount(testRepo, 102))
 		}
 	})
 
@@ -376,9 +407,9 @@ server:
 			"poll_interval":        "40ms",
 		})
 
-		// Wait until pending approval ticket exists and async workflow has parked on ticket.approved.
+		// Wait until pending approval ticket exists and async workflow has parked on ticket.decided.
 		ticket := waitPendingTicketForPR(t, workbenchAPI, 103)
-		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.approved", ticket.ID)
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", ticket.ID)
 		if got := gh.mergeCalls(testRepo, 103); len(got) != 0 {
 			t.Fatalf("high-risk PR must not merge before approval, got %#v", got)
 		}
@@ -457,7 +488,7 @@ server:
 
 		ticket := waitPendingTicketForPR(t, workbenchAPI, 104)
 		waitAdminInboxMessage(t, workbenchAPI, "pr.triage.approval_required", 104)
-		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.approved", ticket.ID)
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", ticket.ID)
 
 		// Simulate force-push / new commit arriving on GitHub BEFORE admin clicks approve!
 		gh.updateHeadSHA(testRepo, 104, "sha-drift-new")
@@ -485,6 +516,207 @@ server:
 		// Admin role inbox also receives the drift rejection alert.
 		waitAdminInboxMessage(t, workbenchAPI, "pr.triage.merge_rejected", 104)
 	})
+
+	// --- Branch 3c: High-risk PR rejected via TUI -> approval_merge wakes immediately, no merge, receipt delivered ---
+	t.Run("branch3c_high_risk_tui_reject_wakes_immediately", func(t *testing.T) {
+		gh.setPR(testRepo, 105, &mockPR{
+			Number:  105,
+			Title:   "chore(secret): rotate signing key",
+			HeadSHA: "sha-reject-105",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: []mockFile{
+				{Filename: "secret/keys.go", Additions: 18, Deletions: 4, Changes: 22},
+			},
+		})
+
+		botMCP.callTool(t, "cmd", "github.pr.submit", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            105,
+			"head_sha":             "sha-reject-105",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 200,
+			"sensitive_paths":      []string{"secret/"},
+			"approval_timeout":     "24h",
+			"poll_interval":        "40ms",
+		})
+
+		ticket := waitPendingTicketForPR(t, workbenchAPI, 105)
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", ticket.ID)
+
+		// Drive real tui.WorkbenchModel to reject via 'x' -> reason -> Enter.
+		model := tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{
+			ServerURL: execBase,
+			API:       workbenchAPI,
+		})
+		model = runTeaCmds(t, model, model.Init())
+		nextModel, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+		model = runTeaCmds(t, nextModel.(tui.WorkbenchModel), cmd)
+		if !strings.Contains(model.View(), "驳回工单 "+ticket.ID) {
+			t.Fatalf("expected TUI reject reason prompt, got:\n%s", model.View())
+		}
+		for _, r := range "needs security review" {
+			nextModel, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			model = runTeaCmds(t, nextModel.(tui.WorkbenchModel), cmd)
+		}
+		nextModel, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		model = runTeaCmds(t, nextModel.(tui.WorkbenchModel), cmd)
+		if !strings.Contains(model.View(), "已驳回工单 "+ticket.ID) {
+			t.Fatalf("expected TUI rejected notice for %s, got:\n%s", ticket.ID, model.View())
+		}
+
+		// Bot must receive approval_rejected receipt immediately (not waiting 24h timeout).
+		msg := waitBotInboxMessage(t, botMCP, "pr.triage.approval_rejected", 105, testGitHubToken)
+		payload, _ := msg["payload"].(map[string]any)
+		if payload["ticket_id"] != ticket.ID || payload["head_sha"] != "sha-reject-105" || payload["reason"] != "needs security review" {
+			t.Fatalf("unexpected rejection receipt payload: %#v", payload)
+		}
+		// Verify approval_merge workflow actually exited and released its event watch immediately.
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", ticket.ID)
+		waitForApprovalMergeCompleted(t, cfg.Kernel.DBPath, "sha-reject-105")
+		if got := gh.mergeCalls(testRepo, 105); len(got) != 0 {
+			t.Fatalf("rejected PR MUST NOT be merged, got merge calls: %#v", got)
+		}
+	})
+
+	// --- Branch 4a: Multi-page check-runs, GraphQL reviewThreads & reviews -> page-2 items detected ---
+	t.Run("branch4a_pagination_checks_and_review_threads", func(t *testing.T) {
+		reviews := make([]mockReview, 0, 101)
+		for i := 1; i <= 100; i++ {
+			reviews = append(reviews, mockReview{
+				ID:     1000 + i,
+				Author: fmt.Sprintf("commenter-%03d", i),
+				State:  "COMMENTED",
+				Body:   "nit",
+			})
+		}
+		// 101st review is on page 2 (per_page=100) and requests changes!
+		reviews = append(reviews, mockReview{
+			ID:     2001,
+			Author: "reviewer-page2",
+			State:  "CHANGES_REQUESTED",
+			Body:   "page 2 change request",
+		})
+		gh.setPR(testRepo, 106, &mockPR{
+			Number:         106,
+			Title:          "feat: large check matrix",
+			HeadSHA:        "sha-paged-106",
+			CheckPageSize:  2,
+			ThreadPageSize: 1,
+			CheckPolls: [][]mockCheckRun{
+				{
+					{Name: "check-p1-a", Status: "completed", Conclusion: "success", Summary: "ok"},
+					{Name: "check-p1-b", Status: "completed", Conclusion: "success", Summary: "ok"},
+					// Page 2 has the failing check-run!
+					{Name: "check-p2-fail", Status: "completed", Conclusion: "failure", Summary: "page 2 failure"},
+				},
+			},
+			ReviewThreads: []mockReviewThread{
+				// Page 1 thread is already resolved.
+				{
+					ID:         "PRRT_p1_resolved",
+					IsResolved: true,
+					IsOutdated: false,
+					Path:       "a.go",
+					Line:       1,
+					Comments:   []mockThreadComment{{Author: "reviewer-a", Body: "done"}},
+				},
+				// Page 2 thread is unresolved!
+				{
+					ID:         "PRRT_p2_unresolved",
+					IsResolved: false,
+					IsOutdated: false,
+					Path:       "b.go",
+					Line:       99,
+					Comments:   []mockThreadComment{{Author: "reviewer-b", Body: "page 2 unresolved issue"}},
+				},
+			},
+			Reviews: reviews,
+			Files: []mockFile{
+				{Filename: "b.go", Additions: 5, Deletions: 1, Changes: 6},
+			},
+		})
+
+		botMCP.callTool(t, "cmd", "github.pr.submit", map[string]any{
+			"repo":          testRepo,
+			"pr_number":     106,
+			"head_sha":      "sha-paged-106",
+			"api_base_url":  gh.server.URL,
+			"poll_interval": "40ms",
+		})
+
+		msg := waitBotInboxMessage(t, botMCP, "pr.triage.returned", 106, testGitHubToken)
+		payload, _ := msg["payload"].(map[string]any)
+		failedChecks, _ := payload["failed_checks"].([]any)
+		unresolved, _ := payload["unresolved_comments"].([]any)
+		if len(failedChecks) != 1 || failedChecks[0].(map[string]any)["name"] != "check-p2-fail" {
+			t.Fatalf("failed_checks = %#v, want page-2 check-p2-fail", failedChecks)
+		}
+		if len(unresolved) != 2 ||
+			unresolved[0].(map[string]any)["id"] != "PRRT_p2_unresolved" ||
+			unresolved[1].(map[string]any)["author"] != "reviewer-page2" {
+			t.Fatalf("unresolved_comments = %#v, want page-2 PRRT_p2_unresolved + page-2 review", unresolved)
+		}
+		if got := gh.mergeCalls(testRepo, 106); len(got) != 0 {
+			t.Fatalf("expected zero merge calls for PR #106, got %#v", got)
+		}
+	})
+
+	// --- Branch 4b: Multi-page changed files (101 files, sensitive path only on page 2) -> requires approval ---
+	t.Run("branch4b_pagination_sensitive_file_on_page2", func(t *testing.T) {
+		files := make([]mockFile, 0, 101)
+		for i := 1; i <= 100; i++ {
+			files = append(files, mockFile{
+				Filename:  fmt.Sprintf("docs/note-%03d.md", i),
+				Additions: 1,
+				Deletions: 0,
+				Changes:   1,
+			})
+		}
+		// 101st file is on page 2 (per_page=100) and touches a sensitive path!
+		files = append(files, mockFile{
+			Filename:  "auth/page2_guard.go",
+			Additions: 1,
+			Deletions: 0,
+			Changes:   1,
+		})
+
+		gh.setPR(testRepo, 107, &mockPR{
+			Number:  107,
+			Title:   "docs: bulk notes plus auth guard on page 2",
+			HeadSHA: "sha-paged-files-107",
+			CheckPolls: [][]mockCheckRun{
+				{{Name: "ci", Status: "completed", Conclusion: "success", Summary: "green"}},
+			},
+			Files: files,
+		})
+
+		botMCP.callTool(t, "cmd", "github.pr.submit", map[string]any{
+			"repo":                 testRepo,
+			"pr_number":            107,
+			"head_sha":             "sha-paged-files-107",
+			"api_base_url":         gh.server.URL,
+			"max_auto_merge_lines": 500,
+			"sensitive_paths":      []string{"auth/"},
+			"poll_interval":        "40ms",
+		})
+
+		ticket := waitPendingTicketForPR(t, workbenchAPI, 107)
+		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", ticket.ID)
+		if got := gh.mergeCalls(testRepo, 107); len(got) != 0 {
+			t.Fatalf("PR #107 with sensitive file on page 2 MUST NOT auto-merge, got %#v", got)
+		}
+		touched, _ := ticket.Snapshot["touched_sensitive"].([]any)
+		if len(touched) != 1 || touched[0] != "auth/page2_guard.go" {
+			t.Fatalf("ticket snapshot touched_sensitive = %#v, want [auth/page2_guard.go]", touched)
+		}
+		// Cleanly reject ticket so the async workflow exits before server shutdown.
+		if _, err := workbenchAPI.RejectTicket(context.Background(), ticket.ID, "cleanup"); err != nil {
+			t.Fatalf("RejectTicket(PR #107): %v", err)
+		}
+		waitForEventWatchCleared(t, cfg.Kernel.WorkflowsDBPath, "ticket.decided", ticket.ID)
+	})
 }
 
 // --- Mock GitHub TLS Server ---
@@ -496,13 +728,18 @@ type mockCheckRun struct {
 	Summary    string `json:"-"`
 }
 
-type mockComment struct {
-	ID       int    `json:"id"`
-	Path     string `json:"path"`
-	Line     int    `json:"line"`
-	Author   string `json:"-"`
-	Body     string `json:"body"`
-	Resolved bool   `json:"resolved"`
+type mockThreadComment struct {
+	Author string
+	Body   string
+}
+
+type mockReviewThread struct {
+	ID         string
+	IsResolved bool
+	IsOutdated bool
+	Path       string
+	Line       int
+	Comments   []mockThreadComment
 }
 
 type mockReview struct {
@@ -520,13 +757,16 @@ type mockFile struct {
 }
 
 type mockPR struct {
-	Number     int
-	Title      string
-	HeadSHA    string
-	CheckPolls [][]mockCheckRun
-	Comments   []mockComment
-	Reviews    []mockReview
-	Files      []mockFile
+	Number             int
+	Title              string
+	HeadSHA            string
+	FailPRGetRemaining int
+	CheckPageSize      int
+	ThreadPageSize     int
+	CheckPolls         [][]mockCheckRun
+	ReviewThreads      []mockReviewThread
+	Reviews            []mockReview
+	Files              []mockFile
 }
 
 type mockGitHub struct {
@@ -597,10 +837,14 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"message":"bad credentials"}`)
 		return
 	}
-	// Expected paths:
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/graphql" && r.Method == http.MethodPost {
+		m.handleGraphQL(w, r)
+		return
+	}
+	// Expected REST paths:
 	// /repos/{owner}/{repo}/commits/{sha}/check-runs
 	// /repos/{owner}/{repo}/pulls/{num}
-	// /repos/{owner}/{repo}/pulls/{num}/comments
 	// /repos/{owner}/{repo}/pulls/{num}/reviews
 	// /repos/{owner}/{repo}/pulls/{num}/files
 	// /repos/{owner}/{repo}/pulls/{num}/merge
@@ -610,14 +854,19 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repo := parts[1] + "/" + parts[2]
-	w.Header().Set("Content-Type", "application/json")
+	page, perPage := parsePagination(r, 100)
 
 	if parts[3] == "commits" && len(parts) == 6 && parts[5] == "check-runs" && r.Method == http.MethodGet {
 		sha := parts[4]
 		m.mu.Lock()
 		key := repo + "@" + sha
-		idx := m.pollCounts[key]
-		m.pollCounts[key] = idx + 1
+		var pollIdx int
+		if page <= 1 {
+			pollIdx = m.pollCounts[key]
+			m.pollCounts[key] = pollIdx + 1
+		} else {
+			pollIdx = max(m.pollCounts[key]-1, 0)
+		}
 		var pr *mockPR
 		for k, candidate := range m.prs {
 			if strings.HasPrefix(k, repo+"#") && candidate.HeadSHA == sha {
@@ -625,11 +874,15 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		var runs []map[string]any
+		var allRuns []map[string]any
+		pageSize := perPage
 		if pr != nil && len(pr.CheckPolls) > 0 {
-			pollIdx := min(idx, len(pr.CheckPolls)-1)
-			for _, cr := range pr.CheckPolls[pollIdx] {
-				runs = append(runs, map[string]any{
+			if pr.CheckPageSize > 0 {
+				pageSize = pr.CheckPageSize
+			}
+			idx := min(pollIdx, len(pr.CheckPolls)-1)
+			for _, cr := range pr.CheckPolls[idx] {
+				allRuns = append(allRuns, map[string]any{
 					"name":        cr.Name,
 					"status":      cr.Status,
 					"conclusion":  cr.Conclusion,
@@ -639,7 +892,8 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		m.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(runs), "check_runs": runs})
+		pageRuns := slicePage(allRuns, page, pageSize)
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(allRuns), "check_runs": pageRuns})
 		return
 	}
 
@@ -661,6 +915,13 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 5 && r.Method == http.MethodGet {
 		m.prGets[m.prKey(repo, num)]++
+		if pr.FailPRGetRemaining > 0 {
+			pr.FailPRGetRemaining--
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "transient upstream error"})
+			return
+		}
 		resp := map[string]any{
 			"number":   pr.Number,
 			"title":    pr.Title,
@@ -669,23 +930,6 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(resp)
-		return
-	}
-	if len(parts) == 6 && parts[5] == "comments" && r.Method == http.MethodGet {
-		out := make([]map[string]any, 0, len(pr.Comments))
-		for _, c := range pr.Comments {
-			out = append(out, map[string]any{
-				"id":       c.ID,
-				"path":     c.Path,
-				"line":     c.Line,
-				"body":     c.Body,
-				"resolved": c.Resolved,
-				"user":     map[string]any{"login": c.Author},
-				"html_url": m.server.URL + "/comments/" + strconv.Itoa(c.ID),
-			})
-		}
-		m.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(out)
 		return
 	}
 	if len(parts) == 6 && parts[5] == "reviews" && r.Method == http.MethodGet {
@@ -700,13 +944,13 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		m.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(out)
+		_ = json.NewEncoder(w).Encode(slicePage(out, page, perPage))
 		return
 	}
 	if len(parts) == 6 && parts[5] == "files" && r.Method == http.MethodGet {
 		files := slices.Clone(pr.Files)
 		m.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(files)
+		_ = json.NewEncoder(w).Encode(slicePage(files, page, perPage))
 		return
 	}
 	if len(parts) == 6 && parts[5] == "merge" && r.Method == http.MethodPut {
@@ -728,6 +972,112 @@ func (m *mockGitHub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 	http.NotFound(w, r)
+}
+
+func (m *mockGitHub) handleGraphQL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query     string         `json:"query"`
+		Variables map[string]any `json:"variables"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": err.Error()}}})
+		return
+	}
+	owner, _ := req.Variables["owner"].(string)
+	name, _ := req.Variables["name"].(string)
+	number := intOf(req.Variables["number"])
+	cursor, _ := req.Variables["cursor"].(string)
+
+	m.mu.Lock()
+	pr, ok := m.prs[m.prKey(owner+"/"+name, number)]
+	if !ok {
+		m.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": "pull request not found"}}})
+		return
+	}
+	threads := slices.Clone(pr.ReviewThreads)
+	pageSize := pr.ThreadPageSize
+	if pageSize <= 0 {
+		pageSize = 100
+	}
+	m.mu.Unlock()
+
+	start := 0
+	if strings.HasPrefix(cursor, "cursor:") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(cursor, "cursor:")); err == nil && n >= 0 {
+			start = n
+		}
+	}
+	if start > len(threads) {
+		start = len(threads)
+	}
+	end := min(start+pageSize, len(threads))
+	hasNext := end < len(threads)
+	endCursor := ""
+	if hasNext {
+		endCursor = fmt.Sprintf("cursor:%d", end)
+	}
+	nodes := make([]map[string]any, 0, end-start)
+	for _, th := range threads[start:end] {
+		commentNodes := make([]map[string]any, 0, len(th.Comments))
+		for _, c := range th.Comments {
+			commentNodes = append(commentNodes, map[string]any{
+				"author": map[string]any{"login": c.Author},
+				"body":   c.Body,
+			})
+		}
+		nodes = append(nodes, map[string]any{
+			"id":         th.ID,
+			"isResolved": th.IsResolved,
+			"isOutdated": th.IsOutdated,
+			"path":       th.Path,
+			"line":       th.Line,
+			"comments":   map[string]any{"nodes": commentNodes},
+		})
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"pullRequest": map[string]any{
+					"reviewThreads": map[string]any{
+						"pageInfo": map[string]any{
+							"hasNextPage": hasNext,
+							"endCursor":   endCursor,
+						},
+						"nodes": nodes,
+					},
+				},
+			},
+		},
+	})
+}
+
+func parsePagination(r *http.Request, defaultPerPage int) (int, int) {
+	page := 1
+	if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && v > 0 {
+		page = v
+	}
+	perPage := defaultPerPage
+	if v, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && v > 0 {
+		perPage = v
+	}
+	return page, perPage
+}
+
+func slicePage[T any](items []T, page, perPage int) []T {
+	if page <= 0 {
+		page = 1
+	}
+	if perPage <= 0 {
+		perPage = 100
+	}
+	start := (page - 1) * perPage
+	if start >= len(items) {
+		return []T{}
+	}
+	end := min(start+perPage, len(items))
+	return items[start:end]
 }
 
 // --- Test Helpers (MCP, TUI, Polling) ---
@@ -918,12 +1268,51 @@ func waitForEventWatch(t *testing.T, wfDBPath, runsDBPath, eventName, matchKey s
 			return
 		}
 		var failedPipe, errMsg string
-		if err := runsDB.QueryRow(`SELECT pipeline_name, error FROM runs WHERE status = 'failed' LIMIT 1`).Scan(&failedPipe, &errMsg); err == nil {
+		if err := runsDB.QueryRow(`SELECT pipeline_name, error FROM runs WHERE pipeline_name = 'github.pr.approval_merge' AND status = 'failed' LIMIT 1`).Scan(&failedPipe, &errMsg); err == nil {
 			t.Fatalf("async pipeline %q failed before wait_event: %s", failedPipe, errMsg)
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for event_watches (%s, %s)", eventName, matchKey)
+}
+
+func waitForEventWatchCleared(t *testing.T, wfDBPath, eventName, matchKey string) {
+	t.Helper()
+	wfDB, err := sql.Open("sqlite", wfDBPath)
+	if err != nil {
+		t.Fatalf("open workflows db: %v", err)
+	}
+	defer func() { _ = wfDB.Close() }()
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		var count int
+		if err := wfDB.QueryRow(`SELECT COUNT(*) FROM event_watches WHERE event_name = ? AND match_key = ?`, eventName, matchKey).Scan(&count); err == nil && count == 0 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for event_watches (%s, %s) to clear", eventName, matchKey)
+}
+
+func waitForApprovalMergeCompleted(t *testing.T, runsDBPath, headSHA string) {
+	t.Helper()
+	runsDB, err := sql.Open("sqlite", runsDBPath)
+	if err != nil {
+		t.Fatalf("open runs db: %v", err)
+	}
+	defer func() { _ = runsDB.Close() }()
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		err := runsDB.QueryRow(`SELECT status FROM runs WHERE pipeline_name = 'github.pr.approval_merge' AND inputs LIKE ? ORDER BY created_at DESC LIMIT 1`, "%"+headSHA+"%").Scan(&status)
+		if err == nil && status == "completed" {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for github.pr.approval_merge (%s) to reach status=completed", headSHA)
 }
 
 func waitAdminInboxMessage(t *testing.T, wb *tui.HTTPWorkbenchClient, wantKind string, wantPR int) {

@@ -16,26 +16,27 @@ templates/github-pr-triage/
     ├── notify.pull.star                 # 通知收件箱拉取（Bot 回执与人类 TUI 收件箱）
     ├── ticket.list.star                 # 待审工单列表（仅 admin）
     ├── ticket.get.star                  # 工单详情与不可篡改快照（仅 admin）
-    ├── ticket.approve.star              # 批准工单并触发 ticket.approved 唤醒事件（仅 admin）
-    ├── ticket.reject.star               # 驳回工单并回执提交方（仅 admin）
+    ├── ticket.approve.star              # 批准工单并触发 ticket.approved / ticket.decided 唤醒事件（仅 admin）
+    ├── ticket.reject.star               # 驳回工单并触发 ticket.rejected / ticket.decided 立即唤醒流水线（仅 admin）
     ├── github.pr.submit.star            # 入口流水线：接收 PR 交付并登记 cron 轮询
-    ├── github.pr.poll.star              # 轮询流水线：检查 Checks/评论并按风险分流（仅 cron/admin）
-    └── github.pr.approval_merge.star    # 持久化审批流水线：建单 -> 等 ticket.approved -> 二次校验 SHA -> 合并
+    ├── github.pr.poll.star              # 轮询流水线：分页检查 Checks/GraphQL 审查讨论并按风险分流（仅 cron/admin）
+    └── github.pr.approval_merge.star    # 持久化审批流水线：建单 -> 等 ticket.decided -> 批准则二次校验 SHA 合并、驳回则立即结束回执
 ```
 
 ## 三条自动分流路径
 
-1. **Checks 失败或存在未解决审查评论**：所有 Checks 完成后自动注销轮询任务，一次性打包全部失败项与未解决评论（含 `CHANGES_REQUESTED` 审查意见），向提交方投递 `pr.triage.returned` 回执。
-2. **全绿 + 低风险小改动**（总变更行数 `<= max_auto_merge_lines` 且未命中 `sensitive_paths`）：携带 `head_sha` 乐观锁直接调用 GitHub Merge API，完成后投递 `pr.triage.merged`（`auto_merged: true`）。
-3. **全绿 + 高风险大改动或触及敏感路径**：进入异步持久化流水线 `github.pr.approval_merge`，创建带结构化快照的 `ticket` 并通知 `role:admin`；人类管理员在 TUI/客户端批准后触发 `ticket.approved`，流水线重新拉取 PR 核对当前 `head_sha`：
-   - 若 `head_sha` 未变化：执行 Merge 并向提交方投递 `pr.triage.merged`（`auto_merged: false`）；
-   - 若 `head_sha` 已变化：拒绝合并并向提交方及审批角色投递 `pr.triage.merge_rejected`（`reason: "head_sha_changed"`）。
+1. **Checks 失败或存在未解决审查讨论**：通过 GitHub GraphQL `reviewThreads` 与分页 Reviews/Check-Runs 收集全部失败项与未解决讨论（含 `CHANGES_REQUESTED` 审查意见），向提交方投递 `pr.triage.returned` 回执成功后再注销轮询任务。
+2. **全绿 + 低风险小改动**（总变更行数 `<= max_auto_merge_lines` 且未命中 `sensitive_paths`）：携带 `head_sha` 乐观锁直接调用 GitHub Merge API，投递 `pr.triage.merged`（`auto_merged: true`）回执后再注销轮询任务。
+3. **全绿 + 高风险大改动或触及敏感路径**：进入异步持久化流水线 `github.pr.approval_merge`（触发成功后再注销轮询任务），创建带结构化快照的 `ticket` 并通知 `role:admin`；人类管理员在 TUI/客户端审批后触发 `ticket.decided`：
+   - 若驳回（`decision: "rejected"`）：立即唤醒流水线，向提交方投递 `pr.triage.approval_rejected` 并正常结束（不等待超时）；
+   - 若批准（`decision: "approved"`）且 `head_sha` 未变化：执行 Merge 并向提交方投递 `pr.triage.merged`（`auto_merged: false`）；
+   - 若批准后 `head_sha` 已变化：拒绝合并并向提交方及审批角色投递 `pr.triage.merge_rejected`（`reason: "head_sha_changed"`）。
 
 ## 所需密钥与配置
 
 - **密钥名称**：`github_token`（位于 `secret` 命名空间，对应出站白名单规则 `secret.github_token`）。
 - **权限建议**：具备目标仓库 Pull Requests（Read & Write）与 Checks（Read）权限的细粒度 GitHub PAT 或 App Token。
-- **出站白名单**：`config.yaml` 默认仅允许 `secret.github_token` 发送至 `https://api.github.com/repos/...`。如需对接自托管 GitHub Enterprise 或本地测试 Mock Server，可调整 `httpclient.secrets."secret.github_token".hosts` 与入参 `api_base_url`。
+- **出站白名单**：`config.yaml` 默认仅允许 `secret.github_token` 发送至 `https://api.github.com/repos/...` 与 `https://api.github.com/graphql`。如需对接自托管 GitHub Enterprise 或本地测试 Mock Server，可调整 `httpclient.secrets."secret.github_token".hosts` 与入参 `api_base_url`。
 
 ## `github.pr.submit` 入参说明
 

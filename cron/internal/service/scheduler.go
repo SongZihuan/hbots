@@ -65,6 +65,10 @@ func New(cfg Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if len(s.jobs) > 0 && s.run == nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("runner is required")
+	}
 	return s, nil
 }
 
