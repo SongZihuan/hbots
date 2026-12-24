@@ -76,7 +76,7 @@ func newClientCmd() *cobra.Command {
 	f := &clientFlags{timeout: httpapi.DefaultTimeout}
 	cmd := &cobra.Command{
 		Use:                "client",
-		Short:              "普通用户执行面基础命令行（login / logout / health / query / cmd）",
+		Short:              "普通用户执行面基础命令行（login / logout / health / query / cmd / daemon）",
 		Args:               cobra.ArbitraryArgs,
 		DisableFlagParsing: true,
 		RunE: func(c *cobra.Command, rawArgs []string) error {
@@ -104,6 +104,7 @@ func newClientCmd() *cobra.Command {
 		&cobra.Command{Use: "health", Short: "调用 /healthz 检查服务端可用性", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("health", f.doHealth)},
 		newClientExecCmd(f, true),
 		newClientExecCmd(f, false),
+		newClientDaemonCmd(f),
 	)
 	return cmd
 }

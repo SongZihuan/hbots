@@ -803,12 +803,12 @@ func TestClientHelpIndependentAndNoTokenLeak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client --help: %v", err)
 	}
-	for _, want := range []string{"login", "logout", "health", "query", "cmd", "--json", "--config"} {
+	for _, want := range []string{"login", "logout", "health", "query", "cmd", "daemon", "--json", "--config"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("client --help missing %q:\n%s", want, out)
 		}
 	}
-	for _, banned := range []string{"tui", "daemon", "wizard", testClientToken} {
+	for _, banned := range []string{"tui", "wizard", testClientToken} {
 		if strings.Contains(strings.ToLower(out), strings.ToLower(banned)) {
 			t.Fatalf("client --help should not contain %q:\n%s", banned, out)
 		}
