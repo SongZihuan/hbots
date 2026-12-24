@@ -19,7 +19,8 @@ func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 	if s.db == nil {
 		return nil, fmt.Errorf("notify closed")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, recipient, user_id, role, kind, payload, read FROM inbox WHERE seq > ? AND (? = '' OR user_id = ?) AND (? = '' OR role = ?) ORDER BY seq`, q.SinceSeq, q.UserID, q.UserID, q.Role, q.Role)
+	query, args := buildListQuery(q)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -37,6 +38,52 @@ func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+func buildListQuery(q ListQuery) (string, []any) {
+	roles := cleanRoles(q.Roles)
+	if len(roles) == 0 {
+		return `SELECT seq, recipient, user_id, role, kind, payload, read FROM inbox WHERE seq > ? AND (? = '' OR user_id = ?) AND (? = '' OR role = ?) ORDER BY seq`,
+			[]any{q.SinceSeq, q.UserID, q.UserID, q.Role, q.Role}
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(roles)), ",")
+	args := make([]any, 0, len(roles)+3)
+	args = append(args, q.SinceSeq)
+	var where string
+	if q.UserID != "" {
+		where = ` AND (user_id = ? OR (user_id = '' AND role IN (` + placeholders + `)))`
+		args = append(args, q.UserID)
+	} else {
+		where = ` AND user_id = '' AND role IN (` + placeholders + `)`
+	}
+	for _, r := range roles {
+		args = append(args, r)
+	}
+	if q.Role != "" {
+		where += ` AND role = ?`
+		args = append(args, q.Role)
+	}
+	return `SELECT seq, recipient, user_id, role, kind, payload, read FROM inbox WHERE seq > ?` + where + ` ORDER BY seq`, args
+}
+
+func cleanRoles(roles []string) []string {
+	if len(roles) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(roles))
+	out := make([]string, 0, len(roles))
+	for _, role := range roles {
+		role = strings.TrimSpace(role)
+		if role == "" {
+			continue
+		}
+		if _, ok := seen[role]; ok {
+			continue
+		}
+		seen[role] = struct{}{}
+		out = append(out, role)
+	}
+	return out
 }
 
 func (s *Service) MarkRead(ctx context.Context, to string, seqs ...int64) error {

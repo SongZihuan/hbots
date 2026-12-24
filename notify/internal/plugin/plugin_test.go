@@ -70,6 +70,34 @@ func TestNewPluginSendPullAndNotifier(t *testing.T) {
 	if mock.lastUser != "" || mock.lastRole != "ops" {
 		t.Fatalf("role list query = user:%q role:%q", mock.lastUser, mock.lastRole)
 	}
+
+	for _, spec := range []contract.StepSpec{
+		{},
+		{Config: map[string]any{"to": ""}},
+		{Config: map[string]any{"to": "   "}},
+	} {
+		out, err := reg.steps["notify.pull"].Execute(ctx, spec, &contract.StepState{
+			Vars: actorVars{id: "alice", roles: `["ops", " admin ", "ops", ""]`},
+		})
+		if err != nil {
+			t.Fatalf("default pull (%#v): %v", spec, err)
+		}
+		if out["messages"] == nil {
+			t.Fatalf("default pull messages = %#v", out["messages"])
+		}
+		if mock.lastInboxesUser != "alice" || len(mock.lastInboxesRoles) != 2 || mock.lastInboxesRoles[0] != "ops" || mock.lastInboxesRoles[1] != "admin" {
+			t.Fatalf("default list query = user:%q roles:%#v", mock.lastInboxesUser, mock.lastInboxesRoles)
+		}
+	}
+
+	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{}, &contract.StepState{
+		Vars: actorVars{id: "alice"},
+	}); err != nil {
+		t.Fatalf("default pull without roles: %v", err)
+	}
+	if mock.lastInboxesUser != "alice" || len(mock.lastInboxesRoles) != 0 {
+		t.Fatalf("default pull without roles = user:%q roles:%#v", mock.lastInboxesUser, mock.lastInboxesRoles)
+	}
 }
 
 func TestNewPluginRejectsNilProvider(t *testing.T) {
@@ -89,9 +117,11 @@ type sentMsg struct {
 }
 
 type mockProvider struct {
-	sent     []sentMsg
-	lastUser string
-	lastRole string
+	sent             []sentMsg
+	lastUser         string
+	lastRole         string
+	lastInboxesUser  string
+	lastInboxesRoles []string
 }
 
 func (m *mockProvider) Notify(_ context.Context, to, kind string, payload map[string]any) error {
@@ -103,6 +133,12 @@ func (m *mockProvider) Run(context.Context) error { return nil }
 
 func (m *mockProvider) List(_ context.Context, userID, role string) (any, error) {
 	m.lastUser, m.lastRole = userID, role
+	return []map[string]any{{"kind": "ping"}}, nil
+}
+
+func (m *mockProvider) ListInboxes(_ context.Context, userID string, roles []string) (any, error) {
+	m.lastInboxesUser = userID
+	m.lastInboxesRoles = append([]string(nil), roles...)
 	return []map[string]any{{"kind": "ping"}}, nil
 }
 

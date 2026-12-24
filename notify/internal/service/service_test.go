@@ -87,6 +87,72 @@ func TestRouteByUserIDAndRole(t *testing.T) {
 	}
 }
 
+func TestListMergedUserAndRolesMixedStorage(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "notify.db")
+	ctx := context.Background()
+
+	// Phase 1: shared role inbox storage (no RoleResolver).
+	shared, err := notify.Open(notify.Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Open shared: %v", err)
+	}
+	if err := shared.Notify(ctx, "user:alice", "direct-1", nil); err != nil {
+		t.Fatalf("Notify direct-1: %v", err)
+	}
+	if err := shared.Notify(ctx, "role:ops", "shared-ops", nil); err != nil {
+		t.Fatalf("Notify shared-ops: %v", err)
+	}
+	if err := shared.Notify(ctx, "role:billing", "shared-billing", nil); err != nil {
+		t.Fatalf("Notify shared-billing: %v", err)
+	}
+	if err := shared.Close(); err != nil {
+		t.Fatalf("Close shared: %v", err)
+	}
+
+	// Phase 2: reopen same DB with RoleResolver (fan-out storage).
+	resolved, err := notify.Open(notify.Config{
+		DBPath: dbPath,
+		RoleResolver: func(_ context.Context, role string) ([]string, error) {
+			if role == "ops" {
+				return []string{"alice", "carol"}, nil
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open resolved: %v", err)
+	}
+	t.Cleanup(func() { _ = resolved.Close() })
+	if err := resolved.Notify(ctx, "role:ops", "fanout-ops", nil); err != nil {
+		t.Fatalf("Notify fanout-ops: %v", err)
+	}
+
+	got, err := resolved.List(ctx, notify.ListQuery{UserID: "alice", Roles: []string{"ops", " ops ", ""}})
+	if err != nil {
+		t.Fatalf("List merged: %v", err)
+	}
+	wantKinds := []string{"direct-1", "shared-ops", "fanout-ops"}
+	if len(got) != len(wantKinds) {
+		t.Fatalf("merged = %#v, want %v", got, wantKinds)
+	}
+	for i, want := range wantKinds {
+		if got[i].Kind != want {
+			t.Fatalf("merged[%d] = %#v, want %q", i, got[i], want)
+		}
+		if got[i].UserID != "" && got[i].UserID != "alice" {
+			t.Fatalf("leaked other user item: %#v", got[i])
+		}
+		if i > 0 && got[i].Seq <= got[i-1].Seq {
+			t.Fatalf("merged not ordered by seq: %#v", got)
+		}
+	}
+
+	delta, err := resolved.List(ctx, notify.ListQuery{UserID: "alice", Roles: []string{"ops"}, SinceSeq: got[0].Seq})
+	if err != nil || len(delta) != 2 || delta[0].Kind != "shared-ops" || delta[1].Kind != "fanout-ops" {
+		t.Fatalf("merged SinceSeq = %#v, err=%v", delta, err)
+	}
+}
+
 func TestInboxListSinceSeqAndMarkRead(t *testing.T) {
 	svc, _ := openNotify(t, notify.Config{})
 	ctx := context.Background()
