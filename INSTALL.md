@@ -1,0 +1,242 @@
+# HBots 安装与冷启动指南
+
+本文从零开始，带你完成：安装 `hbots`、启动服务端、管理员配对、加载 `github-pr-triage` 模板、创建 Bot 账号、人类审批人登录，最后跑通一次「提交 → 审批 → 执行」闭环。
+
+Bot 侧如何接入 MCP，见 [SKILL.md](./SKILL.md)。
+
+## 一、AI 辅助安装提示词
+
+把下面整段复制给任意 AI 编程助手（能在你的终端里执行命令的那种），它会按你的系统一步步引导：
+
+```text
+你是我的 HBots 安装向导。请先阅读仓库根目录的 INSTALL.md 与 templates/github-pr-triage/README.md，
+然后根据我当前的操作系统（macOS / Linux / Windows），逐步引导我完成：
+1. 安装 hbots（优先用 INSTALL.md 的一键安装命令；若仓库尚无 Release，则 git clone + make build），并用 `hbots version` 验证；
+2. 初始化并启动服务端（hbots server init / validate / start），用 `hbots server status` 确认运行；
+3. 管理员配对：用 `hbots server pair` 申请一次性配对码，再让我执行 `hbots ops pair <配对码>`；
+4. 加载 templates/github-pr-triage 配置模板与流水线，并创建 Bot 账号、签发 Bot Token；
+5. 创建审批人登录凭据，执行 `hbots client login`，启动通知守护进程并打开审批 TUI。
+
+安全规则（必须遵守）：
+- 以下内容属于真实令牌或密钥，必须由我本人在终端里亲自输入或粘贴：配对码、管理员 Token、Bot Token、审批人 Token、GitHub Token。
+  你不要代填、不要要求我把它们发给你、不要在对话或日志中回显，也不要写入任何文件或命令历史。
+- 涉及密钥的命令，请只给出命令模板（Token 用 <占位符> 表示），由我自己执行。
+- 只使用 hbots 真实存在的子命令与参数；不确定时先运行 `hbots <子命令> --help` 核对。
+- 示例地址一律使用 http://127.0.0.1:8080，不要连接任何不是我指定的远端地址。
+- 每一步执行后先确认结果正常，再进入下一步；遇到错误先对照 INSTALL.md 的「常见问题」排查。
+```
+
+## 二、安装 hbots
+
+### 方式 A：一键安装脚本
+
+> [!IMPORTANT]
+> 匿名一键下载依赖**仓库已公开且已有 GitHub Release**。当前仓库尚未公开、也尚无 Release，此时请直接使用下面的「方式 B：源码构建」。
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh
+# 指定版本
+curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh -s -- --version v0.1.0
+```
+
+| 选项 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--version <vX.Y.Z\|latest>` | `HBOTS_VERSION` | `latest` | 兼容 `0.1.0` 与 `v0.1.0` |
+| `--install-dir <dir>` | `HBOTS_INSTALL_DIR` | `$HOME/.local/bin` | 安装目录 |
+| `--repo <owner/repo>` | `HBOTS_REPO` | `SongZihuan/hbots` | GitHub 仓库 |
+| `--base-url <url>` | `HBOTS_BASE_URL` | 无 | 下载根地址（镜像源或离线测试），按 `<base-url>/<tag>/<filename>` 下载；版本为 `latest` 时读取 `<base-url>/latest` 首行文本作为标签 |
+| `-h, --help` | 无 | 无 | 显示帮助 |
+
+**Windows PowerShell 5.1+ / 7+**
+
+```powershell
+irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
+# 指定版本
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version v0.1.0
+```
+
+下载 `install.ps1` 后本地运行时支持以下参数：
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `-Version <vX.Y.Z\|latest>` | `HBOTS_VERSION` | `latest` | 兼容 `0.1.0` 与 `v0.1.0` |
+| `-InstallDir <dir>` | `HBOTS_INSTALL_DIR` | `$env:LOCALAPPDATA\hbots\bin` | 安装目录 |
+| `-Repo <owner/repo>` | `HBOTS_REPO` | `SongZihuan/hbots` | GitHub 仓库 |
+| `-BaseUrl <url>` | `HBOTS_BASE_URL` | 无 | 下载根地址，规则同上 |
+| `-Help` | 无 | 无 | 显示帮助 |
+
+### 方式 B：源码构建（仓库未公开或暂无 Release 时使用）
+
+需要 Go 与 `make`（Go 版本以仓库 `go.work` 为准）。
+
+```bash
+git clone https://github.com/SongZihuan/hbots.git
+cd hbots
+make build
+# 产物在 .bin/hbots，可复制到 PATH 中的目录
+mkdir -p "$HOME/.local/bin" && cp .bin/hbots "$HOME/.local/bin/hbots"
+```
+
+Windows 上同样执行 `make build`（需要可用的 `make`，如 Git Bash 或 WSL 环境），再把 `.bin` 下生成的 `hbots` 可执行文件复制到 PATH 中的目录。
+
+### 验证安装
+
+```bash
+hbots version
+```
+
+能输出版本号即安装成功。若提示找不到命令，见文末「常见问题」。
+
+## 三、从零到跑通
+
+以下命令均已用 `hbots <子命令> --help` 核对。示例服务端地址为默认监听地址 `http://127.0.0.1:8080`，示例 Token 一律用 `<占位符>` 表示。
+
+> [!WARNING]
+> 配对码、管理员 Token、Bot Token、审批人 Token 与 GitHub Token 都是真实凭据，请你本人在终端输入，不要贴给 AI 助手，也不要提交到仓库。
+
+### 1. 初始化服务端并加载模板
+
+服务端数据目录默认为 `~/.hbots/server`（可用 `--home` 覆盖）。`init` 会创建 `data/`、`pipelines/`、`keys/` 并生成签名与密钥文件。
+
+```bash
+hbots server init
+```
+
+在仓库根目录执行，把样板配置与流水线复制进服务端目录（模板细节见 [templates/github-pr-triage/README.md](./templates/github-pr-triage/README.md)）：
+
+```bash
+cp templates/github-pr-triage/config.yaml ~/.hbots/server/config.yaml
+cp templates/github-pr-triage/pipelines/*.star ~/.hbots/server/pipelines/
+```
+
+Windows PowerShell：
+
+```powershell
+Copy-Item templates\github-pr-triage\config.yaml "$HOME\.hbots\server\config.yaml"
+Copy-Item templates\github-pr-triage\pipelines\*.star "$HOME\.hbots\server\pipelines\"
+```
+
+离线校验配置、密钥与全部流水线：
+
+```bash
+hbots server validate
+```
+
+### 2. 启动服务端
+
+```bash
+hbots server start              # 默认后台常驻
+# 或前台运行，便于看日志：hbots server start --foreground
+hbots server status             # 输出 JSON 状态
+hbots server config             # 查看已解析的非敏感配置（含监听地址）
+```
+
+默认监听 `127.0.0.1:8080`。如需作为用户级系统服务托管，可用 `hbots server service install|start|stop|status|uninstall`。
+
+### 3. 管理员配对
+
+在服务端所在机器上申请一次性配对码（有效期 10 分钟，仅保留在服务端内存中）：
+
+```bash
+hbots server pair
+```
+
+再用配对码换取管理员 Token（会写入 `~/.hbots/config.yaml` 的 `ops_url` / `ops_token`，权限 `0600`）：
+
+```bash
+hbots ops pair --ops-url http://127.0.0.1:8080 <配对码>
+hbots ops status
+```
+
+`ops pair` 输出里包含管理员的 `user_id`，后面给审批人签发 Token 时会用到。已有活跃管理员后，默认配对会被拒绝；管理员丢失凭据时用 `hbots server pair --recover <管理员用户名或ID> [--revoke-old]` 恢复。
+
+### 4. 上传 GitHub 密钥（由人类本人完成）
+
+模板需要名为 `github_token` 的密钥（建议使用对目标仓库有 Pull Requests 读写与 Checks 读权限的细粒度 PAT）。密钥由客户端用服务端公钥密封后上传，值从 stdin 或 `--value-file` 读取，不回显：
+
+```bash
+# 在终端里交互输入，避免写入命令历史
+read -rs GITHUB_TOKEN && printf '%s' "$GITHUB_TOKEN" | hbots ops secret set github_token && unset GITHUB_TOKEN
+hbots ops secret list
+```
+
+### 5. 流水线管理（可选热更新）
+
+第 1 步已经把流水线复制进了服务端目录。服务端运行后，也可以通过 Ops 接口远程校验与热加载：
+
+```bash
+hbots ops pipeline list
+hbots ops pipeline check ./some.star
+hbots ops pipeline push ./some.star
+```
+
+### 6. 创建 Bot 账号并签发 MCP Token
+
+```bash
+hbots ops user create --name ci-bot --role bot
+hbots ops user list
+hbots ops user issue-token <bot_user_id>
+```
+
+`issue-token` 输出的明文 Token 只显示一次，请本人妥善保存，并配置到 Bot 的 MCP 客户端（接入方式见 [SKILL.md](./SKILL.md)）。
+
+### 7. 人类审批人登录
+
+审批人需要一个带 `admin` 角色的用户 Token。可以直接为第 3 步配对得到的管理员签发：
+
+```bash
+hbots ops user issue-token <admin_user_id>
+```
+
+然后登录客户端（Token 从终端交互输入或 stdin 读取；`client login` 不接受位置参数）：
+
+```bash
+hbots client login --url http://127.0.0.1:8080
+hbots client health
+hbots client query auth.me --input '{}'
+```
+
+登录信息保存在同一个 `~/.hbots/config.yaml` 的 `gateway_url` / `access_token` 字段，与 ops 凭据互不覆盖。
+
+### 8. 启动通知守护进程与审批 TUI
+
+```bash
+hbots client daemon start       # 默认后台常驻；--foreground 前台运行
+hbots client daemon status
+hbots client daemon test        # 发送一条测试桌面通知
+hbots client tui                # 打开审批工作台
+```
+
+在已登录的交互终端里直接运行 `hbots`（不带子命令）同样会打开 TUI；未登录或非交互终端时只会显示帮助。需要开机自启可用 `hbots client daemon install`。
+
+### 9. 跑通一次「提交 → 审批 → 执行」
+
+1. Bot 使用第 6 步的 Bot Token 连接 `http://127.0.0.1:8080/mcp`，通过 `cmd` 工具调用 `github.pr.submit`，入参为 `repo`（`owner/repo` 格式）、`pr_number`、`head_sha`，其余参数见模板 README。
+2. 网关轮询 GitHub：检查失败则退回；全绿且低风险则自动合并；全绿但高风险或触及敏感路径时创建审批工单并通知 `role:admin`。
+3. 人类审批人在 `hbots client tui` 的待审工单中查看网关采集的不可篡改快照（仓库、PR 号、`head_sha`、变更行数、命中敏感路径），按 `a` 批准。
+4. 网关二次核对 `head_sha` 后执行合并，并向 Bot 的收件箱投递回执（`pr.triage.merged` 等）。Bot 通过 `query` 工具调用 `notify.pull` 拉取回执。
+
+无 Bot 客户端时，也可以用 `hbots client` 以 Bot 身份快速自测（先用 `--token` 指定 Bot Token）：
+
+```bash
+hbots client cmd github.pr.submit --token <bot_token> \
+  --input '{"repo":"owner/repo","pr_number":1,"head_sha":"<head_sha>"}'
+hbots client query notify.pull --token <bot_token> --input '{}'
+```
+
+## 四、常见问题
+
+| 现象 | 排查 |
+| --- | --- |
+| `hbots: command not found` / 无法识别 | 安装目录不在 PATH。macOS / Linux 默认为 `$HOME/.local/bin`，可执行 `export PATH="$HOME/.local/bin:$PATH"` 并写入 shell 配置；Windows 默认为 `%LOCALAPPDATA%\hbots\bin`，加入用户 PATH 后重开终端 |
+| 配置文件权限报错 | 共享配置目录 `~/.hbots/` 必须为 `0700`，`config.yaml` 必须为 `0600`：`chmod 700 ~/.hbots && chmod 600 ~/.hbots/config.yaml`。Windows 已跳过 POSIX 权限位校验 |
+| 启动失败，端口被占用 | 默认监听 `127.0.0.1:8080`。修改服务端 `config.yaml` 的 `server.http.addr`，并用 `--url` / `--ops-url` 或 `HBOTS_URL` / `HBOTS_OPS_URL` 指向新地址 |
+| 配对码无效或已过期 | 配对码一次性且 10 分钟过期，重新执行 `hbots server pair`。提示已存在活跃管理员时，改用 `--recover` |
+| `缺少管理员 Token` | 先完成 `hbots ops pair`，或通过 `--ops-token` / `HBOTS_OPS_TOKEN` 指定 |
+| `未登录或缺少用户凭据` / 401、403 | 重新执行 `hbots client login`，或通过 `--token` / `HBOTS_TOKEN` 指定；确认 Token 对应用户未被冻结且角色正确 |
+| `hbots server validate` 失败 | 确认已执行 `hbots server init`，且复制的 `config.yaml` 与 `pipelines/*.star` 完整 |
+| TUI 没有打开 | 需要交互终端且已登录；否则请使用 `hbots client tui` 并查看报错 |
+
+常用环境变量：`HBOTS_CONFIG`（配置路径）、`HBOTS_OPS_URL`、`HBOTS_OPS_TOKEN`、`HBOTS_URL`、`HBOTS_TOKEN`。优先级为命令行参数、环境变量、配置文件。
