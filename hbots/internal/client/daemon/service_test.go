@@ -658,10 +658,10 @@ func TestDaemonStateCoexistsWithLegacyEntriesAndScopes(t *testing.T) {
 	}
 }
 
-func TestRenderAutostartResolvesRelativeAndSymlinkExecutable(t *testing.T) {
+func TestRenderAutostartPreservesSymlinkAndResolvesRelativeExecutable(t *testing.T) {
 	home := t.TempDir()
 	work := t.TempDir()
-	realDir := filepath.Join(work, "real")
+	realDir := filepath.Join(work, "cellar", "1.2.3", "bin")
 	if err := os.MkdirAll(realDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +674,16 @@ func TestRenderAutostartResolvesRelativeAndSymlinkExecutable(t *testing.T) {
 		t.Fatalf("EvalSymlinks realBin: %v", err)
 	}
 
-	// Relative path to non-existent binary falls back to filepath.Abs.
+	linkDir := filepath.Join(work, "bin")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(linkDir, "hbots")
+	if err := os.Symlink(realBin, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	// Relative path to non-existent binary resolves to cleaned absolute path.
 	origWD, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -684,11 +693,12 @@ func TestRenderAutostartResolvesRelativeAndSymlinkExecutable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-	relMissing := filepath.Join(".", "missing-bin", "hbots")
+	relMissing := filepath.Join(".", "missing-bin", "..", "missing-bin", "hbots")
 	wantAbsMissing, err := filepath.Abs(relMissing)
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantAbsMissing = filepath.Clean(wantAbsMissing)
 	resMissing, err := RenderAutostart(AutostartSpec{
 		GOOS:       "darwin",
 		HomeDir:    home,
@@ -701,13 +711,15 @@ func TestRenderAutostartResolvesRelativeAndSymlinkExecutable(t *testing.T) {
 		t.Fatalf("expected absolute path %q in plist:\n%s", wantAbsMissing, resMissing.Content)
 	}
 
-	// Relative symlink resolves to real absolute executable path via EvalSymlinks.
-	linkPath := filepath.Join(work, "hbots-link")
-	if err := os.Symlink(realBin, linkPath); err != nil {
-		t.Skipf("symlink unsupported: %v", err)
+	// Relative symlink preserves the cleaned absolute symlink path instead of dereferencing to versioned target.
+	relLink := filepath.Join(".", "bin", "..", "bin", "hbots")
+	wantRelLink, err := filepath.Abs(relLink)
+	if err != nil {
+		t.Fatal(err)
 	}
+	wantRelLink = filepath.Clean(wantRelLink)
 	origExe := executablePath
-	executablePath = func() (string, error) { return filepath.Join(".", "hbots-link"), nil }
+	executablePath = func() (string, error) { return relLink, nil }
 	t.Cleanup(func() { executablePath = origExe })
 
 	resLink, err := RenderAutostart(AutostartSpec{
@@ -717,8 +729,29 @@ func TestRenderAutostartResolvesRelativeAndSymlinkExecutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderAutostart symlink executable: %v", err)
 	}
-	if !strings.Contains(resLink.Content, "ExecStart="+wantReal+" ") {
-		t.Fatalf("expected symlink-resolved path %q in systemd unit:\n%s", wantReal, resLink.Content)
+	if !strings.Contains(resLink.Content, "ExecStart="+wantRelLink+" ") {
+		t.Fatalf("expected preserved symlink path %q in systemd unit:\n%s", wantRelLink, resLink.Content)
+	}
+	if strings.Contains(resLink.Content, "cellar") || strings.Contains(resLink.Content, wantReal) {
+		t.Fatalf("autostart must not expand executable symlink to versioned target %q:\n%s", wantReal, resLink.Content)
+	}
+
+	// Explicit absolute symlink path is cleaned and preserved without EvalSymlinks.
+	uncleanAbsLink := filepath.Join(work, "bin", ".", "..", "bin", "hbots")
+	wantAbsLink := filepath.Clean(linkPath)
+	resAbsLink, err := RenderAutostart(AutostartSpec{
+		GOOS:       "darwin",
+		HomeDir:    home,
+		Executable: uncleanAbsLink,
+	})
+	if err != nil {
+		t.Fatalf("RenderAutostart absolute symlink: %v", err)
+	}
+	if !strings.Contains(resAbsLink.Content, "<string>"+xmlEscape(wantAbsLink)+"</string>") {
+		t.Fatalf("expected preserved absolute symlink %q in plist:\n%s", wantAbsLink, resAbsLink.Content)
+	}
+	if strings.Contains(resAbsLink.Content, "cellar") || strings.Contains(resAbsLink.Content, wantReal) {
+		t.Fatalf("plist must not expand executable symlink to versioned target %q:\n%s", wantReal, resAbsLink.Content)
 	}
 }
 
@@ -956,5 +989,209 @@ func TestServiceLoadsCursorAfterInstanceLock(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("RunService returned %v", err)
+	}
+}
+
+type funcNotifier func(ctx context.Context, title, body string) error
+
+func (f funcNotifier) Notify(ctx context.Context, title, body string) error {
+	return f(ctx, title, body)
+}
+
+func TestSaveCursorContextHonorsCancellation(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
+	scope := CursorScopeKey("https://example.com", "tok")
+
+	lock, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
+	if err != nil {
+		t.Fatalf("acquireFileLock: %v", err)
+	}
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			_ = lock.Unlock()
+		}
+	}()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := SaveCursorContext(canceledCtx, statePath, scope, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SaveCursorContext(canceled) err = %v, want context.Canceled", err)
+	}
+
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer timeoutCancel()
+	start := time.Now()
+	err = SaveCursorContext(timeoutCtx, statePath, scope, 11)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SaveCursorContext(timeout) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SaveCursorContext(timeout) took too long: %v", elapsed)
+	}
+
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("lock.Unlock: %v", err)
+	}
+	unlocked = true
+
+	if err := SaveCursorContext(context.Background(), statePath, scope, 17); err != nil {
+		t.Fatalf("SaveCursorContext after unlock: %v", err)
+	}
+	if got, err := LoadCursor(statePath, scope); err != nil || got != 17 {
+		t.Fatalf("LoadCursor = %d, %v; want 17", got, err)
+	}
+}
+
+func TestServiceShutdownWaitsForInFlightCursorSave(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
+	sockPath := shortSocketPath(t, "flush-ok.sock")
+	scope := CursorScopeKey("https://example.com", "tok")
+
+	lock, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
+	if err != nil {
+		t.Fatalf("acquireFileLock: %v", err)
+	}
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			_ = lock.Unlock()
+		}
+	}()
+
+	notified := make(chan struct{}, 1)
+	var notifyCount atomic.Int32
+	notifier := funcNotifier(func(_ context.Context, _, _ string) error {
+		if notifyCount.Add(1) == 1 {
+			notified <- struct{}{}
+		}
+		return nil
+	})
+	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) {
+		return []InboxItem{
+			{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "first", "body": "one"}},
+			{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "second", "body": "two"}},
+		}, nil
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunService(context.Background(), ServiceOptions{
+			Puller:     puller,
+			Notifier:   notifier,
+			SocketPath: sockPath,
+			StatePath:  statePath,
+			ServerURL:  "https://example.com",
+			Token:      "tok",
+			Interval:   time.Hour,
+			Stderr:     &bytes.Buffer{},
+		})
+	}()
+
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first notification")
+	}
+
+	stopErr := make(chan error, 1)
+	go func() {
+		stopErr <- Stop(context.Background(), sockPath)
+	}()
+
+	// Hold the state lock briefly while shutdown is in progress, then release it
+	// within the flush window so the already-delivered notification commits its cursor.
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("RunService exited prematurely before state lock released (err=%v)", err)
+	default:
+	}
+
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("lock.Unlock: %v", err)
+	}
+	unlocked = true
+
+	if err := <-stopErr; err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunService returned %v", err)
+	}
+
+	if got, err := LoadCursor(statePath, scope); err != nil || got != 1 {
+		t.Fatalf("saved cursor after graceful shutdown = %d, %v; want 1", got, err)
+	}
+	if got := notifyCount.Load(); got != 1 {
+		t.Fatalf("notifyCount = %d, want 1 (shutdown must not deliver seq 2)", got)
+	}
+}
+
+func TestServiceShutdownCancelsStuckCursorLockWait(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
+	sockPath := shortSocketPath(t, "flush-cancel.sock")
+
+	lock, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
+	if err != nil {
+		t.Fatalf("acquireFileLock: %v", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	notified := make(chan struct{}, 1)
+	notifier := funcNotifier(func(_ context.Context, _, _ string) error {
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) {
+		return []InboxItem{
+			{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "stuck", "body": "lock held"}},
+		}, nil
+	})
+
+	var stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- RunService(context.Background(), ServiceOptions{
+			Puller:     puller,
+			Notifier:   notifier,
+			SocketPath: sockPath,
+			StatePath:  statePath,
+			ServerURL:  "https://example.com",
+			Token:      "tok",
+			Interval:   time.Hour,
+			Stderr:     &stderr,
+		})
+	}()
+
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for notification")
+	}
+
+	start := time.Now()
+	if err := Stop(context.Background(), sockPath); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunService returned %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("RunService did not exit within bounded cursor flush timeout")
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Fatalf("shutdown took %v, expected bounded cancellation before localipc timeout", elapsed)
+	}
+	if !strings.Contains(stderr.String(), "写入游标失败 (seq=1)") || !strings.Contains(stderr.String(), context.Canceled.Error()) {
+		t.Fatalf("expected canceled cursor save error in stderr, got:\n%s", stderr.String())
 	}
 }

@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	DefaultPipeline  = "notify.pull"
-	clientCursorsKey = "client_cursors"
-	defaultTestTitle = "HBots 测试通知"
-	defaultTestBody  = "hbots client daemon 桌面通知工作正常"
+	DefaultPipeline    = "notify.pull"
+	clientCursorsKey   = "client_cursors"
+	defaultTestTitle   = "HBots 测试通知"
+	defaultTestBody    = "hbots client daemon 桌面通知工作正常"
+	cursorFlushTimeout = 2 * time.Second
 )
 
 var (
@@ -217,11 +218,20 @@ func LoadCursor(path, scopeKey string) (int64, error) {
 // SaveCursor atomically updates client_cursors[scopeKey] in daemon-state.json (0600)
 // while preserving all other top-level fields (including legacy daemon dedup keys).
 func SaveCursor(path, scopeKey string, cursor int64) error {
+	return SaveCursorContext(context.Background(), path, scopeKey, cursor)
+}
+
+// SaveCursorContext atomically updates client_cursors[scopeKey] in daemon-state.json (0600)
+// while preserving all other top-level fields, honoring ctx while waiting for the state lock.
+func SaveCursorContext(ctx context.Context, path, scopeKey string, cursor int64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cursor < 0 {
 		return fmt.Errorf("无效的游标位置: %d", cursor)
 	}
 	scopeKey = normalizeScopeKey(scopeKey)
-	lock, err := acquireFileLock(context.Background(), path+".lock", defaultLockTimeout)
+	lock, err := acquireFileLock(ctx, path+".lock", defaultLockTimeout)
 	if err != nil {
 		return fmt.Errorf("获取状态文件锁失败: %w", err)
 	}
@@ -328,6 +338,8 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 
 	pollCtx, pollCancel := context.WithCancel(ctx)
 	defer pollCancel()
+	saveCtx, saveCancel := context.WithCancel(context.Background())
+	defer saveCancel()
 	pollDone := make(chan struct{})
 
 	mux := http.NewServeMux()
@@ -361,6 +373,17 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 		},
 		OnShutdown: func(shutdownCtx context.Context) error {
 			pollCancel()
+			flushTimer := time.NewTimer(cursorFlushTimeout)
+			defer flushTimer.Stop()
+			select {
+			case <-pollDone:
+				saveCancel()
+				return nil
+			case <-flushTimer.C:
+				saveCancel()
+			case <-shutdownCtx.Done():
+				saveCancel()
+			}
 			select {
 			case <-pollDone:
 			case <-shutdownCtx.Done():
@@ -531,7 +554,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", roundErr)
 				break // 先弹成功再落游标，失败时停止本轮等待下次重试
 			}
-			if err := SaveCursor(opts.StatePath, scope, item.Seq); err != nil {
+			if err := SaveCursorContext(saveCtx, opts.StatePath, scope, item.Seq); err != nil {
 				roundErr = fmt.Sprintf("写入游标失败 (seq=%d): %v", item.Seq, err)
 				_, _ = fmt.Fprintf(opts.Stderr, "daemon: %s\n", roundErr)
 				break
@@ -549,6 +572,9 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	go func() {
 		defer close(pollDone)
 		pollOnce()
+		if pollCtx.Err() != nil {
+			return
+		}
 		ticker := time.NewTicker(opts.Interval)
 		defer ticker.Stop()
 		for {
@@ -556,6 +582,9 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 			case <-pollCtx.Done():
 				return
 			case <-ticker.C:
+				if pollCtx.Err() != nil {
+					return
+				}
 				pollOnce()
 			}
 		}
