@@ -363,6 +363,27 @@ hbots ops webhook delete <webhook_id>
 
 若远程 MCP 客户端要求 HTTPS（例如仅在私有内网 / Tailnet 内访问），可在服务端机器上用 `tailscale serve --bg --https=<port> http://127.0.0.1:8080` 提供 TLS 反代，Bot 连接 `https://<host>:<port>/mcp` 即可，无需暴露到公网。
 
+### 6. MCP OAuth 2.1 多账户接入（可选）
+
+对于支持 OAuth 2.1（PKCE S256、DCR / CIMD）的 MCP 客户端，可为非管理员用户签发独立的 OAuth 令牌，无需手动复制静态 Bearer Token：
+
+1. 在服务端前部署 HTTPS 反向代理（转发至 `server.http.addr`），推荐在 `config.yaml` 中显式配置公开访问地址：
+   ```yaml
+   server:
+     http:
+       public_url: "https://hbots.example.com"
+   ```
+   未配置时，服务端仅在来自回环地址的请求上采信 `X-Forwarded-Proto` / `X-Forwarded-Host`。
+2. 确保目标非管理员用户已存在（例如通过 `hbots ops user create --name alice --role bot` 创建），在服务端机器上签发一次性授权码：
+   ```bash
+   hbots server oauth grant <user_id_or_name>
+   ```
+3. MCP 客户端发现 `/.well-known/oauth-protected-resource/mcp` 与 `/.well-known/oauth-authorization-server` 后打开浏览器访问 `https://hbots.example.com/oauth/authorize`，输入上一步的一次性授权码并点击「确认授权」。
+4. 客户端通过 `POST /oauth/token` 换取 1 小时 Access Token 与 30 天 Refresh Token（支持轮换与重用整族吊销），可用 `POST /oauth/revoke` 主动吊销。冻结用户后，其 OAuth Access Token 在 `/mcp` 等执行面立即失效。
+
+> [!IMPORTANT]
+> OAuth Access Token 仅用于 `/mcp`、`/v1/command`、`/v1/query` 等执行面接口；`/v1/ops/*` 管理面严格只接受静态管理员 Token。
+
 ## 六、常见问题与环境变量
 
 | 现象 | 排查 |

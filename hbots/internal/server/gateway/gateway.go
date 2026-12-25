@@ -40,7 +40,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	if opts.Pair != nil {
 		pm = opts.Pair
 	}
-	hosted, err := app.New(cfg)
+	verifier := oauth.NewAccessTokenVerifier(cfg.Server.HTTP.PublicURL)
+	hosted, err := app.New(cfg, app.WithAuthFallback(verifier.Verify))
 	if err != nil {
 		return err
 	}
@@ -63,6 +64,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		return err
 	}
 	defer func() { _ = clientStore.Close() }()
+	verifier.Bind(clientStore, hosted.Auth())
+	defer verifier.Bind(nil, nil)
 	pm.BindAuth(hosted.Auth())
 	defer pm.BindAuth(nil)
 	if opts.Grants != nil {
@@ -81,6 +84,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	oauth.RegisterMetadataRoutes(mux, cfg.Server.HTTP.PublicURL)
 	oauth.RegisterRegistrationRoute(mux, clientStore)
 	oauth.RegisterAuthorizeRoute(mux, clientStore, opts.Grants, cfg.Server.HTTP.PublicURL)
+	oauth.RegisterTokenRoute(mux, clientStore, hosted.Auth(), cfg.Server.HTTP.PublicURL)
+	oauth.RegisterRevokeRoute(mux, clientStore)
 	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL)))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
@@ -122,6 +127,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		for _, srv := range servers {
 			_ = srv.Shutdown(shutdownCtx)
 		}
+		verifier.Bind(nil, nil)
 		_ = clientStore.Close()
 		cancel()
 		runErr, stopErr := <-errCh, hosted.Stop(context.Background())
@@ -134,6 +140,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		for _, srv := range servers {
 			_ = srv.Close()
 		}
+		verifier.Bind(nil, nil)
 		_ = clientStore.Close()
 		_ = hosted.Stop(context.Background())
 		return err

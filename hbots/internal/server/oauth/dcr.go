@@ -52,6 +52,33 @@ CREATE INDEX IF NOT EXISTS idx_oauth_clients_created_at_id ON oauth_clients(crea
 	consumed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_expires_at ON oauth_auth_codes(expires_at);`
+	oauthAccessTokensSchema = `CREATE TABLE IF NOT EXISTS oauth_access_tokens (
+	token_hash TEXT PRIMARY KEY,
+	family_id TEXT NOT NULL,
+	client_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	resource TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	revoked_at INTEGER,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_access_tokens_family_id ON oauth_access_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_access_tokens_expires_at ON oauth_access_tokens(expires_at);`
+	oauthRefreshTokensSchema = `CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+	token_hash TEXT PRIMARY KEY,
+	family_id TEXT NOT NULL,
+	client_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	resource TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	rotated_at INTEGER,
+	revoked_at INTEGER,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_family_id ON oauth_refresh_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_expires_at ON oauth_refresh_tokens(expires_at);`
 )
 
 var (
@@ -148,7 +175,7 @@ func OpenClientStore(dbPath string) (*ClientStore, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	for _, stmt := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=NORMAL", oauthClientsSchema, oauthAuthCodesSchema} {
+	for _, stmt := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=NORMAL", oauthClientsSchema, oauthAuthCodesSchema, oauthAccessTokensSchema, oauthRefreshTokensSchema} {
 		if _, err := db.Exec(stmt); err != nil {
 			_ = db.Close()
 			return nil, err

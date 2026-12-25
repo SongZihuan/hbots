@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -522,6 +526,25 @@ func TestOAuthRegisterPublicRouteAndPersistence(t *testing.T) {
 	if opsAuthResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("ops GET /oauth/authorize = %d, want 404", opsAuthResp.StatusCode)
 	}
+	// Public port serves /oauth/token and /oauth/revoke; ops port must not.
+	for _, path := range []string{oauth.TokenPath, oauth.RevokePath} {
+		pubResp, err := http.Get("http://" + pubAddr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pubResp.Body.Close()
+		if pubResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("public GET %s = %d, want 405", path, pubResp.StatusCode)
+		}
+		opsResp, err := http.Post("http://"+opsAddr+path, "application/x-www-form-urlencoded", strings.NewReader(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = opsResp.Body.Close()
+		if opsResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("ops POST %s = %d, want 404", path, opsResp.StatusCode)
+		}
+	}
 	// Pair endpoint on ops port continues working.
 	opsPair := postRaw(t, "http://"+opsAddr+"/v1/ops/pair", "", `{"code":"invalid"}`)
 	if opsPair.status != http.StatusUnauthorized {
@@ -540,5 +563,358 @@ func TestOAuthRegisterPublicRouteAndPersistence(t *testing.T) {
 	got, err := store.GetClient(created.ClientID)
 	if err != nil || got.ClientID != created.ClientID {
 		t.Fatalf("GetClient after restart = %+v, err=%v", got, err)
+	}
+}
+
+func TestOAuthEndToEndFlowAndOpsIsolation(t *testing.T) {
+	const publicURL = "https://hbots.example.com"
+	const redirectURI = "http://127.0.0.1:43210/cb"
+	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	dir := t.TempDir()
+	for _, sub := range []string{"data", "keys", "pipelines"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"auth.sign", "secret.master", "secret.private"} {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"pipeline.list.star": `pipeline(name = "pipeline.list", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, "pipelines", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n    public_url: \"" + publicURL + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc, err := auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminUser, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authSvc.IssueToken(adminUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	botUser, err := authSvc.CreateUser("sales-bot", []string{"bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botToken, _, err := authSvc.IssueToken(botUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	grants := oauth.NewGrantManager()
+	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gateway.ServeAppWithOptions(ctx, cfg, gateway.ServeOptions{Grants: grants}) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("ServeAppWithOptions: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("gateway did not stop")
+		}
+	})
+	base := "http://" + addr
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, err := http.Get(base + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+
+	doForm := func(path string, form url.Values) (int, string) {
+		t.Helper()
+		resp, err := http.Post(base+path, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	doGETWithBearer := func(path, token string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, base+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	doPOSTWithBearer := func(path, token string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, base+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Register client via DCR.
+	reg := postRaw(t, base+oauth.RegistrationPath, "", `{"client_name":"MCP Client","redirect_uris":["`+redirectURI+`"],"grant_types":["authorization_code","refresh_token"]}`)
+	if reg.status != http.StatusCreated {
+		t.Fatalf("DCR register = %d %s", reg.status, reg.body)
+	}
+	var client oauth.Client
+	if err := json.Unmarshal([]byte(reg.body), &client); err != nil || client.ClientID == "" {
+		t.Fatalf("decode client: %v %s", err, reg.body)
+	}
+
+	authorizeAndGetCode := func(resource string) string {
+		t.Helper()
+		grant, err := grants.Issue(botUser.ID)
+		if err != nil {
+			t.Fatalf("grants.Issue: %v", err)
+		}
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {client.ClientID},
+			"redirect_uri":          {redirectURI},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"scope":                 {"mcp"},
+			"state":                 {"s1"},
+		}
+		if resource != "" {
+			q.Set("resource", resource)
+		}
+		getResp, err := http.Get(base + oauth.AuthorizePath + "?" + q.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		getBody, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /oauth/authorize = %d %s", getResp.StatusCode, getBody)
+		}
+		var csrfCookie *http.Cookie
+		for _, c := range getResp.Cookies() {
+			if c.Name == "hbots_oauth_csrf" {
+				csrfCookie = c
+			}
+		}
+		m := csrfRe.FindStringSubmatch(string(getBody))
+		if csrfCookie == nil || len(m) != 2 {
+			t.Fatalf("missing CSRF cookie/field")
+		}
+		postForm := url.Values{
+			"client_id":             {client.ClientID},
+			"redirect_uri":          {redirectURI},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"resource":              {resource},
+			"scope":                 {"mcp"},
+			"state":                 {"s1"},
+			"csrf_token":            {m[1]},
+			"grant_code":            {grant.Code},
+			"action":                {"approve"},
+		}
+		req, _ := http.NewRequest(http.MethodPost, base+oauth.AuthorizePath, strings.NewReader(postForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(csrfCookie)
+		postResp, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, postResp.Body)
+		_ = postResp.Body.Close()
+		if postResp.StatusCode != http.StatusFound {
+			t.Fatalf("POST /oauth/authorize = %d, want 302", postResp.StatusCode)
+		}
+		loc, err := url.Parse(postResp.Header.Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := loc.Query().Get("code")
+		if code == "" {
+			t.Fatalf("missing code in redirect %q", loc.String())
+		}
+		return code
+	}
+
+	exchangeCode := func(code, codeVerifier, resource string) (int, oauth.TokenResponse, string) {
+		t.Helper()
+		form := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"client_id":     {client.ClientID},
+			"redirect_uri":  {redirectURI},
+			"code_verifier": {codeVerifier},
+		}
+		if resource != "" {
+			form.Set("resource", resource)
+		}
+		status, body := doForm(oauth.TokenPath, form)
+		var tok oauth.TokenResponse
+		_ = json.Unmarshal([]byte(body), &tok)
+		return status, tok, body
+	}
+
+	// 2. Wrong PKCE fails with 400 invalid_grant.
+	badCode := authorizeAndGetCode(publicURL + "/mcp")
+	if st, _, body := exchangeCode(badCode, strings.Repeat("x", 43), publicURL+"/mcp"); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
+		t.Fatalf("wrong PKCE = %d %s, want 400 invalid_grant", st, body)
+	}
+
+	// 3. Omitted resource in both authorize and token succeeds.
+	noResCode := authorizeAndGetCode("")
+	stNoRes, tokNoRes, bodyNoRes := exchangeCode(noResCode, verifier, "")
+	if stNoRes != http.StatusOK || tokNoRes.AccessToken == "" || tokNoRes.RefreshToken == "" {
+		t.Fatalf("omitted resource exchange = %d %s", stNoRes, bodyNoRes)
+	}
+
+	// 4. Full flow with explicit resource.
+	code := authorizeAndGetCode(publicURL + "/mcp")
+	st, tok1, body := exchangeCode(code, verifier, publicURL+"/mcp")
+	if st != http.StatusOK || tok1.TokenType != "Bearer" || tok1.ExpiresIn != 3600 || tok1.AccessToken == "" || tok1.RefreshToken == "" {
+		t.Fatalf("token exchange = %d %s", st, body)
+	}
+
+	// 5. OAuth access token works on /mcp (initialize + tools/call auth.me).
+	init := postMCP(t, base, tok1.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25"}})
+	if init.status != http.StatusOK || init.session == "" {
+		t.Fatalf("OAuth /mcp initialize = %d session=%q body=%s", init.status, init.session, init.body)
+	}
+	me := postMCP(t, base, tok1.AccessToken, init.session, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "query", "arguments": map[string]any{"pipeline": "auth.me"}},
+	})
+	if me.status != http.StatusOK || !strings.Contains(me.body, "sales-bot") || strings.Contains(me.body, `"isError":true`) {
+		t.Fatalf("OAuth /mcp auth.me = %d %s", me.status, me.body)
+	}
+
+	// 6. Same OAuth access token is rejected on /v1/ops/status.
+	if st := doGETWithBearer("/v1/ops/status", tok1.AccessToken); st != http.StatusUnauthorized && st != http.StatusForbidden {
+		t.Fatalf("OAuth token on /v1/ops/status = %d, want 401/403", st)
+	}
+
+	// 7. Static tokens continue working for /mcp and ops.
+	if st := doGETWithBearer("/v1/ops/status", adminToken); st != http.StatusOK {
+		t.Fatalf("static admin token on /v1/ops/status = %d, want 200", st)
+	}
+	if st := doGETWithBearer("/v1/ops/status", botToken); st != http.StatusForbidden {
+		t.Fatalf("static bot token on /v1/ops/status = %d, want 403", st)
+	}
+	if r := postMCP(t, base, adminToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusOK {
+		t.Fatalf("static admin token on /mcp = %d %s", r.status, r.body)
+	}
+	if r := postMCP(t, base, botToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusOK {
+		t.Fatalf("static bot token on /mcp = %d %s", r.status, r.body)
+	}
+
+	// 8. Refresh rotation succeeds; reusing old refresh token revokes the entire family.
+	rotStatus, rotBody := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok1.RefreshToken}, "client_id": {client.ClientID}})
+	var tok2 oauth.TokenResponse
+	if err := json.Unmarshal([]byte(rotBody), &tok2); rotStatus != http.StatusOK || err != nil || tok2.AccessToken == "" || tok2.RefreshToken == "" {
+		t.Fatalf("refresh rotation = %d %s", rotStatus, rotBody)
+	}
+	if r := postMCP(t, base, tok2.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusOK {
+		t.Fatalf("rotated access token on /mcp = %d %s", r.status, r.body)
+	}
+	reuseStatus, reuseBody := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok1.RefreshToken}})
+	if reuseStatus != http.StatusBadRequest || !strings.Contains(reuseBody, `"invalid_grant"`) {
+		t.Fatalf("reused refresh token = %d %s, want 400 invalid_grant", reuseStatus, reuseBody)
+	}
+	if r := postMCP(t, base, tok2.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusUnauthorized {
+		t.Fatalf("family access token after reuse = %d %s, want 401", r.status, r.body)
+	}
+	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok2.RefreshToken}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
+		t.Fatalf("family refresh token after reuse = %d %s, want 400 invalid_grant", st, body)
+	}
+
+	// 9. Freezing user immediately invalidates OAuth access token; unfreezing restores access.
+	if r := postMCP(t, base, tokNoRes.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusOK {
+		t.Fatalf("tokNoRes before freeze = %d %s", r.status, r.body)
+	}
+	if st := doPOSTWithBearer("/v1/ops/users/"+botUser.ID+"/freeze", adminToken); st != http.StatusOK {
+		t.Fatalf("freeze user = %d, want 200", st)
+	}
+	if r := postMCP(t, base, tokNoRes.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusUnauthorized {
+		t.Fatalf("OAuth access token after freeze = %d %s, want 401", r.status, r.body)
+	}
+	if st := doPOSTWithBearer("/v1/ops/users/"+botUser.ID+"/unfreeze", adminToken); st != http.StatusOK {
+		t.Fatalf("unfreeze user = %d, want 200", st)
+	}
+	if r := postMCP(t, base, tokNoRes.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusOK {
+		t.Fatalf("OAuth access token after unfreeze = %d %s, want 200", r.status, r.body)
+	}
+
+	// 10. POST /oauth/revoke invalidates the access token and refresh token.
+	if st, body := doForm(oauth.RevokePath, url.Values{"token": {tokNoRes.AccessToken}}); st != http.StatusOK {
+		t.Fatalf("revoke access token = %d %s", st, body)
+	}
+	if r := postMCP(t, base, tokNoRes.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusUnauthorized {
+		t.Fatalf("OAuth access token after revoke = %d %s, want 401", r.status, r.body)
+	}
+	if st, body := doForm(oauth.RevokePath, url.Values{"token": {tokNoRes.RefreshToken}, "token_type_hint": {"refresh_token"}}); st != http.StatusOK {
+		t.Fatalf("revoke refresh token = %d %s", st, body)
+	}
+	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokNoRes.RefreshToken}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
+		t.Fatalf("refresh after revoke = %d %s, want 400 invalid_grant", st, body)
 	}
 }
