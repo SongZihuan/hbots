@@ -505,6 +505,23 @@ func TestOAuthRegisterPublicRouteAndPersistence(t *testing.T) {
 	if opsReg.status != http.StatusNotFound {
 		t.Fatalf("ops POST /oauth/register = %d %s, want 404", opsReg.status, opsReg.body)
 	}
+	// Public port serves /oauth/authorize; ops port must not.
+	pubAuthResp, err := http.Get("http://" + pubAddr + oauth.AuthorizePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = pubAuthResp.Body.Close()
+	if pubAuthResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("public GET /oauth/authorize = %d, want 400", pubAuthResp.StatusCode)
+	}
+	opsAuthResp, err := http.Get("http://" + opsAddr + oauth.AuthorizePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = opsAuthResp.Body.Close()
+	if opsAuthResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("ops GET /oauth/authorize = %d, want 404", opsAuthResp.StatusCode)
+	}
 	// Pair endpoint on ops port continues working.
 	opsPair := postRaw(t, "http://"+opsAddr+"/v1/ops/pair", "", `{"code":"invalid"}`)
 	if opsPair.status != http.StatusUnauthorized {

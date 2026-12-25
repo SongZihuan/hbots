@@ -80,6 +80,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	mux.Handle("POST /v1/query", rest)
 	oauth.RegisterMetadataRoutes(mux, cfg.Server.HTTP.PublicURL)
 	oauth.RegisterRegistrationRoute(mux, clientStore)
+	oauth.RegisterAuthorizeRoute(mux, clientStore, opts.Grants, cfg.Server.HTTP.PublicURL)
 	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL)))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
