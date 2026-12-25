@@ -26,7 +26,7 @@ func pkceS256(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-func setupTokenEnv(t *testing.T, publicURL string) (*http.ServeMux, *ClientStore, *auth.Service, string, string) {
+func setupTokenEnvWithDB(t *testing.T, publicURL string) (*http.ServeMux, *ClientStore, *auth.Service, string, string, string) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "auth.db")
 	authSvc, err := auth.NewService(auth.Config{DBPath: dbPath, SignKey: []byte(strings.Repeat("k", 32))})
@@ -50,7 +50,13 @@ func setupTokenEnv(t *testing.T, publicURL string) (*http.ServeMux, *ClientStore
 	mux := http.NewServeMux()
 	RegisterTokenRoute(mux, store, authSvc, publicURL)
 	RegisterRevokeRoute(mux, store)
-	return mux, store, authSvc, user.ID, admin.ID
+	return mux, store, authSvc, user.ID, admin.ID, dbPath
+}
+
+func setupTokenEnv(t *testing.T, publicURL string) (*http.ServeMux, *ClientStore, *auth.Service, string, string) {
+	t.Helper()
+	mux, store, authSvc, userID, adminID, _ := setupTokenEnvWithDB(t, publicURL)
+	return mux, store, authSvc, userID, adminID
 }
 
 func postForm(mux *http.ServeMux, path string, form url.Values) *httptest.ResponseRecorder {
@@ -545,22 +551,22 @@ func TestAuthCodeReplayRevokesTokenFamilyAndEdgeCases(t *testing.T) {
 		t.Fatalf("tokB unexpectedly revoked after expired code: %v", err)
 	}
 
-	// 6. Code consumed before PKCE failure leaves family_id NULL; replay only rejects.
+	// 6. Wrong PKCE does not consume the code and leaves consumed_at and family_id NULL without revoking other families.
 	pkceFailCode := issue()
 	assertOAuthError(t, exchange(pkceFailCode, strings.Repeat("x", 43)), http.StatusBadRequest, "invalid_grant")
+	var pkceConsumedAt sql.NullInt64
 	var pkceFamily sql.NullString
-	if err := store.db.QueryRow(`SELECT family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(pkceFailCode)).Scan(&pkceFamily); err != nil {
+	if err := store.db.QueryRow(`SELECT consumed_at, family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(pkceFailCode)).Scan(&pkceConsumedAt, &pkceFamily); err != nil {
 		t.Fatal(err)
 	}
-	if pkceFamily.Valid {
-		t.Fatalf("expected NULL family_id after PKCE failure, got %q", pkceFamily.String)
+	if pkceConsumedAt.Valid || pkceFamily.Valid {
+		t.Fatalf("expected NULL consumed_at and family_id after PKCE failure, got consumed_at=%v family_id=%v", pkceConsumedAt, pkceFamily)
 	}
-	assertOAuthError(t, exchange(pkceFailCode, testCodeVerifier), http.StatusBadRequest, "invalid_grant")
 	if _, err := store.LookupAccessToken(tokA2.AccessToken); err != nil {
-		t.Fatalf("tokA2 unexpectedly revoked after PKCE-failed code replay: %v", err)
+		t.Fatalf("tokA2 unexpectedly revoked after PKCE failure: %v", err)
 	}
 	if _, err := store.LookupAccessToken(tokB.AccessToken); err != nil {
-		t.Fatalf("tokB unexpectedly revoked after PKCE-failed code replay: %v", err)
+		t.Fatalf("tokB unexpectedly revoked after PKCE failure: %v", err)
 	}
 
 	// 7. Issuing a new code (cleanup) after codeA TTL must retain codeA while its family is active.
@@ -596,4 +602,241 @@ func TestAuthCodeReplayRevokesTokenFamilyAndEdgeCases(t *testing.T) {
 	if w := refresh(tokB.RefreshToken); w.Code != http.StatusOK {
 		t.Fatalf("unrelated tokB refresh should remain valid, got %d %s", w.Code, w.Body.String())
 	}
+}
+
+func TestAuthCodeExchangeSingleTxAtomicAndConcurrentReplay(t *testing.T) {
+	mux, store, authSvc, aliceID, _, dbPath := setupTokenEnvWithDB(t, testPublicOrigin)
+	fixedNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return fixedNow }
+
+	// Open second connection before any BEGIN IMMEDIATE hook pauses writes.
+	store2, err := OpenClientStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store2.Close() })
+	store2.now = func() time.Time { return fixedNow }
+
+	verifier := NewAccessTokenVerifier(testPublicOrigin)
+	verifier.Bind(store, authSvc)
+
+	issue := func() string {
+		t.Helper()
+		c, iErr := store.IssueAuthCode(AuthCode{
+			ClientID:            "client_1",
+			UserID:              aliceID,
+			RedirectURI:         "https://client.example.com/cb",
+			CodeChallenge:       pkceS256(testCodeVerifier),
+			CodeChallengeMethod: "S256",
+			Resource:            testPublicOrigin + "/mcp",
+			Scope:               "mcp",
+		})
+		if iErr != nil {
+			t.Fatal(iErr)
+		}
+		return c
+	}
+	exchange := func(code string) *httptest.ResponseRecorder {
+		t.Helper()
+		return postForm(mux, TokenPath, url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"client_id":     {"client_1"},
+			"redirect_uri":  {"https://client.example.com/cb"},
+			"code_verifier": {testCodeVerifier},
+			"resource":      {testPublicOrigin + "/mcp"},
+		})
+	}
+	refresh := func(rt string) *httptest.ResponseRecorder {
+		t.Helper()
+		return postForm(mux, TokenPath, url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {rt},
+			"client_id":     {"client_1"},
+		})
+	}
+
+	// 1. Single-tx atomicity & cross-connection replay while first tx is uncommitted.
+	t.Run("single_tx_atomicity_and_cross_conn_replay", func(t *testing.T) {
+		code1 := issue()
+		inTxCh := make(chan struct{})
+		releaseCommitCh := make(chan struct{})
+		replayValidatedCh := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCommitCh) }) }
+		defer release()
+
+		store.beforeExchangeCommitHook = func() {
+			close(inTxCh)
+			<-releaseCommitCh
+		}
+		defer func() { store.beforeExchangeCommitHook = nil }()
+
+		var w1 *httptest.ResponseRecorder
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w1 = exchange(code1)
+		}()
+
+		<-inTxCh
+
+		// Uncommitted update must not expose consumed_at without family_id.
+		var midConsumed sql.NullInt64
+		var midFamily sql.NullString
+		if qErr := store2.db.QueryRow(`SELECT consumed_at, family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(code1)).Scan(&midConsumed, &midFamily); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if midConsumed.Valid || midFamily.Valid {
+			t.Fatalf("expected uncommitted consumed_at and family_id to remain NULL, got consumed_at=%v family_id=%v", midConsumed, midFamily)
+		}
+
+		var replayErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, replayErr = store2.ExchangeAuthCode(code1, func(ac AuthCode) (string, error) {
+				close(replayValidatedCh)
+				return testPublicOrigin + "/mcp", nil
+			})
+		}()
+
+		<-replayValidatedCh
+		time.Sleep(20 * time.Millisecond)
+		release()
+		wg.Wait()
+
+		if w1 == nil || w1.Code != http.StatusOK {
+			t.Fatalf("first exchange = %v, want 200 OK", w1)
+		}
+		var tok1 TokenResponse
+		if uErr := json.Unmarshal(w1.Body.Bytes(), &tok1); uErr != nil {
+			t.Fatal(uErr)
+		}
+		if !errors.Is(replayErr, ErrInvalidAuthCode) {
+			t.Fatalf("cross-conn replay err = %v, want ErrInvalidAuthCode", replayErr)
+		}
+
+		var doneConsumed sql.NullInt64
+		var doneFamily, accessFamily sql.NullString
+		if qErr := store.db.QueryRow(`SELECT consumed_at, family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(code1)).Scan(&doneConsumed, &doneFamily); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if qErr := store.db.QueryRow(`SELECT family_id FROM oauth_access_tokens WHERE token_hash = ?`, tokenHash(tok1.AccessToken)).Scan(&accessFamily); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if !doneConsumed.Valid || !doneFamily.Valid || doneFamily.String == "" || doneFamily.String != accessFamily.String {
+			t.Fatalf("committed state mismatch: consumed_at=%v code_family=%v access_family=%v", doneConsumed, doneFamily, accessFamily)
+		}
+		if _, lErr := store.LookupAccessToken(tok1.AccessToken); !errors.Is(lErr, ErrInvalidToken) {
+			t.Fatalf("tok1 access token should be revoked after concurrent replay, got %v", lErr)
+		}
+		if _, vErr := verifier.Verify(tok1.AccessToken); vErr == nil {
+			t.Fatal("tok1 access token should fail Verify after concurrent replay")
+		}
+		assertOAuthError(t, refresh(tok1.RefreshToken), http.StatusBadRequest, "invalid_grant")
+	})
+
+	// 2. Concurrent HTTP POST /oauth/token replays allow one 200 and revoke that family.
+	t.Run("concurrent_http_replays", func(t *testing.T) {
+		concCode := issue()
+		startCh := make(chan struct{})
+		var okCount, invalidGrantCount atomic.Int64
+		var mu sync.Mutex
+		var tokConc TokenResponse
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				w := exchange(concCode)
+				switch w.Code {
+				case http.StatusOK:
+					var tok TokenResponse
+					if uErr := json.Unmarshal(w.Body.Bytes(), &tok); uErr != nil {
+						t.Errorf("unmarshal token: %v", uErr)
+						return
+					}
+					okCount.Add(1)
+					mu.Lock()
+					tokConc = tok
+					mu.Unlock()
+				case http.StatusBadRequest:
+					var payload map[string]string
+					if uErr := json.Unmarshal(w.Body.Bytes(), &payload); uErr != nil || payload["error"] != "invalid_grant" {
+						t.Errorf("unexpected 400 body: %s (err=%v)", w.Body.String(), uErr)
+						return
+					}
+					invalidGrantCount.Add(1)
+				default:
+					t.Errorf("unexpected status %d body=%s", w.Code, w.Body.String())
+				}
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+
+		if okCount.Load() != 1 || invalidGrantCount.Load() != 7 {
+			t.Fatalf("concurrent HTTP results: ok=%d invalid_grant=%d, want 1 and 7", okCount.Load(), invalidGrantCount.Load())
+		}
+		if _, lErr := store.LookupAccessToken(tokConc.AccessToken); !errors.Is(lErr, ErrInvalidToken) {
+			t.Fatalf("tokConc access token should be revoked after concurrent replay, got %v", lErr)
+		}
+		if _, vErr := verifier.Verify(tokConc.AccessToken); vErr == nil {
+			t.Fatal("tokConc access token should fail Verify after concurrent replay")
+		}
+		assertOAuthError(t, refresh(tokConc.RefreshToken), http.StatusBadRequest, "invalid_grant")
+	})
+
+	// 3. Fallback defense when a consumed code has no family_id yet.
+	t.Run("fallback_consumed_without_family", func(t *testing.T) {
+		tokOther, oErr := store.IssueTokenPair("client_1", aliceID, testPublicOrigin+"/mcp", "mcp")
+		if oErr != nil {
+			t.Fatal(oErr)
+		}
+		fallbackCode := issue()
+		if _, cErr := store.ConsumeAuthCode(fallbackCode); cErr != nil {
+			t.Fatal(cErr)
+		}
+
+		// Replay poisons the unlinked consumed row with authCodeReplaySentinel.
+		assertOAuthError(t, exchange(fallbackCode), http.StatusBadRequest, "invalid_grant")
+		var sentinel sql.NullString
+		if qErr := store.db.QueryRow(`SELECT family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(fallbackCode)).Scan(&sentinel); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if !sentinel.Valid || sentinel.String != authCodeReplaySentinel {
+			t.Fatalf("family_id = %v, want %q", sentinel, authCodeReplaySentinel)
+		}
+
+		var accessBefore, refreshBefore int
+		if qErr := store.db.QueryRow(`SELECT COUNT(*) FROM oauth_access_tokens`).Scan(&accessBefore); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if qErr := store.db.QueryRow(`SELECT COUNT(*) FROM oauth_refresh_tokens`).Scan(&refreshBefore); qErr != nil {
+			t.Fatal(qErr)
+		}
+
+		resp, familyID, iErr := store.IssueTokenPairForAuthCode(fallbackCode, "client_1", aliceID, testPublicOrigin+"/mcp", "mcp")
+		if !errors.Is(iErr, ErrInvalidAuthCode) || resp != (TokenResponse{}) || familyID != "" {
+			t.Fatalf("IssueTokenPairForAuthCode = (%+v, %q, %v), want empty and ErrInvalidAuthCode", resp, familyID, iErr)
+		}
+
+		var accessAfter, refreshAfter int
+		if qErr := store.db.QueryRow(`SELECT COUNT(*) FROM oauth_access_tokens`).Scan(&accessAfter); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if qErr := store.db.QueryRow(`SELECT COUNT(*) FROM oauth_refresh_tokens`).Scan(&refreshAfter); qErr != nil {
+			t.Fatal(qErr)
+		}
+		if accessAfter != accessBefore || refreshAfter != refreshBefore {
+			t.Fatalf("token rows leaked: access %d->%d, refresh %d->%d", accessBefore, accessAfter, refreshBefore, refreshAfter)
+		}
+
+		if _, vErr := verifier.Verify(tokOther.AccessToken); vErr != nil {
+			t.Fatalf("unrelated tokOther should remain valid, got %v", vErr)
+		}
+	})
 }

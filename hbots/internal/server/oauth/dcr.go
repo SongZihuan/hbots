@@ -29,6 +29,7 @@ const (
 	DefaultAuthCodeTTL       = 5 * time.Minute
 	maxRegistrationBodyBytes = 64 << 10
 	maxRegisteredClients     = 1024
+	authCodeReplaySentinel   = "replay:revoked"
 	oauthClientsSchema       = `CREATE TABLE IF NOT EXISTS oauth_clients (
 	client_id TEXT PRIMARY KEY,
 	client_name TEXT NOT NULL DEFAULT '',
@@ -146,11 +147,12 @@ func ValidateRedirectURI(raw string) error {
 
 // ClientStore persists dynamically registered public OAuth clients and authorization codes.
 type ClientStore struct {
-	db         *sql.DB
-	now        func() time.Time
-	cimdMu     sync.Mutex
-	cimdCache  []cimdCacheEntry
-	cimdClient *http.Client
+	db                       *sql.DB
+	now                      func() time.Time
+	beforeExchangeCommitHook func()
+	cimdMu                   sync.Mutex
+	cimdCache                []cimdCacheEntry
+	cimdClient               *http.Client
 }
 
 // AuthCode stores the metadata associated with a short-lived OAuth authorization code.
@@ -354,9 +356,38 @@ WHERE expires_at <= ?
 	return code, nil
 }
 
+func handleAuthCodeReplayTx(ctx context.Context, conn *sql.Conn, hash string, nowUnix int64) error {
+	var consumedAt sql.NullInt64
+	var familyID sql.NullString
+	qErr := conn.QueryRowContext(ctx, `SELECT consumed_at, family_id FROM oauth_auth_codes WHERE code_hash = ?`, hash).Scan(&consumedAt, &familyID)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return nil
+	}
+	if qErr != nil {
+		return qErr
+	}
+	if !consumedAt.Valid || consumedAt.Int64 == 0 {
+		return nil
+	}
+	if familyID.Valid && familyID.String != "" {
+		if familyID.String == authCodeReplaySentinel {
+			return nil
+		}
+		return revokeFamilyTx(ctx, conn, familyID.String, nowUnix)
+	}
+	_, uErr := conn.ExecContext(ctx, `UPDATE oauth_auth_codes SET family_id = ? WHERE code_hash = ? AND consumed_at IS NOT NULL AND (family_id IS NULL OR family_id = '')`, authCodeReplaySentinel, hash)
+	return uErr
+}
+
+func (s *ClientStore) handleAuthCodeReplay(hash string) error {
+	return s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		return handleAuthCodeReplayTx(ctx, conn, hash, s.nowTime().Unix())
+	})
+}
+
 // ConsumeAuthCode atomically marks an unexpired, unused authorization code as consumed.
 // Replaying an already-consumed code that is linked to a token family commits family-wide
-// revocation before returning ErrInvalidAuthCode.
+// revocation (or marks unlinked consumed rows with a replay sentinel) before returning ErrInvalidAuthCode.
 func (s *ClientStore) ConsumeAuthCode(code string) (AuthCode, error) {
 	if code = strings.TrimSpace(code); code == "" {
 		return AuthCode{}, ErrInvalidAuthCode
@@ -375,22 +406,10 @@ func (s *ClientStore) ConsumeAuthCode(code string) (AuthCode, error) {
 		if !errors.Is(uErr, sql.ErrNoRows) {
 			return uErr
 		}
-		var consumedAt sql.NullInt64
-		var familyID sql.NullString
-		qErr := conn.QueryRowContext(ctx, `SELECT consumed_at, family_id FROM oauth_auth_codes WHERE code_hash = ?`, hash).Scan(&consumedAt, &familyID)
-		if errors.Is(qErr, sql.ErrNoRows) {
-			outcomeErr = ErrInvalidAuthCode
-			return nil
+		if rErr := handleAuthCodeReplayTx(ctx, conn, hash, nowUnix); rErr != nil {
+			return rErr
 		}
-		if qErr != nil {
-			return qErr
-		}
-		if consumedAt.Valid && consumedAt.Int64 != 0 && familyID.Valid && familyID.String != "" {
-			if rErr := revokeFamilyTx(ctx, conn, familyID.String, nowUnix); rErr != nil {
-				return rErr
-			}
-		}
-		// Return nil so withImmediateTx commits any family revocation instead of rolling it back.
+		// Return nil so withImmediateTx commits any family revocation or replay sentinel instead of rolling it back.
 		outcomeErr = ErrInvalidAuthCode
 		return nil
 	})

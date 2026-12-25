@@ -182,14 +182,6 @@ func (s *ClientStore) issueTokenPair(clientID, userID, resource, scope, codeHash
 	now := s.nowTime()
 	var resp TokenResponse
 	err = s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_access_tokens WHERE expires_at <= ?`, now.Unix()); err != nil {
-			return err
-		}
-		var insErr error
-		resp, insErr = insertTokenPairTx(ctx, conn, familyID, clientID, userID, resource, scope, now)
-		if insErr != nil {
-			return insErr
-		}
 		if codeHash != "" {
 			res, uErr := conn.ExecContext(ctx, `UPDATE oauth_auth_codes SET family_id = ? WHERE code_hash = ? AND consumed_at IS NOT NULL AND (family_id IS NULL OR family_id = '')`, familyID, codeHash)
 			if uErr != nil {
@@ -203,10 +195,109 @@ func (s *ClientStore) issueTokenPair(clientID, userID, resource, scope, codeHash
 				return ErrInvalidAuthCode
 			}
 		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_access_tokens WHERE expires_at <= ?`, now.Unix()); err != nil {
+			return err
+		}
+		var insErr error
+		resp, insErr = insertTokenPairTx(ctx, conn, familyID, clientID, userID, resource, scope, now)
+		return insErr
+	})
+	if err != nil {
+		return TokenResponse{}, "", err
+	}
+	return resp, familyID, nil
+}
+
+// ExchangeAuthCode reads and validates an authorization code without consuming it, then
+// atomically consumes the code, inserts the token pair, and links family_id in a single
+// BEGIN IMMEDIATE transaction. Replaying a consumed code commits family-wide revocation
+// (or writes a replay sentinel when unlinked) and returns ErrInvalidAuthCode.
+func (s *ClientStore) ExchangeAuthCode(code string, validate func(AuthCode) (string, error)) (TokenResponse, string, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return TokenResponse{}, "", ErrInvalidAuthCode
+	}
+	hash := authCodeHash(code)
+	nowUnix := s.nowTime().Unix()
+
+	var ac AuthCode
+	var exp int64
+	var consumedAt sql.NullInt64
+	qErr := s.db.QueryRow(`SELECT client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at, consumed_at FROM oauth_auth_codes WHERE code_hash = ?`, hash).
+		Scan(&ac.ClientID, &ac.UserID, &ac.RedirectURI, &ac.CodeChallenge, &ac.CodeChallengeMethod, &ac.Resource, &ac.Scope, &exp, &consumedAt)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return TokenResponse{}, "", ErrInvalidAuthCode
+	}
+	if qErr != nil {
+		return TokenResponse{}, "", qErr
+	}
+	if consumedAt.Valid && consumedAt.Int64 != 0 {
+		if rErr := s.handleAuthCodeReplay(hash); rErr != nil {
+			return TokenResponse{}, "", rErr
+		}
+		return TokenResponse{}, "", ErrInvalidAuthCode
+	}
+	if exp <= nowUnix {
+		return TokenResponse{}, "", ErrInvalidAuthCode
+	}
+	ac.ExpiresAt = time.Unix(exp, 0).UTC()
+
+	resource := ac.Resource
+	if validate != nil {
+		var vErr error
+		resource, vErr = validate(ac)
+		if vErr != nil {
+			return TokenResponse{}, "", vErr
+		}
+	}
+	if ac.ClientID == "" || ac.UserID == "" || resource == "" {
+		return TokenResponse{}, "", errors.New("令牌参数不完整")
+	}
+
+	familyID, err := randomHexBytes(16)
+	if err != nil {
+		return TokenResponse{}, "", err
+	}
+	var resp TokenResponse
+	var outcomeErr error
+	err = s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		txNow := s.nowTime()
+		txNowUnix := txNow.Unix()
+		res, uErr := conn.ExecContext(ctx, `UPDATE oauth_auth_codes SET consumed_at = ?, family_id = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`,
+			txNowUnix, familyID, hash, txNowUnix)
+		if uErr != nil {
+			return uErr
+		}
+		rows, rErr := res.RowsAffected()
+		if rErr != nil {
+			return rErr
+		}
+		if rows != 1 {
+			if hErr := handleAuthCodeReplayTx(ctx, conn, hash, txNowUnix); hErr != nil {
+				return hErr
+			}
+			// Return nil so withImmediateTx commits any family revocation or replay sentinel instead of rolling it back.
+			outcomeErr = ErrInvalidAuthCode
+			return nil
+		}
+		if _, dErr := conn.ExecContext(ctx, `DELETE FROM oauth_access_tokens WHERE expires_at <= ?`, txNowUnix); dErr != nil {
+			return dErr
+		}
+		var insErr error
+		resp, insErr = insertTokenPairTx(ctx, conn, familyID, ac.ClientID, ac.UserID, resource, ac.Scope, txNow)
+		if insErr != nil {
+			return insErr
+		}
+		if s.beforeExchangeCommitHook != nil {
+			s.beforeExchangeCommitHook()
+		}
 		return nil
 	})
 	if err != nil {
 		return TokenResponse{}, "", err
+	}
+	if outcomeErr != nil {
+		return TokenResponse{}, "", outcomeErr
 	}
 	return resp, familyID, nil
 }
@@ -452,6 +543,14 @@ func RegisterTokenRoute(mux *http.ServeMux, store *ClientStore, authSvc *auth.Se
 	})
 }
 
+type authCodeValidationError struct {
+	status int
+	code   string
+	desc   string
+}
+
+func (e *authCodeValidationError) Error() string { return e.code + ": " + e.desc }
+
 func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, store *ClientStore, authSvc *auth.Service, publicURL string) {
 	code := r.PostForm.Get("code")
 	clientID := r.PostForm.Get("client_id")
@@ -467,50 +566,41 @@ func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, store 
 		return
 	}
 	expectedResource := origin + "/mcp"
-	ac, err := store.ConsumeAuthCode(code)
+	resp, _, err := store.ExchangeAuthCode(code, func(ac AuthCode) (string, error) {
+		if ac.ClientID != clientID || ac.RedirectURI != redirectURI {
+			return "", &authCodeValidationError{status: http.StatusBadRequest, code: "invalid_grant", desc: "client_id 或 redirect_uri 不匹配"}
+		}
+		if ac.CodeChallengeMethod != "S256" || !verifyPKCES256(verifier, ac.CodeChallenge) {
+			return "", &authCodeValidationError{status: http.StatusBadRequest, code: "invalid_grant", desc: "PKCE 校验失败"}
+		}
+		storedResource := ac.Resource
+		if storedResource == "" {
+			storedResource = expectedResource
+		}
+		if storedResource != expectedResource {
+			return "", &authCodeValidationError{status: http.StatusBadRequest, code: "invalid_target", desc: "resource 与预期资源不匹配"}
+		}
+		if reqResource := r.PostForm.Get("resource"); reqResource != "" && (reqResource != expectedResource || reqResource != storedResource) {
+			return "", &authCodeValidationError{status: http.StatusBadRequest, code: "invalid_target", desc: "resource 与授权记录不匹配"}
+		}
+		if _, err := lookupActiveNonAdmin(authSvc, ac.UserID); err != nil {
+			if errors.Is(err, ErrInvalidGrant) {
+				return "", &authCodeValidationError{status: http.StatusBadRequest, code: "invalid_grant", desc: "关联用户不可用"}
+			}
+			return "", &authCodeValidationError{status: http.StatusInternalServerError, code: "server_error", desc: "校验用户状态失败"}
+		}
+		return storedResource, nil
+	})
 	if err != nil {
-		if errors.Is(err, ErrInvalidAuthCode) {
+		var valErr *authCodeValidationError
+		switch {
+		case errors.As(err, &valErr):
+			writeOAuthErr(w, valErr.status, valErr.code, valErr.desc)
+		case errors.Is(err, ErrInvalidAuthCode):
 			writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "授权码无效或已过期")
-			return
+		default:
+			writeOAuthErr(w, http.StatusInternalServerError, "server_error", "签发令牌失败")
 		}
-		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "校验授权码失败")
-		return
-	}
-	if ac.ClientID != clientID || ac.RedirectURI != redirectURI {
-		writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "client_id 或 redirect_uri 不匹配")
-		return
-	}
-	if ac.CodeChallengeMethod != "S256" || !verifyPKCES256(verifier, ac.CodeChallenge) {
-		writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "PKCE 校验失败")
-		return
-	}
-	storedResource := ac.Resource
-	if storedResource == "" {
-		storedResource = expectedResource
-	}
-	if storedResource != expectedResource {
-		writeOAuthErr(w, http.StatusBadRequest, "invalid_target", "resource 与预期资源不匹配")
-		return
-	}
-	if reqResource := r.PostForm.Get("resource"); reqResource != "" && (reqResource != expectedResource || reqResource != storedResource) {
-		writeOAuthErr(w, http.StatusBadRequest, "invalid_target", "resource 与授权记录不匹配")
-		return
-	}
-	if _, err := lookupActiveNonAdmin(authSvc, ac.UserID); err != nil {
-		if errors.Is(err, ErrInvalidGrant) {
-			writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "关联用户不可用")
-			return
-		}
-		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "校验用户状态失败")
-		return
-	}
-	resp, _, err := store.IssueTokenPairForAuthCode(code, ac.ClientID, ac.UserID, storedResource, ac.Scope)
-	if err != nil {
-		if errors.Is(err, ErrInvalidAuthCode) {
-			writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "授权码无效或已过期")
-			return
-		}
-		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "签发令牌失败")
 		return
 	}
 	writeJSONStatus(w, http.StatusOK, resp)
