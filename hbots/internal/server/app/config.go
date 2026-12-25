@@ -6,6 +6,7 @@ package app
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,7 @@ type ServerConfig struct {
 type ListenConfig struct {
 	Addr              string        `koanf:"addr"`
 	OpsAddr           string        `koanf:"ops_addr"`
+	PublicURL         string        `koanf:"public_url"`
 	ReadHeaderTimeout time.Duration `koanf:"read_header_timeout"`
 	ShutdownTimeout   time.Duration `koanf:"shutdown_timeout"`
 }
@@ -151,6 +153,10 @@ func (c *Config) resolve(base string) error {
 		c.Server.HTTP.Addr = ":8080"
 	}
 	c.Server.HTTP.OpsAddr = strings.TrimSpace(c.Server.HTTP.OpsAddr)
+	c.Server.HTTP.PublicURL = strings.TrimSpace(c.Server.HTTP.PublicURL)
+	if norm, err := normalizePublicURL(c.Server.HTTP.PublicURL); err == nil {
+		c.Server.HTTP.PublicURL = norm
+	}
 	if c.Server.HTTP.ReadHeaderTimeout <= 0 {
 		c.Server.HTTP.ReadHeaderTimeout = 10 * time.Second
 	}
@@ -194,7 +200,41 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Server.HTTP.Addr) == "" {
 		return fmt.Errorf("server.http.addr is required")
 	}
+	if _, err := normalizePublicURL(c.Server.HTTP.PublicURL); err != nil {
+		return err
+	}
 	return nil
+}
+
+func normalizePublicURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("server.http.public_url is invalid: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("server.http.public_url must use http or https scheme")
+	}
+	if u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("server.http.public_url must include a host")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("server.http.public_url must not include userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return "", fmt.Errorf("server.http.public_url must not include query parameters")
+	}
+	if u.Fragment != "" || u.RawFragment != "" || strings.Contains(raw, "#") {
+		return "", fmt.Errorf("server.http.public_url must not include a fragment")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return "", fmt.Errorf("server.http.public_url must not include a path")
+	}
+	return scheme + "://" + u.Host, nil
 }
 
 func absPath(base, p string) string {

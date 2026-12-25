@@ -15,6 +15,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/contract"
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 // Gate is the consumer-defined inbound interface required by the MCP handler.
@@ -31,14 +32,31 @@ const (
 
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
 type Handler struct {
-	gate     Gate
-	mu       sync.Mutex
-	sessions map[string]time.Time
+	gate      Gate
+	publicURL string
+	mu        sync.Mutex
+	sessions  map[string]time.Time
+}
+
+// Option configures an MCP Handler.
+type Option func(*Handler)
+
+// WithPublicURL sets the configured public origin for OAuth WWW-Authenticate metadata links.
+func WithPublicURL(publicURL string) Option {
+	return func(h *Handler) {
+		h.publicURL = publicURL
+	}
 }
 
 // New returns an MCP handler that forwards tools to g.
-func New(g Gate) *Handler {
-	return &Handler{gate: g, sessions: map[string]time.Time{}}
+func New(g Gate, opts ...Option) *Handler {
+	h := &Handler{gate: g, sessions: map[string]time.Time{}}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +65,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		token = r.URL.Query().Get("token")
 	}
 	if token == "" {
+		w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), ""))
 		httpError(w, 401, "missing bearer token")
 		return
 	}
@@ -68,6 +87,8 @@ func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[strin
 		status := 401
 		if errors.Is(err, botgate.ErrForbidden) || errors.Is(err, botgate.ErrGuardDenied) {
 			status = 403
+		} else {
+			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
 		}
 		httpError(w, status, err.Error())
 		return
