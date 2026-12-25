@@ -21,8 +21,7 @@ var startApp = func(a *app.App, ctx context.Context) error {
 
 // ServeOptions configures optional in-memory managers bound once the assembly starts.
 type ServeOptions struct {
-	Pair   *PairManager
-	Grants *oauth.GrantManager
+	Pair *PairManager
 }
 
 // ServeApp starts the six-subsystem assembly and publishes execution and Ops HTTP endpoints.
@@ -34,14 +33,13 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	return ServeAppWithOptions(ctx, cfg, opts)
 }
 
-// ServeAppWithOptions starts the assembly with optional pair and OAuth grant managers.
+// ServeAppWithOptions starts the assembly with an optional pairing manager.
 func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions) error {
 	pm := NewPairManager()
 	if opts.Pair != nil {
 		pm = opts.Pair
 	}
-	verifier := oauth.NewAccessTokenVerifier(cfg.Server.HTTP.PublicURL)
-	hosted, err := app.New(cfg, app.WithAuthFallback(verifier.Verify))
+	hosted, err := app.New(cfg)
 	if err != nil {
 		return err
 	}
@@ -57,21 +55,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		}
 		return err
 	}
-	clientStore, err := oauth.OpenClientStore(cfg.Auth.DBPath)
-	if err != nil {
-		cancel()
-		_ = hosted.Stop(context.Background())
-		return err
-	}
-	defer func() { _ = clientStore.Close() }()
-	verifier.Bind(clientStore, hosted.Auth())
-	defer verifier.Bind(nil, nil)
 	pm.BindAuth(hosted.Auth())
 	defer pm.BindAuth(nil)
-	if opts.Grants != nil {
-		opts.Grants.BindAuth(hosted.Auth())
-		defer opts.Grants.BindAuth(nil)
-	}
 	opsAddr := strings.TrimSpace(cfg.Server.HTTP.OpsAddr)
 	ops := newOpsHandler(hosted.Auth(), hosted.Secrets(), hosted.Gate(), cfg.Kernel.PipelinesDir, Version, cfg.Server.HTTP.Addr, opsAddr, time.Now().UTC(), hosted.Notify())
 	mux := http.NewServeMux()
@@ -81,11 +66,12 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	rest := newRESTHandler(hosted.Gate())
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
+	resolver := oauth.NewClientResolver(hosted.Auth())
 	oauth.RegisterMetadataRoutes(mux, cfg.Server.HTTP.PublicURL)
-	oauth.RegisterRegistrationRoute(mux, clientStore)
-	oauth.RegisterAuthorizeRoute(mux, clientStore, opts.Grants, cfg.Server.HTTP.PublicURL)
-	oauth.RegisterTokenRoute(mux, clientStore, hosted.Auth(), cfg.Server.HTTP.PublicURL)
-	oauth.RegisterRevokeRoute(mux, clientStore)
+	oauth.RegisterRegistrationRoute(mux, hosted.Auth())
+	oauth.RegisterAuthorizeRoute(mux, hosted.Auth(), resolver, cfg.Server.HTTP.PublicURL)
+	oauth.RegisterTokenRoute(mux, hosted.Auth(), cfg.Server.HTTP.PublicURL)
+	oauth.RegisterRevokeRoute(mux, hosted.Auth())
 	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL)))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
@@ -127,8 +113,6 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		for _, srv := range servers {
 			_ = srv.Shutdown(shutdownCtx)
 		}
-		verifier.Bind(nil, nil)
-		_ = clientStore.Close()
 		cancel()
 		runErr, stopErr := <-errCh, hosted.Stop(context.Background())
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -140,8 +124,6 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		for _, srv := range servers {
 			_ = srv.Close()
 		}
-		verifier.Bind(nil, nil)
-		_ = clientStore.Close()
 		_ = hosted.Stop(context.Background())
 		return err
 	}

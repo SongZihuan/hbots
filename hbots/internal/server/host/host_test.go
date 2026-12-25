@@ -372,7 +372,7 @@ func assertNoDiskLeak(t *testing.T, dir, secret string) {
 	}
 }
 
-func TestOAuthGrantOverControlSocket(t *testing.T) {
+func TestControlNoOAuthGrant(t *testing.T) {
 	home := startHome(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -385,75 +385,10 @@ func TestOAuthGrantOverControlSocket(t *testing.T) {
 		}
 	})
 
-	st := waitRunning(t, home)
-	baseURL := "http://" + st.Addr
-
-	// Bootstrap admin so we can create regular and frozen users via ops HTTP.
-	issued, err := Pair(context.Background(), home, PairRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	redeemed, status := postPair(t, baseURL, map[string]any{"code": issued.Code})
-	if status != http.StatusOK {
-		t.Fatalf("pair redeem status = %d", status)
-	}
-	createUser := func(name string, roles []string) string {
-		t.Helper()
-		raw, _ := json.Marshal(map[string]any{"name": name, "roles": roles})
-		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/ops/users", bytes.NewReader(raw))
-		req.Header.Set("Authorization", "Bearer "+redeemed.Token)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		var u struct {
-			ID string `json:"id"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&u); err != nil || resp.StatusCode != http.StatusCreated {
-			t.Fatalf("create user %s: status=%d err=%v", name, resp.StatusCode, err)
-		}
-		return u.ID
-	}
-	aliceID := createUser("alice", []string{"user"})
-	bobID := createUser("bob", []string{"user"})
-	freezeReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/ops/users/"+bobID+"/freeze", nil)
-	freezeReq.Header.Set("Authorization", "Bearer "+redeemed.Token)
-	freezeResp, err := http.DefaultClient.Do(freezeReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = freezeResp.Body.Close()
-	if freezeResp.StatusCode != http.StatusOK {
-		t.Fatalf("freeze status = %d", freezeResp.StatusCode)
-	}
-
-	g1, err := OAuthGrant(context.Background(), home, "alice")
-	if err != nil {
-		t.Fatalf("OAuthGrant(alice): %v", err)
-	}
-	if len(g1.Code) != 64 || g1.UserID != aliceID || g1.Username != "alice" || g1.ExpiresAt.IsZero() {
-		t.Fatalf("unexpected grant: %+v", g1)
-	}
-	assertNoDiskLeak(t, home, g1.Code)
-
-	g2, err := OAuthGrant(context.Background(), home, aliceID)
-	if err != nil || g2.UserID != aliceID || len(g2.Code) != 64 {
-		t.Fatalf("OAuthGrant(aliceID) = %+v, err=%v", g2, err)
-	}
-	assertNoDiskLeak(t, home, g2.Code)
-
-	if _, err := OAuthGrant(context.Background(), home, "admin"); err == nil || !strings.Contains(err.Error(), "管理员") {
-		t.Fatalf("admin grant err = %v", err)
-	}
-	if _, err := OAuthGrant(context.Background(), home, "bob"); err == nil || !strings.Contains(err.Error(), "非活跃") {
-		t.Fatalf("frozen grant err = %v", err)
-	}
-	if _, err := OAuthGrant(context.Background(), home, "missing"); err == nil {
-		t.Fatal("missing user grant should fail")
-	}
-	if _, err := OAuthGrant(context.Background(), home, "   "); err == nil {
-		t.Fatal("empty user grant should fail")
+	waitRunning(t, home)
+	var res map[string]any
+	err := client(home).DoJSON(context.Background(), http.MethodPost, "/oauth/grant", map[string]string{"user": "alice"}, &res)
+	if err == nil {
+		t.Fatalf("expected /oauth/grant on control.sock to fail, got %+v", res)
 	}
 }

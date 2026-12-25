@@ -14,8 +14,11 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/SongZihuan/hbots/auth"
 )
 
 const (
@@ -37,82 +40,111 @@ var (
 )
 
 type cimdCacheEntry struct {
-	client    Client
+	client    auth.OAuthClient
 	expiresAt time.Time
 }
 
-// ResolveClient resolves an https client_id via CIMD or falls back to DCR storage.
-func (s *ClientStore) ResolveClient(ctx context.Context, clientID string) (Client, error) {
-	if strings.HasPrefix(clientID, "https://") {
-		return s.resolveCIMDClient(ctx, clientID)
-	}
-	if s == nil {
-		return Client{}, ErrClientNotFound
-	}
-	return s.GetClient(clientID)
+// ClientResolver resolves https client_id values via CIMD (with SSRF guards and
+// in-memory caching) and delegates all other client_id values to auth.Service.
+type ClientResolver struct {
+	auth       *auth.Service
+	mu         sync.Mutex
+	cache      []cimdCacheEntry
+	httpClient *http.Client
+	now        func() time.Time
 }
 
-func (s *ClientStore) resolveCIMDClient(ctx context.Context, clientID string) (Client, error) {
-	if _, err := validateCIMDURL(clientID); err != nil {
-		return Client{}, err
+// NewClientResolver returns a ClientResolver backed by authSvc.
+func NewClientResolver(authSvc *auth.Service) *ClientResolver {
+	return &ClientResolver{auth: authSvc}
+}
+
+func (r *ClientResolver) nowTime() time.Time {
+	if r != nil && r.now != nil {
+		return r.now()
 	}
-	if s != nil {
-		if c, ok := s.getCIMDCache(clientID); ok {
+	return time.Now().UTC()
+}
+
+// Resolve resolves an https client_id via CIMD or falls back to auth DCR storage.
+func (r *ClientResolver) Resolve(ctx context.Context, clientID string) (auth.OAuthClient, error) {
+	if strings.HasPrefix(clientID, "https://") {
+		return r.resolveCIMDClient(ctx, clientID)
+	}
+	if r == nil || r.auth == nil {
+		return auth.OAuthClient{}, auth.ErrOAuthClientNotFound
+	}
+	return r.auth.GetOAuthClient(clientID)
+}
+
+func (r *ClientResolver) resolveCIMDClient(ctx context.Context, clientID string) (auth.OAuthClient, error) {
+	if _, err := validateCIMDURL(clientID); err != nil {
+		return auth.OAuthClient{}, err
+	}
+	if r != nil {
+		if c, ok := r.getCache(clientID); ok {
 			return c, nil
 		}
 	}
 	hc := defaultCIMDClient
-	if s != nil && s.cimdClient != nil {
-		hc = s.cimdClient
+	if r != nil && r.httpClient != nil {
+		hc = r.httpClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
 	if err != nil {
-		return Client{}, err
+		return auth.OAuthClient{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := hc.Do(req)
 	if err != nil {
-		return Client{}, err
+		return auth.OAuthClient{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return Client{}, errors.New("CIMD 文档请求失败")
+		return auth.OAuthClient{}, errors.New("CIMD 文档请求失败")
 	}
 	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
 		if mt, _, err := mime.ParseMediaType(ct); err != nil || (mt != "application/json" && !strings.HasSuffix(mt, "+json")) {
-			return Client{}, errors.New("CIMD 响应 Content-Type 非 JSON")
+			return auth.OAuthClient{}, errors.New("CIMD 响应 Content-Type 非 JSON")
 		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCIMDBodyBytes+1))
 	if err != nil || len(raw) > maxCIMDBodyBytes {
-		return Client{}, errors.New("CIMD 响应无效或超过 64 KiB 上限")
+		return auth.OAuthClient{}, errors.New("CIMD 响应无效或超过 64 KiB 上限")
 	}
-	var doc Client
+	var doc auth.OAuthClient
 	if t := bytes.TrimSpace(raw); len(t) == 0 || t[0] != '{' || json.Unmarshal(t, &doc) != nil {
-		return Client{}, errors.New("CIMD 响应不是合法 JSON 对象")
+		return auth.OAuthClient{}, errors.New("CIMD 响应不是合法 JSON 对象")
 	}
 	if doc.ClientID != clientID {
-		return Client{}, errors.New("CIMD client_id 与请求 URL 不一致")
+		return auth.OAuthClient{}, errors.New("CIMD client_id 与请求 URL 不一致")
 	}
-	if err := ValidateRedirectURIs(doc.RedirectURIs); err != nil {
-		return Client{}, err
+	if err := auth.ValidateOAuthRedirectURIs(doc.RedirectURIs); err != nil {
+		return auth.OAuthClient{}, err
 	}
 	if m := strings.TrimSpace(doc.TokenEndpointAuthMethod); m != "" && m != "none" {
-		return Client{}, errors.New("CIMD 仅支持 token_endpoint_auth_method=none")
+		return auth.OAuthClient{}, errors.New("CIMD 仅支持 token_endpoint_auth_method=none")
 	}
 	if doc.GrantTypes != nil && !slices.Contains(doc.GrantTypes, "authorization_code") {
-		return Client{}, errors.New("CIMD grant_types 必须包含 authorization_code")
+		return auth.OAuthClient{}, errors.New("CIMD grant_types 必须包含 authorization_code")
 	}
 	if doc.ResponseTypes != nil && !slices.Contains(doc.ResponseTypes, "code") {
-		return Client{}, errors.New("CIMD response_types 必须包含 code")
+		return auth.OAuthClient{}, errors.New("CIMD response_types 必须包含 code")
 	}
 	name := strings.TrimSpace(doc.ClientName)
 	if utf8.RuneCountInString(name) > 256 {
-		return Client{}, errors.New("CIMD client_name 长度超过限制")
+		return auth.OAuthClient{}, errors.New("CIMD client_name 长度超过限制")
 	}
-	c := Client{ClientID: clientID, ClientName: name, RedirectURIs: slices.Clone(doc.RedirectURIs), GrantTypes: slices.Clone(doc.GrantTypes), ResponseTypes: slices.Clone(doc.ResponseTypes), TokenEndpointAuthMethod: "none"}
-	if s != nil {
-		s.putCIMDCache(c)
+	c := auth.OAuthClient{
+		ClientID:                clientID,
+		ClientName:              name,
+		RedirectURIs:            slices.Clone(doc.RedirectURIs),
+		GrantTypes:              slices.Clone(doc.GrantTypes),
+		ResponseTypes:           slices.Clone(doc.ResponseTypes),
+		TokenEndpointAuthMethod: "none",
+	}
+	if r != nil {
+		r.putCache(c)
 	}
 	return cloneClient(c), nil
 }
@@ -175,38 +207,40 @@ func newCIMDHTTPClient(allowIP func(netip.Addr) bool, lookup func(context.Contex
 	return &http.Client{Timeout: cimdTimeout, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func cloneClient(c Client) Client {
-	c.RedirectURIs, c.GrantTypes, c.ResponseTypes = slices.Clone(c.RedirectURIs), slices.Clone(c.GrantTypes), slices.Clone(c.ResponseTypes)
+func cloneClient(c auth.OAuthClient) auth.OAuthClient {
+	c.RedirectURIs = slices.Clone(c.RedirectURIs)
+	c.GrantTypes = slices.Clone(c.GrantTypes)
+	c.ResponseTypes = slices.Clone(c.ResponseTypes)
 	return c
 }
 
-func (s *ClientStore) getCIMDCache(clientID string) (Client, bool) {
-	now := s.nowTime()
-	s.cimdMu.Lock()
-	defer s.cimdMu.Unlock()
-	s.cimdCache = slices.DeleteFunc(s.cimdCache, func(e cimdCacheEntry) bool { return !now.Before(e.expiresAt) })
-	for _, e := range s.cimdCache {
+func (r *ClientResolver) getCache(clientID string) (auth.OAuthClient, bool) {
+	now := r.nowTime()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cache = slices.DeleteFunc(r.cache, func(e cimdCacheEntry) bool { return !now.Before(e.expiresAt) })
+	for _, e := range r.cache {
 		if e.client.ClientID == clientID {
 			return cloneClient(e.client), true
 		}
 	}
-	return Client{}, false
+	return auth.OAuthClient{}, false
 }
 
-func (s *ClientStore) putCIMDCache(c Client) {
-	now := s.nowTime()
+func (r *ClientResolver) putCache(c auth.OAuthClient) {
+	now := r.nowTime()
 	entry := cimdCacheEntry{client: cloneClient(c), expiresAt: now.Add(cimdCacheTTL)}
-	s.cimdMu.Lock()
-	defer s.cimdMu.Unlock()
-	s.cimdCache = slices.DeleteFunc(s.cimdCache, func(e cimdCacheEntry) bool { return !now.Before(e.expiresAt) })
-	for i := range s.cimdCache {
-		if s.cimdCache[i].client.ClientID == c.ClientID {
-			s.cimdCache[i] = entry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cache = slices.DeleteFunc(r.cache, func(e cimdCacheEntry) bool { return !now.Before(e.expiresAt) })
+	for i := range r.cache {
+		if r.cache[i].client.ClientID == c.ClientID {
+			r.cache[i] = entry
 			return
 		}
 	}
-	if len(s.cimdCache) >= maxCIMDCacheEntries {
-		s.cimdCache = s.cimdCache[1:]
+	if len(r.cache) >= maxCIMDCacheEntries {
+		r.cache = r.cache[1:]
 	}
-	s.cimdCache = append(s.cimdCache, entry)
+	r.cache = append(r.cache, entry)
 }

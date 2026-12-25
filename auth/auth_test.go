@@ -2,6 +2,8 @@ package auth_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"path/filepath"
 	"testing"
 
@@ -51,8 +53,13 @@ func TestNewServiceAndNewPluginShareStore(t *testing.T) {
 	}
 }
 
-func TestNewPluginTokenFallback(t *testing.T) {
+func TestNewPluginWithOAuth(t *testing.T) {
 	t.Parallel()
+
+	const publicURL = "https://hbots.example.com"
+	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
 	svc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db")})
 	if err != nil {
@@ -68,48 +75,96 @@ func TestNewPluginTokenFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueToken: %v", err)
 	}
-
-	var calls int
-	fb := func(plain string) (*auth.Identity, error) {
-		calls++
-		if plain == "oauth-good" {
-			return &auth.Identity{ID: "u_oauth", Name: "alice", Status: "active", Roles: []string{"bot"}}, nil
-		}
-		return nil, errString("fallback denied")
+	alice, err := svc.CreateUser("alice", []string{"bot"})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	client, err := svc.RegisterOAuthClient(auth.OAuthClient{
+		ClientName:   "Test MCP",
+		RedirectURIs: []string{"https://client.example.com/cb"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterOAuthClient: %v", err)
+	}
+	code, err := svc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID:            client.ClientID,
+		UserID:              alice.ID,
+		RedirectURI:         "https://client.example.com/cb",
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: "S256",
+		Resource:            publicURL + "/mcp",
+		Scope:               "mcp",
+	})
+	if err != nil {
+		t.Fatalf("IssueOAuthAuthCode: %v", err)
+	}
+	tok, err := svc.ExchangeOAuthAuthCode(auth.OAuthCodeExchangeRequest{
+		Code:             code,
+		ClientID:         client.ClientID,
+		RedirectURI:      "https://client.example.com/cb",
+		CodeVerifier:     verifier,
+		ExpectedResource: publicURL + "/mcp",
+	})
+	if err != nil {
+		t.Fatalf("ExchangeOAuthAuthCode: %v", err)
 	}
 
-	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
-	if err := auth.NewPlugin(svc, nil, fb).Register(reg); err != nil {
-		t.Fatalf("Register: %v", err)
+	// Plugin without WithOAuth rejects OAuth access tokens.
+	plainReg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(svc).Register(plainReg); err != nil {
+		t.Fatalf("Register plain: %v", err)
+	}
+	oauthState := &contract.StepState{Secrets: tokenSecrets{token: tok.AccessToken}}
+	if _, err := plainReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, oauthState); err == nil {
+		t.Fatal("plugin without WithOAuth must reject OAuth access token")
 	}
 
-	// Static token hits without calling fallback.
-	out, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: staticToken}})
-	if err != nil || out["id"] != admin.ID || calls != 0 {
-		t.Fatalf("static auth.me = %#v, err=%v, calls=%d", out, err, calls)
+	// Plugin with WithOAuth accepts both static and OAuth access tokens.
+	oauthReg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(svc, auth.WithOAuth(publicURL)).Register(oauthReg); err != nil {
+		t.Fatalf("Register oauth: %v", err)
+	}
+	out, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: staticToken}})
+	if err != nil || out["id"] != admin.ID {
+		t.Fatalf("static auth.me = %#v, err=%v", out, err)
 	}
 
-	// Service.VerifyToken must never invoke fallback.
-	if _, err := svc.VerifyToken("oauth-good"); err == nil || calls != 0 {
-		t.Fatalf("svc.VerifyToken should reject oauth token without fallback: err=%v calls=%d", err, calls)
+	// Service.VerifyToken must never accept OAuth access tokens.
+	if _, err := svc.VerifyToken(tok.AccessToken); err == nil {
+		t.Fatal("svc.VerifyToken must reject OAuth access token")
 	}
 
-	// Fallback handles unknown bearer token for auth.me and auth.verify (including role checks).
-	oauthState := &contract.StepState{Secrets: tokenSecrets{token: "oauth-good"}}
-	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, oauthState)
-	if err != nil || me["id"] != "u_oauth" || me["name"] != "alice" || me["status"] != "active" {
+	me, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, oauthState)
+	if err != nil || me["id"] != alice.ID || me["name"] != "alice" || me["status"] != "active" {
 		t.Fatalf("oauth auth.me = %#v, err=%v", me, err)
 	}
-	verified, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "bot"}}, oauthState)
-	if err != nil || verified["id"] != "u_oauth" {
+	verified, err := oauthReg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "bot"}}, oauthState)
+	if err != nil || verified["id"] != alice.ID {
 		t.Fatalf("oauth auth.verify(bot) = %#v, err=%v", verified, err)
 	}
-	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, oauthState); err == nil {
+	if _, err := oauthReg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, oauthState); err == nil {
 		t.Fatal("oauth bot identity must fail admin role check")
 	}
 
-	// When both static lookup and fallback fail, original unauthorized error is returned.
-	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: "unknown"}}); err == nil || err.Error() != "unauthorized" {
+	// Plugin with mismatched publicURL rejects the token.
+	wrongResReg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(svc, auth.WithOAuth("https://other.example.com")).Register(wrongResReg); err != nil {
+		t.Fatalf("Register wrongRes: %v", err)
+	}
+	if _, err := wrongResReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, oauthState); err == nil {
+		t.Fatal("plugin with wrong publicURL must reject OAuth access token")
+	}
+
+	// Freezing the user immediately invalidates the OAuth access token.
+	if _, err := svc.FreezeUser(alice.ID); err != nil {
+		t.Fatalf("FreezeUser: %v", err)
+	}
+	if _, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, oauthState); err == nil {
+		t.Fatal("frozen user OAuth token must be rejected")
+	}
+
+	// Unknown token returns unauthorized.
+	if _, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: "unknown"}}); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("unknown token err = %v, want unauthorized", err)
 	}
 }

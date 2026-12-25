@@ -50,6 +50,23 @@ type IssuedToken struct {
 	Token string `json:"token"`
 }
 
+type OAuthGrant struct {
+	Code      string    `json:"code"`
+	UserID    string    `json:"user_id"`
+	Username  string    `json:"username"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type OAuthSession struct {
+	FamilyID  string    `json:"family_id"`
+	ClientID  string    `json:"client_id"`
+	UserID    string    `json:"user_id"`
+	Resource  string    `json:"resource"`
+	Scope     string    `json:"scope"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 type PairResult struct {
 	User             User      `json:"user"`
 	Token            string    `json:"token"`
@@ -144,6 +161,18 @@ func (c *Client) ListTokens(ctx context.Context, userID string) ([]TokenInfo, er
 }
 func (c *Client) RevokeToken(ctx context.Context, userID, tokenID string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/ops/users/"+url.PathEscape(userID)+"/tokens/"+url.PathEscape(tokenID), true, nil, nil)
+}
+func (c *Client) IssueOAuthGrant(ctx context.Context, user string) (OAuthGrant, error) {
+	return doJSON[OAuthGrant](c, ctx, http.MethodPost, "/v1/ops/oauth/grants", true, map[string]string{"user": strings.TrimSpace(user)})
+}
+func (c *Client) ListOAuthSessions(ctx context.Context, userID string) ([]OAuthSession, error) {
+	r, err := doJSON[struct {
+		Sessions []OAuthSession `json:"sessions"`
+	}](c, ctx, http.MethodGet, "/v1/ops/users/"+url.PathEscape(userID)+"/oauth/sessions", true, nil)
+	return r.Sessions, err
+}
+func (c *Client) RevokeOAuthSession(ctx context.Context, userID, familyID string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/ops/users/"+url.PathEscape(userID)+"/oauth/sessions/"+url.PathEscape(familyID), true, nil, nil)
 }
 func (c *Client) ListSecrets(ctx context.Context) ([]string, error) {
 	r, err := doJSON[struct {
@@ -290,7 +319,10 @@ func formatAPIError(path string, status int, raw []byte) error {
 		}
 		return fmt.Errorf("认证失败（HTTP 401）：管理员 Token 无效或已失效，请重新配对或检查 --ops-token")
 	case http.StatusForbidden:
-		return fmt.Errorf("权限不足（HTTP 403）：当前凭据缺少 admin 管理员权限")
+		if detail == "" || detail == "forbidden" || detail == "forbidden: admin role required" {
+			return fmt.Errorf("权限不足（HTTP 403）：当前凭据缺少 admin 管理员权限")
+		}
+		return fmt.Errorf("操作被拒绝（HTTP 403）：%s", detail)
 	case http.StatusNotFound:
 		return fmt.Errorf("目标资源不存在（HTTP 404）：%s", detail)
 	case http.StatusConflict:

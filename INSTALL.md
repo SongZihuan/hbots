@@ -374,10 +374,11 @@ hbots ops webhook delete <webhook_id>
        public_url: "https://hbots.example.com"
    ```
    未配置时，服务端仅在来自回环地址的请求上采信 `X-Forwarded-Proto` / `X-Forwarded-Host`。
-2. 确保目标非管理员用户已存在（例如通过 `hbots ops user create --name alice --role bot` 创建），在服务端机器上签发一次性授权码：
+2. 确保目标非管理员用户已存在（例如通过 `hbots ops user create --name alice --role bot` 创建），在管理员客户端通过 `hbots ops` 远程签发一次性授权码：
    ```bash
-   hbots server oauth grant <user_id_or_name>
+   hbots ops oauth grant <user_id_or_name>
    ```
+   也可通过 `hbots ops oauth list-sessions <user_id>` 与 `hbots ops oauth revoke-session <user_id> <family_id>` 查看或吊销用户的活跃 OAuth 会话。
 3. MCP 客户端发现 `/.well-known/oauth-protected-resource/mcp` 与 `/.well-known/oauth-authorization-server` 后打开浏览器访问 `https://hbots.example.com/oauth/authorize`，输入上一步的一次性授权码并点击「确认授权」。
 4. 客户端通过 `POST /oauth/token` 换取 1 小时 Access Token 与 30 天 Refresh Token（支持轮换与重用整族吊销），可用 `POST /oauth/revoke` 主动吊销。冻结用户后，其 OAuth Access Token 在 `/mcp` 等执行面立即失效。
 

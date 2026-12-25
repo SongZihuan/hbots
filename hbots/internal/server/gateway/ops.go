@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -83,6 +84,15 @@ func newOpsHandler(authSvc *auth.Service, secretSvc *secret.Service, pipelines o
 		writeOpsAuth(w, http.StatusOK, map[string]any{"tokens": tokens}, err)
 	})
 	mux.HandleFunc("DELETE /v1/ops/users/{id}/tokens/{token_id}", h.handleRevokeToken)
+	mux.HandleFunc("POST /v1/ops/oauth/grants", h.handleIssueOAuthGrant)
+	mux.HandleFunc("GET /v1/ops/users/{id}/oauth/sessions", func(w http.ResponseWriter, r *http.Request) {
+		sessions, err := h.auth.ListOAuthSessions(r.PathValue("id"))
+		writeOpsAuth(w, http.StatusOK, map[string]any{"sessions": sessions}, err)
+	})
+	mux.HandleFunc("DELETE /v1/ops/users/{id}/oauth/sessions/{family_id}", func(w http.ResponseWriter, r *http.Request) {
+		uid, fid := r.PathValue("id"), r.PathValue("family_id")
+		writeOpsAuth(w, http.StatusOK, map[string]any{"user_id": uid, "family_id": fid, "revoked": true}, h.auth.RevokeOAuthSession(uid, fid))
+	})
 	mux.HandleFunc("GET /v1/ops/secrets/public-key", h.withSecrets(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"algorithm": sealAlgorithm, "public_key": base64.StdEncoding.EncodeToString(h.secrets.PublicKey())})
 	}))
@@ -198,6 +208,32 @@ func (h *opsHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeOpsErr(w, http.StatusNotFound, "token not found")
+}
+
+func (h *opsHandler) handleIssueOAuthGrant(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		User string `json:"user"`
+	}
+	if !decodeOpsJSON(w, r, &req) {
+		return
+	}
+	grant, err := h.auth.IssueOAuthGrant(req.User)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrOAuthUserRequired):
+			writeOpsErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, auth.ErrOAuthUserNotFound):
+			writeOpsErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, auth.ErrOAuthUserAmbiguous), errors.Is(err, auth.ErrOAuthUserUnavailable):
+			writeOpsErr(w, http.StatusConflict, err.Error())
+		case errors.Is(err, auth.ErrOAuthAdminForbidden):
+			writeOpsErr(w, http.StatusForbidden, err.Error())
+		default:
+			writeOpsErr(w, http.StatusInternalServerError, "internal auth error")
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, grant)
 }
 
 func (h *opsHandler) handleSetSecret(w http.ResponseWriter, r *http.Request) {

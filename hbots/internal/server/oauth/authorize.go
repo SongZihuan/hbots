@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/SongZihuan/hbots/auth"
 )
 
 const (
@@ -34,19 +36,22 @@ var authorizeTmpl = template.Must(template.New("authorize").Parse(`<!doctype htm
 {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="{{.ClientID}}"><input type="hidden" name="redirect_uri" value="{{.RedirectURI}}"><input type="hidden" name="response_type" value="{{.ResponseType}}"><input type="hidden" name="code_challenge" value="{{.CodeChallenge}}"><input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}"><input type="hidden" name="resource" value="{{.Resource}}"><input type="hidden" name="scope" value="{{.Scope}}"><input type="hidden" name="state" value="{{.State}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-<label for="grant_code">一次性授权码（管理员运行 <code>hbots server oauth grant &lt;user&gt;</code> 签发）：</label><input id="grant_code" name="grant_code" type="text" autocomplete="off">
+<label for="grant_code">一次性授权码（管理员运行 <code>hbots ops oauth grant &lt;user&gt;</code> 签发）：</label><input id="grant_code" name="grant_code" type="text" autocomplete="off">
 <div class="actions"><button type="submit" name="action" value="approve">确认授权</button><button type="submit" name="action" value="deny">拒绝</button></div>
 </form></body></html>`))
 
 // RegisterAuthorizeRoute mounts GET and POST /oauth/authorize on mux.
-func RegisterAuthorizeRoute(mux *http.ServeMux, store *ClientStore, grants *GrantManager, publicURL string) {
+func RegisterAuthorizeRoute(mux *http.ServeMux, authSvc *auth.Service, resolver *ClientResolver, publicURL string) {
+	if resolver == nil {
+		resolver = NewClientResolver(authSvc)
+	}
 	mux.HandleFunc(AuthorizePath, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		switch r.Method {
 		case http.MethodGet:
-			handleAuthorizeGet(w, r, store, publicURL)
+			handleAuthorizeGet(w, r, resolver, publicURL)
 		case http.MethodPost:
-			handleAuthorizePost(w, r, store, grants, publicURL)
+			handleAuthorizePost(w, r, authSvc, resolver, publicURL)
 		default:
 			w.Header().Set("Allow", "GET, POST")
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
@@ -58,9 +63,9 @@ func isHTTPS(r *http.Request, origin string) bool {
 	return r.TLS != nil || strings.HasPrefix(strings.ToLower(origin), "https://")
 }
 
-func handleAuthorizeGet(w http.ResponseWriter, r *http.Request, store *ClientStore, publicURL string) {
+func handleAuthorizeGet(w http.ResponseWriter, r *http.Request, resolver *ClientResolver, publicURL string) {
 	origin := RequestOrigin(r, publicURL)
-	client, p, ok := validateAuthorizeRequest(w, r, store, r.URL.Query(), origin)
+	client, p, ok := validateAuthorizeRequest(w, r, resolver, r.URL.Query(), origin)
 	if !ok {
 		return
 	}
@@ -74,7 +79,7 @@ func handleAuthorizeGet(w http.ResponseWriter, r *http.Request, store *ClientSto
 	renderAuthorizePage(w, http.StatusOK, client, p, csrf, "")
 }
 
-func handleAuthorizePost(w http.ResponseWriter, r *http.Request, store *ClientStore, grants *GrantManager, publicURL string) {
+func handleAuthorizePost(w http.ResponseWriter, r *http.Request, authSvc *auth.Service, resolver *ClientResolver, publicURL string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthorizeBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		var mbe *http.MaxBytesError
@@ -92,7 +97,7 @@ func handleAuthorizePost(w http.ResponseWriter, r *http.Request, store *ClientSt
 		return
 	}
 	origin := RequestOrigin(r, publicURL)
-	client, p, ok := validateAuthorizeRequest(w, r, store, r.PostForm, origin)
+	client, p, ok := validateAuthorizeRequest(w, r, resolver, r.PostForm, origin)
 	if !ok {
 		return
 	}
@@ -101,20 +106,30 @@ func handleAuthorizePost(w http.ResponseWriter, r *http.Request, store *ClientSt
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "access_denied")
 		return
 	}
-	if grants == nil {
-		renderAuthorizePage(w, http.StatusServiceUnavailable, client, p, csrf, ErrGrantNotReady.Error())
+	if authSvc == nil {
+		renderAuthorizePage(w, http.StatusServiceUnavailable, client, p, csrf, "服务端尚未就绪，请稍后重试")
 		return
 	}
-	grant, err := grants.Consume(r.PostForm.Get("grant_code"))
+	user, err := authSvc.ConsumeOAuthGrant(r.PostForm.Get("grant_code"))
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, ErrGrantNotReady) {
-			status = http.StatusServiceUnavailable
+		msg := err.Error()
+		if !errors.Is(err, auth.ErrOAuthInvalidGrantCode) {
+			status = http.StatusInternalServerError
+			msg = "校验授权码失败"
 		}
-		renderAuthorizePage(w, status, client, p, csrf, err.Error())
+		renderAuthorizePage(w, status, client, p, csrf, msg)
 		return
 	}
-	code, err := store.IssueAuthCode(AuthCode{ClientID: client.ClientID, UserID: grant.UserID, RedirectURI: p.RedirectURI, CodeChallenge: p.CodeChallenge, CodeChallengeMethod: p.CodeChallengeMethod, Resource: p.Resource, Scope: p.Scope})
+	code, err := authSvc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID:            client.ClientID,
+		UserID:              user.ID,
+		RedirectURI:         p.RedirectURI,
+		CodeChallenge:       p.CodeChallenge,
+		CodeChallengeMethod: p.CodeChallengeMethod,
+		Resource:            p.Resource,
+		Scope:               p.Scope,
+	})
 	if err != nil {
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "server_error")
 		return
@@ -123,56 +138,52 @@ func handleAuthorizePost(w http.ResponseWriter, r *http.Request, store *ClientSt
 	redirectOAuth(w, r, p.RedirectURI, p.State, origin, "code", code)
 }
 
-func validateAuthorizeRequest(w http.ResponseWriter, r *http.Request, store *ClientStore, vals url.Values, origin string) (Client, authorizeParams, bool) {
-	p := authorizeParams{vals.Get("client_id"), vals.Get("redirect_uri"), vals.Get("response_type"), vals.Get("code_challenge"), vals.Get("code_challenge_method"), vals.Get("resource"), vals.Get("scope"), vals.Get("state")}
-	if store == nil || p.ClientID == "" || p.RedirectURI == "" {
-		http.Error(w, "缺少 client_id 或 redirect_uri", http.StatusBadRequest)
-		return Client{}, authorizeParams{}, false
+func validateAuthorizeRequest(w http.ResponseWriter, r *http.Request, resolver *ClientResolver, vals url.Values, origin string) (auth.OAuthClient, authorizeParams, bool) {
+	p := authorizeParams{
+		ClientID:            vals.Get("client_id"),
+		RedirectURI:         vals.Get("redirect_uri"),
+		ResponseType:        vals.Get("response_type"),
+		CodeChallenge:       vals.Get("code_challenge"),
+		CodeChallengeMethod: vals.Get("code_challenge_method"),
+		Resource:            vals.Get("resource"),
+		Scope:               vals.Get("scope"),
+		State:               vals.Get("state"),
 	}
-	client, err := store.ResolveClient(r.Context(), p.ClientID)
+	if resolver == nil || p.ClientID == "" || p.RedirectURI == "" {
+		http.Error(w, "缺少 client_id 或 redirect_uri", http.StatusBadRequest)
+		return auth.OAuthClient{}, authorizeParams{}, false
+	}
+	client, err := resolver.Resolve(r.Context(), p.ClientID)
 	if err != nil {
 		http.Error(w, "无效的 client_id", http.StatusBadRequest)
-		return Client{}, authorizeParams{}, false
+		return auth.OAuthClient{}, authorizeParams{}, false
 	}
-	if ValidateRedirectURI(p.RedirectURI) != nil || !matchRedirectURI(client.RedirectURIs, p.RedirectURI) {
+	if auth.ValidateOAuthRedirectURI(p.RedirectURI) != nil || !auth.MatchOAuthRedirectURI(client.RedirectURIs, p.RedirectURI) {
 		http.Error(w, "redirect_uri 与客户端登记不匹配", http.StatusBadRequest)
-		return Client{}, authorizeParams{}, false
+		return auth.OAuthClient{}, authorizeParams{}, false
 	}
 	switch {
 	case p.ResponseType == "":
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "invalid_request")
-		return Client{}, authorizeParams{}, false
+		return auth.OAuthClient{}, authorizeParams{}, false
 	case p.ResponseType != "code":
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "unsupported_response_type")
-		return Client{}, authorizeParams{}, false
-	case p.CodeChallengeMethod != "S256" || !isValidCodeChallenge(p.CodeChallenge):
+		return auth.OAuthClient{}, authorizeParams{}, false
+	case p.CodeChallengeMethod != "S256" || !auth.IsValidOAuthCodeChallenge(p.CodeChallenge):
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "invalid_request")
-		return Client{}, authorizeParams{}, false
+		return auth.OAuthClient{}, authorizeParams{}, false
 	case p.Resource != "" && p.Resource != origin+"/mcp":
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "invalid_target")
-		return Client{}, authorizeParams{}, false
+		return auth.OAuthClient{}, authorizeParams{}, false
 	case p.Scope == "":
 		p.Scope = "mcp"
 	case !slices.Contains(strings.Fields(p.Scope), "mcp"):
 		redirectOAuth(w, r, p.RedirectURI, p.State, origin, "error", "invalid_scope")
-		return Client{}, authorizeParams{}, false
+		return auth.OAuthClient{}, authorizeParams{}, false
 	default:
 		p.Scope = "mcp"
 	}
 	return client, p, true
-}
-
-func isValidCodeChallenge(s string) bool {
-	if len(s) != 43 {
-		return false
-	}
-	for i := range len(s) {
-		b := s[i]
-		if (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' && b != '_' {
-			return false
-		}
-	}
-	return true
 }
 
 func redirectOAuth(w http.ResponseWriter, r *http.Request, redirectURI, state, origin, key, val string) {
@@ -195,7 +206,7 @@ func clearCSRFCookie(w http.ResponseWriter, secure bool) {
 	http.SetCookie(w, &http.Cookie{Name: csrfCookieName, Value: "", Path: AuthorizePath, MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure})
 }
 
-func renderAuthorizePage(w http.ResponseWriter, status int, c Client, p authorizeParams, csrf, errMsg string) {
+func renderAuthorizePage(w http.ResponseWriter, status int, c auth.OAuthClient, p authorizeParams, csrf, errMsg string) {
 	label := c.ClientName
 	if label == "" {
 		label = c.ClientID
@@ -208,59 +219,6 @@ func renderAuthorizePage(w http.ResponseWriter, status int, c Client, p authoriz
 	_ = authorizeTmpl.Execute(w, authorizePageData{authorizeParams: p, ClientLabel: label, CSRFToken: csrf, Error: errMsg})
 }
 
-func matchRedirectURI(registeredURIs []string, requested string) bool {
-	if slices.Contains(registeredURIs, requested) {
-		return true
-	}
-	if strings.Contains(requested, "#") {
-		return false
-	}
-	reqU, err := url.Parse(requested)
-	if err != nil || !isLoopbackHTTPRedirect(reqU) {
-		return false
-	}
-	for _, reg := range registeredURIs {
-		if strings.Contains(reg, "#") {
-			continue
-		}
-		regU, err := url.Parse(reg)
-		if err != nil || !isLoopbackHTTPRedirect(regU) {
-			continue
-		}
-		if regU.Scheme == reqU.Scheme && regU.Hostname() == reqU.Hostname() &&
-			regU.Path == reqU.Path && regU.RawPath == reqU.RawPath &&
-			regU.RawQuery == reqU.RawQuery && regU.ForceQuery == reqU.ForceQuery {
-			return true
-		}
-	}
-	return false
-}
-
-func isLoopbackHTTPRedirect(u *url.URL) bool {
-	if u == nil || strings.ToLower(u.Scheme) != "http" || u.Opaque != "" || u.User != nil || u.Host == "" || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	if port := u.Port(); port != "" && !isValidPort(port) {
-		return false
-	}
-	return isLoopbackHost(u.Hostname())
-}
-
-func isValidPort(port string) bool {
-	if port == "" || len(port) > 5 || port[0] == '0' {
-		return false
-	}
-	n := 0
-	for i := range len(port) {
-		b := port[i]
-		if b < '0' || b > '9' {
-			return false
-		}
-		n = n*10 + int(b-'0')
-	}
-	return n >= 1 && n <= 65535
-}
-
 func buildAuthorizeCSP(redirectURI string) string {
 	if src, ok := cspFormActionSource(redirectURI); ok {
 		return authorizeCSPBase + " " + src
@@ -269,7 +227,7 @@ func buildAuthorizeCSP(redirectURI string) string {
 }
 
 func cspFormActionSource(redirectURI string) (string, bool) {
-	if ValidateRedirectURI(redirectURI) != nil {
+	if auth.ValidateOAuthRedirectURI(redirectURI) != nil {
 		return "", false
 	}
 	u, err := url.Parse(redirectURI)
@@ -282,7 +240,7 @@ func cspFormActionSource(redirectURI string) (string, bool) {
 	case "http":
 		return "http:", true
 	default:
-		if !reverseSchemeRE.MatchString(scheme) {
+		if !auth.IsReverseDomainScheme(scheme) {
 			return "", false
 		}
 		return scheme + ":", true

@@ -12,8 +12,10 @@ import (
 )
 
 func openStore(path string) (*sql.DB, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
 	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -31,13 +33,27 @@ func openStore(path string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
-	if _, err := db.Exec(storeSchema); err != nil {
+	for _, schema := range []string{
+		storeSchema,
+		oauthClientsSchema,
+		oauthAuthCodesSchema,
+		oauthAccessTokensSchema,
+		oauthRefreshTokensSchema,
+	} {
+		if _, err := db.Exec(schema); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	if err := ensureAuthCodeFamilyColumn(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if err := chmodStore(path); err != nil {
-		_ = db.Close()
-		return nil, err
+	if path != ":memory:" {
+		if err := chmodStore(path); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return db, nil
 }
@@ -64,6 +80,97 @@ CREATE TABLE IF NOT EXISTS tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_user_id ON tokens(user_id);
 `
+
+const (
+	oauthClientsSchema = `CREATE TABLE IF NOT EXISTS oauth_clients (
+	client_id TEXT PRIMARY KEY,
+	client_name TEXT NOT NULL DEFAULT '',
+	redirect_uris_json TEXT NOT NULL,
+	grant_types_json TEXT NOT NULL,
+	response_types_json TEXT NOT NULL,
+	token_endpoint_auth_method TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_created_at_id ON oauth_clients(created_at, client_id);`
+	oauthAuthCodesSchema = `CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+	code_hash TEXT PRIMARY KEY,
+	client_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	redirect_uri TEXT NOT NULL,
+	code_challenge TEXT NOT NULL,
+	code_challenge_method TEXT NOT NULL,
+	resource TEXT NOT NULL DEFAULT '',
+	scope TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	consumed_at INTEGER,
+	family_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_expires_at ON oauth_auth_codes(expires_at);`
+	oauthAccessTokensSchema = `CREATE TABLE IF NOT EXISTS oauth_access_tokens (
+	token_hash TEXT PRIMARY KEY,
+	family_id TEXT NOT NULL,
+	client_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	resource TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	revoked_at INTEGER,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_access_tokens_family_id ON oauth_access_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_access_tokens_expires_at ON oauth_access_tokens(expires_at);`
+	oauthRefreshTokensSchema = `CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+	token_hash TEXT PRIMARY KEY,
+	family_id TEXT NOT NULL,
+	client_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	resource TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	rotated_at INTEGER,
+	revoked_at INTEGER,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_family_id ON oauth_refresh_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_expires_at ON oauth_refresh_tokens(expires_at);`
+)
+
+func ensureAuthCodeFamilyColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(oauth_auth_codes)`)
+	if err != nil {
+		return err
+	}
+	hasFamilyID := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "family_id" {
+			hasFamilyID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasFamilyID {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE oauth_auth_codes ADD COLUMN family_id TEXT`)
+	return err
+}
 
 func loadState(db *sql.DB) (diskState, error) {
 	users, err := loadUsers(db)
@@ -207,6 +314,9 @@ func saveState(db *sql.DB, path string, state diskState) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if path == ":memory:" {
+		return nil
 	}
 	return chmodStore(path)
 }

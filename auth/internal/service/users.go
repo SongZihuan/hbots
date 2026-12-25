@@ -11,11 +11,16 @@ import (
 )
 
 type Service struct {
-	path    string
-	db      *sql.DB
-	mu      sync.RWMutex
-	state   diskState
-	signKey []byte
+	path                     string
+	db                       *sql.DB
+	mu                       sync.RWMutex
+	state                    diskState
+	signKey                  []byte
+	oauthNow                 func() time.Time
+	beforeExchangeCommitHook func()
+	grantMu                  sync.Mutex
+	grants                   []oauthGrantEntry
+	grantTTL                 time.Duration
 }
 
 func New(cfg Config) (*Service, error) {
@@ -31,11 +36,21 @@ func New(cfg Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Service{path: cfg.DBPath, db: db, state: state, signKey: append([]byte(nil), cfg.SignKey...)}, nil
+	return &Service{
+		path:     cfg.DBPath,
+		db:       db,
+		state:    state,
+		signKey:  append([]byte(nil), cfg.SignKey...),
+		grantTTL: DefaultOAuthGrantTTL,
+	}, nil
 }
 
-// Close releases the SQLite connection and WAL lock files.
+// Close releases the SQLite connection, WAL lock files, and in-memory grant codes.
 func (s *Service) Close() error {
+	s.grantMu.Lock()
+	s.grants = nil
+	s.grantMu.Unlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {

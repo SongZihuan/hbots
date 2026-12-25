@@ -942,3 +942,56 @@ def run(ctx, inputs, env):
 		t.Fatalf("traversal created file outside pipelines dir: %v", err)
 	}
 }
+
+func TestOpsOAuthGrantsAndSessions(t *testing.T) {
+	gw := startGatewayWithOptions(t, false)
+
+	// Create regular user and frozen user.
+	uResp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users", gw.adminToken, `{"name":"alice","roles":["bot"]}`)
+	if uResp.status != http.StatusCreated {
+		t.Fatalf("create alice = %d %s", uResp.status, uResp.body)
+	}
+	var alice struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(uResp.body), &alice)
+	u2Resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users", gw.adminToken, `{"name":"bob","roles":["bot"]}`)
+	var bob struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(u2Resp.body), &bob)
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/users/"+bob.ID+"/freeze", gw.adminToken, ""); resp.status != http.StatusOK {
+		t.Fatalf("freeze bob = %d %s", resp.status, resp.body)
+	}
+
+	// Grant validation & error mapping.
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"alice"}`); resp.status != http.StatusCreated || !strings.Contains(resp.body, `"code"`) {
+		t.Fatalf("grant alice = %d %s", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"`+alice.ID+`"}`); resp.status != http.StatusCreated {
+		t.Fatalf("grant alice by ID = %d %s", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"admin"}`); resp.status != http.StatusForbidden {
+		t.Fatalf("grant admin = %d %s, want 403", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"bob"}`); resp.status != http.StatusConflict {
+		t.Fatalf("grant frozen = %d %s, want 409", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"missing"}`); resp.status != http.StatusNotFound {
+		t.Fatalf("grant missing = %d %s, want 404", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"   "}`); resp.status != http.StatusBadRequest {
+		t.Fatalf("grant blank = %d %s, want 400", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.botToken, `{"user":"alice"}`); resp.status != http.StatusForbidden {
+		t.Fatalf("non-admin grant = %d %s, want 403", resp.status, resp.body)
+	}
+
+	// Empty sessions list & revoking unknown session returns 404.
+	if resp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/users/"+alice.ID+"/oauth/sessions", gw.adminToken, ""); resp.status != http.StatusOK || !strings.Contains(resp.body, `"sessions":[]`) {
+		t.Fatalf("list sessions empty = %d %s", resp.status, resp.body)
+	}
+	if resp := doOpsReq(t, http.MethodDelete, gw.opsBase+"/v1/ops/users/"+alice.ID+"/oauth/sessions/missing", gw.adminToken, ""); resp.status != http.StatusNotFound {
+		t.Fatalf("delete missing session = %d %s, want 404", resp.status, resp.body)
+	}
+}
