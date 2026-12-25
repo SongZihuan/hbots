@@ -49,7 +49,8 @@ CREATE INDEX IF NOT EXISTS idx_oauth_clients_created_at_id ON oauth_clients(crea
 	resource TEXT NOT NULL DEFAULT '',
 	scope TEXT NOT NULL,
 	expires_at INTEGER NOT NULL,
-	consumed_at INTEGER
+	consumed_at INTEGER,
+	family_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_expires_at ON oauth_auth_codes(expires_at);`
 	oauthAccessTokensSchema = `CREATE TABLE IF NOT EXISTS oauth_access_tokens (
@@ -181,6 +182,11 @@ func OpenClientStore(dbPath string) (*ClientStore, error) {
 			return nil, err
 		}
 	}
+	store := &ClientStore{db: db}
+	if err := store.ensureAuthCodeFamilyColumn(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if dbPath != ":memory:" {
 		for _, name := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 			if err := os.Chmod(name, 0o600); err != nil && !os.IsNotExist(err) {
@@ -189,7 +195,46 @@ func OpenClientStore(dbPath string) (*ClientStore, error) {
 			}
 		}
 	}
-	return &ClientStore{db: db}, nil
+	return store, nil
+}
+
+func (s *ClientStore) ensureAuthCodeFamilyColumn() error {
+	return s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `PRAGMA table_info(oauth_auth_codes)`)
+		if err != nil {
+			return err
+		}
+		hasFamilyID := false
+		for rows.Next() {
+			var (
+				cid       int
+				name      string
+				colType   string
+				notNull   int
+				dfltValue sql.NullString
+				pk        int
+			)
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if name == "family_id" {
+				hasFamilyID = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if hasFamilyID {
+			return nil
+		}
+		_, err = conn.ExecContext(ctx, `ALTER TABLE oauth_auth_codes ADD COLUMN family_id TEXT`)
+		return err
+	})
 }
 
 func (s *ClientStore) Close() error { return s.db.Close() }
@@ -270,11 +315,36 @@ func (s *ClientStore) IssueAuthCode(ac AuthCode) (string, error) {
 	}
 	code, now := hex.EncodeToString(raw), s.nowTime()
 	expiresAt := now.Add(DefaultAuthCodeTTL).Unix()
+	nowUnix := now.Unix()
 	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_auth_codes WHERE expires_at <= ?`, now.Unix()); err != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_auth_codes
+WHERE expires_at <= ?
+  AND (
+    consumed_at IS NULL
+    OR (
+      consumed_at <= ?
+      AND (
+        family_id IS NULL OR family_id = ''
+        OR (
+          NOT EXISTS (
+            SELECT 1 FROM oauth_refresh_tokens r
+            WHERE r.family_id = oauth_auth_codes.family_id
+              AND (r.revoked_at IS NULL OR r.revoked_at = 0)
+              AND r.expires_at > ?
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM oauth_access_tokens a
+            WHERE a.family_id = oauth_auth_codes.family_id
+              AND (a.revoked_at IS NULL OR a.revoked_at = 0)
+              AND a.expires_at > ?
+          )
+        )
+      )
+    )
+  )`, nowUnix, nowUnix-60, nowUnix, nowUnix); err != nil {
 			return err
 		}
-		_, err := conn.ExecContext(ctx, `INSERT INTO oauth_auth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		_, err := conn.ExecContext(ctx, `INSERT INTO oauth_auth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at, consumed_at, family_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
 			authCodeHash(code), ac.ClientID, ac.UserID, ac.RedirectURI, ac.CodeChallenge, ac.CodeChallengeMethod, ac.Resource, ac.Scope, expiresAt)
 		return err
 	})
@@ -285,22 +355,50 @@ func (s *ClientStore) IssueAuthCode(ac AuthCode) (string, error) {
 }
 
 // ConsumeAuthCode atomically marks an unexpired, unused authorization code as consumed.
+// Replaying an already-consumed code that is linked to a token family commits family-wide
+// revocation before returning ErrInvalidAuthCode.
 func (s *ClientStore) ConsumeAuthCode(code string) (AuthCode, error) {
 	if code = strings.TrimSpace(code); code == "" {
 		return AuthCode{}, ErrInvalidAuthCode
 	}
+	hash := authCodeHash(code)
 	nowUnix := s.nowTime().Unix()
 	var ac AuthCode
 	var exp int64
+	var outcomeErr error
 	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
-		return conn.QueryRowContext(ctx, `UPDATE oauth_auth_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at`,
-			nowUnix, authCodeHash(code), nowUnix).Scan(&ac.ClientID, &ac.UserID, &ac.RedirectURI, &ac.CodeChallenge, &ac.CodeChallengeMethod, &ac.Resource, &ac.Scope, &exp)
+		uErr := conn.QueryRowContext(ctx, `UPDATE oauth_auth_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at`,
+			nowUnix, hash, nowUnix).Scan(&ac.ClientID, &ac.UserID, &ac.RedirectURI, &ac.CodeChallenge, &ac.CodeChallengeMethod, &ac.Resource, &ac.Scope, &exp)
+		if uErr == nil {
+			return nil
+		}
+		if !errors.Is(uErr, sql.ErrNoRows) {
+			return uErr
+		}
+		var consumedAt sql.NullInt64
+		var familyID sql.NullString
+		qErr := conn.QueryRowContext(ctx, `SELECT consumed_at, family_id FROM oauth_auth_codes WHERE code_hash = ?`, hash).Scan(&consumedAt, &familyID)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			outcomeErr = ErrInvalidAuthCode
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		if consumedAt.Valid && consumedAt.Int64 != 0 && familyID.Valid && familyID.String != "" {
+			if rErr := revokeFamilyTx(ctx, conn, familyID.String, nowUnix); rErr != nil {
+				return rErr
+			}
+		}
+		// Return nil so withImmediateTx commits any family revocation instead of rolling it back.
+		outcomeErr = ErrInvalidAuthCode
+		return nil
 	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return AuthCode{}, ErrInvalidAuthCode
-	}
 	if err != nil {
 		return AuthCode{}, err
+	}
+	if outcomeErr != nil {
+		return AuthCode{}, outcomeErr
 	}
 	ac.ExpiresAt = time.Unix(exp, 0).UTC()
 	return ac, nil
