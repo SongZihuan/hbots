@@ -1,131 +1,169 @@
 # HBots
 
-这是一个由若干子项目组成的项目，旨在用更简单的方式组建一个由 Bot 与人类共同协作的企业级工作系统，让拥有独立身份的 Bot 与人类一起承担「组织」的工作。
+**不接管 Bot 的大脑与推理，只做 AI Bot 与人类平权协作的零密钥带外动作网关与确定性工作流中枢。**
 
-架构分层与核心术语见 [ARCHITECTURE.md](./ARCHITECTURE.md) 与 [GLOSSARY.md](./GLOSSARY.md)。
+不是让 Bot 每次都亲自执行机械步骤（贵、慢，还容易越权或被 Prompt Injection 劫持），而是把机械化工作固化为极简的 Starlark 流水线：**Bot 写一次流水线、人类审一次权限与审批边界，之后每次执行都零密钥、0-Token、可审批、可审计地永久复用。**
 
-- **Bot**: 指拥有独立身份与工作环境的 Agent，通常运行在云端。**HBots 不接管 Bot 的大脑与推理运行时**，仅作为外部协作与动作网关，将 Bot 与人类平权视作组织参与者（Actor）。
-- **人类**: 传统意义上的人类员工。
-- **确定性工作流（自动化流水线）**: 指承载**机械化执行**与组织治理规则（权限边界、密钥注入、审批卡点、等待唤醒与审计）的受控流程，例如带审批的客户邮件发送流、生产环境或测试环境的服务部署程序等。
-- **组织**: 由 Bot 或人类组成的团队，包括企业、部门、项目组、创业团队，或者「一人企业 OPC」。
+[设计理念与演进愿景](./VISION.md) · [架构设计](./ARCHITECTURE.md) · [核心术语](./GLOSSARY.md)
 
-我们把组织的工作分成两部分：**机械化的工作**与**非机械化的工作**。传统企业的工作流（如 OA 系统），本质是由人类负责「非机械化」的判断与决策，并调用「自动化工作流」来承担「机械化」的部分。我们相信人类发展多年的管理经验至今依然成立，Bot 应该像人类一样专注于非机械化的工作，而不是作为流水线里的某个节点被反复调用去跑机械步骤。
+```mermaid
+flowchart LR
+    subgraph Actors["组织参与者"]
+        Bot["AI Bot（MCP / REST）"]
+        Human["人类（CLI / TUI / 现有工具）"]
+    end
 
-## 核心范式：Bot 写一次、人审一次、永久确定性复用
+    subgraph Gate["HBots（确定性编排与隔离边界）"]
+        Core["确定性流水线内核"]
+        Plugins["可插拔能力层（内置起步套件 / 自定义连接器 / 企业既有系统）"]
+    end
 
-对于小团队、个人开发者乃至 OPC，过去很难像大企业那样低成本建立完整的 OA 与流水线体系；而在引入 Bot 后，直觉做法往往是让 Bot 每次都亲自执行机械步骤——既贵、又慢，还伴随越权与密钥泄露风险。
+    World["外部服务、API 与私有基础设施"]
 
-我们的方案是：**不是让 Bot 住在流水线里，而是让机械化的工作固化为流水线**：
+    Bot <-->|"提交意图 / 接收唤醒"| Core
+    Human <-->|"审定边界 / 协作介入"| Core
+    Core <-->|"通过统一契约按需编排"| Plugins
+    Plugins <-->|"带外安全边界执行"| World
+```
 
-- 由插件层吸收鉴权、密钥解包、外部接口集成、工单持久化、事件唤醒等复杂度；
-- 流水线本身保持极简、易读，只需表达编排逻辑与治理策略（如什么时候需要审批）；
-- **Bot 负责起草一次流水线，人类审查一次权限与审批边界，之后每次执行都零密钥、0-Token、可审计地长期复用。**
+## 和直接调工具 / 裸接 MCP 有什么不同
 
-## 背景
+| 维度 | 直接给 Bot 接工具 / 裸接 MCP | 通过 HBots |
+| --- | --- | --- |
+| **密钥与凭据安全** | Key 暴露在 Bot 运行环境或配置中，易因误操作或注入泄露 | **物理级零密钥带外执行**：明文永不进入 Bot 上下文，仅在网关执行时按需解包 |
+| **高风险操作与防注入** | 无状态单次调用，难以卡点；审批摘要易被提示词注入伪造 | **持久化挂起与防篡改审批**：支持跨天等待，TUI 展示网关侧不可篡改的结构化快照 |
+| **多步机械流程成本** | Bot 反复轮询、过滤与搬运，持续消耗 Token 且不稳定 | **0-Token 确定性编排**：轮询与规则下沉为 Starlark 哨兵，仅需决策时异步唤醒 Bot |
+| **多 Bot 协作与治理** | 多厂商 Bot 重复对接各个服务，难以统一管控 | **组织级统一边界**：多厂商 Bot 与人类共享一套身份、配额、权限与审计 |
 
-随着 Bot 的日益发展，越来越多企业与开发者希望将 Bot 融入工作流以提升效率，但这面临以下几个阻力：
+「机械化 vs 非机械化工作」的划分与完整设计思考见 [VISION.md](./VISION.md)。
 
-- Bot 与人类一样都会犯错（甚至可能被 Prompt Injection 劫持或误操作），如果希望 Bot 像人类一样承担工作，就需要像管理员工一样对 Bot 的对外动作进行监督、隔离与治理。
-- 企业通常已经探索出适合自己的工作流路径，Bot 需要融入现有的工作流，而不是要求企业改变自己的工作方式。
+## HBots 能用来做什么？（典型场景）
 
-## 产品阻力
+| 场景 | HBots 怎么解决 | 当前状态 |
+| --- | --- | --- |
+| **PR 自动分流与高风险审批合并** | Checks 失败退回、低风险自动合并、大改动或敏感路径转人类 TUI 审批并二次核对 `head_sha` 防漂移合并 | `内置开箱模板`（[github-pr-triage](./templates/github-pr-triage/README.md)） |
+| **带审批卡点的服务部署与运维动作** | Bot 只提交部署申请，人类核对网关侧不可篡改结构化参数批准后，带外注入密钥调用部署 API / Webhook | `现可编排`（`secret` + `httpclient` + `ticket`） |
+| **观察期等待、定时巡检与异步唤醒** | 发布后观察或等待外部回复，由确定性流水线定时轮询，仅在状态变化时唤醒 Bot | `已内置 cron 与持久化挂起`；日历服务 `BotCalendar` 规划中 |
+| **融入现有消息渠道（飞书 / 钉钉 / Slack）** | 将待审工单与执行回执推到团队现有群聊 / Webhook，不绑死专属 App | `已支持出站 Webhook`；专属连接器 `BotNotify` 规划中 |
+| **受控访问私有资源（NAS / 本地文件）** | Bot 通过受控流水线读取资源名录与文件，无需开放 SSH 或宿主机执行权限 | `规划中`（`BotDrive`） |
+| **按配额申请独立执行环境（Docker）** | Bot 按配额申请与释放隔离容器，超额走审批，无需直接暴露宿主机 Docker 权限 | `规划中`（`BotDevs`） |
 
-- 用户不会采用激进的手法引入 Bot，因此我们需要做一个桥接。
-- 用户不会为了我们的项目而大肆迁移已有的技术，我们应提供接入已有技术的能力，而非试图取代它们。
-- 用户不会马上大面积采纳我们的产品，因此我们要保障用户只在小范围尝试便能享受这种模式的乐趣。
+每个场景的个人开发者视角与企业级演进拆解见 [VISION.md](./VISION.md)。
 
-## 解决方案举例
+## 快速开始（5 分钟跑通第一个闭环）
 
-### Bot 希望部署服务，但需要防范密钥泄漏与缺失人工卡点
+下面以内置的 **`github-pr-triage` 标杆模板** 作为第一课，带你用 5 分钟走通「Bot 提交 → 网关零密钥轮询 → 人类 TUI 审批 → 带外执行」闭环；跑通后你可以用同样的 Starlark 方式编排任意自己的流水线。
 
-让 Bot 只是提交部署申请，真实密钥只掌握在受控的密钥管理系统中。流水线可以设置人类（或上级 Bot）审批环节，确保获得足量审批后，密钥才会被密钥管理系统注入自动化工作流中执行部署。
+> [!TIP]
+> 不想手动敲命令？直接复制 [INSTALL.md](./INSTALL.md) 开篇的「AI 辅助安装提示词」给你的编码 Agent，它会按你的系统一步步引导安装。涉及真实 Token 与密钥的命令仍必须由你本人在终端输入。
 
-整个过程中，Bot 与人类一样无需接触密钥明文。同时，**审批界面应展示网关侧不可篡改的结构化执行参数**（如目标环境、操作对象、关键变更参数等），而不是仅依赖 Bot 自拟的摘要说明，防范提示词注入诱导误批。
+### 1. 安装 `hbots`
 
-个人开发者视角: 可以通过 1Password 插件提供密钥管理，某些敏感密钥可让插件必须收集到用户的合法签名后才通过 1Password 释放注入。
+**macOS / Linux**
 
-### Bot 需要获得某些资源，但不想每次都主动发送
+```bash
+curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh
+```
 
-让 Bot 通过资源流水线获取资源名录，类似于人类访问企业云盘。Bot 无需知道资源的具体位置，也无需通过 SSH 登录其所在的服务器，便可通过工作流访问资源；网关还可以记录 Bot 的访问行为，并对敏感资料获取添加审批。
+**Windows PowerShell**
 
-个人开发者视角: 可以在自己的 NAS 或 Mac mini 服务器上安装一个资源传输服务，在云端运行的 Bot 只需要通过流水线就可以从该服务访问资源，而不需要允许 Bot 在你的 NAS 或 Mac mini 上执行任意指令。
+```powershell
+irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
+```
 
-### Bot 希望有更多的执行资源，但资源是有限的
+验证安装：
 
-让 Bot 通过流水线申请独立的执行环境去运行任务，类似于人类申请虚拟机或容器。Bot 无需管理复杂的环境创建与释放，我们可以给 Bot 申请的资源设置配额，超额申请可以走审批。
+```bash
+hbots version
+```
 
-个人开发者视角: 可以在自己的 Mac mini 上运行一个 Docker 管理服务，Bot 通过流水线从该服务申请独立的 Docker 容器去运行任务，而不需要 Bot 直接管理 Docker。
+源码构建、指定版本与升级说明见 [INSTALL.md](./INSTALL.md)。
 
-### Bot 需要有工作安排，而不是被动等待或盲目推进一切
+### 2. 初始化服务端并加载示例模板
 
-让 Bot 主动把任务安排到待办或日历，而不是一次性接收和完成所有任务后无所事事。这常见于让 Bot 等待客户回复并设定最长等待期及时跟进，或产品发布后需要一段观察期再分析用户反馈与数据。
+以下复制命令在仓库根目录执行，加载内置的 `templates/github-pr-triage/` 样板配置与流水线（Windows 复制命令见 [INSTALL.md](./INSTALL.md)）：
 
-个人开发者视角: 可以通过插件接入「日历服务」，让 Bot 把任务安排到日历中，并由日历提醒唤醒 Bot。人类也可以订阅「日历」，时刻关注 Bot 的工作安排。
+```bash
+hbots server init
+cp templates/github-pr-triage/config.yaml ~/.hbots/server/config.yaml
+cp templates/github-pr-triage/pipelines/*.star ~/.hbots/server/pipelines/
+hbots server validate
+hbots server start
+```
 
-### Bot 或流水线需要通知其他人（或 Bot）审批或处理工作流
+### 3. 管理员配对、托管密钥与创建账号
 
-传统的 Bot 与流水线可能会绑死自己的消息渠道（例如必须使用它们的 App）。我们希望流水线能融入企业已有服务，用标准方式接入现有消息网关（如 Slack、钉钉、飞书等），实现与现有工作流程的无缝对接。
+```bash
+# 申请一次性配对码并完成管理员配对（输出包含管理员 user_id）
+hbots server pair
+hbots ops pair --ops-url http://127.0.0.1:8080 <配对码>
 
-个人开发者视角: 可以通过钉钉、飞书群机器人的 Webhook 实现通知推送，每天有哪些任务需要审批或处理一目了然。
+# 公钥密封上传 GitHub Token（明文不落盘、不回显、不进命令历史）
+read -rs GITHUB_TOKEN && printf '%s' "$GITHUB_TOKEN" | hbots ops secret set github_token && unset GITHUB_TOKEN
 
-## 为什么不让 Bot 直接对接服务，或直接接 MCP？
+# 创建 Bot 账号并签发一次性 Bot Token
+hbots ops user create --name ci-bot --role bot
+hbots ops user issue-token <bot_user_id>
+```
 
-当使用多个 Bot、甚至不同厂商的 Bot（例如 Grok Bot、ChatGPT Bots、自建 Bot）时，让每个 Bot 逐一对接服务会非常麻烦；而且多个服务与工作流之间本身也需要互相协作（例如 Docker 部署任务既需要从 1Password 加载密钥，又需要通过消息网关发送审批通知），没必要让 Bot 在中间充当搬运工。
+审批人登录并打开 TUI 审批工作台：
 
-更重要的是，相比让 Bot 直接调用工具或裸接 MCP，HBots 提供了 4 个本质不同的能力边界：
+```bash
+hbots ops user issue-token <admin_user_id>
+hbots client login --url http://127.0.0.1:8080
+hbots client daemon start && hbots client tui
+```
 
-1. **物理级零密钥带外执行**：真实凭据永远不进入 Bot 所在运行环境（包括它的工作进程、工作系统和上下文环境），仅在带外独立的网关侧执行外部动作时按需解包注入。
-2. **持久化挂起与人机审批**：原生支持跨天等待、条件取消、审批流与防欺骗的结构化参数展示，而不是局限于无状态的单次同步调用。
-3. **0-Token 确定性编排**：多步机械流程、轮询、过滤与状态比对下沉为确定性哨兵，只在真正发生状态变化或需要判断时才异步唤醒 Bot。
-4. **组织级多主体治理**：围绕同一动作向不同 Bot 与人类施加统一的身份核验、配额控制、细粒度权限边界与操作审计。
+### 4. 接入 AI Bot（MCP）
 
-## 渐进式演进：个人开箱起步 → 企业级治理
+在支持 Streamable HTTP 的 MCP 客户端中添加以下配置：
 
-我们的目标用户覆盖个人开发者与企业，但采取**自下而上（Bottom-up）**的采纳路径：
+```json
+{
+  "url": "http://127.0.0.1:8080/mcp",
+  "headers": {
+    "Authorization": "Bearer <bot_token>"
+  }
+}
+```
 
-- **首发切入（个人开发者 / OPC / 企业 Tech Lead）**：没有人会在第一天就把新工具直接接入整套生产系统。为了让用户能在小范围、零前置条件下跑通闭环，我们提供开源可自托管的 Botgate 核心与一套开箱即用的轻量起步套件（Starter Kit）。也可选配轻量云端中继与通知/审批服务，进一步降低上手门槛；本地文件、Docker 容器、敏感密钥等重数据与重算力资源仍留在用户侧自托管。
-- **企业级演进**：**Botgate 核心保持极度克制**（微内核、零业务系统绑定），团队从个人试用过渡到企业落地时，无需更换工作流心智，可无缝桥接企业现有的 SSO/OIDC 身份系统、密钥管理（Vault / 1Password）、IM/OA 与审计体系，起步套件中的轻量服务也可直接替换为企业既有基础设施。
+服务端仅暴露 `query` 与 `cmd` 两个通用工具，Bot 按流水线类型调用即可。完整协议说明见 [SKILL.md](./SKILL.md)；暂无 Bot 客户端时，也可用 `hbots client cmd` 自测（见 [INSTALL.md](./INSTALL.md)）。
 
-## 快速开始
+## 文档导航
 
-- [INSTALL.md](./INSTALL.md)：从零安装 `hbots`、启动服务端并跑通「提交 → 审批 → 执行」闭环，开篇附 AI 辅助安装提示词。
-- [SKILL.md](./SKILL.md)：面向任意支持 MCP 的 AI Bot 的通用接入说明书。
+| 我想…… | 看这份文档 |
+| --- | --- |
+| 从零安装、冷启动、升级与排查常见问题 | [INSTALL.md](./INSTALL.md) |
+| 把支持 MCP 的 AI Bot / 编码 Agent 接入 `hbots` | [SKILL.md](./SKILL.md) |
+| 了解内置 PR 审批模板与入参 / 流水线结构 | [templates/github-pr-triage/README.md](./templates/github-pr-triage/README.md) |
+| 了解 CLI / TUI 命令与 `~/.hbots/` 共享配置 | [hbots/README.md](./hbots/README.md) |
+| 在 Go 项目中嵌入 `botgate` 编排微内核 | [botgate/README.md](./botgate/README.md) |
+| 了解模块分层、目录拓扑与依赖边界守卫 | [ARCHITECTURE.md](./ARCHITECTURE.md) |
+| 查阅项目核心术语定义 | [GLOSSARY.md](./GLOSSARY.md) |
+| 了解设计理念、典型场景与企业演进路线 | [VISION.md](./VISION.md) |
 
-## 子项目列表
+## 仓库结构与路线图
 
-为了区分核心中枢、外部系统连接器与个人起步伴生服务，子项目按三层组织：
+### 当前已实现模块（`go.work` 纳管的 9 个独立 Go 模块）
 
-### 1. 核心中枢
+- **核心层**
+  - [hbots/](./hbots/README.md)：仓库对外唯一二进制与装配层（CLI / TUI / REST / MCP），负责读取配置、环境变量与模板并装配子系统。
+  - [botgate/](./botgate/README.md)：纯 Go 嵌入式确定性编排微内核库，仅暴露根包，不读取配置文件或环境变量。
+  - `contract/`：零业务依赖的统一插件与步骤契约。
+- **平级业务子系统**（彼此禁止互相 import，由静态 lint 与 CI 强制隔离）
+  - `auth/`：统一 Human / Bot 身份与角色模型、网关验票换签与不可变请求指纹。
+  - `secret/`：加密密钥存储与不透明句柄提供器。
+  - `httpclient/`：受控 HTTPS 出站与白名单护栏。
+  - `notify/`：按主体或角色路由的通知与内置 Inbox。
+  - `ticket/`：通用工单状态机与状态变更事件。
+  - `cron/`：进程内定时轮询调度。
 
-- [Botgate](./botgate/README.md): 作为 Bot 与人类协作的工作流中枢，保持极简微内核，提供确定性流水线编排、持久化挂起与唤醒、零密钥带外执行与可扩展的身份/审批/审计边界。它是纯 Go 嵌入式库，不读取配置文件或环境变量，也不提供独立用户 CLI。默认鉴权守卫由外置静态检查承担，Core 继续零鉴权。
-- [HBots](./hbots/README.md): 面向人类的 CLI / TUI 入口，也是仓库对外唯一二进制。提供 `hbots server`、`hbots ops`、`hbots client`、`hbots version` 四个顶层命令以及 `~/.hbots/` 共享客户端配置。配置文件、环境变量与工作区模板的读取和装配全部归 HBots。HBots 是唯一装配层，负责把平级业务子系统接入 BotGate。
+### 路线图（规划中）
 
-### 1.1 平级业务子系统
+以下连接器与起步套件为规划方向，尚未在当前仓库作为独立服务实现：
 
-以下 6 个目录是互相独立的 Go 模块。它们只接受调用方填好的纯 Go `Config`（带 `Validate()`），不读配置文件、不读环境变量，也不引入配置加载或 CLI 解析库。子系统之间禁止互相 import，也禁止反向依赖 `botgate` 或 `hbots`。仓库用各模块 `.golangci.yml` 中的 `depguard` 与 `forbidigo` 在 `make lint` 与 CI 中强制这些边界。
-
-- `auth/`: 统一 Human / Bot 身份与角色模型，并提供网关验票换签与不可变请求指纹。
-- `secret/`: 加密密钥存储与不透明句柄提供器。调用方注入 32 字节 `MasterKey` 与 `PrivateKey`，密文落在 SQLite（`DBPath`），本包不读写或自动生成密钥 sidecar 文件。
-- `http/`: 受控 HTTPS 出站与白名单护栏。
-- `notify/`: 按主体或角色路由的通知与内置 Inbox。
-- `ticket/`: 通用工单状态机与状态变更事件。
-- `cron/`: 进程内定时轮询调度。
-
-### 2. 外部系统连接器插件（Connector Plugins）
-
-负责以零密钥、可审批的方式对接已有的外部服务与系统：
-
-- **BotOnePassword**: 密钥管理连接器（接入 1Password），提供密钥引用、访问控制与审批后注入。
-- **BotGitHubFlow**: GitHub 工作流连接器，提供 GitHub Issue、Pull Request、Actions 等功能的受控操作与审批。
-- **BotNotify**: 消息通知连接器，对接钉钉、飞书、Slack 等既有消息通道，提供消息发送与审批通知。
-
-### 3. 轻量起步伴生服务（Starter Kit）
-
-面向个人开发者与小团队开箱即用，尽量保持薄适配；企业场景可直接替换为既有基础设施：
-
-- **BotDrive**: 简单的文件服务器，提供文件上传、下载与访问边界控制。
-- **BotDevs**: 简单的 Docker 管理服务，提供独立 Docker 容器的按配额申请、释放与运行。
-- **BotCalendar**: 简单的日历服务，提供任务排期、观察期等待与提醒唤醒。
+- **外部系统连接器插件（Connector Plugins）**：`BotOnePassword`（1Password 密钥管理）、`BotGitHubFlow`（GitHub 受控操作）、`BotNotify`（钉钉 / 飞书 / Slack 通知对接）。
+- **轻量起步伴生服务（Starter Kit）**：`BotDrive`（受控文件服务）、`BotDevs`（按配额管理的 Docker 服务）、`BotCalendar`（任务排期与提醒唤醒）。
 
 ## 许可证（License）
 
