@@ -17,6 +17,7 @@ import (
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 func TestMCPAndRESTCoexist(t *testing.T) {
@@ -198,6 +199,11 @@ func postMCPAccept(t *testing.T, base, token, session, accept string, payload ma
 
 func startGateway(t *testing.T) (string, string, string) {
 	t.Helper()
+	return startGatewayWithPublicURL(t, "")
+}
+
+func startGatewayWithPublicURL(t *testing.T, publicURL string) (string, string, string) {
+	t.Helper()
 	dir := t.TempDir()
 	for _, sub := range []string{"data", "keys", "pipelines"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
@@ -250,6 +256,9 @@ def run(ctx, inputs, env):
 	_ = ln.Close()
 
 	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+	if publicURL != "" {
+		cfgYAML += "    public_url: \"" + publicURL + "\"\n"
+	}
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
@@ -313,4 +322,91 @@ def run(ctx, inputs, env):
 	}
 	t.Fatal("gateway healthz timeout")
 	return "", "", ""
+}
+
+func TestOAuthMetadataAndMCPChallenge(t *testing.T) {
+	const publicURL = "https://example.com"
+	base, adminToken, _ := startGatewayWithPublicURL(t, publicURL)
+
+	for _, path := range []string{oauth.ProtectedResourcePath, oauth.MCPProtectedResourcePath} {
+		resp, err := http.Get(base + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("GET %s = %d ct=%q body=%s", path, resp.StatusCode, resp.Header.Get("Content-Type"), body)
+		}
+		var pr oauth.ProtectedResourceMetadata
+		if err := json.Unmarshal(body, &pr); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		if pr.Resource != publicURL+"/mcp" || len(pr.AuthorizationServers) != 1 || pr.AuthorizationServers[0] != publicURL {
+			t.Fatalf("unexpected protected resource metadata: %#v", pr)
+		}
+
+		postReq, _ := http.NewRequest(http.MethodPost, base+path, nil)
+		postResp, err := http.DefaultClient.Do(postReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, postResp.Body)
+		_ = postResp.Body.Close()
+		if postResp.StatusCode != http.StatusMethodNotAllowed || postResp.Header.Get("Allow") != http.MethodGet {
+			t.Fatalf("POST %s = %d Allow=%q, want 405 GET", path, postResp.StatusCode, postResp.Header.Get("Allow"))
+		}
+	}
+
+	asResp, err := http.Get(base + oauth.AuthServerMetadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asBody, _ := io.ReadAll(asResp.Body)
+	_ = asResp.Body.Close()
+	if asResp.StatusCode != http.StatusOK || asResp.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("GET %s = %d ct=%q body=%s", oauth.AuthServerMetadataPath, asResp.StatusCode, asResp.Header.Get("Content-Type"), asBody)
+	}
+	var as oauth.AuthorizationServerMetadata
+	if err := json.Unmarshal(asBody, &as); err != nil {
+		t.Fatalf("decode %s: %v", oauth.AuthServerMetadataPath, err)
+	}
+	if as.Issuer != publicURL || as.AuthorizationEndpoint != publicURL+"/oauth/authorize" || !as.ClientIDMetadataDocumentSupported {
+		t.Fatalf("unexpected auth server metadata: %#v", as)
+	}
+
+	asPostReq, _ := http.NewRequest(http.MethodPost, base+oauth.AuthServerMetadataPath, nil)
+	asPostResp, err := http.DefaultClient.Do(asPostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, asPostResp.Body)
+	_ = asPostResp.Body.Close()
+	if asPostResp.StatusCode != http.StatusMethodNotAllowed || asPostResp.Header.Get("Allow") != http.MethodGet {
+		t.Fatalf("POST %s = %d Allow=%q, want 405 GET", oauth.AuthServerMetadataPath, asPostResp.StatusCode, asPostResp.Header.Get("Allow"))
+	}
+
+	unauthReq, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, unauthResp.Body)
+	_ = unauthResp.Body.Close()
+	wantWWW := `Bearer realm="mcp", resource_metadata="` + publicURL + `/.well-known/oauth-protected-resource/mcp", scope="mcp"`
+	if unauthResp.StatusCode != http.StatusUnauthorized || unauthResp.Header.Get("WWW-Authenticate") != wantWWW {
+		t.Fatalf("unauth /mcp = %d WWW-Authenticate=%q, want %q", unauthResp.StatusCode, unauthResp.Header.Get("WWW-Authenticate"), wantWWW)
+	}
+
+	// Verify ?token= backward compatibility against the live gateway.
+	qReq, _ := http.NewRequest(http.MethodPost, base+"/mcp?token="+adminToken, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	qResp, err := http.DefaultClient.Do(qReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, qResp.Body)
+	_ = qResp.Body.Close()
+	if qResp.StatusCode != http.StatusOK || qResp.Header.Get("MCP-Session-Id") == "" {
+		t.Fatalf("?token= initialize = %d session=%q", qResp.StatusCode, qResp.Header.Get("MCP-Session-Id"))
+	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 var startApp = func(a *app.App, ctx context.Context) error {
@@ -51,7 +52,8 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	rest := newRESTHandler(hosted.Gate())
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
-	mux.Handle("/mcp", mcp.New(hosted.Gate()))
+	oauth.RegisterMetadataRoutes(mux, cfg.Server.HTTP.PublicURL)
+	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL)))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 		mux.Handle("/v1/ops/", ops)
