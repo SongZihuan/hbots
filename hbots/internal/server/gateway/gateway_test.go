@@ -917,4 +917,23 @@ def run(ctx, inputs, env):
 	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokNoRes.RefreshToken}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
 		t.Fatalf("refresh after revoke = %d %s, want 400 invalid_grant", st, body)
 	}
+
+	// 11. Replaying an already-consumed authorization code revokes the issued token family.
+	replayCode := authorizeAndGetCode(publicURL + "/mcp")
+	stReplay, tokReplay, bodyReplay := exchangeCode(replayCode, verifier, publicURL+"/mcp")
+	if stReplay != http.StatusOK || tokReplay.AccessToken == "" || tokReplay.RefreshToken == "" {
+		t.Fatalf("replayCode initial exchange = %d %s", stReplay, bodyReplay)
+	}
+	if r := postMCP(t, base, tokReplay.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusOK {
+		t.Fatalf("tokReplay before auth code replay = %d %s", r.status, r.body)
+	}
+	if st, _, body := exchangeCode(replayCode, verifier, publicURL+"/mcp"); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
+		t.Fatalf("replayed auth code = %d %s, want 400 invalid_grant", st, body)
+	}
+	if r := postMCP(t, base, tokReplay.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusUnauthorized {
+		t.Fatalf("tokReplay access token on /mcp after auth code replay = %d %s, want 401", r.status, r.body)
+	}
+	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokReplay.RefreshToken}, "client_id": {client.ClientID}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
+		t.Fatalf("tokReplay refresh token after auth code replay = %d %s, want 400 invalid_grant", st, body)
+	}
 }

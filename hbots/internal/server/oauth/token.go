@@ -171,14 +171,13 @@ func revokeFamilyTx(ctx context.Context, conn *sql.Conn, familyID string, nowUni
 	return err
 }
 
-// IssueTokenPair persists SHA-256 hashes of a new access/refresh token pair sharing a family_id.
-func (s *ClientStore) IssueTokenPair(clientID, userID, resource, scope string) (TokenResponse, error) {
+func (s *ClientStore) issueTokenPair(clientID, userID, resource, scope, codeHash string) (TokenResponse, string, error) {
 	if clientID == "" || userID == "" || resource == "" {
-		return TokenResponse{}, errors.New("令牌参数不完整")
+		return TokenResponse{}, "", errors.New("令牌参数不完整")
 	}
 	familyID, err := randomHexBytes(16)
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, "", err
 	}
 	now := s.nowTime()
 	var resp TokenResponse
@@ -188,12 +187,44 @@ func (s *ClientStore) IssueTokenPair(clientID, userID, resource, scope string) (
 		}
 		var insErr error
 		resp, insErr = insertTokenPairTx(ctx, conn, familyID, clientID, userID, resource, scope, now)
-		return insErr
+		if insErr != nil {
+			return insErr
+		}
+		if codeHash != "" {
+			res, uErr := conn.ExecContext(ctx, `UPDATE oauth_auth_codes SET family_id = ? WHERE code_hash = ? AND consumed_at IS NOT NULL AND (family_id IS NULL OR family_id = '')`, familyID, codeHash)
+			if uErr != nil {
+				return uErr
+			}
+			rows, rErr := res.RowsAffected()
+			if rErr != nil {
+				return rErr
+			}
+			if rows != 1 {
+				return ErrInvalidAuthCode
+			}
+		}
+		return nil
 	})
 	if err != nil {
-		return TokenResponse{}, err
+		return TokenResponse{}, "", err
 	}
-	return resp, nil
+	return resp, familyID, nil
+}
+
+// IssueTokenPair persists SHA-256 hashes of a new access/refresh token pair sharing a family_id.
+func (s *ClientStore) IssueTokenPair(clientID, userID, resource, scope string) (TokenResponse, error) {
+	resp, _, err := s.issueTokenPair(clientID, userID, resource, scope, "")
+	return resp, err
+}
+
+// IssueTokenPairForAuthCode persists a new access/refresh token pair and links its family_id
+// to the consumed authorization code row atomically, returning the token response and family_id.
+func (s *ClientStore) IssueTokenPairForAuthCode(code, clientID, userID, resource, scope string) (TokenResponse, string, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return TokenResponse{}, "", ErrInvalidAuthCode
+	}
+	return s.issueTokenPair(clientID, userID, resource, scope, authCodeHash(code))
 }
 
 // RotateRefreshToken atomically rotates a refresh token within its family.
@@ -473,8 +504,12 @@ func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, store 
 		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "校验用户状态失败")
 		return
 	}
-	resp, err := store.IssueTokenPair(ac.ClientID, ac.UserID, storedResource, ac.Scope)
+	resp, _, err := store.IssueTokenPairForAuthCode(code, ac.ClientID, ac.UserID, storedResource, ac.Scope)
 	if err != nil {
+		if errors.Is(err, ErrInvalidAuthCode) {
+			writeOAuthErr(w, http.StatusBadRequest, "invalid_grant", "授权码无效或已过期")
+			return
+		}
 		writeOAuthErr(w, http.StatusInternalServerError, "server_error", "签发令牌失败")
 		return
 	}

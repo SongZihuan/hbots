@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -430,5 +431,169 @@ func TestRefreshRotationReuseRevokesFamilyAndRevokeEndpoint(t *testing.T) {
 	}
 	if _, err := verifier.Verify(pairV.AccessToken); err == nil {
 		t.Fatal("verifier must reject user promoted to admin")
+	}
+}
+
+func TestAuthCodeReplayRevokesTokenFamilyAndEdgeCases(t *testing.T) {
+	mux, store, authSvc, aliceID, _ := setupTokenEnv(t, testPublicOrigin)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
+	verifier := NewAccessTokenVerifier(testPublicOrigin)
+	verifier.Bind(store, authSvc)
+
+	issue := func() string {
+		t.Helper()
+		c, err := store.IssueAuthCode(AuthCode{
+			ClientID:            "client_1",
+			UserID:              aliceID,
+			RedirectURI:         "https://client.example.com/cb",
+			CodeChallenge:       pkceS256(testCodeVerifier),
+			CodeChallengeMethod: "S256",
+			Resource:            testPublicOrigin + "/mcp",
+			Scope:               "mcp",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	exchange := func(code, codeVerifier string) *httptest.ResponseRecorder {
+		t.Helper()
+		return postForm(mux, TokenPath, url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"client_id":     {"client_1"},
+			"redirect_uri":  {"https://client.example.com/cb"},
+			"code_verifier": {codeVerifier},
+			"resource":      {testPublicOrigin + "/mcp"},
+		})
+	}
+	refresh := func(rt string) *httptest.ResponseRecorder {
+		t.Helper()
+		return postForm(mux, TokenPath, url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {rt},
+			"client_id":     {"client_1"},
+		})
+	}
+
+	// 1. Exchange codeA -> tokA1 and confirm family_id linkage without plaintext tokens.
+	codeA := issue()
+	wA1 := exchange(codeA, testCodeVerifier)
+	if wA1.Code != http.StatusOK {
+		t.Fatalf("exchange codeA = %d %s", wA1.Code, wA1.Body.String())
+	}
+	var tokA1 TokenResponse
+	if err := json.Unmarshal(wA1.Body.Bytes(), &tokA1); err != nil {
+		t.Fatal(err)
+	}
+	var codeFamily, accessFamily, refreshFamily sql.NullString
+	if err := store.db.QueryRow(`SELECT family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(codeA)).Scan(&codeFamily); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT family_id FROM oauth_access_tokens WHERE token_hash = ?`, tokenHash(tokA1.AccessToken)).Scan(&accessFamily); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT family_id FROM oauth_refresh_tokens WHERE token_hash = ?`, tokenHash(tokA1.RefreshToken)).Scan(&refreshFamily); err != nil {
+		t.Fatal(err)
+	}
+	if !codeFamily.Valid || codeFamily.String == "" || codeFamily.String != accessFamily.String || codeFamily.String != refreshFamily.String {
+		t.Fatalf("family_id mismatch: code=%v access=%v refresh=%v", codeFamily, accessFamily, refreshFamily)
+	}
+	if codeFamily.String == tokA1.AccessToken || codeFamily.String == tokA1.RefreshToken {
+		t.Fatal("oauth_auth_codes.family_id must not store plaintext tokens")
+	}
+
+	// 2. Rotate tokA1.RefreshToken -> tokA2 (same family).
+	wA2 := refresh(tokA1.RefreshToken)
+	if wA2.Code != http.StatusOK {
+		t.Fatalf("refresh tokA1 = %d %s", wA2.Code, wA2.Body.String())
+	}
+	var tokA2 TokenResponse
+	if err := json.Unmarshal(wA2.Body.Bytes(), &tokA2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Issue and exchange unrelated codeB -> tokB.
+	codeB := issue()
+	wB := exchange(codeB, testCodeVerifier)
+	if wB.Code != http.StatusOK {
+		t.Fatalf("exchange codeB = %d %s", wB.Code, wB.Body.String())
+	}
+	var tokB TokenResponse
+	if err := json.Unmarshal(wB.Body.Bytes(), &tokB); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Unknown code is rejected without revoking tokA2 or tokB.
+	assertOAuthError(t, exchange("unknown-code", testCodeVerifier), http.StatusBadRequest, "invalid_grant")
+	if _, err := store.LookupAccessToken(tokA2.AccessToken); err != nil {
+		t.Fatalf("tokA2 unexpectedly revoked after unknown code: %v", err)
+	}
+	if _, err := store.LookupAccessToken(tokB.AccessToken); err != nil {
+		t.Fatalf("tokB unexpectedly revoked after unknown code: %v", err)
+	}
+
+	// 5. Unconsumed expired code is rejected without revoking tokA2 or tokB.
+	expCode := issue()
+	now = now.Add(DefaultAuthCodeTTL + time.Second)
+	assertOAuthError(t, exchange(expCode, testCodeVerifier), http.StatusBadRequest, "invalid_grant")
+	if _, err := store.LookupAccessToken(tokA2.AccessToken); err != nil {
+		t.Fatalf("tokA2 unexpectedly revoked after expired code: %v", err)
+	}
+	if _, err := store.LookupAccessToken(tokB.AccessToken); err != nil {
+		t.Fatalf("tokB unexpectedly revoked after expired code: %v", err)
+	}
+
+	// 6. Code consumed before PKCE failure leaves family_id NULL; replay only rejects.
+	pkceFailCode := issue()
+	assertOAuthError(t, exchange(pkceFailCode, strings.Repeat("x", 43)), http.StatusBadRequest, "invalid_grant")
+	var pkceFamily sql.NullString
+	if err := store.db.QueryRow(`SELECT family_id FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(pkceFailCode)).Scan(&pkceFamily); err != nil {
+		t.Fatal(err)
+	}
+	if pkceFamily.Valid {
+		t.Fatalf("expected NULL family_id after PKCE failure, got %q", pkceFamily.String)
+	}
+	assertOAuthError(t, exchange(pkceFailCode, testCodeVerifier), http.StatusBadRequest, "invalid_grant")
+	if _, err := store.LookupAccessToken(tokA2.AccessToken); err != nil {
+		t.Fatalf("tokA2 unexpectedly revoked after PKCE-failed code replay: %v", err)
+	}
+	if _, err := store.LookupAccessToken(tokB.AccessToken); err != nil {
+		t.Fatalf("tokB unexpectedly revoked after PKCE-failed code replay: %v", err)
+	}
+
+	// 7. Issuing a new code (cleanup) after codeA TTL must retain codeA while its family is active.
+	now = now.Add(2 * time.Minute)
+	_ = issue()
+	var retained int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM oauth_auth_codes WHERE code_hash = ?`, authCodeHash(codeA)).Scan(&retained); err != nil {
+		t.Fatal(err)
+	}
+	if retained != 1 {
+		t.Fatalf("expected codeA row to be retained while token family is active, got count=%d", retained)
+	}
+
+	// Replaying codeA revokes the entire family (tokA1 and tokA2) and returns 400 invalid_grant.
+	assertOAuthError(t, exchange(codeA, testCodeVerifier), http.StatusBadRequest, "invalid_grant")
+
+	// 8. Both access tokens and both refresh tokens in codeA's family are invalid.
+	for name, at := range map[string]string{"tokA1": tokA1.AccessToken, "tokA2": tokA2.AccessToken} {
+		if _, err := store.LookupAccessToken(at); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("%s access token should be revoked, got %v", name, err)
+		}
+		if _, err := verifier.Verify(at); err == nil {
+			t.Fatalf("%s access token should fail Verify", name)
+		}
+	}
+	assertOAuthError(t, refresh(tokA1.RefreshToken), http.StatusBadRequest, "invalid_grant")
+	assertOAuthError(t, refresh(tokA2.RefreshToken), http.StatusBadRequest, "invalid_grant")
+
+	// 9. Unrelated tokB remains valid.
+	if _, err := verifier.Verify(tokB.AccessToken); err != nil {
+		t.Fatalf("unrelated tokB access token should remain valid, got %v", err)
+	}
+	if w := refresh(tokB.RefreshToken); w.Code != http.StatusOK {
+		t.Fatalf("unrelated tokB refresh should remain valid, got %d %s", w.Code, w.Body.String())
 	}
 }
