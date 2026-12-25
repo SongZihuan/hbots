@@ -32,6 +32,9 @@ archives:
           - zip
     files:
       - README.md
+      - LICENSE
+      - LICENSE-APACHE
+      - LICENSE-MIT
 
 checksum:
   name_template: "checksums.txt"
