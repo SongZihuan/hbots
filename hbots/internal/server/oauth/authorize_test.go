@@ -75,10 +75,14 @@ func extractCSRF(t *testing.T, w *httptest.ResponseRecorder) (*http.Cookie, stri
 	return cookie, m[1]
 }
 
-func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
+func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder, wantFormActionSource string) {
 	t.Helper()
-	if got := w.Header().Get("Content-Security-Policy"); got != authorizeCSP {
-		t.Fatalf("CSP = %q, want %q", got, authorizeCSP)
+	wantCSP := authorizeCSPBase
+	if wantFormActionSource != "" {
+		wantCSP += " " + wantFormActionSource
+	}
+	if got := w.Header().Get("Content-Security-Policy"); got != wantCSP {
+		t.Fatalf("CSP = %q, want %q", got, wantCSP)
 	}
 	if got := w.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
@@ -113,7 +117,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
 	}
-	assertSecurityHeaders(t, wGet)
+	assertSecurityHeaders(t, wGet, "https://client.example.com")
 	body := wGet.Body.String()
 	if strings.Contains(body, `<script>alert("x")</script>`) || strings.Contains(body, `st"><script>`) {
 		t.Fatalf("unescaped HTML detected in body: %s", body)
@@ -211,7 +215,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	if wBad.Code != http.StatusBadRequest || wBad.Header().Get("Location") != "" {
 		t.Fatalf("invalid grant = %d Location=%q", wBad.Code, wBad.Header().Get("Location"))
 	}
-	assertSecurityHeaders(t, wBad)
+	assertSecurityHeaders(t, wBad, "https://client.example.com")
 	if !strings.Contains(wBad.Body.String(), `value="`+csrfVal+`"`) || !strings.Contains(wBad.Body.String(), `value="`+validTestChallenge+`"`) || !strings.Contains(wBad.Body.String(), "授权码无效") {
 		t.Fatalf("expected preserved context and error message, got: %s", wBad.Body.String())
 	}
@@ -419,5 +423,212 @@ func TestAuthorizeWithCIMDClientAndHTTPCookie(t *testing.T) {
 	c, _ := extractCSRF(t, w)
 	if c.Secure {
 		t.Fatal("expected Secure=false for plain http origin without TLS")
+	}
+}
+
+func TestAuthorizeCSPFormAction(t *testing.T) {
+	e2eCases := []struct {
+		name        string
+		redirectURI string
+		wantSource  string
+	}{
+		{"https_origin", "https://client.example.com/cb", "https://client.example.com"},
+		{"https_with_port_and_query", "https://client.example.com:8443/cb?x=1", "https://client.example.com:8443"},
+		{"https_ipv6_loopback", "https://[::1]:8443/cb", "https://[::1]:8443"},
+		{"http_loopback_ipv4", "http://127.0.0.1:8080/cb", "http://127.0.0.1:*"},
+		{"http_loopback_localhost", "http://localhost:3000/cb", "http://localhost:*"},
+		{"http_loopback_ipv6", "http://[::1]:9090/cb", "http://[::1]:*"},
+		{"reverse_scheme", "com.example.app://callback", "com.example.app:"},
+		{"reverse_scheme_uppercase_single_slash", "COM.Example.App-1:/cb", "com.example.app-1:"},
+		{"malicious_semicolon_host", "https://client.example.com;script-src/cb", ""},
+		{"malicious_semicolon_query", "https://client.example.com/cb?a=1;b=2", ""},
+		{"malicious_quote_host", "https://client.example.com'unsafe-inline'/cb", ""},
+	}
+	for _, tc := range e2eCases {
+		t.Run("e2e_"+tc.name, func(t *testing.T) {
+			client := Client{
+				ClientID:                "hbots_client_csp",
+				ClientName:              "CSP",
+				RedirectURIs:            []string{tc.redirectURI},
+				GrantTypes:              []string{"authorization_code"},
+				ResponseTypes:           []string{"code"},
+				TokenEndpointAuthMethod: "none",
+				ClientIDIssuedAt:        1,
+			}
+			mux, _, _, _ := setupAuthorizeEnv(t, client)
+			q := defaultAuthQuery(client.ClientID, tc.redirectURI)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET status = %d body=%s", w.Code, w.Body.String())
+			}
+			assertSecurityHeaders(t, w, tc.wantSource)
+		})
+	}
+
+	maliciousInputs := []string{
+		"",
+		"https://evil.com;script-src 'unsafe-inline'/cb",
+		"https://evil.com;default-src*/cb",
+		"https://evil.com'unsafe-inline'/cb",
+		`https://evil.com"x"/cb`,
+		"https://evil.com evil2.com/cb",
+		"https://evil.com,evil2.com/cb",
+		"https://*.example.com/cb",
+		"https://example.com:99999/cb",
+		"https://example.com:/cb",
+		"https://[fe80::1%25en0]/cb",
+		"com.example;evil://cb",
+		"http://example.com/cb",
+		"javascript:alert(1)",
+	}
+	for _, raw := range maliciousInputs {
+		if got := buildAuthorizeCSP(raw); got != authorizeCSPBase {
+			t.Errorf("buildAuthorizeCSP(%q) = %q, want %q", raw, got, authorizeCSPBase)
+		}
+	}
+}
+
+func TestAuthorizeLoopbackRedirectPortMatching(t *testing.T) {
+	posCases := []struct {
+		name       string
+		registered string
+		requested  string
+		wantSource string
+	}{
+		{"ipv4_diff_port", "http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb", "http://127.0.0.1:*"},
+		{"localhost_no_port_to_port_with_query", "http://localhost/cb?k=v", "http://localhost:43210/cb?k=v", "http://localhost:*"},
+		{"ipv6_diff_port", "http://[::1]:8080/cb", "http://[::1]:43210/cb", "http://[::1]:*"},
+	}
+	for _, tc := range posCases {
+		t.Run("pos_"+tc.name, func(t *testing.T) {
+			client := Client{
+				ClientID:                "hbots_client_loopback",
+				ClientName:              "Loopback",
+				RedirectURIs:            []string{tc.registered},
+				GrantTypes:              []string{"authorization_code"},
+				ResponseTypes:           []string{"code"},
+				TokenEndpointAuthMethod: "none",
+				ClientIDIssuedAt:        1,
+			}
+			mux, store, gm, aliceID := setupAuthorizeEnv(t, client)
+			grant, err := gm.Issue(aliceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// GET succeeds with wildcard loopback CSP.
+			q := defaultAuthQuery(client.ClientID, tc.requested)
+			wGet := httptest.NewRecorder()
+			mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+			if wGet.Code != http.StatusOK {
+				t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
+			}
+			assertSecurityHeaders(t, wGet, tc.wantSource)
+			csrfCookie, csrfVal := extractCSRF(t, wGet)
+
+			// OAuth parameter error redirects to the requested redirect_uri with actual port.
+			errQ := defaultAuthQuery(client.ClientID, tc.requested)
+			errQ.Set("response_type", "token")
+			wErr := httptest.NewRecorder()
+			mux.ServeHTTP(wErr, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+errQ.Encode(), nil))
+			if wErr.Code != http.StatusFound {
+				t.Fatalf("error GET status = %d body=%s", wErr.Code, wErr.Body.String())
+			}
+			errLoc, err := url.Parse(wErr.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqU, _ := url.Parse(tc.requested)
+			if errLoc.Host != reqU.Host || errLoc.Path != reqU.Path || errLoc.Query().Get("error") != "unsupported_response_type" {
+				t.Fatalf("error redirect = %s, want host=%s path=%s error=unsupported_response_type", errLoc.String(), reqU.Host, reqU.Path)
+			}
+
+			// POST deny redirects to the requested redirect_uri with actual port.
+			denyForm := defaultAuthQuery(client.ClientID, tc.requested)
+			denyForm.Set("csrf_token", csrfVal)
+			denyForm.Set("action", "deny")
+			reqDeny := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(denyForm.Encode()))
+			reqDeny.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			reqDeny.AddCookie(csrfCookie)
+			wDeny := httptest.NewRecorder()
+			mux.ServeHTTP(wDeny, reqDeny)
+			if wDeny.Code != http.StatusFound {
+				t.Fatalf("POST deny status = %d body=%s", wDeny.Code, wDeny.Body.String())
+			}
+			denyLoc, err := url.Parse(wDeny.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if denyLoc.Host != reqU.Host || denyLoc.Path != reqU.Path || denyLoc.Query().Get("error") != "access_denied" {
+				t.Fatalf("deny redirect = %s, want host=%s path=%s error=access_denied", denyLoc.String(), reqU.Host, reqU.Path)
+			}
+
+			// POST approve redirects to the requested redirect_uri and stores requested redirect_uri in auth code.
+			approveForm := defaultAuthQuery(client.ClientID, tc.requested)
+			approveForm.Set("csrf_token", csrfVal)
+			approveForm.Set("grant_code", grant.Code)
+			approveForm.Set("action", "approve")
+			reqApprove := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(approveForm.Encode()))
+			reqApprove.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			reqApprove.AddCookie(csrfCookie)
+			wApprove := httptest.NewRecorder()
+			mux.ServeHTTP(wApprove, reqApprove)
+			if wApprove.Code != http.StatusFound {
+				t.Fatalf("POST approve status = %d body=%s", wApprove.Code, wApprove.Body.String())
+			}
+			appLoc, err := url.Parse(wApprove.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if appLoc.Host != reqU.Host || appLoc.Path != reqU.Path || appLoc.Query().Get("code") == "" {
+				t.Fatalf("approve redirect = %s, want host=%s path=%s with code", appLoc.String(), reqU.Host, reqU.Path)
+			}
+			if reqU.Query().Get("k") != "" && appLoc.Query().Get("k") != reqU.Query().Get("k") {
+				t.Fatalf("approve redirect lost query param: %s", appLoc.String())
+			}
+			ac, err := store.ConsumeAuthCode(appLoc.Query().Get("code"))
+			if err != nil {
+				t.Fatalf("ConsumeAuthCode: %v", err)
+			}
+			if ac.RedirectURI != tc.requested {
+				t.Fatalf("AuthCode.RedirectURI = %q, want %q", ac.RedirectURI, tc.requested)
+			}
+		})
+	}
+
+	negCases := []struct {
+		name       string
+		registered string
+		requested  string
+	}{
+		{"non_loopback_diff_port", "https://client.example.com:8443/cb", "https://client.example.com:9443/cb"},
+		{"https_loopback_diff_port", "https://127.0.0.1:8443/cb", "https://127.0.0.1:9443/cb"},
+		{"loopback_diff_path", "http://127.0.0.1:8080/cb", "http://127.0.0.1:9090/other"},
+		{"loopback_diff_query", "http://127.0.0.1:8080/cb?a=1", "http://127.0.0.1:9090/cb?a=2"},
+		{"loopback_ipv4_vs_localhost", "http://127.0.0.1:8080/cb", "http://localhost:8080/cb"},
+		{"loopback_ipv4_vs_ipv6", "http://127.0.0.1:8080/cb", "http://[::1]:8080/cb"},
+		{"loopback_port_out_of_range", "http://127.0.0.1:8080/cb", "http://127.0.0.1:99999/cb"},
+		{"loopback_empty_port", "http://127.0.0.1:8080/cb", "http://127.0.0.1:/cb"},
+	}
+	for _, tc := range negCases {
+		t.Run("neg_"+tc.name, func(t *testing.T) {
+			client := Client{
+				ClientID:                "hbots_client_loopback_neg",
+				ClientName:              "LoopbackNeg",
+				RedirectURIs:            []string{tc.registered},
+				GrantTypes:              []string{"authorization_code"},
+				ResponseTypes:           []string{"code"},
+				TokenEndpointAuthMethod: "none",
+				ClientIDIssuedAt:        1,
+			}
+			mux, _, _, _ := setupAuthorizeEnv(t, client)
+			q := defaultAuthQuery(client.ClientID, tc.requested)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+			if w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
+				t.Fatalf("GET (%q vs %q) = %d Location=%q, want 400 with empty Location", tc.registered, tc.requested, w.Code, w.Header().Get("Location"))
+			}
+		})
 	}
 }

@@ -280,3 +280,61 @@ func TestCIMDFetchValidationAndCache(t *testing.T) {
 		t.Fatal("expected newest entry to remain cached")
 	}
 }
+
+func TestCIMDGrantAndResponseTypes(t *testing.T) {
+	var payload atomic.Value
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := payload.Load().(string)
+		_, _ = fmt.Fprintf(w, body, srv.URL+r.URL.Path)
+	}))
+	defer srv.Close()
+
+	store := newTestCIMDStore(t, srv)
+
+	rejected := []struct {
+		name string
+		body string
+	}{
+		{"grant_types_empty", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":[]}`},
+		{"grant_types_client_credentials", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["client_credentials"]}`},
+		{"grant_types_refresh_only", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["refresh_token"]}`},
+		{"response_types_empty", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"response_types":[]}`},
+		{"response_types_token", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"response_types":["token"]}`},
+	}
+	for _, tc := range rejected {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			payload.Store(tc.body)
+			id := srv.URL + "/" + tc.name + ".json"
+			if _, err := store.ResolveClient(context.Background(), id); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if len(store.cimdCache) != 0 {
+				t.Fatalf("rejected CIMD doc %s must not be cached", tc.name)
+			}
+		})
+	}
+
+	accepted := []struct {
+		name string
+		body string
+	}{
+		{"both_omitted", `{"client_id":%q,"redirect_uris":["https://example.com/cb"]}`},
+		{"exact_defaults", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code"],"response_types":["code"]}`},
+		{"superset_values", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code","refresh_token"],"response_types":["code","id_token"]}`},
+	}
+	for _, tc := range accepted {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			payload.Store(tc.body)
+			id := srv.URL + "/" + tc.name + ".json"
+			c, err := store.ResolveClient(context.Background(), id)
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+			if c.ClientID != id {
+				t.Fatalf("client_id = %q, want %q", c.ClientID, id)
+			}
+		})
+	}
+}
