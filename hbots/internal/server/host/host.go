@@ -20,7 +20,6 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/control"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
-	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 	"github.com/SongZihuan/hbots/templates"
 )
 
@@ -40,8 +39,6 @@ type ConfigView = control.ServerConfigSummary
 
 type PairRequest = gateway.PairIssueRequest
 type PairResult = gateway.PairIssueResponse
-type OAuthGrantRequest = oauth.GrantIssueRequest
-type OAuthGrantResult = oauth.GrantIssueResponse
 
 var executablePath = os.Executable
 
@@ -183,16 +180,6 @@ func Pair(ctx context.Context, home string, req PairRequest) (PairResult, error)
 	return res, client(home).DoJSON(ctx, http.MethodPost, "/pair", req, &res)
 }
 
-// OAuthGrant requests a one-time OAuth authorization code from the running server via control.sock.
-func OAuthGrant(ctx context.Context, home, user string) (OAuthGrantResult, error) {
-	target := strings.TrimSpace(user)
-	if target == "" {
-		return OAuthGrantResult{}, oauth.ErrGrantUserRequired
-	}
-	var res OAuthGrantResult
-	return res, client(home).DoJSON(ctx, http.MethodPost, "/oauth/grant", OAuthGrantRequest{User: target}, &res)
-}
-
 // SetVersion sets the build version reported by the Ops HTTP status endpoint.
 func SetVersion(v string) {
 	if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -214,9 +201,8 @@ func Run(ctx context.Context, home, configPath string) error {
 	defer cancel()
 	appDone := make(chan struct{})
 	var appStop error
-	pair, grants, controlMux := gateway.NewPairManager(), oauth.NewGrantManager(), http.NewServeMux()
+	pair, controlMux := gateway.NewPairManager(), http.NewServeMux()
 	controlMux.HandleFunc("POST /pair", pair.HandleControlIssue)
-	controlMux.HandleFunc("POST /oauth/grant", grants.HandleControlIssue)
 	ipc, err := localipc.Listen(localipc.Options{SocketPath: SocketPath(home), Handler: controlMux, StatusFunc: func() any {
 		mu.Lock()
 		defer mu.Unlock()
@@ -232,7 +218,7 @@ func Run(ctx context.Context, home, configPath string) error {
 	ipcErr := make(chan error, 1)
 	go func() { ipcErr <- ipc.Serve(ctx) }()
 	go func() {
-		appStop = gateway.ServeAppWithOptions(runCtx, cfg, gateway.ServeOptions{Pair: pair, Grants: grants})
+		appStop = gateway.ServeAppWithOptions(runCtx, cfg, gateway.ServeOptions{Pair: pair})
 		close(appDone)
 	}()
 	if err := waitHTTP(runCtx, addr, appDone, &appStop); err != nil {

@@ -669,3 +669,57 @@ func waitHTTP(t *testing.T, url string) {
 	}
 	t.Fatalf("timeout waiting for %s", url)
 }
+
+func TestOpsOAuthCLI(t *testing.T) {
+	helpOut, err := execute(t, "ops", "oauth", "--help")
+	if err != nil {
+		t.Fatalf("ops oauth --help: %v", err)
+	}
+	for _, kw := range []string{"grant", "list-sessions", "revoke-session"} {
+		if !strings.Contains(helpOut, kw) {
+			t.Fatalf("ops oauth --help missing %q:\n%s", kw, helpOut)
+		}
+	}
+
+	srv := startRemoteOpsServer(t, true)
+	t.Setenv("HBOTS_CONFIG", "")
+	t.Setenv("HBOTS_OPS_URL", "")
+	t.Setenv("HBOTS_OPS_TOKEN", "")
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	issued, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", srv.opsBase, issued.Code); err != nil {
+		t.Fatalf("ops pair: %v\n%s", err, out)
+	}
+	userOut, err := execute(t, "ops", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "bot")
+	if err != nil {
+		t.Fatalf("ops user create: %v\n%s", err, userOut)
+	}
+	aliceID := fieldValue(t, userOut, "id=")
+
+	grantOut, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, "alice")
+	if err != nil {
+		t.Fatalf("ops oauth grant alice: %v\n%s", err, grantOut)
+	}
+	if !strings.Contains(grantOut, "alice") || !strings.Contains(grantOut, aliceID) || len(extractPlainToken(t, grantOut)) != 64 {
+		t.Fatalf("unexpected ops oauth grant output:\n%s", grantOut)
+	}
+	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, aliceID); err != nil {
+		t.Fatalf("ops oauth grant aliceID: %v", err)
+	}
+	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, "admin"); err == nil || !strings.Contains(err.Error(), "管理员") {
+		t.Fatalf("expected admin refusal, got %v", err)
+	}
+	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath); err == nil {
+		t.Fatal("expected error for missing user arg")
+	}
+	if _, err := execute(t, "ops", "oauth", "list-sessions", "--config", cfgPath, aliceID); err != nil {
+		t.Fatalf("ops oauth list-sessions: %v", err)
+	}
+	if _, err := execute(t, "ops", "oauth", "revoke-session", "--config", cfgPath, aliceID, "missing"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 on missing session revoke, got %v", err)
+	}
+}

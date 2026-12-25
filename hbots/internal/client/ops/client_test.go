@@ -211,3 +211,56 @@ func TestWebhookClientMethods(t *testing.T) {
 		t.Fatalf("DeleteWebhook: %v", err)
 	}
 }
+
+func TestOAuthOpsClientMethodsAnd403Formatting(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/oauth/grants":
+			var body struct {
+				User string `json:"user"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switch body.User {
+			case "alice":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "abc123", "user_id": "u1", "username": "alice", "expires_at": "2026-12-25T12:10:00Z"})
+			case "admin":
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "不允许为管理员签发 OAuth 授权码"})
+			default:
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: admin role required"})
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/ops/users/u1/oauth/sessions":
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []map[string]any{{"family_id": "fam1", "client_id": "c1", "user_id": "u1", "scope": "mcp", "created_at": "2026-12-25T12:00:00Z", "expires_at": "2027-01-24T12:00:00Z"}}})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/ops/users/u1/oauth/sessions/fam1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"revoked": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := New(srv.URL, "admin-tok", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	g, err := cl.IssueOAuthGrant(ctx, " alice ")
+	if err != nil || g.Code != "abc123" || g.UserID != "u1" {
+		t.Fatalf("IssueOAuthGrant = %+v, err=%v", g, err)
+	}
+	if _, err := cl.IssueOAuthGrant(ctx, "admin"); err == nil || !strings.Contains(err.Error(), "不允许为管理员签发") {
+		t.Fatalf("admin 403 err = %v", err)
+	}
+	if _, err := cl.IssueOAuthGrant(ctx, "other"); err == nil || !strings.Contains(err.Error(), "缺少 admin 管理员权限") {
+		t.Fatalf("role 403 err = %v", err)
+	}
+	sessions, err := cl.ListOAuthSessions(ctx, "u1")
+	if err != nil || len(sessions) != 1 || sessions[0].FamilyID != "fam1" {
+		t.Fatalf("ListOAuthSessions = %+v, err=%v", sessions, err)
+	}
+	if err := cl.RevokeOAuthSession(ctx, "u1", "fam1"); err != nil {
+		t.Fatalf("RevokeOAuthSession: %v", err)
+	}
+}

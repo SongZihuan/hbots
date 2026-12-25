@@ -39,31 +39,13 @@ var cronJobRunner = func(a *App, ctx context.Context, job cron.JobSpec) error {
 	return a.runJob(ctx, job)
 }
 
-// Option configures optional assembly behavior for New.
-type Option func(*newOptions)
-
-type newOptions struct {
-	authFallback auth.TokenFallback
-}
-
-// WithAuthFallback registers a fallback bearer verifier for the execution-plane auth plugin.
-func WithAuthFallback(fn auth.TokenFallback) Option {
-	return func(o *newOptions) { o.authFallback = fn }
-}
-
 // New opens the six subsystems and mounts their NewPlugin adapters on botgate.
-func New(cfg Config, opts ...Option) (*App, error) {
+func New(cfg Config) (*App, error) {
 	if err := cfg.resolve("."); err != nil {
 		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
-	}
-	var o newOptions
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
 	}
 	a := &App{ns: cfg.Secret.Namespace}
 	ok := false
@@ -104,7 +86,7 @@ func New(cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	kernel, err := botgate.New(botgate.Config{DBPath: cfg.Kernel.DBPath, WorkflowsDBPath: cfg.Kernel.WorkflowsDBPath, PipelinesDir: cfg.Kernel.PipelinesDir},
-		botgate.WithPlugin(auth.NewPlugin(a.auth, o.authFallback)),
+		botgate.WithPlugin(auth.NewPlugin(a.auth, auth.WithOAuth(cfg.Server.HTTP.PublicURL))),
 		botgate.WithPlugin(secret.NewPlugin(a.secrets, a.ns)),
 		botgate.WithPlugin(ticket.NewPlugin(a.ticket)),
 		botgate.WithPlugin(cron.NewPlugin(a.cron)),

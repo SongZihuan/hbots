@@ -17,8 +17,77 @@ type Config = service.Config
 // Identity is a verified identity snapshot returned to BotGate plugins.
 type Identity = plugin.Identity
 
-// TokenFallback verifies a bearer token when static token lookup misses.
-type TokenFallback func(plain string) (*Identity, error)
+// OAuth domain types and constants.
+type (
+	OAuthClient              = service.OAuthClient
+	OAuthGrant               = service.OAuthGrant
+	OAuthAuthCode            = service.OAuthAuthCode
+	OAuthCodeExchangeRequest = service.OAuthCodeExchangeRequest
+	OAuthRefreshRequest      = service.OAuthRefreshRequest
+	OAuthTokenResponse       = service.OAuthTokenResponse
+	OAuthSessionInfo         = service.OAuthSessionInfo
+)
+
+const (
+	DefaultOAuthGrantTTL        = service.DefaultOAuthGrantTTL
+	DefaultOAuthAuthCodeTTL     = service.DefaultOAuthAuthCodeTTL
+	DefaultOAuthAccessTokenTTL  = service.DefaultOAuthAccessTokenTTL
+	DefaultOAuthRefreshTokenTTL = service.DefaultOAuthRefreshTokenTTL
+)
+
+var (
+	ErrOAuthClientNotFound        = service.ErrOAuthClientNotFound
+	ErrOAuthInvalidRedirectURI    = service.ErrOAuthInvalidRedirectURI
+	ErrOAuthInvalidClientMetadata = service.ErrOAuthInvalidClientMetadata
+	ErrOAuthInvalidAuthCode       = service.ErrOAuthInvalidAuthCode
+	ErrOAuthInvalidGrant          = service.ErrOAuthInvalidGrant
+	ErrOAuthInvalidTarget         = service.ErrOAuthInvalidTarget
+	ErrOAuthInvalidToken          = service.ErrOAuthInvalidToken
+	ErrOAuthUserRequired          = service.ErrOAuthUserRequired
+	ErrOAuthUserNotFound          = service.ErrOAuthUserNotFound
+	ErrOAuthUserAmbiguous         = service.ErrOAuthUserAmbiguous
+	ErrOAuthUserUnavailable       = service.ErrOAuthUserUnavailable
+	ErrOAuthAdminForbidden        = service.ErrOAuthAdminForbidden
+	ErrOAuthInvalidGrantCode      = service.ErrOAuthInvalidGrantCode
+)
+
+// OAuth URI and PKCE validation helpers shared with protocol adapters.
+func ValidateOAuthRedirectURIs(uris []string) error {
+	return service.ValidateOAuthRedirectURIs(uris)
+}
+
+func ValidateOAuthRedirectURI(raw string) error {
+	return service.ValidateOAuthRedirectURI(raw)
+}
+
+func MatchOAuthRedirectURI(registeredURIs []string, requested string) bool {
+	return service.MatchOAuthRedirectURI(registeredURIs, requested)
+}
+
+func IsValidOAuthCodeChallenge(s string) bool {
+	return service.IsValidOAuthCodeChallenge(s)
+}
+
+func IsReverseDomainScheme(scheme string) bool {
+	return service.IsReverseDomainScheme(scheme)
+}
+
+// PluginOption configures optional behavior for NewPlugin.
+type PluginOption func(*pluginOptions)
+
+type pluginOptions struct {
+	oauthEnabled   bool
+	oauthPublicURL string
+}
+
+// WithOAuth enables OAuth 2.1 access token verification on the execution-plane auth plugin.
+// Service.VerifyToken remains strictly limited to static tokens.
+func WithOAuth(publicURL string) PluginOption {
+	return func(o *pluginOptions) {
+		o.oauthEnabled = true
+		o.oauthPublicURL = publicURL
+	}
+}
 
 // NewService opens the identity service.
 func NewService(cfg Config) (*Service, error) {
@@ -26,24 +95,27 @@ func NewService(cfg Config) (*Service, error) {
 }
 
 // NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
-// Optional fallbacks are consulted only when static svc.VerifyToken fails.
-func NewPlugin(svc *Service, fallbacks ...TokenFallback) contract.Plugin {
+func NewPlugin(svc *Service, opts ...PluginOption) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil)
 	}
-	var fb TokenFallback
-	for _, f := range fallbacks {
-		if f != nil {
-			fb = f
-			break
+	var o pluginOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
 		}
 	}
-	return plugin.New(providerAdapter{svc: svc, fallback: fb})
+	return plugin.New(providerAdapter{
+		svc:            svc,
+		oauthEnabled:   o.oauthEnabled,
+		oauthPublicURL: o.oauthPublicURL,
+	})
 }
 
 type providerAdapter struct {
-	svc      *service.Service
-	fallback TokenFallback
+	svc            *service.Service
+	oauthEnabled   bool
+	oauthPublicURL string
 }
 
 func (a providerAdapter) VerifyToken(plain string) (*plugin.Identity, error) {
@@ -51,9 +123,9 @@ func (a providerAdapter) VerifyToken(plain string) (*plugin.Identity, error) {
 	if err == nil {
 		return &plugin.Identity{ID: user.ID, Name: user.Name, Status: user.Status, Roles: user.Roles}, nil
 	}
-	if a.fallback != nil {
-		if id, fbErr := a.fallback(plain); fbErr == nil && id != nil {
-			return id, nil
+	if a.oauthEnabled {
+		if oauthUser, oErr := a.svc.VerifyOAuthAccessToken(plain, a.oauthPublicURL); oErr == nil && oauthUser != nil {
+			return &plugin.Identity{ID: oauthUser.ID, Name: oauthUser.Name, Status: oauthUser.Status, Roles: oauthUser.Roles}, nil
 		}
 	}
 	return nil, err

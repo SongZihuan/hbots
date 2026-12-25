@@ -555,14 +555,14 @@ func TestOAuthRegisterPublicRouteAndPersistence(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("ServeAppWithOptions: %v", err)
 	}
-	store, err := oauth.OpenClientStore(cfg.Auth.DBPath)
+	store, err := auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-	got, err := store.GetClient(created.ClientID)
+	got, err := store.GetOAuthClient(created.ClientID)
 	if err != nil || got.ClientID != created.ClientID {
-		t.Fatalf("GetClient after restart = %+v, err=%v", got, err)
+		t.Fatalf("GetOAuthClient after restart = %+v, err=%v", got, err)
 	}
 }
 
@@ -648,11 +648,10 @@ def run(ctx, inputs, env):
 		t.Fatal(err)
 	}
 
-	grants := oauth.NewGrantManager()
 	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.ServeAppWithOptions(ctx, cfg, gateway.ServeOptions{Grants: grants}) }()
+	go func() { done <- gateway.ServeAppWithOptions(ctx, cfg, gateway.ServeOptions{}) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -724,12 +723,22 @@ def run(ctx, inputs, env):
 		t.Fatalf("decode client: %v %s", err, reg.body)
 	}
 
+	issueGrantViaOps := func(user string) auth.OAuthGrant {
+		t.Helper()
+		resp := postRaw(t, base+"/v1/ops/oauth/grants", adminToken, `{"user":"`+user+`"}`)
+		if resp.status != http.StatusCreated {
+			t.Fatalf("POST /v1/ops/oauth/grants = %d %s", resp.status, resp.body)
+		}
+		var g auth.OAuthGrant
+		if err := json.Unmarshal([]byte(resp.body), &g); err != nil || g.Code == "" {
+			t.Fatalf("decode grant: %v %s", err, resp.body)
+		}
+		return g
+	}
+
 	authorizeAndGetCode := func(resource string) string {
 		t.Helper()
-		grant, err := grants.Issue(botUser.ID)
-		if err != nil {
-			t.Fatalf("grants.Issue: %v", err)
-		}
+		grant := issueGrantViaOps(botUser.ID)
 		q := url.Values{
 			"response_type":         {"code"},
 			"client_id":             {client.ClientID},
@@ -848,9 +857,15 @@ def run(ctx, inputs, env):
 		t.Fatalf("OAuth /mcp auth.me = %d %s", me.status, me.body)
 	}
 
-	// 6. Same OAuth access token is rejected on /v1/ops/status.
+	// 6. Same OAuth access token is rejected on /v1/ops/status and OAuth ops endpoints.
 	if st := doGETWithBearer("/v1/ops/status", tok1.AccessToken); st != http.StatusUnauthorized && st != http.StatusForbidden {
 		t.Fatalf("OAuth token on /v1/ops/status = %d, want 401/403", st)
+	}
+	if r := postRaw(t, base+"/v1/ops/oauth/grants", tok1.AccessToken, `{"user":"`+botUser.ID+`"}`); r.status != http.StatusUnauthorized {
+		t.Fatalf("OAuth token on /v1/ops/oauth/grants = %d, want 401", r.status)
+	}
+	if st := doGETWithBearer("/v1/ops/users/"+botUser.ID+"/oauth/sessions", tok1.AccessToken); st != http.StatusUnauthorized {
+		t.Fatalf("OAuth token on /v1/ops/users/.../oauth/sessions = %d, want 401", st)
 	}
 
 	// 7. Static tokens continue working for /mcp and ops.
@@ -935,5 +950,45 @@ def run(ctx, inputs, env):
 	}
 	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokReplay.RefreshToken}, "client_id": {client.ClientID}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
 		t.Fatalf("tokReplay refresh token after auth code replay = %d %s, want 400 invalid_grant", st, body)
+	}
+
+	// 12. Ops OAuth session listing and revocation immediately invalidate active tokens.
+	sessCode := authorizeAndGetCode(publicURL + "/mcp")
+	stSess, tokSess, bodySess := exchangeCode(sessCode, verifier, publicURL+"/mcp")
+	if stSess != http.StatusOK {
+		t.Fatalf("sessCode exchange = %d %s", stSess, bodySess)
+	}
+	listReq, _ := http.NewRequest(http.MethodGet, base+"/v1/ops/users/"+botUser.ID+"/oauth/sessions", nil)
+	listReq.Header.Set("Authorization", "Bearer "+adminToken)
+	listResp, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listRaw, _ := io.ReadAll(listResp.Body)
+	_ = listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list oauth sessions = %d %s", listResp.StatusCode, listRaw)
+	}
+	var listed struct {
+		Sessions []auth.OAuthSessionInfo `json:"sessions"`
+	}
+	if err := json.Unmarshal(listRaw, &listed); err != nil || len(listed.Sessions) != 1 {
+		t.Fatalf("listed sessions = %s (err=%v), want 1", listRaw, err)
+	}
+	delReq, _ := http.NewRequest(http.MethodDelete, base+"/v1/ops/users/"+botUser.ID+"/oauth/sessions/"+listed.Sessions[0].FamilyID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+adminToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete oauth session = %d, want 200", delResp.StatusCode)
+	}
+	if r := postMCP(t, base, tokSess.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}); r.status != http.StatusUnauthorized {
+		t.Fatalf("OAuth access token after ops session revoke = %d %s, want 401", r.status, r.body)
+	}
+	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokSess.RefreshToken}, "client_id": {client.ClientID}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
+		t.Fatalf("OAuth refresh token after ops session revoke = %d %s, want 400 invalid_grant", st, body)
 	}
 }

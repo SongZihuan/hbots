@@ -114,7 +114,49 @@ func newOpsCmd() *cobra.Command {
 		return nil
 	})}
 
-	cmd.AddCommand(pair, status, newOpsUserCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f), newOpsWebhookCmd(f))
+	cmd.AddCommand(pair, status, newOpsUserCmd(f), newOpsOAuthCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f), newOpsWebhookCmd(f))
+	return cmd
+}
+
+func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "oauth", Short: "远程管理 OAuth 授权与活跃会话", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	grant := f.oneArg("grant [user_id_or_name]", "为指定非管理员用户签发一次性 OAuth 授权码", "user", "目标用户名或用户 ID", "目标用户（请传入位置参数或 --user）", func(c *cobra.Command, cl *ops.Client, target string) error {
+		res, err := cl.IssueOAuthGrant(c.Context(), target)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(c.OutOrStdout(), "一次性 OAuth 授权码（绑定用户：%s [%s]，有效期至 %s）：\n%s\n", res.Username, res.UserID, res.ExpiresAt.UTC().Format(time.RFC3339), res.Code)
+		return err
+	})
+	listSessions := f.oneArg("list-sessions [user_id]", "列出用户的活跃 OAuth 会话（不含明文）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, id string) error {
+		items, err := cl.ListOAuthSessions(c.Context(), id)
+		for _, it := range items {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "family_id=%s client_id=%s user_id=%s scope=%s expires_at=%s\n", it.FamilyID, it.ClientID, it.UserID, it.Scope, it.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+		return err
+	})
+	var revokeUID, revokeFID string
+	revokeSession := &cobra.Command{Use: "revoke-session [user_id] [family_id]", Short: "吊销指定用户的 OAuth 会话", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
+		uid, fid := strings.TrimSpace(revokeUID), strings.TrimSpace(revokeFID)
+		for _, a := range args {
+			if uid == "" {
+				uid = strings.TrimSpace(a)
+			} else if fid == "" {
+				fid = strings.TrimSpace(a)
+			}
+		}
+		if uid == "" || fid == "" {
+			return fmt.Errorf("吊销 OAuth 会话必须提供用户 ID 与会话 Family ID（位置参数或 --user-id / --family-id）")
+		}
+		if err := cl.RevokeOAuthSession(c.Context(), uid, fid); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已吊销 OAuth 会话 %s（user_id=%s）。\n", fid, uid)
+		return nil
+	})}
+	revokeSession.Flags().StringVar(&revokeUID, "user-id", "", "用户 ID")
+	revokeSession.Flags().StringVar(&revokeFID, "family-id", "", "OAuth 会话 Family ID")
+	cmd.AddCommand(grant, listSessions, revokeSession)
 	return cmd
 }
 
