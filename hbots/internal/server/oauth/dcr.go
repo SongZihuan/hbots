@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -33,13 +34,13 @@ const (
 	response_types_json TEXT NOT NULL,
 	token_endpoint_auth_method TEXT NOT NULL,
 	created_at INTEGER NOT NULL
-);`
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_created_at_id ON oauth_clients(created_at, client_id);`
 )
 
 var (
-	ErrClientNotFound     = errors.New("oauth client not found")
-	ErrClientLimitReached = errors.New("oauth client registration limit reached")
-	reverseSchemeRE       = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
+	ErrClientNotFound = errors.New("oauth client not found")
+	reverseSchemeRE   = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
 )
 
 type Client struct {
@@ -130,23 +131,42 @@ func (s *ClientStore) CreateClient(c Client) error {
 	if err := errors.Join(e1, e2, e3); err != nil {
 		return err
 	}
-	tx, err := s.db.Begin()
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		}
+	}()
+
 	var count int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM oauth_clients`).Scan(&count); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&count); err != nil {
 		return err
 	}
 	if count >= maxRegisteredClients {
-		return ErrClientLimitReached
+		excess := count - maxRegisteredClients + 1
+		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_clients WHERE client_id IN (SELECT client_id FROM oauth_clients ORDER BY created_at ASC, client_id ASC LIMIT ?)`, excess); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.Exec(`INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	if _, err := conn.ExecContext(ctx, `INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		c.ClientID, c.ClientName, string(ru), string(gt), string(rt), c.TokenEndpointAuthMethod, c.ClientIDIssuedAt); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *ClientStore) GetClient(clientID string) (Client, error) {
@@ -194,10 +214,6 @@ func RegisterRegistrationRoute(mux *http.ServeMux, store *ClientStore) {
 		}
 		c.ClientID, c.ClientIDIssuedAt = "hbots_"+hex.EncodeToString(buf), time.Now().UTC().Unix()
 		if err := store.CreateClient(c); err != nil {
-			if errors.Is(err, ErrClientLimitReached) {
-				writeOAuthErr(w, http.StatusTooManyRequests, "invalid_client_metadata", "已注册客户端数量达到上限")
-				return
-			}
 			writeOAuthErr(w, http.StatusInternalServerError, "server_error", "保存客户端元数据失败")
 			return
 		}
