@@ -18,7 +18,6 @@ const (
 	AuthorizePath         = "/oauth/authorize"
 	csrfCookieName        = "hbots_oauth_csrf"
 	maxAuthorizeBodyBytes = 16 << 10
-	authorizeCSP          = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 )
 
 type authorizeParams struct {
@@ -26,19 +25,22 @@ type authorizeParams struct {
 }
 type authorizePageData struct {
 	authorizeParams
-	ClientLabel, CSRFToken, Error string
+	ClientLabel, CSRFToken, Error, ScriptNonce string
 }
 
 var authorizeTmpl = template.Must(template.New("authorize").Parse(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OAuth 授权</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:48px auto;padding:0 16px;color:#111}h1{font-size:20px;margin:0 0 12px}.meta{background:#f5f5f5;padding:12px;border-radius:6px;margin:12px 0;word-break:break-all;font-size:14px}.err{color:#b00020;margin:12px 0;font-size:14px}label{display:block;margin:12px 0 6px;font-size:14px}input[type=text]{width:100%;box-sizing:border-box;padding:8px}.actions{margin-top:16px;display:flex;gap:8px}button{padding:8px 16px;cursor:pointer}</style>
+<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:48px auto;padding:0 16px;color:#111}h1{font-size:20px;margin:0 0 12px}.meta{background:#f5f5f5;padding:12px;border-radius:6px;margin:12px 0;word-break:break-all;font-size:14px}.err{color:#b00020;margin:12px 0;font-size:14px}label{display:block;margin:12px 0 6px;font-size:14px}input[type=text]{width:100%;box-sizing:border-box;padding:8px}.actions{margin-top:16px;display:flex;gap:8px}button{padding:8px 16px;cursor:pointer}button:disabled{opacity:.55;cursor:wait}.hint{margin-top:12px;font-size:14px;color:#555;min-height:1.2em}</style>
 </head><body><h1>授权应用访问 MCP</h1>
 <div class="meta"><div><strong>应用：</strong>{{.ClientLabel}}</div><div><strong>Client ID：</strong>{{.ClientID}}</div><div><strong>权限范围：</strong>{{.Scope}}（访问 MCP 工具与查询接口）</div></div>
 {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
-<form method="post" action="/oauth/authorize">
-<input type="hidden" name="client_id" value="{{.ClientID}}"><input type="hidden" name="redirect_uri" value="{{.RedirectURI}}"><input type="hidden" name="response_type" value="{{.ResponseType}}"><input type="hidden" name="code_challenge" value="{{.CodeChallenge}}"><input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}"><input type="hidden" name="resource" value="{{.Resource}}"><input type="hidden" name="scope" value="{{.Scope}}"><input type="hidden" name="state" value="{{.State}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<form id="auth_form" method="post" action="/oauth/authorize">
+<input type="hidden" name="client_id" value="{{.ClientID}}"><input type="hidden" name="redirect_uri" value="{{.RedirectURI}}"><input type="hidden" name="response_type" value="{{.ResponseType}}"><input type="hidden" name="code_challenge" value="{{.CodeChallenge}}"><input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}"><input type="hidden" name="resource" value="{{.Resource}}"><input type="hidden" name="scope" value="{{.Scope}}"><input type="hidden" name="state" value="{{.State}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" id="action_input" value="">
 <label for="grant_code">一次性授权码（管理员运行 <code>hbots ops oauth grant &lt;user&gt;</code> 签发）：</label><input id="grant_code" name="grant_code" type="text" autocomplete="off">
 <div class="actions"><button type="submit" name="action" value="approve">确认授权</button><button type="submit" name="action" value="deny">拒绝</button></div>
-</form></body></html>`))
+<div id="pending" class="hint" aria-live="polite"></div>
+</form>
+<script nonce="{{.ScriptNonce}}">(function(){var f=document.getElementById("auth_form"),a=document.getElementById("action_input"),p=document.getElementById("pending");if(!f||!a||!p)return;var btns=f.querySelectorAll('button[type="submit"]'),submitted=false,clicked="";Array.prototype.forEach.call(btns,function(b){b.addEventListener("click",function(){if(!submitted)clicked=b.value||"";});});f.addEventListener("submit",function(e){if(submitted){e.preventDefault();return;}submitted=true;var act=(e.submitter&&e.submitter.value)||clicked||"approve";a.value=act;a.name="action";Array.prototype.forEach.call(btns,function(b){b.removeAttribute("name");b.disabled=true;});p.textContent=act==="deny"?"正在取消授权...":"正在授权并跳转...";});})();</script>
+</body></html>`))
 
 // RegisterAuthorizeRoute mounts GET and POST /oauth/authorize on mux.
 func RegisterAuthorizeRoute(mux *http.ServeMux, authSvc *auth.Service, resolver *ClientResolver, publicURL string) {
@@ -207,14 +209,22 @@ func clearCSRFCookie(w http.ResponseWriter, secure bool) {
 }
 
 func renderAuthorizePage(w http.ResponseWriter, status int, c auth.OAuthClient, p authorizeParams, csrf, errMsg string) {
+	nonceBuf := make([]byte, 16)
+	if _, err := rand.Read(nonceBuf); err != nil {
+		http.Error(w, "生成安全随机数失败", http.StatusInternalServerError)
+		return
+	}
+	nonce := hex.EncodeToString(nonceBuf)
+	csp := "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce + "'; frame-ancestors 'none'"
+
 	label := c.ClientName
 	if label == "" {
 		label = c.ClientID
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", authorizeCSP)
+	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
-	_ = authorizeTmpl.Execute(w, authorizePageData{authorizeParams: p, ClientLabel: label, CSRFToken: csrf, Error: errMsg})
+	_ = authorizeTmpl.Execute(w, authorizePageData{authorizeParams: p, ClientLabel: label, CSRFToken: csrf, Error: errMsg, ScriptNonce: nonce})
 }
