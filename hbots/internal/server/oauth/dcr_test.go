@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -219,5 +220,92 @@ func TestDCRValidationErrorsAndMethods(t *testing.T) {
 				t.Fatalf("error = %q body=%s, want %q", out["error"], w.Body.String(), tc.wantError)
 			}
 		})
+	}
+}
+
+func TestDCRClientLimit(t *testing.T) {
+	store, err := OpenClientStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	mux := http.NewServeMux()
+	RegisterRegistrationRoute(mux, store)
+
+	countRows := func() int {
+		t.Helper()
+		var n int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM oauth_clients`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	for i := range maxRegisteredClients - 1 {
+		if _, err := stmt.Exec(fmt.Sprintf("seed_%d", i), "seed", `["https://example.com/cb"]`, `["authorization_code"]`, `["code"]`, "none", 1); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Registering the 1024th client succeeds.
+	w1 := httptest.NewRecorder()
+	mux.ServeHTTP(w1, httptest.NewRequest(http.MethodPost, RegistrationPath, strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`)))
+	if w1.Code != http.StatusCreated {
+		t.Fatalf("1024th register = %d body=%s, want 201", w1.Code, w1.Body.String())
+	}
+	if got := countRows(); got != maxRegisteredClients {
+		t.Fatalf("row count = %d, want %d", got, maxRegisteredClients)
+	}
+
+	// Registering the 1025th client is rejected without adding a row.
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, httptest.NewRequest(http.MethodPost, RegistrationPath, strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`)))
+	if w2.Code != http.StatusTooManyRequests || w2.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("1025th register = %d cc=%q body=%s, want 429 no-store", w2.Code, w2.Header().Get("Cache-Control"), w2.Body.String())
+	}
+	var out map[string]string
+	if err := json.Unmarshal(w2.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out["error"] != "invalid_client_metadata" {
+		t.Fatalf("error = %q body=%s, want invalid_client_metadata", out["error"], w2.Body.String())
+	}
+	if got := countRows(); got != maxRegisteredClients {
+		t.Fatalf("row count after rejected HTTP register = %d, want %d", got, maxRegisteredClients)
+	}
+
+	// Direct CreateClient at limit returns ErrClientLimitReached without adding a row.
+	err = store.CreateClient(Client{
+		ClientID:                "overflow",
+		ClientName:              "overflow",
+		RedirectURIs:            []string{"https://example.com/cb"},
+		GrantTypes:              []string{"authorization_code"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "none",
+		ClientIDIssuedAt:        2,
+	})
+	if !errors.Is(err, ErrClientLimitReached) {
+		t.Fatalf("CreateClient at limit err = %v, want ErrClientLimitReached", err)
+	}
+	if got := countRows(); got != maxRegisteredClients {
+		t.Fatalf("row count after rejected CreateClient = %d, want %d", got, maxRegisteredClients)
 	}
 }
