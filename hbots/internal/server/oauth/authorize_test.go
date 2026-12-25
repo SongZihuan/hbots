@@ -72,19 +72,25 @@ func extractCSRF(t *testing.T, w *httptest.ResponseRecorder) (*http.Cookie, stri
 	return cookie, m[1]
 }
 
-func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
+var (
+	authorizeCSPPattern    = regexp.MustCompile(`^default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-([0-9a-f]{32})'; frame-ancestors 'none'$`)
+	authorizeScriptPattern = regexp.MustCompile(`<script nonce="([^"]+)">`)
+)
+
+func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
 	gotCSP := w.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'none'", "style-src 'unsafe-inline'", "frame-ancestors 'none'"} {
-		if !strings.Contains(gotCSP, want) {
-			t.Fatalf("CSP %q missing %q", gotCSP, want)
-		}
-	}
 	if strings.Contains(gotCSP, "form-action") {
 		t.Fatalf("CSP %q must not contain form-action", gotCSP)
 	}
-	if gotCSP != authorizeCSP {
-		t.Fatalf("CSP = %q, want %q", gotCSP, authorizeCSP)
+	cspMatch := authorizeCSPPattern.FindStringSubmatch(gotCSP)
+	if len(cspMatch) != 2 {
+		t.Fatalf("CSP %q does not match expected nonce policy", gotCSP)
+	}
+	nonce := cspMatch[1]
+	scriptMatches := authorizeScriptPattern.FindAllStringSubmatch(w.Body.String(), -1)
+	if len(scriptMatches) != 1 || scriptMatches[0][1] != nonce {
+		t.Fatalf("script nonce matches = %v, want single match with %q", scriptMatches, nonce)
 	}
 	if got := w.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
@@ -92,6 +98,7 @@ func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	if got := w.Header().Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("X-Frame-Options = %q, want DENY", got)
 	}
+	return nonce
 }
 
 func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
@@ -165,6 +172,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	if wGet.Code != http.StatusOK || !strings.Contains(wGet.Body.String(), client.ClientID) {
 		t.Fatalf("GET fallback label failed: %d", wGet.Code)
 	}
+	getNonce := assertSecurityHeaders(t, wGet)
 	csrfCookie, csrfVal := extractCSRF(t, wGet)
 
 	badForm := url.Values{}
@@ -182,7 +190,10 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	if wBad.Code != http.StatusBadRequest || wBad.Header().Get("Location") != "" {
 		t.Fatalf("invalid grant = %d Location=%q", wBad.Code, wBad.Header().Get("Location"))
 	}
-	assertSecurityHeaders(t, wBad)
+	postNonce := assertSecurityHeaders(t, wBad)
+	if postNonce == getNonce {
+		t.Fatalf("expected distinct nonce on POST rerender, both were %q", postNonce)
+	}
 	if !strings.Contains(wBad.Body.String(), "授权码无效") {
 		t.Fatalf("expected invalid grant message, got: %s", wBad.Body.String())
 	}
@@ -304,6 +315,7 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 	RegisterAuthorizeRoute(nilMux, nil, NewClientResolver(authSvc), testPublicOrigin)
 	wNilGet := httptest.NewRecorder()
 	nilMux.ServeHTTP(wNilGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+defaultAuthQuery(client.ClientID, redirectURI).Encode(), nil))
+	nilGetNonce := assertSecurityHeaders(t, wNilGet)
 	nc, nv := extractCSRF(t, wNilGet)
 	nf := defaultAuthQuery(client.ClientID, redirectURI)
 	nf.Set("csrf_token", nv)
@@ -315,6 +327,10 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 	nilMux.ServeHTTP(wNilPost, reqNil)
 	if wNilPost.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil authSvc POST = %d, want 503", wNilPost.Code)
+	}
+	nilPostNonce := assertSecurityHeaders(t, wNilPost)
+	if nilPostNonce == nilGetNonce {
+		t.Fatalf("expected distinct nonce on 503 POST rerender, both were %q", nilPostNonce)
 	}
 
 	if _, err := authSvc.ConsumeOAuthGrant(grant.Code); err != nil {
@@ -375,4 +391,42 @@ func TestAuthorizeCSPAndLoopbackMatching(t *testing.T) {
 		t.Fatalf("dynamic loopback port GET = %d body=%s", w.Code, w.Body.String())
 	}
 	assertSecurityHeaders(t, w)
+}
+
+func TestAuthorizeNonceUniquenessAndSubmitFeedbackMarkup(t *testing.T) {
+	redirectURI := "https://client.example.com/cb"
+	mux, _, client, _ := registerClientForAuthorize(t, "Feedback", []string{redirectURI})
+	target := AuthorizePath + "?" + defaultAuthQuery(client.ClientID, redirectURI).Encode()
+
+	w1 := httptest.NewRecorder()
+	mux.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, target, nil))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first GET status = %d", w1.Code)
+	}
+	nonce1 := assertSecurityHeaders(t, w1)
+
+	w2 := httptest.NewRecorder()
+	mux.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, target, nil))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("second GET status = %d", w2.Code)
+	}
+	nonce2 := assertSecurityHeaders(t, w2)
+	if nonce1 == nonce2 {
+		t.Fatalf("expected different nonces across requests, both were %q", nonce1)
+	}
+
+	body := w1.Body.String()
+	for _, want := range []string{
+		`<input type="hidden" id="action_input" value="">`,
+		`<div id="pending" class="hint" aria-live="polite"></div>`,
+		`button:disabled{opacity:.55;cursor:wait}`,
+		`<button type="submit" name="action" value="approve">`,
+		`<button type="submit" name="action" value="deny">`,
+		`正在授权并跳转...`,
+		`正在取消授权...`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("authorize page missing %q", want)
+		}
+	}
 }
