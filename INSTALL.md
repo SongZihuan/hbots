@@ -11,7 +11,7 @@ Bot 侧如何接入 MCP，见 [SKILL.md](./SKILL.md)。
 ```text
 你是我的 HBots 安装向导。请先阅读仓库根目录的 INSTALL.md 与 templates/github-pr-triage/README.md，
 然后根据我当前的操作系统（macOS / Linux / Windows），逐步引导我完成：
-1. 安装 hbots（优先用 INSTALL.md 的一键安装命令；若仓库尚无 Release，则 git clone + make build），并用 `hbots version` 验证；
+1. 安装 hbots（优先用 INSTALL.md 的一键安装命令，必要时可走源码构建），并用 `hbots version` 验证；
 2. 初始化并启动服务端（hbots server init / validate / start），用 `hbots server status` 确认运行；
 3. 管理员配对：用 `hbots server pair` 申请一次性配对码，再让我执行 `hbots ops pair <配对码>`；
 4. 加载 templates/github-pr-triage 配置模板与流水线，并创建 Bot 账号、签发 Bot Token；
@@ -30,8 +30,7 @@ Bot 侧如何接入 MCP，见 [SKILL.md](./SKILL.md)。
 
 ### 方式 A：一键安装脚本
 
-> [!IMPORTANT]
-> 匿名一键下载依赖**仓库已公开且已有 GitHub Release**。当前仓库尚未公开、也尚无 Release，此时请直接使用下面的「方式 B：源码构建」。
+一键安装脚本会从 GitHub Release 下载当前平台对应的二进制归档，校验 SHA256 后安装到本地目录。
 
 **macOS / Linux**
 
@@ -67,7 +66,7 @@ irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 
 | `-BaseUrl <url>` | `HBOTS_BASE_URL` | 无 | 下载根地址，规则同上 |
 | `-Help` | 无 | 无 | 显示帮助 |
 
-### 方式 B：源码构建（仓库未公开或暂无 Release 时使用）
+### 方式 B：从源码构建（开发调试或自定义构建时使用）
 
 需要 Go 与 `make`（Go 版本以仓库 `go.work` 为准）。
 
@@ -88,6 +87,47 @@ hbots version
 ```
 
 能输出版本号即安装成功。若提示找不到命令，见文末「常见问题」。
+
+### 升级 hbots
+
+升级只需重新运行一键安装脚本（macOS / Linux 使用 `scripts/install.sh`，Windows 使用 `scripts/install.ps1`），默认安装 `latest`，也可用 `--version` / `-Version` 指定目标版本。脚本会从 GitHub Release 下载对应平台归档、校验 SHA256，并以原子替换方式覆盖已安装的二进制文件，**不会覆盖或清除 `~/.hbots/` 下已有的配置、密钥与 SQLite 数据**。
+
+**macOS / Linux**
+
+```bash
+# 升级到最新版本
+curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh
+# 升级到指定版本
+curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh -s -- --version vX.Y.Z
+```
+
+**Windows PowerShell**
+
+```powershell
+# 升级到最新版本
+irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
+# 升级到指定版本
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version vX.Y.Z
+```
+
+替换二进制后，正在运行的进程仍为旧版本，需要重启相关进程，最后用 `hbots version` 核对版本：
+
+```bash
+# 1. 重启服务端（直接后台运行）
+hbots server stop && hbots server start
+
+# 如由用户级系统服务托管服务端，改为：
+hbots server service stop && hbots server service start
+
+# 2. 重启客户端通知守护进程
+hbots client daemon stop && hbots client daemon start
+
+# 3. 核对当前版本
+hbots version
+```
+
+> [!NOTE]
+> macOS 替换未签名二进制后，若开启了应用防火墙，跨机访问时可能需要再次允许传入连接（排查见文末「常见问题」）。
 
 ## 三、从零到跑通
 
