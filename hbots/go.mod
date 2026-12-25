@@ -31,6 +31,7 @@ require (
 	go.starlark.net v0.0.0-20261216210017-a2370b75088e
 	golang.org/x/term v0.41.0
 	gopkg.in/yaml.v3 v3.0.1
+	modernc.org/sqlite v1.64.0
 )
 
 replace github.com/SongZihuan/hbots/auth => ../auth
@@ -119,5 +120,4 @@ require (
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
-	modernc.org/sqlite v1.64.0 // indirect
 )

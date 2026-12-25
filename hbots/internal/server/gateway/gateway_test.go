@@ -440,3 +440,88 @@ func TestOAuthMetadataAndMCPChallenge(t *testing.T) {
 		t.Fatalf("?token= initialize = %d session=%q", qResp.StatusCode, qResp.Header.Get("MCP-Session-Id"))
 	}
 }
+
+func TestOAuthRegisterPublicRouteAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"data", "keys", "pipelines"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"auth.sign", "secret.master", "secret.private"} {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	free := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+	pubAddr, opsAddr := free(), free()
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + pubAddr + "\"\n    ops_addr: \"" + opsAddr + "\"\n"
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gateway.ServeAppWithOptions(ctx, cfg, gateway.ServeOptions{}) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, err := http.Get("http://" + pubAddr + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	reg := postRaw(t, "http://"+pubAddr+oauth.RegistrationPath, "", `{"client_name":"Test","redirect_uris":["https://example.com/cb"]}`)
+	if reg.status != http.StatusCreated {
+		t.Fatalf("public POST /oauth/register = %d %s, want 201", reg.status, reg.body)
+	}
+	var created oauth.Client
+	if err := json.Unmarshal([]byte(reg.body), &created); err != nil || created.ClientID == "" {
+		t.Fatalf("decode registered client: err=%v body=%s", err, reg.body)
+	}
+	// Ops port must not serve /oauth/register when split from public port.
+	opsReg := postRaw(t, "http://"+opsAddr+oauth.RegistrationPath, "", `{"redirect_uris":["https://example.com/cb"]}`)
+	if opsReg.status != http.StatusNotFound {
+		t.Fatalf("ops POST /oauth/register = %d %s, want 404", opsReg.status, opsReg.body)
+	}
+	// Pair endpoint on ops port continues working.
+	opsPair := postRaw(t, "http://"+opsAddr+"/v1/ops/pair", "", `{"code":"invalid"}`)
+	if opsPair.status != http.StatusUnauthorized {
+		t.Fatalf("ops POST /v1/ops/pair = %d %s, want 401", opsPair.status, opsPair.body)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("ServeAppWithOptions: %v", err)
+	}
+	store, err := oauth.OpenClientStore(cfg.Auth.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	got, err := store.GetClient(created.ClientID)
+	if err != nil || got.ClientID != created.ClientID {
+		t.Fatalf("GetClient after restart = %+v, err=%v", got, err)
+	}
+}

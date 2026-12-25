@@ -114,6 +114,24 @@ func newServerCmd() *cobra.Command {
 	pairCmd.Flags().StringVar(&recoverAdmin, "recover", "", "为指定的已有管理员生成恢复配对码（用户名或用户 ID）")
 	pairCmd.Flags().BoolVar(&revokeOld, "revoke-old", false, "配合 --recover 使用，在恢复兑换成功后吊销该管理员的旧 Token")
 	cmd.AddCommand(pairCmd)
+	oauthCmd := &cobra.Command{Use: "oauth", Short: "管理服务端 OAuth 授权", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
+	oauthCmd.AddCommand(&cobra.Command{Use: "grant <user_id_or_name>", Short: "为指定非管理员用户签发一次性 OAuth 授权码", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+		target := strings.TrimSpace(args[0])
+		if target == "" {
+			return fmt.Errorf("必须指定目标用户")
+		}
+		dir, err := resolveServerHome(home)
+		if err != nil {
+			return err
+		}
+		res, err := host.OAuthGrant(c.Context(), dir, target)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(c.OutOrStdout(), "一次性 OAuth 授权码（绑定用户：%s [%s]，有效期至 %s）：\n%s\n", res.Username, res.UserID, res.ExpiresAt.UTC().Format(time.RFC3339), res.Code)
+		return err
+	}})
+	cmd.AddCommand(oauthCmd)
 	add("validate", "校验服务端配置与流水线", func(c *cobra.Command, dir string) error {
 		if err := host.Validate(dir, configFile); err != nil {
 			return err

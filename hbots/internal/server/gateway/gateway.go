@@ -19,11 +19,26 @@ var startApp = func(a *app.App, ctx context.Context) error {
 	return a.Start(ctx)
 }
 
+// ServeOptions configures optional in-memory managers bound once the assembly starts.
+type ServeOptions struct {
+	Pair   *PairManager
+	Grants *oauth.GrantManager
+}
+
 // ServeApp starts the six-subsystem assembly and publishes execution and Ops HTTP endpoints.
 func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
+	var opts ServeOptions
+	if len(pair) > 0 {
+		opts.Pair = pair[0]
+	}
+	return ServeAppWithOptions(ctx, cfg, opts)
+}
+
+// ServeAppWithOptions starts the assembly with optional pair and OAuth grant managers.
+func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions) error {
 	pm := NewPairManager()
-	if len(pair) > 0 && pair[0] != nil {
-		pm = pair[0]
+	if opts.Pair != nil {
+		pm = opts.Pair
 	}
 	hosted, err := app.New(cfg)
 	if err != nil {
@@ -41,8 +56,19 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 		}
 		return err
 	}
+	clientStore, err := oauth.OpenClientStore(cfg.Auth.DBPath)
+	if err != nil {
+		cancel()
+		_ = hosted.Stop(context.Background())
+		return err
+	}
+	defer func() { _ = clientStore.Close() }()
 	pm.BindAuth(hosted.Auth())
 	defer pm.BindAuth(nil)
+	if opts.Grants != nil {
+		opts.Grants.BindAuth(hosted.Auth())
+		defer opts.Grants.BindAuth(nil)
+	}
 	opsAddr := strings.TrimSpace(cfg.Server.HTTP.OpsAddr)
 	ops := newOpsHandler(hosted.Auth(), hosted.Secrets(), hosted.Gate(), cfg.Kernel.PipelinesDir, Version, cfg.Server.HTTP.Addr, opsAddr, time.Now().UTC(), hosted.Notify())
 	mux := http.NewServeMux()
@@ -53,6 +79,7 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
 	oauth.RegisterMetadataRoutes(mux, cfg.Server.HTTP.PublicURL)
+	oauth.RegisterRegistrationRoute(mux, clientStore)
 	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL)))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
@@ -94,6 +121,7 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 		for _, srv := range servers {
 			_ = srv.Shutdown(shutdownCtx)
 		}
+		_ = clientStore.Close()
 		cancel()
 		runErr, stopErr := <-errCh, hosted.Stop(context.Background())
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -105,6 +133,7 @@ func ServeApp(ctx context.Context, cfg app.Config, pair ...*PairManager) error {
 		for _, srv := range servers {
 			_ = srv.Close()
 		}
+		_ = clientStore.Close()
 		_ = hosted.Stop(context.Background())
 		return err
 	}

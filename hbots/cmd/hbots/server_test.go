@@ -20,7 +20,7 @@ func TestServerHelpListsLifecycleCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("server --help: %v", err)
 	}
-	for _, want := range []string{"init", "start", "stop", "status", "pair", "validate", "config", "service", "--home"} {
+	for _, want := range []string{"init", "start", "stop", "status", "pair", "oauth", "validate", "config", "service", "--home"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("server --help missing %q:\n%s", want, out)
 		}
@@ -394,5 +394,110 @@ func TestServerServiceInstallUninstall(t *testing.T) {
 	}
 	if _, err := execute(t, "server", "service", "uninstall", "--home", home); err != nil {
 		t.Fatalf("service uninstall: %v", err)
+	}
+}
+
+func TestServerOAuthGrantCLI(t *testing.T) {
+	helpOut, err := execute(t, "server", "oauth", "--help")
+	if err != nil {
+		t.Fatalf("server oauth --help: %v", err)
+	}
+	if !strings.Contains(helpOut, "grant") || !strings.Contains(helpOut, "OAuth") {
+		t.Fatalf("server oauth --help = %s", helpOut)
+	}
+	if _, err := execute(t, "server", "oauth", "grant"); err == nil {
+		t.Fatal("expected error for missing user arg")
+	}
+	if _, err := execute(t, "server", "oauth", "grant", "a", "b"); err == nil {
+		t.Fatal("expected error for too many args")
+	}
+	if _, err := execute(t, "server", "oauth", "grant", "   "); err == nil {
+		t.Fatal("expected error for blank user arg")
+	}
+
+	home := t.TempDir()
+	if out, err := execute(t, "server", "init", "--home", home); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cfg := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := newRootCmd()
+	buf := new(strings.Builder)
+	root.SetOut(buf)
+	root.SetErr(buf)
+	root.SetArgs([]string{"server", "start", "--foreground", "--home", home})
+	done := make(chan error, 1)
+	go func() { done <- root.ExecuteContext(ctx) }()
+	t.Cleanup(func() {
+		_, _ = execute(t, "server", "stop", "--home", home)
+		cancel()
+		select {
+		case err := <-done:
+			_ = err
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if status, err := execute(t, "server", "status", "--home", home); err == nil && strings.Contains(status, `"state":"running"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	pairOut, err := execute(t, "server", "pair", "--home", home)
+	if err != nil {
+		t.Fatalf("server pair: %v\n%s", err, pairOut)
+	}
+	adminTok := redeemCLI(t, "http://"+addr, extractLastLine(t, pairOut), http.StatusOK)
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/ops/users", strings.NewReader(`{"name":"alice","roles":["user"]}`))
+	req.Header.Set("Authorization", "Bearer "+adminTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var alice struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&alice)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || alice.ID == "" {
+		t.Fatalf("create alice status = %d id=%q", resp.StatusCode, alice.ID)
+	}
+
+	out, err := execute(t, "server", "oauth", "grant", "--home", home, "alice")
+	if err != nil {
+		t.Fatalf("server oauth grant alice: %v\n%s", err, out)
+	}
+	code := extractLastLine(t, out)
+	if !strings.Contains(out, "alice") || !strings.Contains(out, alice.ID) || !strings.Contains(out, "Z") {
+		t.Fatalf("unexpected oauth grant CLI output:\n%s", out)
+	}
+
+	outByID, err := execute(t, "server", "oauth", "grant", "--home", home, alice.ID)
+	if err != nil {
+		t.Fatalf("server oauth grant aliceID: %v\n%s", err, outByID)
+	}
+	codeByID := extractLastLine(t, outByID)
+
+	if _, err := execute(t, "server", "oauth", "grant", "--home", home, "admin"); err == nil || !strings.Contains(err.Error(), "管理员") {
+		t.Fatalf("expected admin refusal, got err=%v", err)
+	}
+	if strings.Contains(buf.String(), code) || strings.Contains(buf.String(), codeByID) {
+		t.Fatal("oauth grant code leaked to server stdout/stderr")
 	}
 }
