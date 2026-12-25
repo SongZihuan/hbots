@@ -675,10 +675,13 @@ func TestOpsOAuthCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops oauth --help: %v", err)
 	}
-	for _, kw := range []string{"grant", "list-sessions", "revoke-session"} {
+	for _, kw := range []string{"grant", "list-sessions", "revoke-session", "为指定用户签发一次性 OAuth 授权码"} {
 		if !strings.Contains(helpOut, kw) {
 			t.Fatalf("ops oauth --help missing %q:\n%s", kw, helpOut)
 		}
+	}
+	if strings.Contains(helpOut, "非管理员") {
+		t.Fatalf("ops oauth --help should not mention 非管理员:\n%s", helpOut)
 	}
 
 	srv := startRemoteOpsServer(t, true)
@@ -710,8 +713,18 @@ func TestOpsOAuthCLI(t *testing.T) {
 	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, aliceID); err != nil {
 		t.Fatalf("ops oauth grant aliceID: %v", err)
 	}
-	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, "admin"); err == nil || !strings.Contains(err.Error(), "管理员") {
-		t.Fatalf("expected admin refusal, got %v", err)
+	adminGrantOut, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, "admin")
+	if err != nil {
+		t.Fatalf("ops oauth grant admin: %v\n%s", err, adminGrantOut)
+	}
+	if !strings.Contains(adminGrantOut, "admin") || len(extractPlainToken(t, adminGrantOut)) != 64 {
+		t.Fatalf("unexpected ops oauth grant admin output:\n%s", adminGrantOut)
+	}
+	if _, err := execute(t, "ops", "user", "freeze", "--config", cfgPath, aliceID); err != nil {
+		t.Fatalf("ops user freeze alice: %v", err)
+	}
+	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, aliceID); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("expected 409 for frozen user grant, got %v", err)
 	}
 	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath); err == nil {
 		t.Fatal("expected error for missing user arg")

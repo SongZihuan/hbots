@@ -736,9 +736,9 @@ def run(ctx, inputs, env):
 		return g
 	}
 
-	authorizeAndGetCode := func(resource string) string {
+	authorizeAndGetCode := func(userID, resource string) string {
 		t.Helper()
-		grant := issueGrantViaOps(botUser.ID)
+		grant := issueGrantViaOps(userID)
 		q := url.Values{
 			"response_type":         {"code"},
 			"client_id":             {client.ClientID},
@@ -825,20 +825,20 @@ def run(ctx, inputs, env):
 	}
 
 	// 2. Wrong PKCE fails with 400 invalid_grant.
-	badCode := authorizeAndGetCode(publicURL + "/mcp")
+	badCode := authorizeAndGetCode(botUser.ID, publicURL+"/mcp")
 	if st, _, body := exchangeCode(badCode, strings.Repeat("x", 43), publicURL+"/mcp"); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
 		t.Fatalf("wrong PKCE = %d %s, want 400 invalid_grant", st, body)
 	}
 
 	// 3. Omitted resource in both authorize and token succeeds.
-	noResCode := authorizeAndGetCode("")
+	noResCode := authorizeAndGetCode(botUser.ID, "")
 	stNoRes, tokNoRes, bodyNoRes := exchangeCode(noResCode, verifier, "")
 	if stNoRes != http.StatusOK || tokNoRes.AccessToken == "" || tokNoRes.RefreshToken == "" {
 		t.Fatalf("omitted resource exchange = %d %s", stNoRes, bodyNoRes)
 	}
 
 	// 4. Full flow with explicit resource.
-	code := authorizeAndGetCode(publicURL + "/mcp")
+	code := authorizeAndGetCode(botUser.ID, publicURL+"/mcp")
 	st, tok1, body := exchangeCode(code, verifier, publicURL+"/mcp")
 	if st != http.StatusOK || tok1.TokenType != "Bearer" || tok1.ExpiresIn != 3600 || tok1.AccessToken == "" || tok1.RefreshToken == "" {
 		t.Fatalf("token exchange = %d %s", st, body)
@@ -934,7 +934,7 @@ def run(ctx, inputs, env):
 	}
 
 	// 11. Replaying an already-consumed authorization code revokes the issued token family.
-	replayCode := authorizeAndGetCode(publicURL + "/mcp")
+	replayCode := authorizeAndGetCode(botUser.ID, publicURL+"/mcp")
 	stReplay, tokReplay, bodyReplay := exchangeCode(replayCode, verifier, publicURL+"/mcp")
 	if stReplay != http.StatusOK || tokReplay.AccessToken == "" || tokReplay.RefreshToken == "" {
 		t.Fatalf("replayCode initial exchange = %d %s", stReplay, bodyReplay)
@@ -953,7 +953,7 @@ def run(ctx, inputs, env):
 	}
 
 	// 12. Ops OAuth session listing and revocation immediately invalidate active tokens.
-	sessCode := authorizeAndGetCode(publicURL + "/mcp")
+	sessCode := authorizeAndGetCode(botUser.ID, publicURL+"/mcp")
 	stSess, tokSess, bodySess := exchangeCode(sessCode, verifier, publicURL+"/mcp")
 	if stSess != http.StatusOK {
 		t.Fatalf("sessCode exchange = %d %s", stSess, bodySess)
@@ -991,4 +991,58 @@ def run(ctx, inputs, env):
 	if st, body := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokSess.RefreshToken}, "client_id": {client.ClientID}}); st != http.StatusBadRequest || !strings.Contains(body, `"invalid_grant"`) {
 		t.Fatalf("OAuth refresh token after ops session revoke = %d %s, want 400 invalid_grant", st, body)
 	}
+
+	// 13. Admin user can obtain and refresh OAuth tokens for /mcp, yet /v1/ops/* strictly rejects them with 401.
+	t.Run("AdminOAuthTokenAllowedOnMCPRejectedOnOps", func(t *testing.T) {
+		adminCode := authorizeAndGetCode(adminUser.ID, publicURL+"/mcp")
+		stAdmin, adminOAuthTok, bodyAdmin := exchangeCode(adminCode, verifier, publicURL+"/mcp")
+		if stAdmin != http.StatusOK || adminOAuthTok.AccessToken == "" || adminOAuthTok.RefreshToken == "" {
+			t.Fatalf("admin token exchange = %d %s", stAdmin, bodyAdmin)
+		}
+
+		// Works on /mcp (initialize + auth.me).
+		adminInit := postMCP(t, base, adminOAuthTok.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25"}})
+		if adminInit.status != http.StatusOK || adminInit.session == "" {
+			t.Fatalf("admin OAuth /mcp initialize = %d session=%q body=%s", adminInit.status, adminInit.session, adminInit.body)
+		}
+		adminMe := postMCP(t, base, adminOAuthTok.AccessToken, adminInit.session, map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+			"params": map[string]any{"name": "query", "arguments": map[string]any{"pipeline": "auth.me"}},
+		})
+		if adminMe.status != http.StatusOK || !strings.Contains(adminMe.body, "admin") || strings.Contains(adminMe.body, `"isError":true`) {
+			t.Fatalf("admin OAuth /mcp auth.me = %d %s", adminMe.status, adminMe.body)
+		}
+
+		// Same admin OAuth access token must be rejected with 401 on /v1/ops/*.
+		if st := doGETWithBearer("/v1/ops/status", adminOAuthTok.AccessToken); st != http.StatusUnauthorized {
+			t.Fatalf("admin OAuth token on /v1/ops/status = %d, want 401", st)
+		}
+		if r := postRaw(t, base+"/v1/ops/oauth/grants", adminOAuthTok.AccessToken, `{"user":"`+botUser.ID+`"}`); r.status != http.StatusUnauthorized {
+			t.Fatalf("admin OAuth token on /v1/ops/oauth/grants = %d, want 401", r.status)
+		}
+		if st := doGETWithBearer("/v1/ops/users/"+adminUser.ID+"/oauth/sessions", adminOAuthTok.AccessToken); st != http.StatusUnauthorized {
+			t.Fatalf("admin OAuth token on /v1/ops/users/.../oauth/sessions = %d, want 401", st)
+		}
+
+		// Refresh rotation keeps /mcp working and /v1/ops/status rejecting with 401.
+		refStatus, refBody := doForm(oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {adminOAuthTok.RefreshToken}, "client_id": {client.ClientID}})
+		var adminOAuthTok2 oauth.TokenResponse
+		if err := json.Unmarshal([]byte(refBody), &adminOAuthTok2); refStatus != http.StatusOK || err != nil || adminOAuthTok2.AccessToken == "" {
+			t.Fatalf("admin refresh rotation = %d %s", refStatus, refBody)
+		}
+		adminInit2 := postMCP(t, base, adminOAuthTok2.AccessToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25"}})
+		if adminInit2.status != http.StatusOK || adminInit2.session == "" {
+			t.Fatalf("rotated admin OAuth /mcp initialize = %d session=%q body=%s", adminInit2.status, adminInit2.session, adminInit2.body)
+		}
+		adminMe2 := postMCP(t, base, adminOAuthTok2.AccessToken, adminInit2.session, map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+			"params": map[string]any{"name": "query", "arguments": map[string]any{"pipeline": "auth.me"}},
+		})
+		if adminMe2.status != http.StatusOK || !strings.Contains(adminMe2.body, "admin") || strings.Contains(adminMe2.body, `"isError":true`) {
+			t.Fatalf("rotated admin OAuth /mcp auth.me = %d %s", adminMe2.status, adminMe2.body)
+		}
+		if st := doGETWithBearer("/v1/ops/status", adminOAuthTok2.AccessToken); st != http.StatusUnauthorized {
+			t.Fatalf("rotated admin OAuth token on /v1/ops/status = %d, want 401", st)
+		}
+	})
 }

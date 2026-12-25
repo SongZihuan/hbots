@@ -371,7 +371,7 @@ hbots ops webhook delete <webhook_id>
 
 ### 6. MCP OAuth 2.1 多账户接入（可选）
 
-对于支持 OAuth 2.1（PKCE S256、DCR / CIMD）的 MCP 客户端，可为非管理员用户签发独立的 OAuth 令牌，无需手动复制静态 Bearer Token：
+对于支持 OAuth 2.1（PKCE S256、DCR / CIMD）的 MCP 客户端，可为指定用户签发独立的 OAuth 令牌，无需手动复制静态 Bearer Token：
 
 1. 在服务端前部署 HTTPS 反向代理（转发至 `server.http.addr`），推荐在 `config.yaml` 中显式配置公开访问地址：
    ```yaml
@@ -380,7 +380,7 @@ hbots ops webhook delete <webhook_id>
        public_url: "https://hbots.example.com"
    ```
    未配置时，服务端仅在来自回环地址的请求上采信 `X-Forwarded-Proto` / `X-Forwarded-Host`。
-2. 确保目标非管理员用户已存在（例如通过 `hbots ops user create --name alice --role bot` 创建），在管理员客户端通过 `hbots ops` 远程签发一次性授权码：
+2. 确保目标用户已存在（例如通过 `hbots ops user create --name alice --role bot` 创建，或直接使用已有账号），在管理员客户端通过 `hbots ops` 远程签发一次性授权码：
    ```bash
    hbots ops oauth grant <user_id_or_name>
    ```

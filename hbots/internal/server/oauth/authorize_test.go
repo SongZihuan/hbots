@@ -430,3 +430,57 @@ func TestAuthorizeNonceUniquenessAndSubmitFeedbackMarkup(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthorizeApproveAdminUser(t *testing.T) {
+	redirectURI := "https://client.example.com/cb"
+	authSvc, _ := newTestAuthService(t)
+	admin, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := authSvc.RegisterOAuthClient(auth.OAuthClient{
+		ClientName:   "Admin MCP",
+		RedirectURIs: []string{redirectURI},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	RegisterAuthorizeRoute(mux, authSvc, NewClientResolver(authSvc), testPublicOrigin)
+
+	grant, err := authSvc.IssueOAuthGrant(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueOAuthGrant(admin): %v", err)
+	}
+	q := defaultAuthQuery(client.ClientID, redirectURI)
+	wGet := httptest.NewRecorder()
+	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
+	}
+	csrfCookie, csrfVal := extractCSRF(t, wGet)
+
+	form := url.Values{}
+	for k, v := range q {
+		form[k] = v
+	}
+	form.Set("csrf_token", csrfVal)
+	form.Set("grant_code", grant.Code)
+	form.Set("action", "approve")
+	reqPost := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(form.Encode()))
+	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqPost.AddCookie(csrfCookie)
+	wPost := httptest.NewRecorder()
+	mux.ServeHTTP(wPost, reqPost)
+
+	if wPost.Code != http.StatusFound {
+		t.Fatalf("POST approve admin status = %d body=%s", wPost.Code, wPost.Body.String())
+	}
+	loc, err := url.Parse(wPost.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse Location: %v", err)
+	}
+	if got := loc.Query().Get("code"); len(got) != 64 {
+		t.Fatalf("expected 64-char auth code for admin, got %q (loc=%s)", got, loc.String())
+	}
+}

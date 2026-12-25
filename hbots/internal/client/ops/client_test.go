@@ -225,8 +225,11 @@ func TestOAuthOpsClientMethodsAnd403Formatting(t *testing.T) {
 				w.WriteHeader(http.StatusCreated)
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": "abc123", "user_id": "u1", "username": "alice", "expires_at": "2026-12-25T12:10:00Z"})
 			case "admin":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "adm456", "user_id": "u-admin", "username": "admin", "expires_at": "2026-12-25T12:10:00Z"})
+			case "custom-forbidden":
 				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "不允许为管理员签发 OAuth 授权码"})
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "自定义拒绝原因"})
 			default:
 				w.WriteHeader(http.StatusForbidden)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: admin role required"})
@@ -250,8 +253,12 @@ func TestOAuthOpsClientMethodsAnd403Formatting(t *testing.T) {
 	if err != nil || g.Code != "abc123" || g.UserID != "u1" {
 		t.Fatalf("IssueOAuthGrant = %+v, err=%v", g, err)
 	}
-	if _, err := cl.IssueOAuthGrant(ctx, "admin"); err == nil || !strings.Contains(err.Error(), "不允许为管理员签发") {
-		t.Fatalf("admin 403 err = %v", err)
+	gAdmin, err := cl.IssueOAuthGrant(ctx, "admin")
+	if err != nil || gAdmin.Code != "adm456" || gAdmin.UserID != "u-admin" {
+		t.Fatalf("IssueOAuthGrant(admin) = %+v, err=%v", gAdmin, err)
+	}
+	if _, err := cl.IssueOAuthGrant(ctx, "custom-forbidden"); err == nil || !strings.Contains(err.Error(), "操作被拒绝（HTTP 403）：自定义拒绝原因") {
+		t.Fatalf("custom 403 err = %v", err)
 	}
 	if _, err := cl.IssueOAuthGrant(ctx, "other"); err == nil || !strings.Contains(err.Error(), "缺少 admin 管理员权限") {
 		t.Fatalf("role 403 err = %v", err)

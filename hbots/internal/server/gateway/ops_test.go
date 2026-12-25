@@ -971,8 +971,8 @@ func TestOpsOAuthGrantsAndSessions(t *testing.T) {
 	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"`+alice.ID+`"}`); resp.status != http.StatusCreated {
 		t.Fatalf("grant alice by ID = %d %s", resp.status, resp.body)
 	}
-	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"admin"}`); resp.status != http.StatusForbidden {
-		t.Fatalf("grant admin = %d %s, want 403", resp.status, resp.body)
+	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"admin"}`); resp.status != http.StatusCreated || !strings.Contains(resp.body, `"code"`) {
+		t.Fatalf("grant admin = %d %s, want 201 with code", resp.status, resp.body)
 	}
 	if resp := doOpsReq(t, http.MethodPost, gw.opsBase+"/v1/ops/oauth/grants", gw.adminToken, `{"user":"bob"}`); resp.status != http.StatusConflict {
 		t.Fatalf("grant frozen = %d %s, want 409", resp.status, resp.body)

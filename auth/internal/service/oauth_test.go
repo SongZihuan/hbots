@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -334,17 +335,29 @@ func TestOAuthGrantIssueConsumeAndReverify(t *testing.T) {
 	if _, err := svc.IssueOAuthGrant("dup"); !errors.Is(err, ErrOAuthUserAmbiguous) {
 		t.Fatalf("ambiguous err = %v", err)
 	}
-	if _, err := svc.IssueOAuthGrant("admin"); !errors.Is(err, ErrOAuthAdminForbidden) {
-		t.Fatalf("admin name err = %v", err)
-	}
-	if _, err := svc.IssueOAuthGrant(admin.ID); !errors.Is(err, ErrOAuthAdminForbidden) {
-		t.Fatalf("admin id err = %v", err)
-	}
 	if _, err := svc.IssueOAuthGrant("bob"); !errors.Is(err, ErrOAuthUserUnavailable) {
 		t.Fatalf("frozen name err = %v", err)
 	}
 	if _, err := svc.IssueOAuthGrant(frozen.ID); !errors.Is(err, ErrOAuthUserUnavailable) {
 		t.Fatalf("frozen id err = %v", err)
+	}
+
+	// Admin users can receive and consume one-time grant codes by name or ID.
+	gAdminByName, err := svc.IssueOAuthGrant("admin")
+	if err != nil || len(gAdminByName.Code) != 64 || gAdminByName.UserID != admin.ID || gAdminByName.Username != "admin" {
+		t.Fatalf("IssueOAuthGrant(admin) = %+v, err=%v", gAdminByName, err)
+	}
+	gotAdmin, err := svc.ConsumeOAuthGrant(gAdminByName.Code)
+	if err != nil || gotAdmin.ID != admin.ID || !slices.Contains(gotAdmin.Roles, RoleAdmin) {
+		t.Fatalf("ConsumeOAuthGrant(admin name) = %+v, err=%v", gotAdmin, err)
+	}
+	gAdminByID, err := svc.IssueOAuthGrant(admin.ID)
+	if err != nil || len(gAdminByID.Code) != 64 || gAdminByID.UserID != admin.ID || gAdminByID.Username != "admin" {
+		t.Fatalf("IssueOAuthGrant(admin.ID) = %+v, err=%v", gAdminByID, err)
+	}
+	gotAdminByID, err := svc.ConsumeOAuthGrant(gAdminByID.Code)
+	if err != nil || gotAdminByID.ID != admin.ID || !slices.Contains(gotAdminByID.Roles, RoleAdmin) {
+		t.Fatalf("ConsumeOAuthGrant(admin id) = %+v, err=%v", gotAdminByID, err)
 	}
 
 	// Valid issue by name and by ID; only SHA-256 digest in memory.
@@ -422,8 +435,9 @@ func TestOAuthGrantIssueConsumeAndReverify(t *testing.T) {
 
 	gAdmin, _ := svc.IssueOAuthGrant(alice.ID)
 	_, _ = svc.SetRoles(alice.ID, []string{"bot", "admin"})
-	if _, err := svc.ConsumeOAuthGrant(gAdmin.Code); !errors.Is(err, ErrOAuthInvalidGrantCode) {
-		t.Fatalf("promoted admin consume err = %v", err)
+	uAdmin, err := svc.ConsumeOAuthGrant(gAdmin.Code)
+	if err != nil || uAdmin.ID != alice.ID || !slices.Contains(uAdmin.Roles, RoleAdmin) {
+		t.Fatalf("promoted admin consume = %+v, err = %v", uAdmin, err)
 	}
 	_, _ = svc.SetRoles(alice.ID, []string{"bot"})
 
@@ -472,17 +486,24 @@ func TestOAuthAuthCodeExchangeRefreshReplaySessionsAndRevoke(t *testing.T) {
 		})
 	}
 
-	// Admin cannot receive auth code.
+	// Frozen user cannot receive auth code.
+	frozen, err := svc.CreateUser("frozen-user", []string{"bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.FreezeUser(frozen.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.IssueOAuthAuthCode(OAuthAuthCode{
 		ClientID:            "client_1",
-		UserID:              admin.ID,
+		UserID:              frozen.ID,
 		RedirectURI:         "https://client.example.com/cb",
 		CodeChallenge:       pkceS256(testOAuthVerifier),
 		CodeChallengeMethod: "S256",
 		Resource:            testOAuthOrigin + "/mcp",
 		Scope:               "mcp",
 	}); !errors.Is(err, ErrOAuthInvalidGrant) {
-		t.Fatalf("admin auth code err = %v, want ErrOAuthInvalidGrant", err)
+		t.Fatalf("frozen user auth code err = %v, want ErrOAuthInvalidGrant", err)
 	}
 
 	// Wrong PKCE does not consume the auth code.
@@ -703,7 +724,7 @@ func TestOAuthAuthCodeExchangeRefreshReplaySessionsAndRevoke(t *testing.T) {
 		t.Fatalf("concurrent refresh successes = %d, want 1", okCount.Load())
 	}
 
-	// Freeze / admin promotion immediately invalidates active access token.
+	// Freeze invalidates active access token; promoting to admin preserves access token while VerifyToken still rejects it.
 	codeStatus := issue(alice.ID, testOAuthOrigin+"/mcp")
 	tokStatus, err := exchange(codeStatus, testOAuthVerifier, testOAuthOrigin+"/mcp")
 	if err != nil {
@@ -715,7 +736,47 @@ func TestOAuthAuthCodeExchangeRefreshReplaySessionsAndRevoke(t *testing.T) {
 	}
 	_, _ = svc.UnfreezeUser(alice.ID)
 	_, _ = svc.SetRoles(alice.ID, []string{"admin"})
+	promotedUser, err := svc.VerifyOAuthAccessToken(tokStatus.AccessToken, testOAuthOrigin)
+	if err != nil || promotedUser.ID != alice.ID || !slices.Contains(promotedUser.Roles, RoleAdmin) {
+		t.Fatalf("promoted admin token VerifyOAuthAccessToken = %+v, err=%v", promotedUser, err)
+	}
+	if _, err := svc.VerifyToken(tokStatus.AccessToken); err == nil {
+		t.Fatal("VerifyToken must reject promoted admin OAuth access token")
+	}
+	// Freezing a user who has the admin role (while another active admin exists) invalidates their OAuth access token.
+	if _, err := svc.FreezeUser(alice.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.VerifyOAuthAccessToken(tokStatus.AccessToken, testOAuthOrigin); !errors.Is(err, ErrOAuthInvalidToken) {
-		t.Fatal("promoted admin token must fail VerifyOAuthAccessToken")
+		t.Fatal("frozen admin user token must fail VerifyOAuthAccessToken")
+	}
+
+	// Full admin OAuth lifecycle: issue -> exchange -> verify -> refresh -> verify; VerifyToken always rejects.
+	adminCode := issue(admin.ID, testOAuthOrigin+"/mcp")
+	adminTok1, err := exchange(adminCode, testOAuthVerifier, testOAuthOrigin+"/mcp")
+	if err != nil {
+		t.Fatalf("exchange adminCode: %v", err)
+	}
+	if u, err := svc.VerifyOAuthAccessToken(adminTok1.AccessToken, testOAuthOrigin); err != nil || u.ID != admin.ID || !slices.Contains(u.Roles, RoleAdmin) {
+		t.Fatalf("VerifyOAuthAccessToken(adminTok1) = %+v, err=%v", u, err)
+	}
+	if _, err := svc.VerifyToken(adminTok1.AccessToken); err == nil {
+		t.Fatal("VerifyToken must reject admin OAuth access token")
+	}
+	adminTok2, err := svc.RotateOAuthRefreshToken(OAuthRefreshRequest{
+		RefreshToken:     adminTok1.RefreshToken,
+		ClientID:         "client_1",
+		HasClientID:      true,
+		ExpectedResource: testOAuthOrigin + "/mcp",
+		PublicURL:        testOAuthOrigin,
+	})
+	if err != nil {
+		t.Fatalf("RotateOAuthRefreshToken(admin): %v", err)
+	}
+	if u, err := svc.VerifyOAuthAccessToken(adminTok2.AccessToken, testOAuthOrigin); err != nil || u.ID != admin.ID || !slices.Contains(u.Roles, RoleAdmin) {
+		t.Fatalf("VerifyOAuthAccessToken(adminTok2) = %+v, err=%v", u, err)
+	}
+	if _, err := svc.VerifyToken(adminTok2.AccessToken); err == nil {
+		t.Fatal("VerifyToken must reject rotated admin OAuth access token")
 	}
 }

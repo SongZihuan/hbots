@@ -226,8 +226,6 @@ func (h *opsHandler) handleIssueOAuthGrant(w http.ResponseWriter, r *http.Reques
 			writeOpsErr(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, auth.ErrOAuthUserAmbiguous), errors.Is(err, auth.ErrOAuthUserUnavailable):
 			writeOpsErr(w, http.StatusConflict, err.Error())
-		case errors.Is(err, auth.ErrOAuthAdminForbidden):
-			writeOpsErr(w, http.StatusForbidden, err.Error())
 		default:
 			writeOpsErr(w, http.StatusInternalServerError, "internal auth error")
 		}
