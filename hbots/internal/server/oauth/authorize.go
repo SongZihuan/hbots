@@ -7,7 +7,6 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -270,103 +269,22 @@ func buildAuthorizeCSP(redirectURI string) string {
 }
 
 func cspFormActionSource(redirectURI string) (string, bool) {
-	if redirectURI == "" || ValidateRedirectURI(redirectURI) != nil {
-		return "", false
-	}
-	if strings.ContainsAny(redirectURI, ";'\",") || strings.ContainsFunc(redirectURI, func(r rune) bool { return r <= 0x20 || r == 0x7f }) {
+	if ValidateRedirectURI(redirectURI) != nil {
 		return "", false
 	}
 	u, err := url.Parse(redirectURI)
-	if err != nil || u.Scheme == "" || u.Opaque != "" || u.User != nil {
+	if err != nil {
 		return "", false
 	}
 	switch scheme := strings.ToLower(u.Scheme); scheme {
 	case "https":
-		if u.Host == "" || strings.HasSuffix(u.Host, ":") {
-			return "", false
-		}
-		port := u.Port()
-		if port != "" && !isValidPort(port) {
-			return "", false
-		}
-		formattedHost, ok := formatValidCSPHost(strings.ToLower(u.Hostname()))
-		if !ok {
-			return "", false
-		}
-		if port != "" {
-			return "https://" + formattedHost + ":" + port, true
-		}
-		return "https://" + formattedHost, true
+		return "https:", true
 	case "http":
-		if u.Host == "" || strings.HasSuffix(u.Host, ":") {
-			return "", false
-		}
-		if port := u.Port(); port != "" && !isValidPort(port) {
-			return "", false
-		}
-		switch strings.ToLower(u.Hostname()) {
-		case "127.0.0.1":
-			return "http://127.0.0.1:*", true
-		case "localhost":
-			return "http://localhost:*", true
-		case "::1":
-			return "http://[::1]:*", true
-		default:
-			return "", false
-		}
+		return "http:", true
 	default:
-		if !reverseSchemeRE.MatchString(scheme) || (u.Host == "" && u.Path == "") {
+		if !reverseSchemeRE.MatchString(scheme) {
 			return "", false
 		}
 		return scheme + ":", true
 	}
-}
-
-func formatValidCSPHost(host string) (string, bool) {
-	if host == "" {
-		return "", false
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if ip.Zone() != "" {
-			return "", false
-		}
-		if ip.Is6() {
-			for i := range len(host) {
-				b := host[i]
-				if (b < '0' || b > '9') && (b < 'a' || b > 'f') && b != ':' && b != '.' {
-					return "", false
-				}
-			}
-			return "[" + host + "]", true
-		}
-		for i := range len(host) {
-			b := host[i]
-			if (b < '0' || b > '9') && b != '.' {
-				return "", false
-			}
-		}
-		return host, true
-	}
-	if !isValidCSPHostname(host) {
-		return "", false
-	}
-	return host, true
-}
-
-func isValidCSPHostname(host string) bool {
-	if len(host) == 0 || len(host) > 253 {
-		return false
-	}
-	for label := range strings.SplitSeq(host, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := range len(label) {
-			b := label[i]
-			if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' {
-				return false
-			}
-		}
-	}
-	return true
 }
