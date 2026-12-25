@@ -34,6 +34,8 @@ Bot 侧如何接入 MCP，见 [SKILL.md](./SKILL.md)。
 curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh
 # 指定版本
 curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh -s -- --version v0.1.0
+# 按需安装滚动 rc 预发布版（默认仍仅安装最新正式版）
+curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh -s -- --rc
 ```
 
 **Windows PowerShell 5.1+ / 7+**
@@ -42,6 +44,8 @@ curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/insta
 irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
 # 指定版本
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version v0.1.0
+# 按需安装滚动 rc 预发布版（默认仍仅安装最新正式版）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -RC
 ```
 
 <details>
@@ -51,17 +55,19 @@ irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 
 
 | 选项 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--version <vX.Y.Z\|latest>` | `HBOTS_VERSION` | `latest` | 兼容 `0.1.0` 与 `v0.1.0` |
+| `--version <vX.Y.Z\|latest\|rc>` | `HBOTS_VERSION` | `latest` | 兼容 `0.1.0`、`v0.1.0` 与 `rc`（滚动预发布版） |
+| `--rc` | 无 | 关闭 | 安装最新滚动 `rc` 预发布版（等价于 `--version rc`） |
 | `--install-dir <dir>` | `HBOTS_INSTALL_DIR` | `$HOME/.local/bin` | 安装目录 |
 | `--repo <owner/repo>` | `HBOTS_REPO` | `SongZihuan/hbots` | GitHub 仓库 |
-| `--base-url <url>` | `HBOTS_BASE_URL` | 无 | 下载根地址（镜像源或离线测试），按 `<base-url>/<tag>/<filename>` 下载；版本为 `latest` 时读取 `<base-url>/latest` 首行文本作为标签 |
+| `--base-url <url>` | `HBOTS_BASE_URL` | 无 | 下载根地址（镜像源或离线测试），按 `<base-url>/<tag>/<filename>` 下载；版本为 `latest` 时读取 `<base-url>/latest` 首行文本作为标签；版本为 `rc` 时从 `<base-url>/rc` 下载 |
 | `-h, --help` | 无 | 无 | 显示帮助 |
 
 **`install.ps1`（Windows PowerShell，下载后本地运行时支持以下参数）**
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `-Version <vX.Y.Z\|latest>` | `HBOTS_VERSION` | `latest` | 兼容 `0.1.0` 与 `v0.1.0` |
+| `-Version <vX.Y.Z\|latest\|rc>` | `HBOTS_VERSION` | `latest` | 兼容 `0.1.0`、`v0.1.0` 与 `rc`（滚动预发布版） |
+| `-RC` | 无 | 关闭 | 安装最新滚动 `rc` 预发布版（等价于 `-Version rc`） |
 | `-InstallDir <dir>` | `HBOTS_INSTALL_DIR` | `$env:LOCALAPPDATA\hbots\bin` | 安装目录 |
 | `-Repo <owner/repo>` | `HBOTS_REPO` | `SongZihuan/hbots` | GitHub 仓库 |
 | `-BaseUrl <url>` | `HBOTS_BASE_URL` | 无 | 下载根地址，规则同上 |

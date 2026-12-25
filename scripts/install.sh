@@ -3,6 +3,7 @@
 # 用法：
 #   curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.sh | sh -s -- --rc
 # 说明：
 #   设置 --base-url 或 HBOTS_BASE_URL 后，按 <base-url>/<tag>/<filename> 下载；
 #   当版本为 latest 时，读取 <base-url>/latest 首行非空文本作为版本号（如 v0.1.0）。
@@ -34,13 +35,15 @@ hbots 一键安装脚本（macOS / Linux）
   curl -fsSL <url>/install.sh | sh -s -- [选项]
 
 选项：
-  --version <vX.Y.Z|latest>  指定版本（兼容 0.1.0 / v0.1.0，环境变量 HBOTS_VERSION，默认 latest）
-  --install-dir <dir>        安装目录（环境变量 HBOTS_INSTALL_DIR，默认 $HOME/.local/bin）
-  --repo <owner/repo>        GitHub 仓库（环境变量 HBOTS_REPO，默认 SongZihuan/hbots）
-  --base-url <url>           下载根地址（环境变量 HBOTS_BASE_URL，用于镜像源或离线测试）
-                             设置后按 <base-url>/<tag>/<filename> 下载；
-                             版本为 latest 时读取 <base-url>/latest 首行文本解析标签
-  -h, --help                 显示本帮助并退出
+  --version <vX.Y.Z|latest|rc>  指定版本（兼容 0.1.0 / v0.1.0 / rc，环境变量 HBOTS_VERSION，默认 latest）
+  --rc                          安装最新滚动 rc 预发布版（等价于 --version rc）
+  --install-dir <dir>           安装目录（环境变量 HBOTS_INSTALL_DIR，默认 $HOME/.local/bin）
+  --repo <owner/repo>           GitHub 仓库（环境变量 HBOTS_REPO，默认 SongZihuan/hbots）
+  --base-url <url>              下载根地址（环境变量 HBOTS_BASE_URL，用于镜像源或离线测试）
+                                设置后按 <base-url>/<tag>/<filename> 下载；
+                                版本为 latest 时读取 <base-url>/latest 首行文本解析标签；
+                                版本为 rc 时从 <base-url>/rc 下载 hbots_rc_<os>_<arch>.tar.gz
+  -h, --help                    显示本帮助并退出
 EOF
 }
 
@@ -185,10 +188,13 @@ parse_args() {
 	INSTALL_DIR="${HBOTS_INSTALL_DIR:-${HOME:-}/.local/bin}"
 	REPO="${HBOTS_REPO:-SongZihuan/hbots}"
 	BASE_URL="${HBOTS_BASE_URL:-}"
+	RC_FLAG=0
+	VERSION_FLAG=0
 	while [ "$#" -gt 0 ]; do
 		case "$1" in
-			--version)     [ "$#" -ge 2 ] || die "参数 --version 缺少取值"; VERSION_INPUT="$2"; shift 2 ;;
-			--version=*)   VERSION_INPUT="${1#--version=}"; shift ;;
+			--version)     [ "$#" -ge 2 ] || die "参数 --version 缺少取值"; VERSION_INPUT="$2"; VERSION_FLAG=1; shift 2 ;;
+			--version=*)   VERSION_INPUT="${1#--version=}"; VERSION_FLAG=1; shift ;;
+			--rc)          RC_FLAG=1; shift ;;
 			--install-dir) [ "$#" -ge 2 ] || die "参数 --install-dir 缺少取值"; INSTALL_DIR="$2"; shift 2 ;;
 			--install-dir=*) INSTALL_DIR="${1#--install-dir=}"; shift ;;
 			--repo)        [ "$#" -ge 2 ] || die "参数 --repo 缺少取值"; REPO="$2"; shift 2 ;;
@@ -199,6 +205,12 @@ parse_args() {
 			*)             die "未知参数：${1}（使用 --help 查看用法）" ;;
 		esac
 	done
+	if [ "$RC_FLAG" -eq 1 ]; then
+		if [ "$VERSION_FLAG" -eq 1 ] && [ "$(printf '%s' "$VERSION_INPUT" | trim_line)" != "rc" ]; then
+			die "参数 --rc 不能与 --version ${VERSION_INPUT} 同时使用"
+		fi
+		VERSION_INPUT="rc"
+	fi
 }
 
 main() {
@@ -217,14 +229,20 @@ main() {
 	trap 'exit 143' TERM
 	TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hbots-install.XXXXXX")"
 
-	if [ "$VERSION_INPUT" = "latest" ]; then
-		RAW_TAG="$(resolve_latest_tag)"
+	VERSION_TRIMMED="$(printf '%s' "$VERSION_INPUT" | trim_line)"
+	if [ "$VERSION_TRIMMED" = "rc" ]; then
+		TAG="rc"
+		ARCHIVE_NAME="hbots_rc_${OS}_${ARCH}.tar.gz"
 	else
-		RAW_TAG="$VERSION_INPUT"
+		if [ "$VERSION_TRIMMED" = "latest" ]; then
+			RAW_TAG="$(resolve_latest_tag)"
+		else
+			RAW_TAG="$VERSION_TRIMMED"
+		fi
+		VERSION="$(normalize_version "$RAW_TAG")"
+		TAG="v${VERSION}"
+		ARCHIVE_NAME="hbots_${VERSION}_${OS}_${ARCH}.tar.gz"
 	fi
-	VERSION="$(normalize_version "$RAW_TAG")"
-	TAG="v${VERSION}"
-	ARCHIVE_NAME="hbots_${VERSION}_${OS}_${ARCH}.tar.gz"
 	if [ -n "$BASE_URL" ]; then
 		DOWNLOAD_ROOT="${BASE_URL}/${TAG}"
 	else

@@ -107,10 +107,15 @@ build_fixtures() {
 	_os="$1"
 	_arch="$2"
 	ARCHIVE_NAME="hbots_0.1.0_${_os}_${_arch}.tar.gz"
+	RC_ARCHIVE_NAME="hbots_rc_${_os}_${_arch}.tar.gz"
+	RC_VERSION="0.1.0-rc+abc1234"
 	WWW_DIR="${TEST_TMP}/www"
 	PKG_DIR="${TEST_TMP}/pkg"
-	mkdir -p "$PKG_DIR" "${WWW_DIR}/v0.1.0" \
+	PKG_RC_DIR="${TEST_TMP}/pkg-rc"
+	mkdir -p "$PKG_DIR" "$PKG_RC_DIR" "${WWW_DIR}/v0.1.0" \
+		"${WWW_DIR}/rc" \
 		"${WWW_DIR}/tampered-archive/v0.1.0" \
+		"${WWW_DIR}/tampered-rc/rc" \
 		"${WWW_DIR}/tampered-checksum/v0.1.0" \
 		"${WWW_DIR}/missing-entry/v0.1.0"
 
@@ -129,6 +134,26 @@ EOF
 	REAL_HASH="$(sha256_file "${WWW_DIR}/v0.1.0/${ARCHIVE_NAME}")"
 	printf '%s  %s\n' "$REAL_HASH" "$ARCHIVE_NAME" >"${WWW_DIR}/v0.1.0/checksums.txt"
 	printf 'v0.1.0\n' >"${WWW_DIR}/latest"
+
+	# 滚动 rc 预发布夹具
+	cat >"${PKG_RC_DIR}/hbots" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "version" ]; then
+	echo "${RC_VERSION}"
+	exit 0
+fi
+echo "mock hbots rc"
+EOF
+	chmod 0755 "${PKG_RC_DIR}/hbots"
+	printf '# hbots rc mock\n' >"${PKG_RC_DIR}/README.md"
+	tar -czf "${WWW_DIR}/rc/${RC_ARCHIVE_NAME}" -C "$PKG_RC_DIR" hbots README.md
+	RC_REAL_HASH="$(sha256_file "${WWW_DIR}/rc/${RC_ARCHIVE_NAME}")"
+	printf '%s  %s\n' "$RC_REAL_HASH" "$RC_ARCHIVE_NAME" >"${WWW_DIR}/rc/checksums.txt"
+
+	# 篡改 rc 归档
+	cp "${WWW_DIR}/rc/checksums.txt" "${WWW_DIR}/tampered-rc/rc/checksums.txt"
+	cp "${WWW_DIR}/rc/${RC_ARCHIVE_NAME}" "${WWW_DIR}/tampered-rc/rc/${RC_ARCHIVE_NAME}"
+	printf 'tampered' >>"${WWW_DIR}/tampered-rc/rc/${RC_ARCHIVE_NAME}"
 
 	# 篡改归档：归档内容与 checksums.txt 不一致
 	cp "${WWW_DIR}/v0.1.0/checksums.txt" "${WWW_DIR}/tampered-archive/v0.1.0/checksums.txt"
@@ -195,6 +220,38 @@ check_ps1_ascii_only() {
 	fi
 }
 
+check_ps1_rc_support() {
+	if ! grep -Fq '[switch]$RC' "$INSTALL_PS1"; then
+		fail "install.ps1 包含 -RC 参数定义" "未找到 [switch]\$RC"
+		return
+	fi
+	if ! grep -Fq 'hbots_rc_windows_' "$INSTALL_PS1"; then
+		fail "install.ps1 包含 rc 归档命名模板" "未找到 hbots_rc_windows_"
+		return
+	fi
+	if ! grep -Fq '  -RC ' "$INSTALL_PS1" || ! grep -Fq 'vX.Y.Z|latest|rc' "$INSTALL_PS1"; then
+		fail "install.ps1 帮助说明包含 -RC 与 rc" "未找到预期帮助文本"
+		return
+	fi
+	if ! grep -Fq '$versionTrimmed -ieq '\''rc'\''' "$INSTALL_PS1"; then
+		fail "install.ps1 支持 -Version rc 分支" "未找到 rc 分支判断"
+		return
+	fi
+	pass "install.ps1 静态检查包含 -RC 与 -Version rc 支持"
+
+	if command -v pwsh >/dev/null 2>&1; then
+		if pwsh -NoProfile -NonInteractive -File "$INSTALL_PS1" -Help >"${TEST_TMP}/ps1-help.out" 2>&1 \
+			&& grep -Fq -- '-RC' "${TEST_TMP}/ps1-help.out" \
+			&& grep -Fq 'rc' "${TEST_TMP}/ps1-help.out"; then
+			pass "pwsh -Help 输出包含 -RC 与 rc"
+		else
+			fail "pwsh -Help 输出包含 -RC 与 rc" "$(cat "${TEST_TMP}/ps1-help.out" 2>/dev/null || true)"
+		fi
+	else
+		skip "pwsh 不可用，跳过 install.ps1 -Help 运行检查"
+	fi
+}
+
 run_case_signal_term_exits() {
 	_mock_bin="${TEST_TMP}/mock-bin-term"
 	_log="${TEST_TMP}/mock-curl-term.log"
@@ -254,8 +311,11 @@ EOF
 }
 
 run_case_help_and_unknown() {
-	if sh "$INSTALL_SH" --help >"${TEST_TMP}/help.out" 2>&1 && grep -q '用法' "${TEST_TMP}/help.out"; then
-		pass "--help 退出 0 并输出中文用法"
+	if sh "$INSTALL_SH" --help >"${TEST_TMP}/help.out" 2>&1 \
+		&& grep -q '用法' "${TEST_TMP}/help.out" \
+		&& grep -Fq -- '--rc' "${TEST_TMP}/help.out" \
+		&& grep -Fq 'vX.Y.Z|latest|rc' "${TEST_TMP}/help.out"; then
+		pass "--help 退出 0 并输出包含 --rc / rc 的中文用法"
 	else
 		fail "--help 行为不符合预期"
 	fi
@@ -263,6 +323,66 @@ run_case_help_and_unknown() {
 		fail "未知参数应返回非 0"
 	else
 		pass "未知参数返回非 0"
+	fi
+}
+
+run_case_install_default() {
+	_dir="${TEST_TMP}/install-default"
+	if ! env -u HBOTS_VERSION sh "$INSTALL_SH" --base-url "$BASE_URL" --install-dir "$_dir" >"${TEST_TMP}/default.out" 2>&1; then
+		fail "默认安装不受 rc 影响（仍安装 latest 正式版）" "$(cat "${TEST_TMP}/default.out")"
+		return
+	fi
+	_out="$("${_dir}/hbots" version)"
+	if [ "$_out" != "0.1.0" ]; then
+		fail "默认安装不受 rc 影响（仍安装 latest 正式版）" "期望 0.1.0，实际 ${_out}"
+		return
+	fi
+	pass "默认安装不受 rc 影响（仍安装 latest 正式版）"
+}
+
+run_case_install_rc() {
+	_name="$1"
+	_dir="$2"
+	shift 2
+	if ! "$@" --base-url "$BASE_URL" --install-dir "$_dir" >"${TEST_TMP}/rc.out" 2>&1; then
+		fail "$_name" "$(cat "${TEST_TMP}/rc.out")"
+		return
+	fi
+	_bin="${_dir}/hbots"
+	if [ ! -x "$_bin" ]; then
+		fail "$_name" "安装文件不存在或不可执行：${_bin}"
+		return
+	fi
+	_mode="$(ls -l "$_bin" | awk '{ print substr($1, 1, 10) }')"
+	if [ "$_mode" != "-rwxr-xr-x" ]; then
+		fail "$_name" "文件权限非 0755：${_mode}"
+		return
+	fi
+	_out="$("$_bin" version)"
+	if [ "$_out" != "$RC_VERSION" ]; then
+		fail "$_name" "hbots version 输出错误：期望 ${RC_VERSION}，实际 ${_out}"
+		return
+	fi
+	pass "$_name"
+}
+
+run_case_rc_errors() {
+	_conflict_dir="${TEST_TMP}/rc-conflict"
+	if sh "$INSTALL_SH" --rc --version v0.1.0 --base-url "$BASE_URL" --install-dir "$_conflict_dir" >"${TEST_TMP}/rc-conflict.out" 2>&1; then
+		fail "--rc 与 --version v0.1.0 冲突应返回非 0" "预期失败但返回 0"
+	elif [ -e "$_conflict_dir" ]; then
+		fail "--rc 与 --version v0.1.0 冲突应返回非 0" "失败时不应创建目标目录：${_conflict_dir}"
+	else
+		pass "--rc 与 --version v0.1.0 冲突返回非 0 且不创建目标目录"
+	fi
+
+	_bad_rc_dir="${TEST_TMP}/bad-rc-dir"
+	if sh "$INSTALL_SH" --rc --base-url "${BASE_URL}/tampered-rc" --install-dir "$_bad_rc_dir" >"${TEST_TMP}/bad-rc.out" 2>&1; then
+		fail "篡改 rc 归档失败且不创建目标目录" "预期失败但返回 0"
+	elif [ -e "$_bad_rc_dir" ]; then
+		fail "篡改 rc 归档失败且不创建目标目录" "失败时不应创建目标目录：${_bad_rc_dir}"
+	else
+		pass "篡改 rc 归档失败且不创建目标目录"
 	fi
 }
 
@@ -347,13 +467,19 @@ main() {
 	check_syntax
 	check_ps1_no_bom
 	check_ps1_ascii_only
+	check_ps1_rc_support
 	build_fixtures "$OS" "$ARCH"
 	start_server "$WWW_DIR"
 
 	run_case_help_and_unknown
+	run_case_install_default
 	run_case_install_ok "正常安装（--version v0.1.0，权限 755）" "v0.1.0" "${TEST_TMP}/install-v"
 	run_case_install_ok "正常安装（--version 0.1.0 无前导 v）" "0.1.0" "${TEST_TMP}/install-nov"
 	run_case_install_ok "正常安装（latest + --base-url）" "latest" "${TEST_TMP}/install-latest"
+	run_case_install_rc "正常安装（--rc，权限 755）" "${TEST_TMP}/install-rc-flag" sh "$INSTALL_SH" --rc
+	run_case_install_rc "正常安装（--version rc）" "${TEST_TMP}/install-rc-ver" sh "$INSTALL_SH" --version rc
+	run_case_install_rc "正常安装（--rc 覆盖 HBOTS_VERSION=v0.1.0）" "${TEST_TMP}/install-rc-override" env HBOTS_VERSION=v0.1.0 sh "$INSTALL_SH" --rc
+	run_case_rc_errors
 	run_case_fail_clean "篡改归档失败且不创建目标目录" "${BASE_URL}/tampered-archive" "${TEST_TMP}/bad-archive-dir"
 	run_case_fail_preserve_existing
 	run_case_fail_clean "checksums.txt 缺少条目失败且不创建目标目录" "${BASE_URL}/missing-entry" "${TEST_TMP}/missing-entry-dir"

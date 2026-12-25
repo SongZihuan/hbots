@@ -2,16 +2,20 @@
 # Usage:
 #   irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version v0.1.0
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -RC
 # Notes:
 #   When -BaseUrl or HBOTS_BASE_URL is set, files are downloaded from <base-url>/<tag>/<filename>.
 #   When the version is "latest", the first non-empty line of <base-url>/latest is used as the
 #   version tag (for example v0.1.0).
+#   When -RC or -Version rc is used, hbots_rc_windows_<arch>.zip is downloaded from <base-url>/rc
+#   or GitHub release tag "rc".
 # This file must stay pure ASCII and have no BOM (Windows PowerShell 5.1 decodes BOM-less
 # files with the system ANSI code page).
 
 [CmdletBinding()]
 param(
     [string]$Version = '',
+    [switch]$RC,
     [string]$InstallDir = '',
     [string]$Repo = '',
     [string]$BaseUrl = '',
@@ -26,16 +30,18 @@ if ($Help) {
 hbots installer (Windows PowerShell)
 
 Usage:
-  .\install.ps1 [-Version <vX.Y.Z|latest>] [-InstallDir <dir>] [-Repo <owner/repo>] [-BaseUrl <url>]
+  .\install.ps1 [-Version <vX.Y.Z|latest|rc>] [-RC] [-InstallDir <dir>] [-Repo <owner/repo>] [-BaseUrl <url>]
   irm <url>/install.ps1 | iex
 
 Parameters:
-  -Version     Version to install (0.1.0 and v0.1.0 both work; env HBOTS_VERSION; default: latest)
+  -Version     Version to install (0.1.0, v0.1.0, and rc all work; env HBOTS_VERSION; default: latest)
+  -RC          Install the latest rolling rc pre-release (equivalent to -Version rc)
   -InstallDir  Install directory (env HBOTS_INSTALL_DIR; default: $env:LOCALAPPDATA\hbots\bin)
   -Repo        GitHub repository (env HBOTS_REPO; default: SongZihuan/hbots)
   -BaseUrl     Download base URL (env HBOTS_BASE_URL; for mirrors or offline tests)
                When set, files are downloaded from <base-url>/<tag>/<filename>;
-               for "latest", the first line of <base-url>/latest is used as the tag
+               for "latest", the first line of <base-url>/latest is used as the tag;
+               for "rc", hbots_rc_windows_<arch>.zip is downloaded from <base-url>/rc
   -Help        Show this help and exit
 '@
     return
@@ -154,6 +160,12 @@ function Test-DirInPath {
     return $false
 }
 
+if ($RC) {
+    if (-not [string]::IsNullOrWhiteSpace($Version) -and ($Version.Trim() -ine 'rc')) {
+        throw "Parameter -RC cannot be used together with -Version $Version"
+    }
+    $Version = 'rc'
+}
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = if (-not [string]::IsNullOrWhiteSpace($env:HBOTS_VERSION)) { $env:HBOTS_VERSION } else { 'latest' }
 }
@@ -182,10 +194,16 @@ $backupPath = $null
 
 try {
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-    $rawTag = if ($Version -eq 'latest') { Resolve-LatestTag -RepoName $Repo -RootUrl $BaseUrl -TempDir $tempDir } else { $Version }
-    $normalizedVer = Normalize-Version -InputVersion $rawTag
-    $tag = "v$normalizedVer"
-    $archiveName = "hbots_${normalizedVer}_windows_${arch}.zip"
+    $versionTrimmed = $Version.Trim()
+    if ($versionTrimmed -ieq 'rc') {
+        $tag = 'rc'
+        $archiveName = "hbots_rc_windows_${arch}.zip"
+    } else {
+        $rawTag = if ($versionTrimmed -ieq 'latest') { Resolve-LatestTag -RepoName $Repo -RootUrl $BaseUrl -TempDir $tempDir } else { $versionTrimmed }
+        $normalizedVer = Normalize-Version -InputVersion $rawTag
+        $tag = "v$normalizedVer"
+        $archiveName = "hbots_${normalizedVer}_windows_${arch}.zip"
+    }
     $downloadRoot = if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) { "$BaseUrl/$tag" } else { "https://github.com/$Repo/releases/download/$tag" }
 
     $archivePath = Join-Path $tempDir $archiveName
