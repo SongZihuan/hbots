@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +26,7 @@ import (
 
 const (
 	RegistrationPath         = "/oauth/register"
+	DefaultAuthCodeTTL       = 5 * time.Minute
 	maxRegistrationBodyBytes = 64 << 10
 	maxRegisteredClients     = 1024
 	oauthClientsSchema       = `CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -36,11 +39,25 @@ const (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_clients_created_at_id ON oauth_clients(created_at, client_id);`
+	oauthAuthCodesSchema = `CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+	code_hash TEXT PRIMARY KEY,
+	client_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	redirect_uri TEXT NOT NULL,
+	code_challenge TEXT NOT NULL,
+	code_challenge_method TEXT NOT NULL,
+	resource TEXT NOT NULL DEFAULT '',
+	scope TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	consumed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_expires_at ON oauth_auth_codes(expires_at);`
 )
 
 var (
-	ErrClientNotFound = errors.New("oauth client not found")
-	reverseSchemeRE   = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
+	ErrClientNotFound  = errors.New("oauth client not found")
+	ErrInvalidAuthCode = errors.New("oauth auth code invalid or expired")
+	reverseSchemeRE    = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
 )
 
 type Client struct {
@@ -91,8 +108,26 @@ func ValidateRedirectURI(raw string) error {
 	return nil
 }
 
-// ClientStore persists dynamically registered public OAuth clients in oauth_clients.
-type ClientStore struct{ db *sql.DB }
+// ClientStore persists dynamically registered public OAuth clients and authorization codes.
+type ClientStore struct {
+	db         *sql.DB
+	now        func() time.Time
+	cimdMu     sync.Mutex
+	cimdCache  []cimdCacheEntry
+	cimdClient *http.Client
+}
+
+// AuthCode stores the metadata associated with a short-lived OAuth authorization code.
+type AuthCode struct {
+	ClientID            string
+	UserID              string
+	RedirectURI         string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	Resource            string
+	Scope               string
+	ExpiresAt           time.Time
+}
 
 func OpenClientStore(dbPath string) (*ClientStore, error) {
 	if dbPath != ":memory:" {
@@ -105,7 +140,7 @@ func OpenClientStore(dbPath string) (*ClientStore, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	for _, stmt := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=NORMAL", oauthClientsSchema} {
+	for _, stmt := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON", "PRAGMA synchronous=NORMAL", oauthClientsSchema, oauthAuthCodesSchema} {
 		if _, err := db.Exec(stmt); err != nil {
 			_ = db.Close()
 			return nil, err
@@ -124,20 +159,20 @@ func OpenClientStore(dbPath string) (*ClientStore, error) {
 
 func (s *ClientStore) Close() error { return s.db.Close() }
 
-func (s *ClientStore) CreateClient(c Client) error {
-	ru, e1 := json.Marshal(c.RedirectURIs)
-	gt, e2 := json.Marshal(c.GrantTypes)
-	rt, e3 := json.Marshal(c.ResponseTypes)
-	if err := errors.Join(e1, e2, e3); err != nil {
-		return err
+func (s *ClientStore) nowTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
 	}
+	return time.Now().UTC()
+}
+
+func (s *ClientStore) withImmediateTx(fn func(context.Context, *sql.Conn) error) error {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
@@ -147,19 +182,7 @@ func (s *ClientStore) CreateClient(c Client) error {
 			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
 		}
 	}()
-
-	var count int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&count); err != nil {
-		return err
-	}
-	if count >= maxRegisteredClients {
-		excess := count - maxRegisteredClients + 1
-		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_clients WHERE client_id IN (SELECT client_id FROM oauth_clients ORDER BY created_at ASC, client_id ASC LIMIT ?)`, excess); err != nil {
-			return err
-		}
-	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		c.ClientID, c.ClientName, string(ru), string(gt), string(rt), c.TokenEndpointAuthMethod, c.ClientIDIssuedAt); err != nil {
+	if err := fn(ctx, conn); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -167,6 +190,85 @@ func (s *ClientStore) CreateClient(c Client) error {
 	}
 	committed = true
 	return nil
+}
+
+func (s *ClientStore) CreateClient(c Client) error {
+	ru, e1 := json.Marshal(c.RedirectURIs)
+	gt, e2 := json.Marshal(c.GrantTypes)
+	rt, e3 := json.Marshal(c.ResponseTypes)
+	if err := errors.Join(e1, e2, e3); err != nil {
+		return err
+	}
+	return s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		var count int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxRegisteredClients {
+			excess := count - maxRegisteredClients + 1
+			if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_clients WHERE client_id IN (SELECT client_id FROM oauth_clients ORDER BY created_at ASC, client_id ASC LIMIT ?)`, excess); err != nil {
+				return err
+			}
+		}
+		_, err := conn.ExecContext(ctx, `INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			c.ClientID, c.ClientName, string(ru), string(gt), string(rt), c.TokenEndpointAuthMethod, c.ClientIDIssuedAt)
+		return err
+	})
+}
+
+func authCodeHash(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return hex.EncodeToString(sum[:])
+}
+
+// IssueAuthCode stores only the SHA-256 hash of a 32-byte random code and returns the plaintext code.
+func (s *ClientStore) IssueAuthCode(ac AuthCode) (string, error) {
+	if ac.ClientID == "" || ac.UserID == "" || ac.RedirectURI == "" || ac.CodeChallenge == "" || ac.CodeChallengeMethod != "S256" {
+		return "", errors.New("授权码参数不完整或不支持的 code_challenge_method")
+	}
+	if ac.Scope == "" {
+		ac.Scope = "mcp"
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	code, now := hex.EncodeToString(raw), s.nowTime()
+	expiresAt := now.Add(DefaultAuthCodeTTL).Unix()
+	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM oauth_auth_codes WHERE expires_at <= ?`, now.Unix()); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `INSERT INTO oauth_auth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+			authCodeHash(code), ac.ClientID, ac.UserID, ac.RedirectURI, ac.CodeChallenge, ac.CodeChallengeMethod, ac.Resource, ac.Scope, expiresAt)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// ConsumeAuthCode atomically marks an unexpired, unused authorization code as consumed.
+func (s *ClientStore) ConsumeAuthCode(code string) (AuthCode, error) {
+	if code = strings.TrimSpace(code); code == "" {
+		return AuthCode{}, ErrInvalidAuthCode
+	}
+	nowUnix := s.nowTime().Unix()
+	var ac AuthCode
+	var exp int64
+	err := s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `UPDATE oauth_auth_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING client_id, user_id, redirect_uri, code_challenge, code_challenge_method, resource, scope, expires_at`,
+			nowUnix, authCodeHash(code), nowUnix).Scan(&ac.ClientID, &ac.UserID, &ac.RedirectURI, &ac.CodeChallenge, &ac.CodeChallengeMethod, &ac.Resource, &ac.Scope, &exp)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return AuthCode{}, ErrInvalidAuthCode
+	}
+	if err != nil {
+		return AuthCode{}, err
+	}
+	ac.ExpiresAt = time.Unix(exp, 0).UTC()
+	return ac, nil
 }
 
 func (s *ClientStore) GetClient(clientID string) (Client, error) {
