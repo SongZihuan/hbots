@@ -361,7 +361,7 @@ hbots ops webhook delete <webhook_id>
 
 ### 5. 远程 HTTPS 访问（可选）
 
-若远程 MCP 客户端要求 HTTPS（例如仅在私有内网 / Tailnet 内访问），可在服务端机器上用 `tailscale serve --bg --https=<port> http://127.0.0.1:8080` 提供 TLS 反代，Bot 连接 `https://<host>:<port>/mcp` 即可，无需暴露到公网。
+若远程 MCP 客户端要求 HTTPS（例如仅在私有内网 / Tailnet 内访问），可在服务端机器上用 `tailscale serve --bg --https=<port> http://127.0.0.1:8080` 提供 TLS 反代，Bot 连接 `https://<host>:<port>/mcp` 即可，无需暴露到公网。若通过 `*.ts.net` 等私有内网域名在浏览器打开 `/oauth/authorize` 等页面时报 `DNS_PROBE_FINISHED_NXDOMAIN`，通常是浏览器安全 DNS（DoH）绕过了系统 DNS，见文末「六、常见问题与环境变量」。
 
 ### 6. MCP OAuth 2.1 多账户接入（可选）
 
@@ -397,6 +397,7 @@ hbots ops webhook delete <webhook_id>
 | `未登录或缺少用户凭据` / 401、403 | 重新执行 `hbots client login`，或通过 `--token` / `HBOTS_TOKEN` 指定；确认 Token 对应用户未被冻结且角色正确 |
 | `hbots server validate` 失败 | 确认已执行 `hbots server init`（或 `hbots server init --template github-pr-triage`），且 `config.yaml` 与 `pipelines/*.star` 完整 |
 | macOS 上其他机器能连上端口，但请求一直无响应 / 超时，本机 `127.0.0.1` 正常 | 开启了 macOS 应用防火墙，且服务端监听 `0.0.0.0` 或其他非回环地址（`server.http.addr`）。未签名的 `~/.local/bin/hbots` 首次被外部访问时，连接会被系统挂起等待确认。请在系统弹窗中点「允许」，或在「系统设置 → 网络 → 防火墙 → 选项」中添加 `~/.local/bin/hbots` 并设为「允许传入连接」 |
+| 通过私有内网域名（如 Tailscale MagicDNS `*.ts.net`）访问 `/oauth/authorize` 等页面时，终端 `ping`/`curl` 正常，但浏览器报 `DNS_PROBE_FINISHED_NXDOMAIN` | 浏览器开启了自定义「安全 DNS（DNS-over-HTTPS / DoH）」（如固定指向公网 `1.1.1.1` 或 `8.8.8.8`），绕过了系统 DNS，导致无法解析私有内网域名。处理方式：① 在浏览器设置中将「安全 DNS」切回「使用当前服务提供商 / 系统默认」（或改用默认走系统 DNS 的浏览器）；② 或改用自有公网域名（如 `hbots.example.com`，走反向代理 / Tunnel，或将公网 A 记录指向内网 IP）并配合 `server.http.public_url` |
 | TUI 没有打开 | 需要交互终端且已登录；否则请使用 `hbots client tui` 并查看报错 |
 
 常用环境变量：`HBOTS_CONFIG`（配置路径）、`HBOTS_OPS_URL`、`HBOTS_OPS_TOKEN`、`HBOTS_URL`、`HBOTS_TOKEN`。优先级为命令行参数、环境变量、配置文件。
