@@ -113,12 +113,12 @@ func lookupUser(ctx context.Context, q sqlQuerier, userID string) (*User, error)
 	return &u, nil
 }
 
-func lookupActiveNonAdmin(ctx context.Context, q sqlQuerier, userID string) (*User, error) {
+func lookupActiveUser(ctx context.Context, q sqlQuerier, userID string) (*User, error) {
 	u, err := lookupUser(ctx, q, userID)
 	if err != nil {
 		return nil, err
 	}
-	if u == nil || u.Status != StatusActive || slices.Contains(u.Roles, RoleAdmin) {
+	if u == nil || u.Status != StatusActive {
 		return nil, ErrOAuthInvalidGrant
 	}
 	return u, nil
@@ -276,7 +276,7 @@ func (s *Service) GetOAuthClient(clientID string) (OAuthClient, error) {
 	return c, errors.Join(json.Unmarshal([]byte(ru), &c.RedirectURIs), json.Unmarshal([]byte(gt), &c.GrantTypes), json.Unmarshal([]byte(rt), &c.ResponseTypes))
 }
 
-// IssueOAuthGrant generates an in-memory one-time OAuth grant code for an active non-admin user.
+// IssueOAuthGrant generates an in-memory one-time OAuth grant code for an active user.
 func (s *Service) IssueOAuthGrant(userIDOrName string) (OAuthGrant, error) {
 	target := strings.TrimSpace(userIDOrName)
 	if target == "" {
@@ -294,9 +294,6 @@ func (s *Service) IssueOAuthGrant(userIDOrName string) (OAuthGrant, error) {
 	}
 	if u.Status != StatusActive {
 		return OAuthGrant{}, ErrOAuthUserUnavailable
-	}
-	if slices.Contains(u.Roles, RoleAdmin) {
-		return OAuthGrant{}, ErrOAuthAdminForbidden
 	}
 	code, err := randomHex(32)
 	if err != nil {
@@ -325,7 +322,7 @@ func (s *Service) IssueOAuthGrant(userIDOrName string) (OAuthGrant, error) {
 	return res, nil
 }
 
-// ConsumeOAuthGrant verifies and removes a one-time OAuth grant code, re-checking user status and roles.
+// ConsumeOAuthGrant verifies and removes a one-time OAuth grant code, re-checking user status.
 func (s *Service) ConsumeOAuthGrant(code string) (*User, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
@@ -361,7 +358,7 @@ func (s *Service) ConsumeOAuthGrant(code string) (*User, error) {
 		s.mu.RUnlock()
 		return nil, fmt.Errorf("auth store is closed")
 	}
-	u, err := lookupActiveNonAdmin(context.Background(), s.db, entry.userID)
+	u, err := lookupActiveUser(context.Background(), s.db, entry.userID)
 	s.mu.RUnlock()
 	if err != nil {
 		if errors.Is(err, ErrOAuthInvalidGrant) {
@@ -388,7 +385,7 @@ func (s *Service) IssueOAuthAuthCode(ac OAuthAuthCode) (string, error) {
 	nowUnix := now.Unix()
 	expiresAt := now.Add(DefaultOAuthAuthCodeTTL).Unix()
 	err = s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
-		if _, uErr := lookupActiveNonAdmin(ctx, conn, ac.UserID); uErr != nil {
+		if _, uErr := lookupActiveUser(ctx, conn, ac.UserID); uErr != nil {
 			return uErr
 		}
 		if _, dErr := conn.ExecContext(ctx, `DELETE FROM oauth_auth_codes
@@ -564,7 +561,7 @@ func (s *Service) ExchangeOAuthAuthCode(req OAuthCodeExchangeRequest) (OAuthToke
 	var resp OAuthTokenResponse
 	var outcomeErr error
 	err = s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
-		if _, uErr := lookupActiveNonAdmin(ctx, conn, ac.UserID); uErr != nil {
+		if _, uErr := lookupActiveUser(ctx, conn, ac.UserID); uErr != nil {
 			return uErr
 		}
 		txNow := s.oauthNowTime()
@@ -652,7 +649,7 @@ func (s *Service) RotateOAuthRefreshToken(req OAuthRefreshRequest) (OAuthTokenRe
 		if !isValidAccessTokenResource(resource, req.PublicURL) {
 			return ErrOAuthInvalidGrant
 		}
-		if _, uErr := lookupActiveNonAdmin(ctx, conn, userID); uErr != nil {
+		if _, uErr := lookupActiveUser(ctx, conn, userID); uErr != nil {
 			return uErr
 		}
 		if _, uErr := conn.ExecContext(ctx, `UPDATE oauth_refresh_tokens SET rotated_at = ? WHERE token_hash = ?`, nowUnix, hash); uErr != nil {
@@ -723,7 +720,7 @@ func (s *Service) RevokeOAuthToken(plain, hint string) error {
 }
 
 // VerifyOAuthAccessToken validates an OAuth access token, its audience binding,
-// and the backing user's current active non-admin status.
+// and the backing user's current active status.
 func (s *Service) VerifyOAuthAccessToken(plain, publicURL string) (*User, error) {
 	token := strings.TrimSpace(plain)
 	if token == "" {
@@ -746,7 +743,7 @@ func (s *Service) VerifyOAuthAccessToken(plain, publicURL string) (*User, error)
 	if !isValidAccessTokenResource(resource, publicURL) {
 		return nil, ErrOAuthInvalidToken
 	}
-	u, err := lookupActiveNonAdmin(context.Background(), s.db, userID)
+	u, err := lookupActiveUser(context.Background(), s.db, userID)
 	if err != nil {
 		if errors.Is(err, ErrOAuthInvalidGrant) {
 			return nil, ErrOAuthInvalidToken

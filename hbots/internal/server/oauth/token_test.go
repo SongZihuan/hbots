@@ -170,3 +170,66 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 	assertOAuthError(t, postForm(nilMux, TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}}), http.StatusServiceUnavailable, "temporarily_unavailable")
 	assertOAuthError(t, postForm(nilMux, RevokePath, url.Values{"token": {"x"}}), http.StatusServiceUnavailable, "temporarily_unavailable")
 }
+
+func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
+	authSvc, _ := newTestAuthService(t)
+	admin, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	RegisterTokenRoute(mux, authSvc, testPublicOrigin)
+
+	code, err := authSvc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID:            "client_1",
+		UserID:              admin.ID,
+		RedirectURI:         "https://client.example.com/cb",
+		CodeChallenge:       pkceS256(testCodeVerifier),
+		CodeChallengeMethod: "S256",
+		Resource:            testPublicOrigin + "/mcp",
+		Scope:               "mcp",
+	})
+	if err != nil {
+		t.Fatalf("IssueOAuthAuthCode(admin): %v", err)
+	}
+
+	wEx := postForm(mux, TokenPath, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {"client_1"},
+		"redirect_uri":  {"https://client.example.com/cb"},
+		"code_verifier": {testCodeVerifier},
+	})
+	if wEx.Code != http.StatusOK {
+		t.Fatalf("admin token exchange = %d %s", wEx.Code, wEx.Body.String())
+	}
+	var tok1 TokenResponse
+	if err := json.Unmarshal(wEx.Body.Bytes(), &tok1); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := authSvc.VerifyOAuthAccessToken(tok1.AccessToken, testPublicOrigin); err != nil || u.ID != admin.ID {
+		t.Fatalf("VerifyOAuthAccessToken(tok1) = %+v, err=%v", u, err)
+	}
+	if _, err := authSvc.VerifyToken(tok1.AccessToken); err == nil {
+		t.Fatal("VerifyToken must reject admin OAuth access token")
+	}
+
+	wRef := postForm(mux, TokenPath, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tok1.RefreshToken},
+		"client_id":     {"client_1"},
+	})
+	if wRef.Code != http.StatusOK {
+		t.Fatalf("admin token refresh = %d %s", wRef.Code, wRef.Body.String())
+	}
+	var tok2 TokenResponse
+	if err := json.Unmarshal(wRef.Body.Bytes(), &tok2); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := authSvc.VerifyOAuthAccessToken(tok2.AccessToken, testPublicOrigin); err != nil || u.ID != admin.ID {
+		t.Fatalf("VerifyOAuthAccessToken(tok2) = %+v, err=%v", u, err)
+	}
+	if _, err := authSvc.VerifyToken(tok2.AccessToken); err == nil {
+		t.Fatal("VerifyToken must reject refreshed admin OAuth access token")
+	}
+}

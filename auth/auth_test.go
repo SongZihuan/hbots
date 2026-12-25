@@ -163,6 +163,43 @@ func TestNewPluginWithOAuth(t *testing.T) {
 		t.Fatal("frozen user OAuth token must be rejected")
 	}
 
+	// Admin OAuth access token works on the execution-plane plugin (including role=admin),
+	// while Service.VerifyToken still strictly rejects it.
+	adminCode, err := svc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID:            client.ClientID,
+		UserID:              admin.ID,
+		RedirectURI:         "https://client.example.com/cb",
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: "S256",
+		Resource:            publicURL + "/mcp",
+		Scope:               "mcp",
+	})
+	if err != nil {
+		t.Fatalf("IssueOAuthAuthCode(admin): %v", err)
+	}
+	adminTok, err := svc.ExchangeOAuthAuthCode(auth.OAuthCodeExchangeRequest{
+		Code:             adminCode,
+		ClientID:         client.ClientID,
+		RedirectURI:      "https://client.example.com/cb",
+		CodeVerifier:     verifier,
+		ExpectedResource: publicURL + "/mcp",
+	})
+	if err != nil {
+		t.Fatalf("ExchangeOAuthAuthCode(admin): %v", err)
+	}
+	if _, err := svc.VerifyToken(adminTok.AccessToken); err == nil {
+		t.Fatal("svc.VerifyToken must reject admin OAuth access token")
+	}
+	adminOAuthState := &contract.StepState{Secrets: tokenSecrets{token: adminTok.AccessToken}}
+	adminMe, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, adminOAuthState)
+	if err != nil || adminMe["id"] != admin.ID || adminMe["name"] != "root" {
+		t.Fatalf("admin oauth auth.me = %#v, err=%v", adminMe, err)
+	}
+	adminVerified, err := oauthReg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, adminOAuthState)
+	if err != nil || adminVerified["id"] != admin.ID {
+		t.Fatalf("admin oauth auth.verify(admin) = %#v, err=%v", adminVerified, err)
+	}
+
 	// Unknown token returns unauthorized.
 	if _, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: "unknown"}}); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("unknown token err = %v, want unauthorized", err)

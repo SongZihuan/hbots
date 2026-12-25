@@ -47,7 +47,6 @@ var (
 	ErrOAuthUserNotFound          = service.ErrOAuthUserNotFound
 	ErrOAuthUserAmbiguous         = service.ErrOAuthUserAmbiguous
 	ErrOAuthUserUnavailable       = service.ErrOAuthUserUnavailable
-	ErrOAuthAdminForbidden        = service.ErrOAuthAdminForbidden
 	ErrOAuthInvalidGrantCode      = service.ErrOAuthInvalidGrantCode
 )
 

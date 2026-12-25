@@ -34,7 +34,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 支持 OAuth 2.1 的 MCP 客户端也可直接连接 `https://hbots.example.com/mcp`，通过标准自动发现与浏览器授权接入（与静态 Bearer / `?token=` 并存）：
 
 1. 服务端前需部署 HTTPS 反向代理，并可在服务端 `config.yaml` 中设置 `server.http.public_url: "https://hbots.example.com"` 固定对外来源。
-2. 管理员通过 `hbots ops oauth grant <user_id_or_name>` 为非管理员用户远程签发一次性授权码（也可用 `hbots ops oauth list-sessions` / `revoke-session` 管理活跃会话）。
+2. 管理员通过 `hbots ops oauth grant <user_id_or_name>` 为目标用户远程签发一次性授权码（也可用 `hbots ops oauth list-sessions` / `revoke-session` 管理活跃会话）。
 3. 客户端自动发现 `/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server` 并跳转浏览器至 `/oauth/authorize` 完成授权，随后通过 `/oauth/token`（PKCE S256 与 Refresh Token 轮换）与 `/oauth/revoke` 管理令牌生命周期。
 4. OAuth 令牌仅可用于执行面（`/mcp`、`/v1/command`、`/v1/query`），不能访问 `/v1/ops/*` 管理接口；账号冻结或吊销后令牌立即失效。
 

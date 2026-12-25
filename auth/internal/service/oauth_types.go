@@ -33,7 +33,6 @@ var (
 	ErrOAuthUserNotFound          = errors.New("未找到指定用户")
 	ErrOAuthUserAmbiguous         = errors.New("存在多个同名用户，请使用用户 ID 指定")
 	ErrOAuthUserUnavailable       = errors.New("目标用户状态非活跃，无法签发授权码")
-	ErrOAuthAdminForbidden        = errors.New("不允许为管理员签发 OAuth 授权码")
 	ErrOAuthInvalidGrantCode      = errors.New("一次性授权码无效或已过期")
 )
 

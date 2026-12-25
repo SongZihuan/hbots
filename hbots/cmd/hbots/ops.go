@@ -120,7 +120,7 @@ func newOpsCmd() *cobra.Command {
 
 func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "oauth", Short: "远程管理 OAuth 授权与活跃会话", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
-	grant := f.oneArg("grant [user_id_or_name]", "为指定非管理员用户签发一次性 OAuth 授权码", "user", "目标用户名或用户 ID", "目标用户（请传入位置参数或 --user）", func(c *cobra.Command, cl *ops.Client, target string) error {
+	grant := f.oneArg("grant [user_id_or_name]", "为指定用户签发一次性 OAuth 授权码", "user", "目标用户名或用户 ID", "目标用户（请传入位置参数或 --user）", func(c *cobra.Command, cl *ops.Client, target string) error {
 		res, err := cl.IssueOAuthGrant(c.Context(), target)
 		if err != nil {
 			return err
