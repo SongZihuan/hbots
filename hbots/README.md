@@ -22,6 +22,7 @@ HBots 是仓库对外唯一二进制（`hbots`），作为装配层把平级业�
 ```bash
 # 服务端默认数据目录 ~/.hbots/server，可用 --home 覆盖
 hbots server init
+hbots server init --template github-pr-triage   # 释放内置官方模板 .star（默认不覆盖同名文件，--force 才覆盖）
 hbots server validate
 hbots server config
 hbots server start
@@ -53,10 +54,15 @@ printf '%s' "$API_TOKEN" | hbots ops secret set api_token
 hbots ops secret list
 hbots ops secret delete api_token
 
-# 远程流水线管理（含校验与热加载）
+# 内置官方模板查看与离线导出（无需先配对或连接服务端）
+hbots ops pipeline template list
+hbots ops pipeline template export github-pr-triage [dir] [--force]
+
+# 远程流水线管理（含校验、批量推送与热加载）
 hbots ops pipeline list
 hbots ops pipeline check ./demo.star
 hbots ops pipeline push ./demo.star
+hbots ops pipeline push ./github-pr-triage/*.star
 hbots ops pipeline get demo
 hbots ops pipeline delete demo
 ```

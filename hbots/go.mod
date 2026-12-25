@@ -10,6 +10,7 @@ require (
 	github.com/SongZihuan/hbots/httpclient v0.0.0
 	github.com/SongZihuan/hbots/notify v0.0.0
 	github.com/SongZihuan/hbots/secret v0.0.0
+	github.com/SongZihuan/hbots/templates v0.0.0
 	github.com/SongZihuan/hbots/ticket v0.0.0
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/gen2brain/beeep v0.12.0
@@ -45,6 +46,8 @@ replace github.com/SongZihuan/hbots/httpclient => ../httpclient
 replace github.com/SongZihuan/hbots/notify => ../notify
 
 replace github.com/SongZihuan/hbots/secret => ../secret
+
+replace github.com/SongZihuan/hbots/templates => ../templates
 
 replace github.com/SongZihuan/hbots/ticket => ../ticket
 

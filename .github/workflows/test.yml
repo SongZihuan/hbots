@@ -37,6 +37,7 @@ jobs:
             contract/go.mod
             auth/go.mod
             secret/go.mod
+            templates/go.mod
             httpclient/go.mod
             notify/go.mod
             ticket/go.mod
@@ -97,6 +98,17 @@ jobs:
         run: go test ./...
       - name: 测试 contract 构建
         working-directory: contract
+        run: go build ./...
+      - name: 运行 templates 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: templates
+      - name: 运行 templates 测试
+        working-directory: templates
+        run: go test ./...
+      - name: 测试 templates 构建
+        working-directory: templates
         run: go build ./...
       - name: 运行平级子系统代码检查
         uses: golangci/golangci-lint-action@v10.0.0

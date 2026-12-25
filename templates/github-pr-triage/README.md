@@ -8,7 +8,7 @@
 
 ```text
 templates/github-pr-triage/
-├── config.yaml                          # 服务端装配配置模板（含 httpclient 超时与响应大小配置）
+├── config.yaml                          # 完整配置参考样例（通常无需复制覆盖服务端配置）
 ├── README.md                            # 本说明文档
 └── pipelines/
     ├── auth.me.star                     # 身份查询（MCP / Client 必需）
@@ -60,11 +60,12 @@ templates/github-pr-triage/
 
 ### 1. 服务端初始化与校验
 
+官方模板的 `.star` 流水线已内置于 `hbots` 二进制中，无需克隆源码；`config.yaml` 仅作为完整字段参考，默认配置已可直接运行，不需要覆盖服务端 `config.yaml`。
+
 ```bash
-# 初始化服务端目录并复制模板配置与流水线
-hbots server init --home ~/.hbots/server
-cp templates/github-pr-triage/config.yaml ~/.hbots/server/config.yaml
-cp templates/github-pr-triage/pipelines/*.star ~/.hbots/server/pipelines/
+# 一步初始化服务端目录并释放内置模板 .star 到 ~/.hbots/server/pipelines/
+# 默认拒绝覆盖同名 .star（Fail-Closed）；如需覆盖请显式传入 --force
+hbots server init --home ~/.hbots/server --template github-pr-triage
 
 # 离线静态校验配置、密钥文件与全部 Starlark 流水线
 hbots server validate --home ~/.hbots/server
@@ -83,10 +84,9 @@ hbots ops pair --ops-url http://127.0.0.1:8080 <pairing_code>
 # 公钥密封上传 GitHub Token（明文不落盘、不回显）
 printf '%s' "$GITHUB_TOKEN" | hbots ops secret set github_token
 
-# （可选）通过 Ops 接口远程热推送/更新模板流水线
-for f in templates/github-pr-triage/pipelines/*.star; do
-  hbots ops pipeline push "$f"
-done
+# （可选）免重启导出内置模板并通过 Ops 接口批量热推送/更新
+hbots ops pipeline template export github-pr-triage
+hbots ops pipeline push ./github-pr-triage/*.star
 
 # 创建 Bot 账号并签发 Token
 hbots ops user create --name ci-bot --role bot

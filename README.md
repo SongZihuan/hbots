@@ -85,18 +85,23 @@ hbots version
 
 ### 2. 初始化服务端并加载示例模板
 
-一键安装后本地不含 `templates/` 目录（免源码内置模板能力正在 [Issue #126](https://github.com/SongZihuan/hbots/issues/126) 中追踪），先浅克隆仓库获取 `templates/github-pr-triage/`：
+官方模板 `.star` 流水线已内置在 `hbots` 二进制中，无需 `git clone`，直接一步初始化并启动：
 
 ```bash
-git clone --depth 1 https://github.com/SongZihuan/hbots.git && cd hbots
-hbots server init
-cp templates/github-pr-triage/config.yaml ~/.hbots/server/config.yaml
-cp templates/github-pr-triage/pipelines/*.star ~/.hbots/server/pipelines/
+hbots server init --template github-pr-triage
 hbots server validate
 hbots server start
 ```
 
-如果只需要先启动无外部依赖的空白服务端，跳过克隆与复制模板，直接运行 `hbots server init && hbots server validate && hbots server start`（Windows 命令与分步说明见 [INSTALL.md](./INSTALL.md)）。
+默认拒绝覆盖已有同名 `.star` 文件（显式 `--force` 才覆盖），且不会修改已有 `config.yaml`。如果服务端已在运行，也可免重启离线导出并批量热推送：
+
+```bash
+hbots ops pipeline template list
+hbots ops pipeline template export github-pr-triage
+hbots ops pipeline push ./github-pr-triage/*.star
+```
+
+如果只需要先启动无外部依赖的空白服务端，去掉 `--template github-pr-triage` 直接运行 `hbots server init && hbots server validate && hbots server start`（Windows 命令与分步说明见 [INSTALL.md](./INSTALL.md)）。
 
 ### 3. 管理员配对、托管密钥与创建账号
 
@@ -151,12 +156,13 @@ hbots client daemon start && hbots client tui
 
 ## 仓库结构与路线图
 
-### 当前已实现模块（`go.work` 纳管的 9 个独立 Go 模块）
+### 当前已实现模块（`go.work` 纳管的 10 个独立 Go 模块）
 
 - **核心层**
   - [hbots/](./hbots/README.md)：仓库对外唯一二进制与装配层（CLI / TUI / REST / MCP），负责读取配置、环境变量与模板并装配子系统。
   - [botgate/](./botgate/README.md)：纯 Go 嵌入式确定性编排微内核库，仅暴露根包，不读取配置文件或环境变量。
   - `contract/`：零业务依赖的统一插件与步骤契约。
+  - `templates/`：零外部依赖的官方示例模板嵌入模块（仅嵌入 `.star` 流水线脚本，供 `hbots` 单一来源复用）。
 - **平级业务子系统**（彼此禁止互相 import，由静态 lint 与 CI 强制隔离）
   - `auth/`：统一 Human / Bot 身份与角色模型、网关验票换签与不可变请求指纹。
   - `secret/`：加密密钥存储与不透明句柄提供器。

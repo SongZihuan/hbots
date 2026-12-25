@@ -164,38 +164,47 @@ hbots client tui                # 打开审批工作台
 
 完成基础冷启动后，加载内置的 `github-pr-triage` 模板（详情见 [templates/github-pr-triage/README.md](./templates/github-pr-triage/README.md)）即可体验完整的「Bot 提交 → 网关零密钥轮询 → 人类 TUI 审批 → 带外执行」闭环。
 
-### 1. 获取并加载模板
+### 1. 加载内置模板（免源码、离线可用）
 
-> [!NOTE]
-> 通过一键安装脚本安装时，本地仅包含 `hbots` 二进制，不含 `templates/` 目录。免源码内置模板能力正在 [Issue #126](https://github.com/SongZihuan/hbots/issues/126) 中追踪；当前请先浅克隆仓库获取模板（如已完成源码构建，直接进入仓库目录即可）：
+官方模板 `.star` 流水线已内置在 `hbots` 二进制中，无需 `git clone` 或手动复制文件，也不需要覆盖默认 `config.yaml`。
+
+**方式 1：本地初始化并释放模板（冷启动或需要落盘到 `~/.hbots/server/pipelines/`）**
 
 ```bash
-git clone --depth 1 https://github.com/SongZihuan/hbots.git
-cd hbots
+# 查看二进制内置的模板清单、文件数与所需密钥提示
+hbots ops pipeline template list
+
+# 将模板 .star 释放到 ~/.hbots/server/pipelines/（不覆盖已有 config.yaml；默认拒绝覆盖同名 .star，显式 --force 才覆盖）
+hbots server init --template github-pr-triage
+hbots server validate
+hbots server stop && hbots server start
+# 如由用户级系统服务托管服务端，改为：hbots server service stop && hbots server service start
 ```
 
-把样板配置与流水线复制进服务端目录：
+> [!NOTE]
+> `hbots server init --template` 在目标 `pipelines/` 中存在同名 `.star` 文件时默认拒绝写入（Fail-Closed），避免误覆盖线上自定义流水线；确认需要覆盖时再显式追加 `--force`。它不会修改或覆盖已有 `config.yaml`。
+
+**方式 2：远程导出并批量热加载（服务端已运行、无需重启）**
 
 **macOS / Linux**
 
 ```bash
-cp templates/github-pr-triage/config.yaml ~/.hbots/server/config.yaml
-cp templates/github-pr-triage/pipelines/*.star ~/.hbots/server/pipelines/
+hbots ops pipeline template export github-pr-triage
+hbots ops pipeline push ./github-pr-triage/*.star
 ```
 
 **Windows PowerShell**
 
 ```powershell
-Copy-Item templates\github-pr-triage\config.yaml "$HOME\.hbots\server\config.yaml"
-Copy-Item templates\github-pr-triage\pipelines\*.star "$HOME\.hbots\server\pipelines\"
+hbots ops pipeline template export github-pr-triage
+hbots ops pipeline push (Get-ChildItem .\github-pr-triage\*.star | ForEach-Object { $_.FullName })
 ```
 
-离线校验配置与流水线，重启服务端使新配置与流水线生效，并用 `auth.me` 验证客户端登录态：
+导出目录默认 `./github-pr-triage`（也可传入第二参数指定目录），同样默认 Fail-Closed、显式 `--force` 才覆盖。
+
+加载并启动后，用 `auth.me` 验证客户端登录态：
 
 ```bash
-hbots server validate
-hbots server stop && hbots server start
-# 如由用户级系统服务托管服务端，改为：hbots server service stop && hbots server service start
 hbots client query auth.me --input '{}'
 ```
 
@@ -318,14 +327,17 @@ hbots server service install|start|stop|status|uninstall
 hbots client daemon install
 ```
 
-### 3. 远程校验与热更新流水线
+### 3. 远程校验、模板导出与热更新流水线
 
-服务端运行后，可通过 Ops 接口远程校验与热加载流水线（无需重启）：
+服务端运行后，可通过 Ops 接口远程校验与热加载流水线（支持一次推送多个 `.star` 文件，无需重启）：
 
 ```bash
 hbots ops pipeline list
+hbots ops pipeline template list
+hbots ops pipeline template export github-pr-triage
 hbots ops pipeline check ./some.star
 hbots ops pipeline push ./some.star
+hbots ops pipeline push ./github-pr-triage/*.star
 ```
 
 ### 4. 出站 Webhook 推送（可选）
@@ -361,7 +373,7 @@ hbots ops webhook delete <webhook_id>
 | 配对码无效或已过期 | 配对码一次性且 10 分钟过期，重新执行 `hbots server pair`。提示已存在活跃管理员时，改用 `--recover` |
 | `缺少管理员 Token` | 先完成 `hbots ops pair`，或通过 `--ops-token` / `HBOTS_OPS_TOKEN` 指定 |
 | `未登录或缺少用户凭据` / 401、403 | 重新执行 `hbots client login`，或通过 `--token` / `HBOTS_TOKEN` 指定；确认 Token 对应用户未被冻结且角色正确 |
-| `hbots server validate` 失败 | 确认已执行 `hbots server init`，且复制的 `config.yaml` 与 `pipelines/*.star` 完整 |
+| `hbots server validate` 失败 | 确认已执行 `hbots server init`（或 `hbots server init --template github-pr-triage`），且 `config.yaml` 与 `pipelines/*.star` 完整 |
 | macOS 上其他机器能连上端口，但请求一直无响应 / 超时，本机 `127.0.0.1` 正常 | 开启了 macOS 应用防火墙，且服务端监听 `0.0.0.0` 或其他非回环地址（`server.http.addr`）。未签名的 `~/.local/bin/hbots` 首次被外部访问时，连接会被系统挂起等待确认。请在系统弹窗中点「允许」，或在「系统设置 → 网络 → 防火墙 → 选项」中添加 `~/.local/bin/hbots` 并设为「允许传入连接」 |
 | TUI 没有打开 | 需要交互终端且已登录；否则请使用 `hbots client tui` 并查看报错 |
 

@@ -118,6 +118,39 @@ func TestServerUnknownSubcommand(t *testing.T) {
 	}
 }
 
+func TestServerInitWithTemplateCLI(t *testing.T) {
+	// Empty --template and standalone --force fail.
+	if _, err := execute(t, "server", "init", "--home", t.TempDir(), "--template", "   "); err == nil {
+		t.Fatal("expected error for empty --template")
+	}
+	if _, err := execute(t, "server", "init", "--home", t.TempDir(), "--force"); err == nil {
+		t.Fatal("expected error for --force without --template")
+	}
+
+	// Fresh init --template exports .star files, prints secret hint, and passes validate.
+	home := filepath.Join(t.TempDir(), "srv")
+	out, err := execute(t, "server", "init", "--home", home, "--template", "github-pr-triage")
+	if err != nil {
+		t.Fatalf("server init --template: %v\n%s", err, out)
+	}
+	for _, want := range []string{"initialized " + home, "github-pr-triage", "github_token", "hbots ops secret set"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("server init --template output missing %q:\n%s", want, out)
+		}
+	}
+	if _, err := execute(t, "server", "validate", "--home", home); err != nil {
+		t.Fatalf("server validate after init --template: %v", err)
+	}
+
+	// Repeat without --force fails; with --force succeeds.
+	if _, err := execute(t, "server", "init", "--home", home, "--template", "github-pr-triage"); err == nil {
+		t.Fatal("expected duplicate init --template to fail without --force")
+	}
+	if _, err := execute(t, "server", "init", "--home", home, "--template", "github-pr-triage", "--force"); err != nil {
+		t.Fatalf("server init --template --force: %v", err)
+	}
+}
+
 func TestServerValidateRejectsBadPipelineAndMissingKey(t *testing.T) {
 	home := t.TempDir()
 	if out, err := execute(t, "server", "init", "--home", home); err != nil {

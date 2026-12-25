@@ -71,6 +71,75 @@ func TestInitValidateAndConfig(t *testing.T) {
 	}
 }
 
+func TestInitWithTemplateFailClosedAndForce(t *testing.T) {
+	// --force without --template fails.
+	if _, err := InitWithOptions(t.TempDir(), InitOptions{Force: true}); err == nil {
+		t.Fatal("expected error for --force without --template")
+	}
+
+	// Unknown template fails without creating home directory.
+	unknownHome := filepath.Join(t.TempDir(), "unknown-home")
+	if _, err := InitWithOptions(unknownHome, InitOptions{Template: "no-such-tpl"}); err == nil || !strings.Contains(err.Error(), "github-pr-triage") {
+		t.Fatalf("unknown template err = %v", err)
+	}
+	if _, err := os.Stat(unknownHome); !os.IsNotExist(err) {
+		t.Fatalf("unknown template should not create home dir: %v", err)
+	}
+
+	// Conflict before init completes leaves no half-initialized config.yaml or keys/.
+	conflictHome := t.TempDir()
+	pipeDir := filepath.Join(conflictHome, "pipelines")
+	if err := os.MkdirAll(pipeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := []byte("# keep existing\n")
+	conflictFile := filepath.Join(pipeDir, "auth.me.star")
+	if err := os.WriteFile(conflictFile, sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitWithOptions(conflictHome, InitOptions{Template: "github-pr-triage"}); err == nil || !strings.Contains(err.Error(), "auth.me.star") {
+		t.Fatalf("expected conflict error, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(conflictHome, "config.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("config.yaml must not be created on template conflict: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(conflictHome, "keys")); !os.IsNotExist(err) {
+		t.Fatalf("keys/ must not be created on template conflict: %v", err)
+	}
+	if raw, err := os.ReadFile(conflictFile); err != nil || !bytes.Equal(raw, sentinel) {
+		t.Fatalf("conflict file altered: err=%v raw=%q", err, raw)
+	}
+
+	// Fresh init with template succeeds and passes Validate.
+	freshHome := filepath.Join(t.TempDir(), "fresh")
+	res, err := InitWithOptions(freshHome, InitOptions{Template: "github-pr-triage"})
+	if err != nil {
+		t.Fatalf("InitWithOptions fresh: %v", err)
+	}
+	if res.Template != "github-pr-triage" || len(res.Files) == 0 {
+		t.Fatalf("unexpected InitResult: %+v", res)
+	}
+	if err := Validate(freshHome, ""); err != nil {
+		t.Fatalf("Validate after template init: %v", err)
+	}
+
+	// Custom config.yaml is preserved on --force overwrite.
+	customCfg := []byte("workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"127.0.0.1:9090\"\n")
+	if err := os.WriteFile(filepath.Join(freshHome, "config.yaml"), customCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitWithOptions(freshHome, InitOptions{Template: "github-pr-triage"}); err == nil {
+		t.Fatal("expected second init with template to reject conflicts")
+	}
+	if _, err := InitWithOptions(freshHome, InitOptions{Template: "github-pr-triage", Force: true}); err != nil {
+		t.Fatalf("InitWithOptions --force: %v", err)
+	}
+	gotCfg, err := os.ReadFile(filepath.Join(freshHome, "config.yaml"))
+	if err != nil || !bytes.Equal(gotCfg, customCfg) {
+		t.Fatalf("custom config.yaml was modified by --force: err=%v got=%q", err, gotCfg)
+	}
+}
+
 func TestControlSocketStatusStopAndStaleCleanup(t *testing.T) {
 	home := startHome(t)
 	ctx, cancel := context.WithCancel(context.Background())
