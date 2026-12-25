@@ -1,0 +1,50 @@
+version: 2
+
+project_name: hbots
+
+snapshot:
+  version_template: "{{ .Env.HBOTS_RC_VERSION }}"
+
+builds:
+  - id: hbots
+    dir: hbots
+    main: ./cmd/hbots
+    binary: hbots
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Env.HBOTS_RC_VERSION }}
+
+archives:
+  - id: hbots
+    ids:
+      - hbots
+    formats:
+      - tar.gz
+    name_template: "hbots_rc_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - README.md
+      - LICENSE
+      - LICENSE-APACHE
+      - LICENSE-MIT
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+changelog:
+  disable: true
+
+release:
+  disable: true

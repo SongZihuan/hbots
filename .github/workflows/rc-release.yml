@@ -1,0 +1,200 @@
+name: 发布滚动 rc 预发布包
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: rc-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  test:
+    name: 代码检查和测试
+    uses: ./.github/workflows/test.yml
+
+  release:
+    name: 构建并发布滚动 rc 预发布包
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: 检查 main 是否仍为当前提交
+        id: check_head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest_main="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq 'if type == "object" and .ref == "refs/heads/main" then .object.sha else "" end')"
+          if [ -z "${latest_main}" ]; then
+            echo "无法读取 refs/heads/main 当前提交" >&2
+            exit 1
+          fi
+          if [ "${latest_main}" != "${GITHUB_SHA}" ]; then
+            echo "检测到 main 已推进至 ${latest_main}，跳过旧提交 ${GITHUB_SHA} 的 rc 构建与发布。"
+            echo "is_latest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_latest=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: 检出代码仓库
+        if: steps.check_head.outputs.is_latest == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 设置 Go
+        if: steps.check_head.outputs.is_latest == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: botgate/go.mod
+          cache-dependency-path: |
+            botgate/go.sum
+            hbots/go.sum
+            contract/go.mod
+            auth/go.mod
+            secret/go.mod
+            templates/go.mod
+            httpclient/go.mod
+            notify/go.mod
+            ticket/go.mod
+            cron/go.mod
+
+      - name: 计算 rc 版本号
+        id: version
+        if: steps.check_head.outputs.is_latest == 'true'
+        run: |
+          latest_tag="$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          base_version="${latest_tag#v}"
+          if [ -z "${base_version}" ]; then
+            base_version="0.0.0"
+          fi
+          short_sha="$(git rev-parse --short=7 "${GITHUB_SHA}")"
+          rc_version="${base_version}-rc+${short_sha}"
+          echo "目标 rc 版本号：${rc_version}"
+          echo "rc_version=${rc_version}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${short_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: 使用 GoReleaser 构建 rc 预发布包
+        if: steps.check_head.outputs.is_latest == 'true'
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --config .goreleaser.rc.yaml --snapshot --clean --skip=publish
+        env:
+          HBOTS_RC_VERSION: ${{ steps.version.outputs.rc_version }}
+
+      - name: 核验构建产物与版本号
+        if: steps.check_head.outputs.is_latest == 'true'
+        env:
+          HBOTS_RC_VERSION: ${{ steps.version.outputs.rc_version }}
+        run: |
+          set -euo pipefail
+          for f in \
+            dist/hbots_rc_darwin_amd64.tar.gz \
+            dist/hbots_rc_darwin_arm64.tar.gz \
+            dist/hbots_rc_linux_amd64.tar.gz \
+            dist/hbots_rc_linux_arm64.tar.gz \
+            dist/hbots_rc_windows_amd64.zip \
+            dist/hbots_rc_windows_arm64.zip \
+            dist/checksums.txt; do
+            test -s "${f}" || { echo "缺少构建产物：${f}" >&2; exit 1; }
+          done
+          (cd dist && sha256sum -c checksums.txt)
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "${verify_dir}"' EXIT
+          tar -xzf dist/hbots_rc_linux_amd64.tar.gz -C "${verify_dir}" hbots
+          actual_ver="$("${verify_dir}/hbots" version)"
+          if [ "${actual_ver}" != "${HBOTS_RC_VERSION}" ]; then
+            echo "版本号不匹配：期望 ${HBOTS_RC_VERSION}，实际 ${actual_ver}" >&2
+            exit 1
+          fi
+          echo "构建产物校验通过，linux/amd64 版本号：${actual_ver}"
+
+      - name: 更新 rc 标签并覆盖发布预发布包
+        if: steps.check_head.outputs.is_latest == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HBOTS_RC_VERSION: ${{ steps.version.outputs.rc_version }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          latest_main="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq 'if type == "object" and .ref == "refs/heads/main" then .object.sha else "" end')"
+          if [ -z "${latest_main}" ]; then
+            echo "无法读取 refs/heads/main 当前提交" >&2
+            exit 1
+          fi
+          if [ "${latest_main}" != "${GITHUB_SHA}" ]; then
+            echo "检测到 main 已推进至 ${latest_main}，跳过旧提交 ${GITHUB_SHA} 的 rc 覆盖发布。"
+            exit 0
+          fi
+
+          if existing_ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/rc" \
+            --jq 'if type == "object" and .ref == "refs/tags/rc" then .ref else "" end' 2>/dev/null)" \
+            && [ "${existing_ref}" = "refs/tags/rc" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/rc" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/rc" \
+              -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+
+          assets=(
+            dist/hbots_rc_darwin_amd64.tar.gz
+            dist/hbots_rc_darwin_arm64.tar.gz
+            dist/hbots_rc_linux_amd64.tar.gz
+            dist/hbots_rc_linux_arm64.tar.gz
+            dist/hbots_rc_windows_amd64.zip
+            dist/hbots_rc_windows_arm64.zip
+            dist/checksums.txt
+          )
+
+          notes="$(cat <<EOF
+          这是由 \`main\` 分支自动构建覆盖的滚动预发布包（Pre-release），不影响最新正式版（\`/releases/latest\`）。
+
+          - 注入版本：\`${HBOTS_RC_VERSION}\`
+          - 对应提交：\`${GITHUB_SHA}\`（\`${SHORT_SHA}\`）
+
+          按需安装命令：
+
+          - macOS / Linux：
+            \`\`\`bash
+            curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.sh | sh -s -- --rc
+            \`\`\`
+          - Windows PowerShell：
+            \`\`\`powershell
+            & ([scriptblock]::Create((irm https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.ps1))) -RC
+            \`\`\`
+          EOF
+          )"
+
+          if gh release view rc --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload rc "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit rc \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "滚动预发布（rc）" \
+              --notes "${notes}" \
+              --prerelease=true \
+              --draft=false \
+              --latest=false
+          else
+            gh release create rc "${assets[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "滚动预发布（rc）" \
+              --notes "${notes}" \
+              --prerelease \
+              --latest=false
+          fi
