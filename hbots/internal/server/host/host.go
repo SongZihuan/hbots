@@ -20,6 +20,7 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/control"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	"github.com/SongZihuan/hbots/templates"
 )
 
 // Status is the control socket /status payload.
@@ -61,6 +62,50 @@ func ConfigPath(home, explicit string) string {
 	return filepath.Join(home, "config.yaml")
 }
 func client(home string) *localipc.Client { return localipc.NewClient(SocketPath(home), 0) }
+
+// InitOptions configures server home initialization.
+type InitOptions struct {
+	Template string
+	Force    bool
+}
+
+// InitResult reports what InitWithOptions exported.
+type InitResult struct {
+	Template        string
+	Files           []string
+	RequiredSecrets []string
+}
+
+func InitWithOptions(home string, opts InitOptions) (InitResult, error) {
+	tplName := strings.TrimSpace(opts.Template)
+	if tplName == "" {
+		if opts.Force {
+			return InitResult{}, fmt.Errorf("--force 仅在指定 --template 时有效")
+		}
+		return InitResult{}, Init(home)
+	}
+	tpl, err := templates.Get(tplName)
+	if err != nil {
+		return InitResult{}, err
+	}
+	if info, statErr := os.Stat(home); statErr == nil && !info.IsDir() {
+		return InitResult{}, fmt.Errorf("目标路径 %s 不是目录", home)
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return InitResult{}, statErr
+	}
+	pipelinesDir := filepath.Join(home, "pipelines")
+	if err := tpl.CheckExport(pipelinesDir, opts.Force); err != nil {
+		return InitResult{}, err
+	}
+	if err := Init(home); err != nil {
+		return InitResult{}, err
+	}
+	written, err := tpl.Export(pipelinesDir, opts.Force)
+	if err != nil {
+		return InitResult{}, err
+	}
+	return InitResult{Template: tpl.Name, Files: written, RequiredSecrets: tpl.RequiredSecrets}, nil
+}
 
 func Init(home string) error {
 	for _, dir := range []string{home, filepath.Join(home, "data"), filepath.Join(home, "pipelines"), filepath.Join(home, "keys")} {

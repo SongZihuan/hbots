@@ -12,6 +12,7 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
+	"github.com/SongZihuan/hbots/templates"
 )
 
 type opsFlags struct {
@@ -238,7 +239,7 @@ func newOpsSecretCmd(f *opsFlags) *cobra.Command {
 }
 
 func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
-	cmd := &cobra.Command{Use: "pipeline", Short: "远程管理流水线（list/check/push/get/delete）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	cmd := &cobra.Command{Use: "pipeline", Short: "管理与推送流水线（list/check/push/get/delete/template）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	list := &cobra.Command{Use: "list", Short: "列出远端已加载流水线", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
 		items, err := cl.ListPipelines(c.Context())
 		for _, p := range items {
@@ -268,20 +269,46 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	check.Flags().StringVar(&chkName, "name", "", "期望的流水线名称（可选）")
 	check.Flags().StringVarP(&chkFile, "file", "f", "", "本地 Starlark 流水线文件路径（默认为 stdin）")
 
-	push := &cobra.Command{Use: "push [name] [file]", Short: "推送并热加载流水线脚本", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
-		name, filePath := resolvePushTarget(pushName, pushFile, args)
-		if name == "" {
-			return fmt.Errorf("缺少流水线名称：请传入位置参数、--name 或 .star 文件路径")
-		}
-		content, _, err := readPipelineSource(c, filePath)
+	push := &cobra.Command{Use: "push [file.star ... | name [file]]", Short: "推送并热加载一个或多个流水线脚本", Args: cobra.ArbitraryArgs, RunE: f.run(func(c *cobra.Command, args []string, cl *ops.Client) error {
+		targets, err := resolvePushTargets(pushName, pushFile, args)
 		if err != nil {
 			return err
 		}
-		p, err := cl.PushPipeline(c.Context(), name, content)
-		if err == nil {
-			_, _ = fmt.Fprintf(c.OutOrStdout(), "已推送流水线：name=%s kind=%s mode=%s file=%s\n", p.Name, p.Kind, p.Mode, p.FileName)
+		if len(targets) == 1 {
+			t := targets[0]
+			content, _, err := readPipelineSource(c, t.filePath)
+			if err != nil {
+				return err
+			}
+			p, err := cl.PushPipeline(c.Context(), t.name, content)
+			if err == nil {
+				_, _ = fmt.Fprintf(c.OutOrStdout(), "已推送流水线：name=%s kind=%s mode=%s file=%s\n", p.Name, p.Kind, p.Mode, p.FileName)
+			}
+			return err
 		}
-		return err
+		succeeded := make([]string, 0, len(targets))
+		for i, t := range targets {
+			content, _, err := readPipelineSource(c, t.filePath)
+			if err == nil {
+				var p ops.Pipeline
+				p, err = cl.PushPipeline(c.Context(), t.name, content)
+				if err == nil {
+					_, _ = fmt.Fprintf(c.OutOrStdout(), "已推送流水线：name=%s kind=%s mode=%s file=%s\n", p.Name, p.Kind, p.Mode, p.FileName)
+					succeeded = append(succeeded, t.name)
+					continue
+				}
+			}
+			done := "已成功 0 个"
+			if len(succeeded) > 0 {
+				done = fmt.Sprintf("已成功 %d 个（%s）", len(succeeded), strings.Join(succeeded, ", "))
+			}
+			if rem := len(targets) - i - 1; rem > 0 {
+				return fmt.Errorf("批量推送中断：%s；失败：%s（%s）：%w；剩余 %d 个未推送", done, t.name, t.filePath, err, rem)
+			}
+			return fmt.Errorf("批量推送中断：%s；失败：%s（%s）：%w", done, t.name, t.filePath, err)
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "共推送 %d 条流水线\n", len(succeeded))
+		return nil
 	})}
 	push.Flags().StringVar(&pushName, "name", "", "流水线名称")
 	push.Flags().StringVarP(&pushFile, "file", "f", "", "本地 Starlark 流水线文件路径（默认为 stdin）")
@@ -309,32 +336,100 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 		_, _ = fmt.Fprintf(c.OutOrStdout(), "已删除流水线：%s\n", name)
 		return nil
 	})
-	cmd.AddCommand(list, check, push, get, del)
+	cmd.AddCommand(list, check, push, get, del, newOpsPipelineTemplateCmd())
 	return cmd
 }
 
-func resolvePushTarget(flagName, flagFile string, args []string) (string, string) {
+func newOpsPipelineTemplateCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "template", Short: "离线查看与导出内置官方流水线模板", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	list := &cobra.Command{Use: "list", Short: "列出内置官方流水线模板", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		for _, tpl := range templates.List() {
+			files, err := tpl.Files()
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "name=%s files=%d secrets=%s description=%s\n", tpl.Name, len(files), strings.Join(tpl.RequiredSecrets, ","), tpl.Description)
+		}
+		return nil
+	}}
+	var force bool
+	export := &cobra.Command{Use: "export <模板名> [目标目录]", Short: "导出内置模板的 .star 文件到本地目录（默认拒绝覆盖）", Args: cobra.RangeArgs(1, 2), RunE: func(c *cobra.Command, args []string) error {
+		tpl, err := templates.Get(args[0])
+		if err != nil {
+			return err
+		}
+		destDir := "." + string(os.PathSeparator) + tpl.Name
+		if len(args) == 2 {
+			if destDir = strings.TrimSpace(args[1]); destDir == "" {
+				return fmt.Errorf("目标目录不能为空")
+			}
+		}
+		written, err := tpl.Export(destDir, force)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "已导出模板 %s（共 %d 个 .star 文件）到 %s\n", tpl.Name, len(written), destDir)
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "下一步：hbots ops pipeline push %s\n", filepath.Join(destDir, "*.star"))
+		if len(tpl.RequiredSecrets) > 0 {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "所需密钥：%s（请通过 hbots ops secret set <密钥名> 注入）\n", strings.Join(tpl.RequiredSecrets, ", "))
+		}
+		return nil
+	}}
+	export.Flags().BoolVar(&force, "force", false, "覆盖目标目录中的同名 .star 文件")
+	cmd.AddCommand(list, export)
+	return cmd
+}
+
+type pushTarget struct {
+	name     string
+	filePath string
+}
+
+func isStarFile(s string) bool {
+	ext := filepath.Ext(s)
+	return strings.EqualFold(ext, ".star") && strings.TrimSuffix(filepath.Base(s), ext) != ""
+}
+
+func resolvePushTargets(flagName, flagFile string, args []string) ([]pushTarget, error) {
 	name, filePath := strings.TrimSpace(flagName), strings.TrimSpace(flagFile)
 	switch len(args) {
-	case 2:
+	case 0:
 		if name == "" {
-			name = strings.TrimSpace(args[0])
+			return nil, fmt.Errorf("缺少流水线名称：请传入位置参数、--name 或 .star 文件路径")
 		}
-		if filePath == "" {
-			filePath = strings.TrimSpace(args[1])
-		}
+		return []pushTarget{{name: name, filePath: filePath}}, nil
 	case 1:
 		a := strings.TrimSpace(args[0])
-		if name == "" && filePath == "" && strings.EqualFold(filepath.Ext(a), ".star") {
-			return strings.TrimSuffix(filepath.Base(a), filepath.Ext(a)), a
+		if name == "" && filePath == "" && isStarFile(a) {
+			return []pushTarget{{name: strings.TrimSuffix(filepath.Base(a), filepath.Ext(a)), filePath: a}}, nil
 		}
 		if name == "" {
 			name = a
 		} else if filePath == "" {
 			filePath = a
 		}
+		return []pushTarget{{name: name, filePath: filePath}}, nil
+	case 2:
+		a0, a1 := strings.TrimSpace(args[0]), strings.TrimSpace(args[1])
+		if !isStarFile(a0) {
+			if name != "" || filePath != "" {
+				return nil, fmt.Errorf("指定两个位置参数时不能同时指定 --name 或 --file")
+			}
+			return []pushTarget{{name: a0, filePath: a1}}, nil
+		}
 	}
-	return name, filePath
+	if name != "" || filePath != "" {
+		return nil, fmt.Errorf("批量推送多个文件时不能同时指定 --name 或 --file")
+	}
+	targets := make([]pushTarget, 0, len(args))
+	for _, raw := range args {
+		a := strings.TrimSpace(raw)
+		if !isStarFile(a) {
+			return nil, fmt.Errorf("批量推送多个文件时所有参数必须为 .star 文件路径，且不能指定显式流水线名或 --name（无效参数：%s）", a)
+		}
+		targets = append(targets, pushTarget{name: strings.TrimSuffix(filepath.Base(a), filepath.Ext(a)), filePath: a})
+	}
+	return targets, nil
 }
 
 func cleanRoles(roles []string) []string {

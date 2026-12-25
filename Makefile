@@ -2,14 +2,14 @@ BIN_DIR := $(CURDIR)/.bin
 HBOTS_BIN := $(BIN_DIR)/hbots
 SUBSYSTEMS := auth secret httpclient notify ticket cron
 
-.PHONY: all build build-hbots build-contract build-subsystems \
-	test test-botgate test-hbots test-contract test-subsystems \
-	lint lint-botgate lint-hbots lint-contract lint-subsystems \
+.PHONY: all build build-hbots build-contract build-templates build-subsystems \
+	test test-botgate test-hbots test-contract test-templates test-subsystems \
+	lint lint-botgate lint-hbots lint-contract lint-templates lint-subsystems \
 	check sync clean
 
 all: build
 
-build: build-hbots build-contract build-subsystems
+build: build-hbots build-contract build-templates build-subsystems
 
 build-hbots:
 	@mkdir -p "$(BIN_DIR)"
@@ -18,12 +18,15 @@ build-hbots:
 build-contract:
 	cd contract && go build ./...
 
+build-templates:
+	cd templates && go build ./...
+
 build-subsystems:
 	@for module in $(SUBSYSTEMS); do \
 		(cd $$module && go build ./...) || exit 1; \
 	done
 
-test: test-botgate test-hbots test-contract test-subsystems
+test: test-botgate test-hbots test-contract test-templates test-subsystems
 
 test-botgate:
 	cd botgate && go test ./...
@@ -34,12 +37,15 @@ test-hbots:
 test-contract:
 	cd contract && go test ./...
 
+test-templates:
+	cd templates && go test ./...
+
 test-subsystems:
 	@for module in $(SUBSYSTEMS); do \
 		(cd $$module && go test ./...) || exit 1; \
 	done
 
-lint: lint-botgate lint-hbots lint-contract lint-subsystems
+lint: lint-botgate lint-hbots lint-contract lint-templates lint-subsystems
 
 lint-botgate:
 	cd botgate && golangci-lint run
@@ -49,6 +55,9 @@ lint-hbots:
 
 lint-contract:
 	cd contract && golangci-lint run
+
+lint-templates:
+	cd templates && golangci-lint run
 
 lint-subsystems:
 	@for module in $(SUBSYSTEMS); do \

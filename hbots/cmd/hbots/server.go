@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,13 +28,34 @@ func newServerCmd() *cobra.Command {
 			return run(c, dir)
 		}})
 	}
-	add("init", "初始化服务端数据目录", func(c *cobra.Command, dir string) error {
-		if err := host.Init(dir); err != nil {
+	var initTemplate string
+	var initForce bool
+	initCmd := &cobra.Command{Use: "init", Short: "初始化服务端数据目录", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		if c.Flags().Changed("template") && strings.TrimSpace(initTemplate) == "" {
+			return fmt.Errorf("--template 不能为空")
+		}
+		dir, err := resolveServerHome(home)
+		if err != nil {
 			return err
 		}
-		_, err := fmt.Fprintf(c.OutOrStdout(), "initialized %s\n", dir)
-		return err
-	})
+		res, err := host.InitWithOptions(dir, host.InitOptions{Template: initTemplate, Force: initForce})
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(c.OutOrStdout(), "initialized %s\n", dir); err != nil {
+			return err
+		}
+		if res.Template != "" {
+			_, _ = fmt.Fprintf(c.OutOrStdout(), "已释放模板 %s（共 %d 个 .star 文件）到 %s\n", res.Template, len(res.Files), filepath.Join(dir, "pipelines"))
+			if len(res.RequiredSecrets) > 0 {
+				_, _ = fmt.Fprintf(c.OutOrStdout(), "所需密钥：%s（请通过 hbots ops secret set <密钥名> 注入）\n", strings.Join(res.RequiredSecrets, ", "))
+			}
+		}
+		return nil
+	}}
+	initCmd.Flags().StringVar(&initTemplate, "template", "", "可选内置流水线模板名（如 github-pr-triage）")
+	initCmd.Flags().BoolVar(&initForce, "force", false, "配合 --template 使用，覆盖目标 pipelines 目录中的同名 .star 文件")
+	cmd.AddCommand(initCmd)
 	var foreground bool
 	start := &cobra.Command{Use: "start", Short: "启动装配层服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
 		host.SetVersion(version)
