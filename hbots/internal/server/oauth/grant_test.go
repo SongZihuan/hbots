@@ -3,6 +3,7 @@ package oauth
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -205,5 +206,97 @@ func TestGrantManagerRejectionsAndHTTP(t *testing.T) {
 	// Verify alice ID still works cleanly via direct Issue.
 	if _, err := gm.Issue(alice.ID); err != nil {
 		t.Fatalf("Issue alice ID: %v", err)
+	}
+}
+
+func TestGrantManagerConsumeReverifiesUser(t *testing.T) {
+	svc, dbPath := newTestAuthService(t)
+	if _, err := svc.InitFirstAdmin("admin"); err != nil {
+		t.Fatal(err)
+	}
+	alice, err := svc.CreateUser("alice", []string{"user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	charlie, err := svc.CreateUser("charlie", []string{"user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gm := NewGrantManager()
+	gm.BindAuth(svc)
+
+	// Frozen after issue: Consume fails and deletes the code permanently.
+	frozenCode, err := gm.Issue(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.FreezeUser(alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gm.Consume(frozenCode.Code); !errors.Is(err, ErrGrantInvalidCode) {
+		t.Fatalf("Consume frozen err = %v, want ErrGrantInvalidCode", err)
+	}
+	if len(gm.entries) != 0 {
+		t.Fatalf("expected frozen code deleted, got %d entries", len(gm.entries))
+	}
+	if _, err := svc.UnfreezeUser(alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gm.Consume(frozenCode.Code); !errors.Is(err, ErrGrantInvalidCode) {
+		t.Fatalf("Consume frozen code after unfreeze err = %v, want ErrGrantInvalidCode", err)
+	}
+
+	// Promoted to admin after issue: Consume fails and deletes the code permanently.
+	adminCode, err := gm.Issue(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetRoles(alice.ID, []string{"user", "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gm.Consume(adminCode.Code); !errors.Is(err, ErrGrantInvalidCode) {
+		t.Fatalf("Consume promoted admin err = %v, want ErrGrantInvalidCode", err)
+	}
+	if len(gm.entries) != 0 {
+		t.Fatalf("expected promoted admin code deleted, got %d entries", len(gm.entries))
+	}
+	if _, err := svc.SetRoles(alice.ID, []string{"user"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gm.Consume(adminCode.Code); !errors.Is(err, ErrGrantInvalidCode) {
+		t.Fatalf("Consume promoted code after demote err = %v, want ErrGrantInvalidCode", err)
+	}
+
+	// Deleted after issue: Consume fails and deletes the code permanently.
+	deletedCode, err := gm.Issue(charlie.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`DELETE FROM user_roles WHERE user_id = ?`, charlie.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM users WHERE id = ?`, charlie.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gm.Consume(deletedCode.Code); !errors.Is(err, ErrGrantInvalidCode) {
+		t.Fatalf("Consume deleted user err = %v, want ErrGrantInvalidCode", err)
+	}
+	if len(gm.entries) != 0 {
+		t.Fatalf("expected deleted user code deleted, got %d entries", len(gm.entries))
+	}
+
+	// Valid active non-admin user still succeeds normally.
+	validCode, err := gm.Issue(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := gm.Consume(validCode.Code)
+	if err != nil || got.UserID != alice.ID || got.Username != "alice" {
+		t.Fatalf("Consume valid user = %+v, err=%v", got, err)
 	}
 }

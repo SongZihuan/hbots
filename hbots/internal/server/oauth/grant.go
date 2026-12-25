@@ -147,7 +147,20 @@ func (g *GrantManager) Consume(code string) (Grant, error) {
 	}
 	e := g.entries[matched]
 	g.entries = slices.Delete(g.entries, matched, matched+1)
-	return Grant{UserID: e.userID, Username: e.username}, nil
+	users, err := g.auth.ListUsers()
+	if err != nil {
+		return Grant{}, err
+	}
+	for _, u := range users {
+		if u.ID != e.userID {
+			continue
+		}
+		if u.Status != "active" || slices.Contains(u.Roles, "admin") {
+			return Grant{}, ErrGrantInvalidCode
+		}
+		return Grant{UserID: u.ID, Username: u.Name}, nil
+	}
+	return Grant{}, ErrGrantInvalidCode
 }
 
 func (g *GrantManager) HandleControlIssue(w http.ResponseWriter, r *http.Request) {

@@ -24,6 +24,7 @@ import (
 const (
 	RegistrationPath         = "/oauth/register"
 	maxRegistrationBodyBytes = 64 << 10
+	maxRegisteredClients     = 1024
 	oauthClientsSchema       = `CREATE TABLE IF NOT EXISTS oauth_clients (
 	client_id TEXT PRIMARY KEY,
 	client_name TEXT NOT NULL DEFAULT '',
@@ -36,8 +37,9 @@ const (
 )
 
 var (
-	ErrClientNotFound = errors.New("oauth client not found")
-	reverseSchemeRE   = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
+	ErrClientNotFound     = errors.New("oauth client not found")
+	ErrClientLimitReached = errors.New("oauth client registration limit reached")
+	reverseSchemeRE       = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
 )
 
 type Client struct {
@@ -128,9 +130,23 @@ func (s *ClientStore) CreateClient(c Client) error {
 	if err := errors.Join(e1, e2, e3); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		c.ClientID, c.ClientName, string(ru), string(gt), string(rt), c.TokenEndpointAuthMethod, c.ClientIDIssuedAt)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM oauth_clients`).Scan(&count); err != nil {
+		return err
+	}
+	if count >= maxRegisteredClients {
+		return ErrClientLimitReached
+	}
+	if _, err := tx.Exec(`INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		c.ClientID, c.ClientName, string(ru), string(gt), string(rt), c.TokenEndpointAuthMethod, c.ClientIDIssuedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *ClientStore) GetClient(clientID string) (Client, error) {
@@ -178,6 +194,10 @@ func RegisterRegistrationRoute(mux *http.ServeMux, store *ClientStore) {
 		}
 		c.ClientID, c.ClientIDIssuedAt = "hbots_"+hex.EncodeToString(buf), time.Now().UTC().Unix()
 		if err := store.CreateClient(c); err != nil {
+			if errors.Is(err, ErrClientLimitReached) {
+				writeOAuthErr(w, http.StatusTooManyRequests, "invalid_client_metadata", "已注册客户端数量达到上限")
+				return
+			}
 			writeOAuthErr(w, http.StatusInternalServerError, "server_error", "保存客户端元数据失败")
 			return
 		}
