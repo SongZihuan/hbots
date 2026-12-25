@@ -68,7 +68,7 @@ func New(cfg Config) (*App, error) {
 		return nil, err
 	}
 	httpSvc, err := httpclient.NewService(
-		httpclient.Config{Timeout: cfg.HTTP.Timeout, MaxResponseBytes: cfg.HTTP.MaxResponseBytes, Secrets: httpRules(cfg.HTTP.Secrets)},
+		httpclient.Config{Timeout: cfg.HTTP.Timeout, MaxResponseBytes: cfg.HTTP.MaxResponseBytes},
 		namespacedSecrets{ns: a.ns, inner: a.secrets.Resolver()},
 	)
 	if err != nil {
@@ -309,17 +309,6 @@ func notifyHooks(in []NotifyWebhook) []notify.WebhookConfig {
 	out := make([]notify.WebhookConfig, len(in))
 	for i, hook := range in {
 		out[i] = notify.WebhookConfig{URL: hook.URL, Secret: hook.Secret, Headers: hook.Headers}
-	}
-	return out
-}
-
-func httpRules(in map[string]HTTPSecretRule) map[string]httpclient.SecretRule {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]httpclient.SecretRule, len(in))
-	for name, rule := range in {
-		out[name] = httpclient.SecretRule{Hosts: rule.Hosts, PathPrefixes: rule.PathPrefixes}
 	}
 	return out
 }

@@ -16,9 +16,6 @@ type Service = service.Service
 // Config configures the controlled outbound HTTPS service.
 type Config = service.Config
 
-// SecretRule binds a secret name to allowed HTTPS hosts and path prefixes.
-type SecretRule = service.SecretRule
-
 // NewService constructs the controlled outbound HTTPS service.
 func NewService(cfg Config, secrets service.SecretResolver) (*Service, error) {
 	return service.New(cfg, secrets)

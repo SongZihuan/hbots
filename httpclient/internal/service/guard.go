@@ -2,34 +2,27 @@ package service
 
 import (
 	"fmt"
-	"net"
 	stdhttp "net/http"
 	"net/url"
-	"path"
 	"strings"
 )
 
-func (c *Service) guard(refs map[string]SecretRef, target *url.URL) error {
-	reqPath, err := cleanPath(target.EscapedPath())
+func guardPath(target *url.URL) error {
+	raw := strings.TrimSpace(target.EscapedPath())
+	if raw == "" || raw[0] != '/' {
+		raw = "/" + strings.TrimPrefix(raw, "/")
+	}
+	decoded, err := url.PathUnescape(raw)
 	if err != nil {
 		return err
 	}
-	for name := range refs {
-		rule, ok := c.cfg.Secrets[name]
-		if !ok {
-			return fmt.Errorf("secret %q is not bound to a destination rule", name)
-		}
-		if !hostAllowed(target, rule.Hosts) {
-			return fmt.Errorf("secret %q is not allowed for host %q", name, target.Host)
-		}
-		if !pathAllowed(reqPath, rule.PathPrefixes) {
-			return fmt.Errorf("secret %q is not allowed for path %q", name, reqPath)
-		}
+	if strings.Contains("/"+decoded+"/", "/../") {
+		return fmt.Errorf("path must not contain parent directory segments")
 	}
 	return nil
 }
 
-func (c *Service) checkRedirect(refs map[string]SecretRef, disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
+func checkRedirect(disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
 		if disable {
 			return stdhttp.ErrUseLastResponse
@@ -43,7 +36,7 @@ func (c *Service) checkRedirect(refs map[string]SecretRef, disable bool) func(*s
 		if !sameOrigin(via[0].URL, req.URL) {
 			return fmt.Errorf("redirect to different host is not allowed")
 		}
-		return c.guard(refs, req.URL)
+		return guardPath(req.URL)
 	}
 }
 
@@ -94,24 +87,6 @@ func rejectPlaceholderAuthority(raw string) error {
 	return nil
 }
 
-func hostAllowed(target *url.URL, hosts []string) bool {
-	reqHost, reqPort := target.Hostname(), target.Port()
-	if reqPort == "" {
-		reqPort = "443"
-	}
-	for _, allowed := range hosts {
-		allowed = strings.TrimSpace(allowed)
-		host, port, err := net.SplitHostPort(allowed)
-		if err != nil {
-			allowed = strings.Trim(allowed, "[]")
-		}
-		if (err != nil && strings.EqualFold(reqHost, allowed)) || (err == nil && strings.EqualFold(reqHost, host) && reqPort == port) {
-			return true
-		}
-	}
-	return false
-}
-
 func sameOrigin(a, b *url.URL) bool {
 	ap, bp := a.Port(), b.Port()
 	if ap == "" {
@@ -121,29 +96,4 @@ func sameOrigin(a, b *url.URL) bool {
 		bp = "443"
 	}
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && ap == bp
-}
-
-func pathAllowed(reqPath string, prefixes []string) bool {
-	for _, prefix := range prefixes {
-		cleaned, err := cleanPath(prefix)
-		if err == nil && (cleaned == "/" || reqPath == cleaned || strings.HasPrefix(reqPath, cleaned+"/")) {
-			return true
-		}
-	}
-	return len(prefixes) == 0
-}
-
-func cleanPath(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw[0] != '/' {
-		raw = "/" + strings.TrimPrefix(raw, "/")
-	}
-	decoded, err := url.PathUnescape(raw)
-	if err != nil {
-		return "", err
-	}
-	if strings.Contains("/"+decoded+"/", "/../") {
-		return "", fmt.Errorf("path must not contain parent directory segments")
-	}
-	return path.Clean(decoded), nil
 }

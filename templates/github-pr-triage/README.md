@@ -8,7 +8,7 @@
 
 ```text
 templates/github-pr-triage/
-├── config.yaml                          # 服务端装配配置模板（含 github_token 出站域名/路径白名单）
+├── config.yaml                          # 服务端装配配置模板（含 httpclient 超时与响应大小配置）
 ├── README.md                            # 本说明文档
 └── pipelines/
     ├── auth.me.star                     # 身份查询（MCP / Client 必需）
@@ -35,9 +35,9 @@ templates/github-pr-triage/
 
 ## 所需密钥与配置
 
-- **密钥名称**：`github_token`（位于 `secret` 命名空间，对应出站白名单规则 `secret.github_token`）。
+- **密钥名称**：`github_token`（位于 `secret` 命名空间，由 `httpclient` 通过不透明密钥句柄在出站请求时解析并注入）。
 - **权限建议**：具备目标仓库 Pull Requests（Read & Write）与 Checks（Read）权限的细粒度 GitHub PAT 或 App Token。
-- **出站白名单**：`config.yaml` 默认将 `secret.github_token` 绑定至 `api.github.com`，并放行 REST（`/repos`、`/api/v3/repos`）与 GraphQL（`/graphql`、`/api/graphql`）路径前缀。如需对接自托管 GitHub Enterprise Server，可在 `httpclient.secrets."secret.github_token".hosts` 中添加企业域名并传入 `api_base_url: "https://<ghe-host>/api/v3"`（`github.pr.poll` 会自动将 `/api/v3` 映射为 `/api/graphql`，也支持通过 `graphql_url` 显式覆盖 GraphQL 端点）。
+- **自托管 GitHub Enterprise Server**：无需在 `config.yaml` 中配置 `httpclient.secrets` 或任何域名/路径白名单；直接传入 `api_base_url: "https://<ghe-host>/api/v3"` 即可（`github.pr.poll` 会自动将 `/api/v3` 映射为 `/api/graphql`，也支持通过 `graphql_url` 显式覆盖 GraphQL 端点）。
 
 ## `github.pr.submit` 入参说明
 

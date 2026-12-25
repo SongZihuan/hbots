@@ -27,15 +27,6 @@ cron:
 httpclient:
   timeout: 30s
   max_response_bytes: 2097152
-  secrets:
-    secret.github_token:
-      hosts:
-        - api.github.com
-      path_prefixes:
-        - /repos
-        - /graphql
-        - /api/v3/repos
-        - /api/graphql
 
 server:
   http:
