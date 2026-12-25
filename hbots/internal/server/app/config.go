@@ -89,15 +89,9 @@ type CronJob struct {
 }
 
 type HTTPConfig struct {
-	Timeout          time.Duration             `koanf:"timeout"`
-	MaxResponseBytes int64                     `koanf:"max_response_bytes"`
-	Secrets          map[string]HTTPSecretRule `koanf:"secrets"`
-	Transport        http.RoundTripper         `koanf:"-"`
-}
-
-type HTTPSecretRule struct {
-	Hosts        []string `koanf:"hosts"`
-	PathPrefixes []string `koanf:"path_prefixes"`
+	Timeout          time.Duration     `koanf:"timeout"`
+	MaxResponseBytes int64             `koanf:"max_response_bytes"`
+	Transport        http.RoundTripper `koanf:"-"`
 }
 
 // DefaultConfig returns assembly defaults. Paths stay relative until Load or New resolves them.

@@ -85,7 +85,7 @@ func (c *Service) do(ctx context.Context, in Request, released map[string]string
 	if err != nil {
 		return nil, err
 	}
-	if err := c.guard(refs, target); err != nil {
+	if err := guardPath(target); err != nil {
 		return nil, err
 	}
 	if err := c.release(ctx, refs, released); err != nil {
@@ -99,7 +99,7 @@ func (c *Service) do(ctx context.Context, in Request, released map[string]string
 	if err != nil {
 		return nil, err
 	}
-	if err := c.guard(refs, parsed); err != nil {
+	if err := guardPath(parsed); err != nil {
 		return nil, err
 	}
 	timeout := c.cfg.Timeout
@@ -114,7 +114,7 @@ func (c *Service) do(ctx context.Context, in Request, released map[string]string
 	}
 	req.Header = header
 	req.Header.Del("Accept-Encoding")
-	res, err := (&stdhttp.Client{Timeout: timeout, Transport: c.roundTripper(), CheckRedirect: c.checkRedirect(refs, in.DisableRedirects)}).Do(req)
+	res, err := (&stdhttp.Client{Timeout: timeout, Transport: c.roundTripper(), CheckRedirect: checkRedirect(in.DisableRedirects)}).Do(req)
 	if err != nil {
 		return nil, err
 	}

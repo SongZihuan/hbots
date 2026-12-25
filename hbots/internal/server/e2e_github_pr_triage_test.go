@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -99,12 +98,6 @@ func TestTemplateGitHubPRTriageStaticValidate(t *testing.T) {
 	if err := host.Validate(home, ""); err != nil {
 		t.Fatalf("host.Validate(templates/github-pr-triage): %v", err)
 	}
-	cfgText := string(cfgBytes)
-	for _, wantPrefix := range []string{"- /repos", "- /graphql", "- /api/v3/repos", "- /api/graphql"} {
-		if !strings.Contains(cfgText, wantPrefix) {
-			t.Fatalf("template config.yaml missing httpclient path prefix %q", wantPrefix)
-		}
-	}
 }
 
 // TestE2EGitHubPRTriageThreeEnds boots a real hbots server (Execution HTTP + /mcp + Ops HTTP),
@@ -115,7 +108,6 @@ func TestE2EGitHubPRTriageThreeEnds(t *testing.T) {
 	const testRepo = "acme/demo-service"
 
 	gh := newMockGitHub(t, testGitHubToken)
-	ghHost := mustHost(t, gh.server.URL)
 
 	execAddr := pickFreeAddr(t)
 	opsAddr := pickFreeAddr(t)
@@ -144,21 +136,12 @@ kernel:
 httpclient:
   timeout: 10s
   max_response_bytes: 2097152
-  secrets:
-    secret.github_token:
-      hosts:
-        - %q
-      path_prefixes:
-        - /repos
-        - /graphql
-        - /api/v3/repos
-        - /api/graphql
 server:
   http:
     addr: %q
     ops_addr: %q
     shutdown_timeout: 2s
-`, ghHost, execAddr, opsAddr)
+`, execAddr, opsAddr)
 	cfgPath := filepath.Join(home, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
@@ -2569,15 +2552,6 @@ func pickFreeAddr(t *testing.T) string {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	return addr
-}
-
-func mustHost(t *testing.T, rawURL string) string {
-	t.Helper()
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return u.Host
 }
 
 func waitHealthz(t *testing.T, base string) {

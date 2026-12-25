@@ -239,9 +239,6 @@ func testConfig(t *testing.T) app.Config {
 		Ticket: app.TicketConfig{DBPath: filepath.Join(dir, "ticket.db")},
 		Notify: app.NotifyConfig{DBPath: filepath.Join(dir, "notify.db")},
 		Cron:   app.CronConfig{DBPath: filepath.Join(dir, "cron.db")},
-		HTTP: app.HTTPConfig{Secrets: map[string]app.HTTPSecretRule{
-			"secret.api_token": {Hosts: []string{"example.com"}},
-		}},
 	}
 }
 

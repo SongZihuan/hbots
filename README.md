@@ -160,7 +160,7 @@ hbots client daemon start && hbots client tui
 - **平级业务子系统**（彼此禁止互相 import，由静态 lint 与 CI 强制隔离）
   - `auth/`：统一 Human / Bot 身份与角色模型、网关验票换签与不可变请求指纹。
   - `secret/`：加密密钥存储与不透明句柄提供器。
-  - `httpclient/`：受控 HTTPS 出站与白名单护栏。
+  - `httpclient/`：HTTPS 出站传输与密钥句柄注入。
   - `notify/`：按主体或角色路由的通知与内置 Inbox。
   - `ticket/`：通用工单状态机与状态变更事件。
   - `cron/`：进程内定时轮询调度。

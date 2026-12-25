@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,12 +31,7 @@ func TestNewServiceAndNewPluginShareClient(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	host := strings.TrimPrefix(srv.URL, "https://")
-	svc, err := httpclient.NewService(httpclient.Config{
-		Secrets: map[string]httpclient.SecretRule{
-			"vault.api_token": {Hosts: []string{host}, PathPrefixes: []string{"/v1"}},
-		},
-	}, mapResolver{"vault.api_token": token})
+	svc, err := httpclient.NewService(httpclient.Config{}, mapResolver{"vault.api_token": token})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}

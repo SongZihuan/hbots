@@ -9,7 +9,7 @@ hbots/ （唯一装配层与宿主二进制：CLI / TUI / REST / MCP）
   ├── 装配并挂载 6 个平级业务子系统（通过 NewService + NewPlugin）
   │     ├── auth/        身份、角色、验票换签与不可变请求指纹
   │     ├── secret/      加密密钥存储与不透明句柄提供器
-  │     ├── httpclient/  受控 HTTPS 出站与白名单护栏
+  │     ├── httpclient/  HTTPS 出站传输与密钥句柄注入
   │     ├── notify/      按主体/角色路由的通知与内置 Inbox
   │     ├── ticket/      通用工单状态机与状态变更事件
   │     └── cron/        进程内定时轮询调度
@@ -57,7 +57,7 @@ contract/ （零业务依赖的统一插件与步骤契约）
 │   └── tests/              # 基于轻量 mock contract.Plugin 的纯内核端到端测试
 ├── auth/                   # 身份、角色、验票换签与不可变请求指纹
 ├── secret/                 # 加密密钥存储与不透明句柄提供器
-├── httpclient/             # 受控 HTTPS 出站与白名单护栏
+├── httpclient/             # HTTPS 出站传输与密钥句柄注入
 ├── notify/                 # 按主体/角色路由的通知与内置 Inbox
 ├── ticket/                 # 通用工单状态机与状态变更事件
 ├── cron/                   # 进程内定时轮询调度

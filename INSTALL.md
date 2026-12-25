@@ -190,7 +190,7 @@ Copy-Item templates\github-pr-triage\config.yaml "$HOME\.hbots\server\config.yam
 Copy-Item templates\github-pr-triage\pipelines\*.star "$HOME\.hbots\server\pipelines\"
 ```
 
-离线校验配置与流水线，重启服务端使新配置（含出站白名单）与流水线生效，并用 `auth.me` 验证客户端登录态：
+离线校验配置与流水线，重启服务端使新配置与流水线生效，并用 `auth.me` 验证客户端登录态：
 
 ```bash
 hbots server validate
