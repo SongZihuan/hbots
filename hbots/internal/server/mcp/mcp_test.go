@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -157,30 +158,98 @@ func TestMissingTokenReturnsWWWAuthenticate(t *testing.T) {
 
 func TestInvalidTokenAndForbiddenWWWAuthenticate(t *testing.T) {
 	const wantInvalid = `Bearer realm="mcp", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp", scope="mcp", error="invalid_token"`
-	hUnauth := New(fakeGate{authErr: botgate.ErrUnauthorized}, WithPublicURL("https://example.com"))
-	r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-	r.Header.Set("Authorization", "Bearer bad-tok")
-	w := httptest.NewRecorder()
-	hUnauth.ServeHTTP(w, r)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", w.Code)
-	}
-	if got := w.Header().Get("WWW-Authenticate"); got != wantInvalid {
-		t.Fatalf("WWW-Authenticate = %q, want %q", got, wantInvalid)
+	tests := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantWWW  string
+	}{
+		{
+			name:     "ErrUnauthorized",
+			err:      botgate.ErrUnauthorized,
+			wantCode: http.StatusUnauthorized,
+			wantWWW:  wantInvalid,
+		},
+		{
+			name:     "ErrGuardDenied unauthorized",
+			err:      fmt.Errorf("%w: stage %q: unauthorized", botgate.ErrGuardDenied, "guard"),
+			wantCode: http.StatusUnauthorized,
+			wantWWW:  wantInvalid,
+		},
+		{
+			name:     "ErrGuardDenied token is required",
+			err:      fmt.Errorf("%w: stage %q: token is required", botgate.ErrGuardDenied, "guard"),
+			wantCode: http.StatusUnauthorized,
+			wantWWW:  wantInvalid,
+		},
+		{
+			name:     "ErrGuardDenied wrapping ErrUnauthorized",
+			err:      fmt.Errorf("%w: %w", botgate.ErrGuardDenied, botgate.ErrUnauthorized),
+			wantCode: http.StatusUnauthorized,
+			wantWWW:  wantInvalid,
+		},
+		{
+			name:     "ErrForbidden",
+			err:      botgate.ErrForbidden,
+			wantCode: http.StatusForbidden,
+			wantWWW:  "",
+		},
+		{
+			name:     "bare ErrGuardDenied",
+			err:      botgate.ErrGuardDenied,
+			wantCode: http.StatusForbidden,
+			wantWWW:  "",
+		},
+		{
+			name:     "ErrGuardDenied lacks role",
+			err:      fmt.Errorf("%w: stage %q: identity %q lacks role %q", botgate.ErrGuardDenied, "guard", "usr_1", "admin"),
+			wantCode: http.StatusForbidden,
+			wantWWW:  "",
+		},
+		{
+			name:     "ErrGuardDenied not in allowed list",
+			err:      fmt.Errorf("%w: stage %q: identity %q is not in allowed list", botgate.ErrGuardDenied, "guard", "usr_1"),
+			wantCode: http.StatusForbidden,
+			wantWWW:  "",
+		},
+		{
+			name:     "ErrGuardDenied lacks role with unauthorized identity",
+			err:      fmt.Errorf("%w: stage %q: identity %q lacks role %q", botgate.ErrGuardDenied, "guard", "unauthorized", "admin"),
+			wantCode: http.StatusForbidden,
+			wantWWW:  "",
+		},
+		{
+			name:     "ErrNotFound",
+			err:      fmt.Errorf("%w: pipeline %q", botgate.ErrNotFound, "auth.me"),
+			wantCode: http.StatusUnauthorized,
+			wantWWW:  "",
+		},
+		{
+			name:     "internal error",
+			err:      errors.New("internal store error"),
+			wantCode: http.StatusUnauthorized,
+			wantWWW:  "",
+		},
 	}
 
-	for _, errVal := range []error{botgate.ErrForbidden, botgate.ErrGuardDenied} {
-		hDeny := New(fakeGate{authErr: errVal}, WithPublicURL("https://example.com"))
-		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-		req.Header.Set("Authorization", "Bearer tok")
-		rec := httptest.NewRecorder()
-		hDeny.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("%v status = %d, want 403", errVal, rec.Code)
-		}
-		if got := rec.Header().Get("WWW-Authenticate"); got != "" {
-			t.Fatalf("%v WWW-Authenticate = %q, want empty", errVal, got)
-		}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New(fakeGate{authErr: tc.err}, WithPublicURL("https://example.com"))
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+			req.Header.Set("Authorization", "Bearer tok")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			gotWWW := rec.Header().Get("WWW-Authenticate")
+			if gotWWW != tc.wantWWW {
+				t.Fatalf("WWW-Authenticate = %q, want %q", gotWWW, tc.wantWWW)
+			}
+			if tc.wantWWW == "" && strings.Contains(gotWWW, "invalid_token") {
+				t.Fatalf("unexpected invalid_token in WWW-Authenticate: %q", gotWWW)
+			}
+		})
 	}
 }
 
