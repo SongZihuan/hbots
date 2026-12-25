@@ -117,7 +117,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
 	}
-	assertSecurityHeaders(t, wGet, "https://client.example.com")
+	assertSecurityHeaders(t, wGet, "https:")
 	body := wGet.Body.String()
 	if strings.Contains(body, `<script>alert("x")</script>`) || strings.Contains(body, `st"><script>`) {
 		t.Fatalf("unescaped HTML detected in body: %s", body)
@@ -215,7 +215,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	if wBad.Code != http.StatusBadRequest || wBad.Header().Get("Location") != "" {
 		t.Fatalf("invalid grant = %d Location=%q", wBad.Code, wBad.Header().Get("Location"))
 	}
-	assertSecurityHeaders(t, wBad, "https://client.example.com")
+	assertSecurityHeaders(t, wBad, "https:")
 	if !strings.Contains(wBad.Body.String(), `value="`+csrfVal+`"`) || !strings.Contains(wBad.Body.String(), `value="`+validTestChallenge+`"`) || !strings.Contains(wBad.Body.String(), "授权码无效") {
 		t.Fatalf("expected preserved context and error message, got: %s", wBad.Body.String())
 	}
@@ -432,17 +432,19 @@ func TestAuthorizeCSPFormAction(t *testing.T) {
 		redirectURI string
 		wantSource  string
 	}{
-		{"https_origin", "https://client.example.com/cb", "https://client.example.com"},
-		{"https_with_port_and_query", "https://client.example.com:8443/cb?x=1", "https://client.example.com:8443"},
-		{"https_ipv6_loopback", "https://[::1]:8443/cb", "https://[::1]:8443"},
-		{"http_loopback_ipv4", "http://127.0.0.1:8080/cb", "http://127.0.0.1:*"},
-		{"http_loopback_localhost", "http://localhost:3000/cb", "http://localhost:*"},
-		{"http_loopback_ipv6", "http://[::1]:9090/cb", "http://[::1]:*"},
+		{"https_origin", "https://client.example.com/cb", "https:"},
+		{"https_with_port_and_query", "https://client.example.com:8443/cb?x=1", "https:"},
+		{"https_query_with_comma", "https://client.example.com/cb?tags=a,b", "https:"},
+		{"https_query_with_semicolon", "https://client.example.com/cb?a=1;b=2", "https:"},
+		{"https_underscore_host", "https://my_app.internal.example/cb", "https:"},
+		{"https_trailing_dot_host", "https://client.example.com./cb", "https:"},
+		{"https_idn_host", "https://例え.example.com/cb", "https:"},
+		{"https_ipv6_loopback", "https://[::1]:8443/cb", "https:"},
+		{"http_loopback_ipv4", "http://127.0.0.1:8080/cb", "http:"},
+		{"http_loopback_localhost", "http://localhost:3000/cb", "http:"},
+		{"http_loopback_ipv6", "http://[::1]:9090/cb", "http:"},
 		{"reverse_scheme", "com.example.app://callback", "com.example.app:"},
 		{"reverse_scheme_uppercase_single_slash", "COM.Example.App-1:/cb", "com.example.app-1:"},
-		{"malicious_semicolon_host", "https://client.example.com;script-src/cb", ""},
-		{"malicious_semicolon_query", "https://client.example.com/cb?a=1;b=2", ""},
-		{"malicious_quote_host", "https://client.example.com'unsafe-inline'/cb", ""},
 	}
 	for _, tc := range e2eCases {
 		t.Run("e2e_"+tc.name, func(t *testing.T) {
@@ -466,25 +468,34 @@ func TestAuthorizeCSPFormAction(t *testing.T) {
 		})
 	}
 
-	maliciousInputs := []string{
+	invalidInputs := []string{
 		"",
 		"https://evil.com;script-src 'unsafe-inline'/cb",
-		"https://evil.com;default-src*/cb",
-		"https://evil.com'unsafe-inline'/cb",
-		`https://evil.com"x"/cb`,
 		"https://evil.com evil2.com/cb",
-		"https://evil.com,evil2.com/cb",
-		"https://*.example.com/cb",
-		"https://example.com:99999/cb",
-		"https://example.com:/cb",
-		"https://[fe80::1%25en0]/cb",
+		"https://evil.com/cb\r\nX-Injected: 1",
 		"com.example;evil://cb",
+		"com.example'evil://cb",
+		"myapp://cb",
 		"http://example.com/cb",
 		"javascript:alert(1)",
 	}
-	for _, raw := range maliciousInputs {
+	for _, raw := range invalidInputs {
 		if got := buildAuthorizeCSP(raw); got != authorizeCSPBase {
 			t.Errorf("buildAuthorizeCSP(%q) = %q, want %q", raw, got, authorizeCSPBase)
+		}
+	}
+
+	specialCharHTTPS := []string{
+		"https://evil.com;default-src*/cb",
+		"https://evil.com'unsafe-inline'/cb",
+		`https://evil.com"x"/cb`,
+		"https://evil.com,evil2.com/cb",
+		"https://client.example.com/cb?a=1;b=2,c=3",
+	}
+	wantHTTPS := authorizeCSPBase + " https:"
+	for _, raw := range specialCharHTTPS {
+		if got := buildAuthorizeCSP(raw); got != wantHTTPS {
+			t.Errorf("buildAuthorizeCSP(%q) = %q, want %q", raw, got, wantHTTPS)
 		}
 	}
 }
@@ -496,9 +507,9 @@ func TestAuthorizeLoopbackRedirectPortMatching(t *testing.T) {
 		requested  string
 		wantSource string
 	}{
-		{"ipv4_diff_port", "http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb", "http://127.0.0.1:*"},
-		{"localhost_no_port_to_port_with_query", "http://localhost/cb?k=v", "http://localhost:43210/cb?k=v", "http://localhost:*"},
-		{"ipv6_diff_port", "http://[::1]:8080/cb", "http://[::1]:43210/cb", "http://[::1]:*"},
+		{"ipv4_diff_port", "http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb", "http:"},
+		{"localhost_no_port_to_port_with_query", "http://localhost/cb?k=v", "http://localhost:43210/cb?k=v", "http:"},
+		{"ipv6_diff_port", "http://[::1]:8080/cb", "http://[::1]:43210/cb", "http:"},
 	}
 	for _, tc := range posCases {
 		t.Run("pos_"+tc.name, func(t *testing.T) {
