@@ -72,14 +72,19 @@ func extractCSRF(t *testing.T, w *httptest.ResponseRecorder) (*http.Cookie, stri
 	return cookie, m[1]
 }
 
-func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder, wantFormActionSource string) {
+func assertSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
-	wantCSP := authorizeCSPBase
-	if wantFormActionSource != "" {
-		wantCSP += " " + wantFormActionSource
+	gotCSP := w.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"default-src 'none'", "style-src 'unsafe-inline'", "frame-ancestors 'none'"} {
+		if !strings.Contains(gotCSP, want) {
+			t.Fatalf("CSP %q missing %q", gotCSP, want)
+		}
 	}
-	if got := w.Header().Get("Content-Security-Policy"); got != wantCSP {
-		t.Fatalf("CSP = %q, want %q", got, wantCSP)
+	if strings.Contains(gotCSP, "form-action") {
+		t.Fatalf("CSP %q must not contain form-action", gotCSP)
+	}
+	if gotCSP != authorizeCSP {
+		t.Fatalf("CSP = %q, want %q", gotCSP, authorizeCSP)
 	}
 	if got := w.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
@@ -104,7 +109,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
 	}
-	assertSecurityHeaders(t, wGet, "https:")
+	assertSecurityHeaders(t, wGet)
 	body := wGet.Body.String()
 	if strings.Contains(body, `<script>alert("x")</script>`) || strings.Contains(body, `st"><script>`) {
 		t.Fatalf("unescaped HTML detected in body: %s", body)
@@ -177,7 +182,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	if wBad.Code != http.StatusBadRequest || wBad.Header().Get("Location") != "" {
 		t.Fatalf("invalid grant = %d Location=%q", wBad.Code, wBad.Header().Get("Location"))
 	}
-	assertSecurityHeaders(t, wBad, "https:")
+	assertSecurityHeaders(t, wBad)
 	if !strings.Contains(wBad.Body.String(), "授权码无效") {
 		t.Fatalf("expected invalid grant message, got: %s", wBad.Body.String())
 	}
@@ -344,13 +349,13 @@ func TestAuthorizeWithCIMDClientAndHTTPCookie(t *testing.T) {
 	}
 }
 
-func TestAuthorizeCSPFormActionAndLoopbackMatching(t *testing.T) {
+func TestAuthorizeCSPAndLoopbackMatching(t *testing.T) {
 	for _, tc := range []struct {
-		name, redirectURI, wantSource string
+		name, redirectURI string
 	}{
-		{"https_origin", "https://client.example.com/cb", "https:"},
-		{"http_loopback_ipv4", "http://127.0.0.1:8080/cb", "http:"},
-		{"reverse_scheme", "com.example.app://callback", "com.example.app:"},
+		{"https_origin", "https://client.example.com/cb"},
+		{"http_loopback_ipv4", "http://127.0.0.1:8080/cb"},
+		{"reverse_scheme", "com.example.app://callback"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux, _, client, _ := registerClientForAuthorize(t, "CSP", []string{tc.redirectURI})
@@ -359,13 +364,8 @@ func TestAuthorizeCSPFormActionAndLoopbackMatching(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("GET status = %d", w.Code)
 			}
-			assertSecurityHeaders(t, w, tc.wantSource)
+			assertSecurityHeaders(t, w)
 		})
-	}
-	for _, raw := range []string{"", "https://evil.com;script-src 'unsafe-inline'/cb", "myapp://cb", "http://example.com/cb", "javascript:alert(1)"} {
-		if got := buildAuthorizeCSP(raw); got != authorizeCSPBase {
-			t.Errorf("buildAuthorizeCSP(%q) = %q, want %q", raw, got, authorizeCSPBase)
-		}
 	}
 
 	mux, _, client, _ := registerClientForAuthorize(t, "Loopback", []string{"http://127.0.0.1:8080/cb"})
@@ -374,5 +374,5 @@ func TestAuthorizeCSPFormActionAndLoopbackMatching(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("dynamic loopback port GET = %d body=%s", w.Code, w.Body.String())
 	}
-	assertSecurityHeaders(t, w, "http:")
+	assertSecurityHeaders(t, w)
 }

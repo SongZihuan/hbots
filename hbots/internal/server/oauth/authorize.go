@@ -18,7 +18,7 @@ const (
 	AuthorizePath         = "/oauth/authorize"
 	csrfCookieName        = "hbots_oauth_csrf"
 	maxAuthorizeBodyBytes = 16 << 10
-	authorizeCSPBase      = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+	authorizeCSP          = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
 )
 
 type authorizeParams struct {
@@ -212,37 +212,9 @@ func renderAuthorizePage(w http.ResponseWriter, status int, c auth.OAuthClient, 
 		label = c.ClientID
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", buildAuthorizeCSP(p.RedirectURI))
+	w.Header().Set("Content-Security-Policy", authorizeCSP)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
 	_ = authorizeTmpl.Execute(w, authorizePageData{authorizeParams: p, ClientLabel: label, CSRFToken: csrf, Error: errMsg})
-}
-
-func buildAuthorizeCSP(redirectURI string) string {
-	if src, ok := cspFormActionSource(redirectURI); ok {
-		return authorizeCSPBase + " " + src
-	}
-	return authorizeCSPBase
-}
-
-func cspFormActionSource(redirectURI string) (string, bool) {
-	if auth.ValidateOAuthRedirectURI(redirectURI) != nil {
-		return "", false
-	}
-	u, err := url.Parse(redirectURI)
-	if err != nil {
-		return "", false
-	}
-	switch scheme := strings.ToLower(u.Scheme); scheme {
-	case "https":
-		return "https:", true
-	case "http":
-		return "http:", true
-	default:
-		if !auth.IsReverseDomainScheme(scheme) {
-			return "", false
-		}
-		return scheme + ":", true
-	}
 }
