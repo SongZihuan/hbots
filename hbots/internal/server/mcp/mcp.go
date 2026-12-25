@@ -84,13 +84,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[string]string) {
 	if _, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets}); err != nil {
-		status := 401
-		if errors.Is(err, botgate.ErrForbidden) || errors.Is(err, botgate.ErrGuardDenied) {
-			status = 403
-		} else {
+		switch {
+		case isInvalidCredentialError(err):
 			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
+			httpError(w, http.StatusUnauthorized, err.Error())
+		case errors.Is(err, botgate.ErrForbidden), errors.Is(err, botgate.ErrGuardDenied):
+			httpError(w, http.StatusForbidden, err.Error())
+		default:
+			httpError(w, http.StatusUnauthorized, err.Error())
 		}
-		httpError(w, status, err.Error())
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -278,6 +280,26 @@ func writeRPC(w http.ResponseWriter, r *http.Request, payload map[string]any) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(append(raw, '\n'))
+}
+
+func isInvalidCredentialError(err error) bool {
+	if errors.Is(err, botgate.ErrUnauthorized) {
+		return true
+	}
+	if !errors.Is(err, botgate.ErrGuardDenied) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "lacks role") || strings.Contains(lower, "not in allowed list") {
+		return false
+	}
+	for _, seg := range strings.Split(lower, ":") {
+		switch strings.TrimSpace(seg) {
+		case "unauthorized", "token is required":
+			return true
+		}
+	}
+	return false
 }
 
 func httpError(w http.ResponseWriter, status int, msg string) {

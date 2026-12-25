@@ -38,7 +38,7 @@ func TestMCPAndRESTCoexist(t *testing.T) {
 		t.Fatalf("unauth initialize: %d %s", unauth.status, unauth.body)
 	}
 	bad := postMCP(t, base, "not-a-real-token", "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
-	if bad.status != http.StatusUnauthorized && bad.status != http.StatusForbidden {
+	if bad.status != http.StatusUnauthorized {
 		t.Fatalf("invalid token initialize: %d %s", bad.status, bad.body)
 	}
 
@@ -396,6 +396,36 @@ func TestOAuthMetadataAndMCPChallenge(t *testing.T) {
 	wantWWW := `Bearer realm="mcp", resource_metadata="` + publicURL + `/.well-known/oauth-protected-resource/mcp", scope="mcp"`
 	if unauthResp.StatusCode != http.StatusUnauthorized || unauthResp.Header.Get("WWW-Authenticate") != wantWWW {
 		t.Fatalf("unauth /mcp = %d WWW-Authenticate=%q, want %q", unauthResp.StatusCode, unauthResp.Header.Get("WWW-Authenticate"), wantWWW)
+	}
+	if strings.Contains(unauthResp.Header.Get("WWW-Authenticate"), "invalid_token") {
+		t.Fatalf("missing token WWW-Authenticate must not contain invalid_token: %q", unauthResp.Header.Get("WWW-Authenticate"))
+	}
+
+	// Verify invalid Bearer returns 401 with error="invalid_token" against the live gateway.
+	badReq, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	badReq.Header.Set("Authorization", "Bearer not-a-real-token")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badBody, _ := io.ReadAll(badResp.Body)
+	_ = badResp.Body.Close()
+	wantInvalidWWW := wantWWW + `, error="invalid_token"`
+	if badResp.StatusCode != http.StatusUnauthorized || badResp.Header.Get("WWW-Authenticate") != wantInvalidWWW {
+		t.Fatalf("invalid token /mcp = %d WWW-Authenticate=%q body=%s, want 401 %q", badResp.StatusCode, badResp.Header.Get("WWW-Authenticate"), badBody, wantInvalidWWW)
+	}
+
+	// Verify valid Bearer still succeeds against the live gateway.
+	validReq, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	validReq.Header.Set("Authorization", "Bearer "+adminToken)
+	validResp, err := http.DefaultClient.Do(validReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validBody, _ := io.ReadAll(validResp.Body)
+	_ = validResp.Body.Close()
+	if validResp.StatusCode != http.StatusOK || validResp.Header.Get("MCP-Session-Id") == "" {
+		t.Fatalf("valid Bearer initialize = %d session=%q body=%s", validResp.StatusCode, validResp.Header.Get("MCP-Session-Id"), validBody)
 	}
 
 	// Verify ?token= backward compatibility against the live gateway.
