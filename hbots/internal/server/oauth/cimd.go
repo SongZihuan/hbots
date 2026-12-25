@@ -100,6 +100,12 @@ func (s *ClientStore) resolveCIMDClient(ctx context.Context, clientID string) (C
 	if m := strings.TrimSpace(doc.TokenEndpointAuthMethod); m != "" && m != "none" {
 		return Client{}, errors.New("CIMD 仅支持 token_endpoint_auth_method=none")
 	}
+	if doc.GrantTypes != nil && !slices.Contains(doc.GrantTypes, "authorization_code") {
+		return Client{}, errors.New("CIMD grant_types 必须包含 authorization_code")
+	}
+	if doc.ResponseTypes != nil && !slices.Contains(doc.ResponseTypes, "code") {
+		return Client{}, errors.New("CIMD response_types 必须包含 code")
+	}
 	name := strings.TrimSpace(doc.ClientName)
 	if utf8.RuneCountInString(name) > 256 {
 		return Client{}, errors.New("CIMD client_name 长度超过限制")

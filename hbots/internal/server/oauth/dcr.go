@@ -82,6 +82,15 @@ func ValidateRedirectURIs(uris []string) error {
 	return nil
 }
 
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
 func ValidateRedirectURI(raw string) error {
 	if raw == "" || strings.TrimSpace(raw) != raw || strings.Contains(raw, "#") || strings.ContainsFunc(raw, func(r rune) bool { return r <= 0x20 || r == 0x7f }) {
 		return errors.New("无效的 redirect_uri")
@@ -96,8 +105,7 @@ func ValidateRedirectURI(raw string) error {
 			return errors.New("https redirect_uri 必须包含主机名")
 		}
 	case "http":
-		h := strings.ToLower(u.Hostname())
-		if u.Host == "" || (h != "127.0.0.1" && h != "localhost" && h != "::1") {
+		if u.Host == "" || !isLoopbackHost(u.Hostname()) {
 			return errors.New("仅允许回环地址使用明文 http redirect_uri")
 		}
 	default:

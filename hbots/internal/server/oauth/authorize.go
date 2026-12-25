@@ -7,6 +7,7 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ const (
 	AuthorizePath         = "/oauth/authorize"
 	csrfCookieName        = "hbots_oauth_csrf"
 	maxAuthorizeBodyBytes = 16 << 10
-	authorizeCSP          = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+	authorizeCSPBase      = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
 )
 
 type authorizeParams struct {
@@ -134,7 +135,7 @@ func validateAuthorizeRequest(w http.ResponseWriter, r *http.Request, store *Cli
 		http.Error(w, "无效的 client_id", http.StatusBadRequest)
 		return Client{}, authorizeParams{}, false
 	}
-	if !slices.Contains(client.RedirectURIs, p.RedirectURI) || ValidateRedirectURI(p.RedirectURI) != nil {
+	if ValidateRedirectURI(p.RedirectURI) != nil || !matchRedirectURI(client.RedirectURIs, p.RedirectURI) {
 		http.Error(w, "redirect_uri 与客户端登记不匹配", http.StatusBadRequest)
 		return Client{}, authorizeParams{}, false
 	}
@@ -201,9 +202,171 @@ func renderAuthorizePage(w http.ResponseWriter, status int, c Client, p authoriz
 		label = c.ClientID
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", authorizeCSP)
+	w.Header().Set("Content-Security-Policy", buildAuthorizeCSP(p.RedirectURI))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
 	_ = authorizeTmpl.Execute(w, authorizePageData{authorizeParams: p, ClientLabel: label, CSRFToken: csrf, Error: errMsg})
+}
+
+func matchRedirectURI(registeredURIs []string, requested string) bool {
+	if slices.Contains(registeredURIs, requested) {
+		return true
+	}
+	if strings.Contains(requested, "#") {
+		return false
+	}
+	reqU, err := url.Parse(requested)
+	if err != nil || !isLoopbackHTTPRedirect(reqU) {
+		return false
+	}
+	for _, reg := range registeredURIs {
+		if strings.Contains(reg, "#") {
+			continue
+		}
+		regU, err := url.Parse(reg)
+		if err != nil || !isLoopbackHTTPRedirect(regU) {
+			continue
+		}
+		if regU.Scheme == reqU.Scheme && regU.Hostname() == reqU.Hostname() &&
+			regU.Path == reqU.Path && regU.RawPath == reqU.RawPath &&
+			regU.RawQuery == reqU.RawQuery && regU.ForceQuery == reqU.ForceQuery {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoopbackHTTPRedirect(u *url.URL) bool {
+	if u == nil || strings.ToLower(u.Scheme) != "http" || u.Opaque != "" || u.User != nil || u.Host == "" || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" && !isValidPort(port) {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
+}
+
+func isValidPort(port string) bool {
+	if port == "" || len(port) > 5 || port[0] == '0' {
+		return false
+	}
+	n := 0
+	for i := range len(port) {
+		b := port[i]
+		if b < '0' || b > '9' {
+			return false
+		}
+		n = n*10 + int(b-'0')
+	}
+	return n >= 1 && n <= 65535
+}
+
+func buildAuthorizeCSP(redirectURI string) string {
+	if src, ok := cspFormActionSource(redirectURI); ok {
+		return authorizeCSPBase + " " + src
+	}
+	return authorizeCSPBase
+}
+
+func cspFormActionSource(redirectURI string) (string, bool) {
+	if redirectURI == "" || ValidateRedirectURI(redirectURI) != nil {
+		return "", false
+	}
+	if strings.ContainsAny(redirectURI, ";'\",") || strings.ContainsFunc(redirectURI, func(r rune) bool { return r <= 0x20 || r == 0x7f }) {
+		return "", false
+	}
+	u, err := url.Parse(redirectURI)
+	if err != nil || u.Scheme == "" || u.Opaque != "" || u.User != nil {
+		return "", false
+	}
+	switch scheme := strings.ToLower(u.Scheme); scheme {
+	case "https":
+		if u.Host == "" || strings.HasSuffix(u.Host, ":") {
+			return "", false
+		}
+		port := u.Port()
+		if port != "" && !isValidPort(port) {
+			return "", false
+		}
+		formattedHost, ok := formatValidCSPHost(strings.ToLower(u.Hostname()))
+		if !ok {
+			return "", false
+		}
+		if port != "" {
+			return "https://" + formattedHost + ":" + port, true
+		}
+		return "https://" + formattedHost, true
+	case "http":
+		if u.Host == "" || strings.HasSuffix(u.Host, ":") {
+			return "", false
+		}
+		if port := u.Port(); port != "" && !isValidPort(port) {
+			return "", false
+		}
+		switch strings.ToLower(u.Hostname()) {
+		case "127.0.0.1":
+			return "http://127.0.0.1:*", true
+		case "localhost":
+			return "http://localhost:*", true
+		case "::1":
+			return "http://[::1]:*", true
+		default:
+			return "", false
+		}
+	default:
+		if !reverseSchemeRE.MatchString(scheme) || (u.Host == "" && u.Path == "") {
+			return "", false
+		}
+		return scheme + ":", true
+	}
+}
+
+func formatValidCSPHost(host string) (string, bool) {
+	if host == "" {
+		return "", false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return "", false
+		}
+		if ip.Is6() {
+			for i := range len(host) {
+				b := host[i]
+				if (b < '0' || b > '9') && (b < 'a' || b > 'f') && b != ':' && b != '.' {
+					return "", false
+				}
+			}
+			return "[" + host + "]", true
+		}
+		for i := range len(host) {
+			b := host[i]
+			if (b < '0' || b > '9') && b != '.' {
+				return "", false
+			}
+		}
+		return host, true
+	}
+	if !isValidCSPHostname(host) {
+		return "", false
+	}
+	return host, true
+}
+
+func isValidCSPHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			b := label[i]
+			if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
