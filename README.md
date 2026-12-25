@@ -55,7 +55,11 @@ flowchart LR
 下面以内置的 **`github-pr-triage` 标杆模板** 作为第一课，带你用 5 分钟走通「Bot 提交 → 网关零密钥轮询 → 人类 TUI 审批 → 带外执行」闭环；跑通后你可以用同样的 Starlark 方式编排任意自己的流水线。
 
 > [!TIP]
-> 不想手动敲命令？直接复制 [INSTALL.md](./INSTALL.md) 开篇的「AI 辅助安装提示词」给你的编码 Agent，它会按你的系统一步步引导安装。涉及真实 Token 与密钥的命令仍必须由你本人在终端输入。
+> **不想手动敲命令？** 直接把下面这句话复制给你的 AI 编程助手（如 Claude Code、Codex、Cursor 等），它会读取 [INSTALL.md](./INSTALL.md) 一步步带你装好：
+>
+> ```text
+> 请阅读 https://raw.githubusercontent.com/SongZihuan/hbots/main/INSTALL.md，按我的系统一步步帮我安装并初始化 hbots；涉及真实密钥或 Token 时不要向我索取，交由我本人在终端输入。
+> ```
 
 ### 1. 安装 `hbots`
 
@@ -81,15 +85,18 @@ hbots version
 
 ### 2. 初始化服务端并加载示例模板
 
-以下复制命令在仓库根目录执行，加载内置的 `templates/github-pr-triage/` 样板配置与流水线（Windows 复制命令见 [INSTALL.md](./INSTALL.md)）：
+一键安装后本地不含 `templates/` 目录（免源码内置模板能力正在 [Issue #126](https://github.com/SongZihuan/hbots/issues/126) 中追踪），先浅克隆仓库获取 `templates/github-pr-triage/`：
 
 ```bash
+git clone --depth 1 https://github.com/SongZihuan/hbots.git && cd hbots
 hbots server init
 cp templates/github-pr-triage/config.yaml ~/.hbots/server/config.yaml
 cp templates/github-pr-triage/pipelines/*.star ~/.hbots/server/pipelines/
 hbots server validate
 hbots server start
 ```
+
+如果只需要先启动无外部依赖的空白服务端，跳过克隆与复制模板，直接运行 `hbots server init && hbots server validate && hbots server start`（Windows 命令与分步说明见 [INSTALL.md](./INSTALL.md)）。
 
 ### 3. 管理员配对、托管密钥与创建账号
 
