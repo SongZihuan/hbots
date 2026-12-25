@@ -126,3 +126,18 @@
 - **BotDrive**: 简单的文件服务器，提供文件上传、下载与访问边界控制。
 - **BotDevs**: 简单的 Docker 管理服务，提供独立 Docker 容器的按配额申请、释放与运行。
 - **BotCalendar**: 简单的日历服务，提供任务排期、观察期等待与提醒唤醒。
+
+## 许可证（License）
+
+本项目按 MIT 与 Apache-2.0 双许可发布，使用者可任选其一；外部贡献默认同样按该双许可发布，无需额外签署 CLA。
+
+Licensed under either of:
+
+* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
+* MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
