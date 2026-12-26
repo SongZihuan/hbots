@@ -114,7 +114,19 @@ func newOpsCmd() *cobra.Command {
 		return nil
 	})}
 
-	cmd.AddCommand(pair, status, newOpsUserCmd(f), newOpsOAuthCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f), newOpsWebhookCmd(f))
+	cmd.AddCommand(pair, status, newOpsAuthCmd(f), newOpsSecretCmd(f), newOpsPipelineCmd(f), newOpsNotifyCmd(f))
+	return cmd
+}
+
+func newOpsAuthCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "auth", Short: "远程管理身份认证（用户、Token 与 OAuth 会话）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	cmd.AddCommand(newOpsUserCmd(f), newOpsOAuthCmd(f))
+	return cmd
+}
+
+func newOpsNotifyCmd(f *opsFlags) *cobra.Command {
+	cmd := &cobra.Command{Use: "notify", Short: "远程管理通知与出站 Webhook", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
+	cmd.AddCommand(newOpsWebhookCmd(f))
 	return cmd
 }
 

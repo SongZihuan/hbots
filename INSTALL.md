@@ -143,7 +143,7 @@ hbots ops status
 审批人需要一个带 `admin` 角色的用户 Token，可以直接为上一步配对得到的管理员签发：
 
 ```bash
-hbots ops user issue-token <admin_user_id>
+hbots ops auth user issue-token <admin_user_id>
 ```
 
 然后登录客户端（Token 从终端交互输入或 stdin 读取；`client login` 不接受位置参数）并验证连通性：
@@ -244,9 +244,9 @@ op read "op://<保险库>/<条目>/<字段>" | hbots ops secret set github_token
 ### 3. 创建 Bot 账号并签发 MCP Token
 
 ```bash
-hbots ops user create --name ci-bot --role bot
-hbots ops user list
-hbots ops user issue-token <bot_user_id>
+hbots ops auth user create --name ci-bot --role bot
+hbots ops auth user list
+hbots ops auth user issue-token <bot_user_id>
 ```
 
 `issue-token` 输出的明文 Token 只显示一次，请本人妥善保存，并配置到 Bot 的 MCP 客户端（接入方式见 [SKILL.md](./SKILL.md)）。
@@ -352,21 +352,21 @@ hbots ops pipeline push ./github-pr-triage/*.star
 
 ```bash
 # Standard Webhooks 签名：密钥须为 whsec_... 或标准 base64
-printf '%s' "$WEBHOOK_SECRET" | hbots ops webhook set \
+printf '%s' "$WEBHOOK_SECRET" | hbots ops notify webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --secret-stdin
 
 # 静态认证头（如 Bearer Token / X-Webhook-Secret）：改用 --header 传入
-hbots ops webhook set \
+hbots ops notify webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --header "Authorization=Bearer <token>"
 
 # 也可使用 --secret-file <path> 或 --disabled
-hbots ops webhook list
-hbots ops webhook test <webhook_id>
-hbots ops webhook delete <webhook_id>
+hbots ops notify webhook list
+hbots ops notify webhook test <webhook_id>
+hbots ops notify webhook delete <webhook_id>
 ```
 
 服务端会加密保存请求头（包括自定义认证头）。更新已有 Webhook 时传入 `--id <webhook_id>`；未传 `--header` 会保留原请求头，未传 `--disabled` 会保留原启用状态，传入 `--clear-secret` 可清除已保存的签名密钥。`list` 与 `set` 输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
@@ -386,11 +386,11 @@ hbots ops webhook delete <webhook_id>
        public_url: "https://hbots.example.com"
    ```
    未配置时，服务端仅在来自回环地址的请求上采信 `X-Forwarded-Proto` / `X-Forwarded-Host`。
-2. 确保目标用户已存在（例如通过 `hbots ops user create --name alice --role bot` 创建，或直接使用已有账号），在管理员客户端通过 `hbots ops` 远程签发一次性授权码：
+2. 确保目标用户已存在（例如通过 `hbots ops auth user create --name alice --role bot` 创建，或直接使用已有账号），在管理员客户端通过 `hbots ops` 远程签发一次性授权码：
    ```bash
-   hbots ops oauth grant <user_id_or_name>
+   hbots ops auth oauth grant <user_id_or_name>
    ```
-   也可通过 `hbots ops oauth list-sessions <user_id>` 与 `hbots ops oauth revoke-session <user_id> <family_id>` 查看或吊销用户的活跃 OAuth 会话。
+   也可通过 `hbots ops auth oauth list-sessions <user_id>` 与 `hbots ops auth oauth revoke-session <user_id> <family_id>` 查看或吊销用户的活跃 OAuth 会话。
 3. MCP 客户端发现 `/.well-known/oauth-protected-resource/mcp` 与 `/.well-known/oauth-authorization-server` 后打开浏览器访问 `https://hbots.example.com/oauth/authorize`，输入上一步的一次性授权码并点击「确认授权」。
 4. 客户端通过 `POST /oauth/token` 换取 1 小时 Access Token 与 30 天 Refresh Token（支持轮换与重用整族吊销），可用 `POST /oauth/revoke` 主动吊销。冻结用户后，其 OAuth Access Token 在 `/mcp` 等执行面立即失效。
 

@@ -43,11 +43,11 @@ hbots ops pair --ops-url http://127.0.0.1:8080 <pairing_code>
 hbots ops status
 
 # 远程用户与 Token 管理
-hbots ops user create --name bot --role bot
-hbots ops user list
-hbots ops user issue-token <user_id>
-hbots ops user list-tokens <user_id>
-hbots ops user revoke-token <user_id> <token_id>
+hbots ops auth user create --name bot --role bot
+hbots ops auth user list
+hbots ops auth user issue-token <user_id>
+hbots ops auth user list-tokens <user_id>
+hbots ops auth user revoke-token <user_id> <token_id>
 
 # 远程密钥管理（客户端公钥密封上传，输出不含明文）
 printf '%s' "$API_TOKEN" | hbots ops secret set api_token

@@ -18,7 +18,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 | 传输 | Streamable HTTP，JSON-RPC 2.0；`Accept` 仅含 `text/event-stream` 时以 SSE 单事件返回，否则返回 JSON |
 | 协议版本 | `2025-11-25` |
 
-`<bot_token>` 由管理员用 `hbots ops user create --name <名称> --role bot` 与 `hbots ops user issue-token <user_id>` 签发，明文只显示一次。Bot 应把它放进自己的密钥存储，不要写入日志、提示词或代码库。
+`<bot_token>` 由管理员用 `hbots ops auth user create --name <名称> --role bot` 与 `hbots ops auth user issue-token <user_id>` 签发，明文只显示一次。Bot 应把它放进自己的密钥存储，不要写入日志、提示词或代码库。
 
 通用 MCP 客户端配置示意（字段名因客户端而异）：
 
@@ -34,7 +34,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 支持 OAuth 2.1 的 MCP 客户端也可直接连接 `https://hbots.example.com/mcp`，通过标准自动发现与浏览器授权接入（与静态 Bearer / `?token=` 并存）：
 
 1. 服务端前需部署 HTTPS 反向代理，并可在服务端 `config.yaml` 中设置 `server.http.public_url: "https://hbots.example.com"` 固定对外来源。
-2. 管理员通过 `hbots ops oauth grant <user_id_or_name>` 为目标用户远程签发一次性授权码（也可用 `hbots ops oauth list-sessions` / `revoke-session` 管理活跃会话）。
+2. 管理员通过 `hbots ops auth oauth grant <user_id_or_name>` 为目标用户远程签发一次性授权码（也可用 `hbots ops auth oauth list-sessions` / `revoke-session` 管理活跃会话）。
 3. 客户端自动发现 `/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server` 并跳转浏览器至 `/oauth/authorize` 完成授权，随后通过 `/oauth/token`（PKCE S256 与 Refresh Token 轮换）与 `/oauth/revoke` 管理令牌生命周期。
 4. OAuth 令牌仅可用于执行面（`/mcp`、`/v1/command`、`/v1/query`），不能访问 `/v1/ops/*` 管理接口；账号冻结或吊销后令牌立即失效。
 
@@ -132,20 +132,20 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 ```bash
 # Standard Webhooks 签名（whsec_... 或标准 base64）
-printf '%s' "$WEBHOOK_SECRET" | hbots ops webhook set \
+printf '%s' "$WEBHOOK_SECRET" | hbots ops notify webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --secret-stdin
 
 # 静态认证头（如 Authorization: Bearer ... 或 X-Webhook-Secret）
-hbots ops webhook set \
+hbots ops notify webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --header "Authorization=Bearer <token>"
 
-hbots ops webhook list
-hbots ops webhook test <webhook_id>
-hbots ops webhook delete <webhook_id>
+hbots ops notify webhook list
+hbots ops notify webhook test <webhook_id>
+hbots ops notify webhook delete <webhook_id>
 ```
 
 支持 `--secret-file <path>`、`--clear-secret`、可重复的 `--header K=V` 与 `--disabled`。服务端会加密保存请求头，所有响应与输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
@@ -165,5 +165,5 @@ hbots ops webhook delete <webhook_id>
 - Bot **不持有管理员凭据**：不要向 Bot 提供 `ops_token`、配对码或审批人 Token。
 - Bot **不接触真实上游密钥**：GitHub Token 等密钥只存在于服务端密钥库，由网关在出站请求时注入；Bot 无需也无法读取。
 - Bot **只能通过受控流水线执行动作**：能做什么由流水线守卫与角色决定，高风险动作由人类审批；审批界面展示的是网关采集的不可篡改快照，而非 Bot 自拟的摘要。
-- Bot 的提示词与日志中不要出现 `<bot_token>`；怀疑泄露时，管理员用 `hbots ops user revoke-token <user_id> <token_id>` 吊销并重新签发，必要时用 `hbots ops user freeze <user_id>` 冻结账号。
+- Bot 的提示词与日志中不要出现 `<bot_token>`；怀疑泄露时，管理员用 `hbots ops auth user revoke-token <user_id> <token_id>` 吊销并重新签发，必要时用 `hbots ops auth user freeze <user_id>` 冻结账号。
 - 示例中的地址与 Token 均为占位符，请以管理员提供的真实值替换，且不要把真实值提交到任何仓库。

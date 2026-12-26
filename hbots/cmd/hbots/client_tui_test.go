@@ -379,12 +379,12 @@ def run(ctx, inputs, env):
 	}
 
 	// Create approver user alice and login via `hbots client login`.
-	createdOut, err := execute(t, "ops", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "approver")
+	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "approver")
 	if err != nil {
 		t.Fatalf("create alice: %v\n%s", err, createdOut)
 	}
 	aliceID := fieldValue(t, createdOut, "id=")
-	tokOut, err := execute(t, "ops", "user", "issue-token", "--config", cfgPath, aliceID)
+	tokOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", cfgPath, aliceID)
 	if err != nil {
 		t.Fatalf("issue token: %v\n%s", err, tokOut)
 	}

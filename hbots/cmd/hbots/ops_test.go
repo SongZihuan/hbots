@@ -180,23 +180,23 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
 	// 3. User full lifecycle: create, list, issue-token, set-roles, freeze, unfreeze, list-tokens, revoke-token.
-	createdOut, err := execute(t, "ops", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "ops")
+	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "ops")
 	if err != nil {
-		t.Fatalf("ops user create: %v\n%s", err, createdOut)
+		t.Fatalf("ops auth user create: %v\n%s", err, createdOut)
 	}
 	if !strings.Contains(createdOut, "name=alice") || !strings.Contains(createdOut, "roles=ops") {
 		t.Fatalf("unexpected create output: %s", createdOut)
 	}
 	aliceID := fieldValue(t, createdOut, "id=")
 
-	listUsersOut, err := execute(t, "ops", "user", "list", "--config", cfgPath)
+	listUsersOut, err := execute(t, "ops", "auth", "user", "list", "--config", cfgPath)
 	if err != nil || !strings.Contains(listUsersOut, "name=rootadmin") || !strings.Contains(listUsersOut, aliceID) {
-		t.Fatalf("ops user list: err=%v out=%s", err, listUsersOut)
+		t.Fatalf("ops auth user list: err=%v out=%s", err, listUsersOut)
 	}
 
-	issueOut, err := execute(t, "ops", "user", "issue-token", "--config", cfgPath, aliceID)
+	issueOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", cfgPath, aliceID)
 	if err != nil {
-		t.Fatalf("ops user issue-token: %v\n%s", err, issueOut)
+		t.Fatalf("ops auth user issue-token: %v\n%s", err, issueOut)
 	}
 	aliceToken := extractPlainToken(t, issueOut)
 	aliceTokID := fieldValue(t, issueOut, "id=")
@@ -207,47 +207,47 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 	}
 
 	// Promote alice to admin -> her token works on ops status.
-	rolesOut, err := execute(t, "ops", "user", "set-roles", "--config", cfgPath, aliceID, "--role", "admin", "--role", "ops")
+	rolesOut, err := execute(t, "ops", "auth", "user", "set-roles", "--config", cfgPath, aliceID, "--role", "admin", "--role", "ops")
 	if err != nil || !strings.Contains(rolesOut, "admin") {
-		t.Fatalf("ops user set-roles: err=%v out=%s", err, rolesOut)
+		t.Fatalf("ops auth user set-roles: err=%v out=%s", err, rolesOut)
 	}
 	if out, err := execute(t, "ops", "status", "--config", cfgPath, "--ops-token", aliceToken); err != nil || !strings.Contains(out, "status=running") {
 		t.Fatalf("promoted alice status: err=%v out=%s", err, out)
 	}
 
 	// Freeze alice -> token rejected with 401.
-	freezeOut, err := execute(t, "ops", "user", "freeze", "--config", cfgPath, aliceID)
+	freezeOut, err := execute(t, "ops", "auth", "user", "freeze", "--config", cfgPath, aliceID)
 	if err != nil || !strings.Contains(freezeOut, "status=frozen") {
-		t.Fatalf("ops user freeze: err=%v out=%s", err, freezeOut)
+		t.Fatalf("ops auth user freeze: err=%v out=%s", err, freezeOut)
 	}
 	if _, err := execute(t, "ops", "status", "--config", cfgPath, "--ops-token", aliceToken); err == nil || !strings.Contains(err.Error(), "认证失败") {
 		t.Fatalf("frozen alice status err = %v, want 401 Chinese error", err)
 	}
 
 	// Unfreeze alice -> token works again.
-	unfreezeOut, err := execute(t, "ops", "user", "unfreeze", "--config", cfgPath, aliceID)
+	unfreezeOut, err := execute(t, "ops", "auth", "user", "unfreeze", "--config", cfgPath, aliceID)
 	if err != nil || !strings.Contains(unfreezeOut, "status=active") {
-		t.Fatalf("ops user unfreeze: err=%v out=%s", err, unfreezeOut)
+		t.Fatalf("ops auth user unfreeze: err=%v out=%s", err, unfreezeOut)
 	}
 	if out, err := execute(t, "ops", "status", "--config", cfgPath, "--ops-token", aliceToken); err != nil || !strings.Contains(out, "status=running") {
 		t.Fatalf("unfrozen alice status: err=%v out=%s", err, out)
 	}
 
 	// List tokens never leaks plaintext.
-	tokListOut, err := execute(t, "ops", "user", "list-tokens", "--config", cfgPath, aliceID)
+	tokListOut, err := execute(t, "ops", "auth", "user", "list-tokens", "--config", cfgPath, aliceID)
 	if err != nil || !strings.Contains(tokListOut, aliceTokID) || !strings.Contains(tokListOut, "revoked=false") {
-		t.Fatalf("ops user list-tokens: err=%v out=%s", err, tokListOut)
+		t.Fatalf("ops auth user list-tokens: err=%v out=%s", err, tokListOut)
 	}
 	if strings.Contains(tokListOut, aliceToken) {
 		t.Fatalf("list-tokens leaked plaintext token:\n%s", tokListOut)
 	}
 
 	// Revoke token -> revoked=true and immediately rejected with 401.
-	revokeOut, err := execute(t, "ops", "user", "revoke-token", "--config", cfgPath, aliceID, aliceTokID)
+	revokeOut, err := execute(t, "ops", "auth", "user", "revoke-token", "--config", cfgPath, aliceID, aliceTokID)
 	if err != nil || !strings.Contains(revokeOut, "已吊销") {
-		t.Fatalf("ops user revoke-token: err=%v out=%s", err, revokeOut)
+		t.Fatalf("ops auth user revoke-token: err=%v out=%s", err, revokeOut)
 	}
-	tokListAfter, err := execute(t, "ops", "user", "list-tokens", "--config", cfgPath, aliceID)
+	tokListAfter, err := execute(t, "ops", "auth", "user", "list-tokens", "--config", cfgPath, aliceID)
 	if err != nil || !strings.Contains(tokListAfter, "revoked=true") {
 		t.Fatalf("list-tokens after revoke: err=%v out=%s", err, tokListAfter)
 	}
@@ -373,7 +373,7 @@ def run(ctx, inputs, env):
 	}
 
 	// Client-side argument & input validation errors are clear Chinese messages.
-	if _, err := execute(t, "ops", "user", "create", "--config", cfgPath, "--name", "norole"); err == nil || !strings.Contains(err.Error(), "创建用户必须指定") {
+	if _, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "norole"); err == nil || !strings.Contains(err.Error(), "创建用户必须指定") {
 		t.Fatalf("user create missing role err = %v", err)
 	}
 	if _, err := execute(t, "ops", "secret", "set", "--config", cfgPath, "empty_secret"); err == nil || !strings.Contains(err.Error(), "密钥值不能为空") {
@@ -671,17 +671,17 @@ func waitHTTP(t *testing.T, url string) {
 }
 
 func TestOpsOAuthCLI(t *testing.T) {
-	helpOut, err := execute(t, "ops", "oauth", "--help")
+	helpOut, err := execute(t, "ops", "auth", "oauth", "--help")
 	if err != nil {
-		t.Fatalf("ops oauth --help: %v", err)
+		t.Fatalf("ops auth oauth --help: %v", err)
 	}
 	for _, kw := range []string{"grant", "list-sessions", "revoke-session", "为指定用户签发一次性 OAuth 授权码"} {
 		if !strings.Contains(helpOut, kw) {
-			t.Fatalf("ops oauth --help missing %q:\n%s", kw, helpOut)
+			t.Fatalf("ops auth oauth --help missing %q:\n%s", kw, helpOut)
 		}
 	}
 	if strings.Contains(helpOut, "非管理员") {
-		t.Fatalf("ops oauth --help should not mention 非管理员:\n%s", helpOut)
+		t.Fatalf("ops auth oauth --help should not mention 非管理员:\n%s", helpOut)
 	}
 
 	srv := startRemoteOpsServer(t, true)
@@ -697,42 +697,135 @@ func TestOpsOAuthCLI(t *testing.T) {
 	if out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", srv.opsBase, issued.Code); err != nil {
 		t.Fatalf("ops pair: %v\n%s", err, out)
 	}
-	userOut, err := execute(t, "ops", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "bot")
+	userOut, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "bot")
 	if err != nil {
-		t.Fatalf("ops user create: %v\n%s", err, userOut)
+		t.Fatalf("ops auth user create: %v\n%s", err, userOut)
 	}
 	aliceID := fieldValue(t, userOut, "id=")
 
-	grantOut, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, "alice")
+	grantOut, err := execute(t, "ops", "auth", "oauth", "grant", "--config", cfgPath, "alice")
 	if err != nil {
-		t.Fatalf("ops oauth grant alice: %v\n%s", err, grantOut)
+		t.Fatalf("ops auth oauth grant alice: %v\n%s", err, grantOut)
 	}
 	if !strings.Contains(grantOut, "alice") || !strings.Contains(grantOut, aliceID) || len(extractPlainToken(t, grantOut)) != 64 {
-		t.Fatalf("unexpected ops oauth grant output:\n%s", grantOut)
+		t.Fatalf("unexpected ops auth oauth grant output:\n%s", grantOut)
 	}
-	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, aliceID); err != nil {
-		t.Fatalf("ops oauth grant aliceID: %v", err)
+	if _, err := execute(t, "ops", "auth", "oauth", "grant", "--config", cfgPath, aliceID); err != nil {
+		t.Fatalf("ops auth oauth grant aliceID: %v", err)
 	}
-	adminGrantOut, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, "admin")
+	adminGrantOut, err := execute(t, "ops", "auth", "oauth", "grant", "--config", cfgPath, "admin")
 	if err != nil {
-		t.Fatalf("ops oauth grant admin: %v\n%s", err, adminGrantOut)
+		t.Fatalf("ops auth oauth grant admin: %v\n%s", err, adminGrantOut)
 	}
 	if !strings.Contains(adminGrantOut, "admin") || len(extractPlainToken(t, adminGrantOut)) != 64 {
-		t.Fatalf("unexpected ops oauth grant admin output:\n%s", adminGrantOut)
+		t.Fatalf("unexpected ops auth oauth grant admin output:\n%s", adminGrantOut)
 	}
-	if _, err := execute(t, "ops", "user", "freeze", "--config", cfgPath, aliceID); err != nil {
-		t.Fatalf("ops user freeze alice: %v", err)
+	if _, err := execute(t, "ops", "auth", "user", "freeze", "--config", cfgPath, aliceID); err != nil {
+		t.Fatalf("ops auth user freeze alice: %v", err)
 	}
-	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath, aliceID); err == nil || !strings.Contains(err.Error(), "409") {
+	if _, err := execute(t, "ops", "auth", "oauth", "grant", "--config", cfgPath, aliceID); err == nil || !strings.Contains(err.Error(), "409") {
 		t.Fatalf("expected 409 for frozen user grant, got %v", err)
 	}
-	if _, err := execute(t, "ops", "oauth", "grant", "--config", cfgPath); err == nil {
+	if _, err := execute(t, "ops", "auth", "oauth", "grant", "--config", cfgPath); err == nil {
 		t.Fatal("expected error for missing user arg")
 	}
-	if _, err := execute(t, "ops", "oauth", "list-sessions", "--config", cfgPath, aliceID); err != nil {
-		t.Fatalf("ops oauth list-sessions: %v", err)
+	if _, err := execute(t, "ops", "auth", "oauth", "list-sessions", "--config", cfgPath, aliceID); err != nil {
+		t.Fatalf("ops auth oauth list-sessions: %v", err)
 	}
-	if _, err := execute(t, "ops", "oauth", "revoke-session", "--config", cfgPath, aliceID, "missing"); err == nil || !strings.Contains(err.Error(), "404") {
+	if _, err := execute(t, "ops", "auth", "oauth", "revoke-session", "--config", cfgPath, aliceID, "missing"); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("expected 404 on missing session revoke, got %v", err)
+	}
+}
+
+func TestOpsSubcommandTreeAndRemovedLegacyCommands(t *testing.T) {
+	opsHelp, err := execute(t, "ops", "--help")
+	if err != nil {
+		t.Fatalf("ops --help: %v", err)
+	}
+	gotOpsCmds := parseAvailableCommands(opsHelp)
+	wantOpsCmds := map[string]bool{
+		"auth":     true,
+		"notify":   true,
+		"pair":     true,
+		"pipeline": true,
+		"secret":   true,
+		"status":   true,
+	}
+	gotOpsSet := make(map[string]bool, len(gotOpsCmds))
+	for _, name := range gotOpsCmds {
+		gotOpsSet[name] = true
+		if !wantOpsCmds[name] {
+			t.Errorf("ops --help listed unexpected command %q:\n%s", name, opsHelp)
+		}
+	}
+	for name := range wantOpsCmds {
+		if !gotOpsSet[name] {
+			t.Errorf("ops --help missing expected command %q (got %v):\n%s", name, gotOpsCmds, opsHelp)
+		}
+	}
+	for _, removed := range []string{"user", "oauth", "webhook"} {
+		if gotOpsSet[removed] {
+			t.Errorf("ops --help still exposes removed command %q:\n%s", removed, opsHelp)
+		}
+	}
+
+	authHelp, err := execute(t, "ops", "auth", "--help")
+	if err != nil {
+		t.Fatalf("ops auth --help: %v", err)
+	}
+	if !strings.Contains(authHelp, "远程管理身份认证") {
+		t.Errorf("ops auth --help missing description:\n%s", authHelp)
+	}
+	authSet := make(map[string]bool)
+	for _, name := range parseAvailableCommands(authHelp) {
+		authSet[name] = true
+	}
+	for _, sub := range []string{"user", "oauth"} {
+		if !authSet[sub] {
+			t.Errorf("ops auth --help missing subcommand %q:\n%s", sub, authHelp)
+		}
+	}
+
+	notifyHelp, err := execute(t, "ops", "notify", "--help")
+	if err != nil {
+		t.Fatalf("ops notify --help: %v", err)
+	}
+	if !strings.Contains(notifyHelp, "远程管理通知与出站 Webhook") {
+		t.Errorf("ops notify --help missing description:\n%s", notifyHelp)
+	}
+	notifySet := make(map[string]bool)
+	for _, name := range parseAvailableCommands(notifyHelp) {
+		notifySet[name] = true
+	}
+	if !notifySet["webhook"] {
+		t.Errorf("ops notify --help missing subcommand webhook:\n%s", notifyHelp)
+	}
+
+	for _, args := range [][]string{
+		{"ops", "auth", "user", "--help"},
+		{"ops", "auth", "oauth", "--help"},
+		{"ops", "notify", "webhook", "--help"},
+	} {
+		if _, err := execute(t, args...); err != nil {
+			t.Errorf("expected %v to succeed, got %v", args, err)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"ops", "user"},
+		{"ops", "user", "list"},
+		{"ops", "oauth"},
+		{"ops", "oauth", "grant", "alice"},
+		{"ops", "webhook"},
+		{"ops", "webhook", "list"},
+	} {
+		_, err := execute(t, args...)
+		if err == nil {
+			t.Errorf("expected removed command %v to return an error", args)
+			continue
+		}
+		if !strings.Contains(err.Error(), "unknown command") {
+			t.Errorf("expected removed command %v error to mention unknown command, got: %v", args, err)
+		}
 	}
 }

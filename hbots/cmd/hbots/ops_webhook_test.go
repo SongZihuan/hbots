@@ -53,7 +53,7 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	hdrSecret := "header-secret-cli-val"
 
 	// Create via stdin with secret and headers (including comma value).
-	setOut, err := executeIn(t, secret1+"\n", "ops", "webhook", "set", "--config", cfgPath,
+	setOut, err := executeIn(t, secret1+"\n", "ops", "notify", "webhook", "set", "--config", cfgPath,
 		"--to", "user:bot-1", "--url", target.URL+"/v1", "--secret-stdin",
 		"--header", "X-Token="+hdrSecret, "--header", "X-List=a,b")
 	if err != nil {
@@ -69,7 +69,7 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 
 	// Invalid Standard Webhooks secret fails at save time with a clear Chinese error and creates nothing.
 	badSecret := "Bearer my-static-token"
-	_, err = executeIn(t, badSecret+"\n", "ops", "webhook", "set", "--config", cfgPath,
+	_, err = executeIn(t, badSecret+"\n", "ops", "notify", "webhook", "set", "--config", cfgPath,
 		"--to", "user:bot-bad", "--url", target.URL+"/bad", "--secret-stdin")
 	if err == nil {
 		t.Fatal("expected invalid secret to fail at save time")
@@ -82,18 +82,18 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	if strings.Contains(err.Error(), badSecret) {
 		t.Fatalf("invalid secret error leaked input: %v", err)
 	}
-	if out, err := execute(t, "ops", "webhook", "list", "--config", cfgPath); err != nil || strings.Contains(out, "bot-bad") {
+	if out, err := execute(t, "ops", "notify", "webhook", "list", "--config", cfgPath); err != nil || strings.Contains(out, "bot-bad") {
 		t.Fatalf("invalid secret should not create webhook: err=%v out=%s", err, out)
 	}
 
 	// List is redacted.
-	listOut, err := execute(t, "ops", "webhook", "list", "--config", cfgPath)
+	listOut, err := execute(t, "ops", "notify", "webhook", "list", "--config", cfgPath)
 	if err != nil || !strings.Contains(listOut, whID) || strings.Contains(listOut, secret1) || strings.Contains(listOut, hdrSecret) {
 		t.Fatalf("webhook list: err=%v out=%s", err, listOut)
 	}
 
 	// Test delivery confirms headers (including comma) and signature.
-	testOut, err := execute(t, "ops", "webhook", "test", "--config", cfgPath, whID)
+	testOut, err := execute(t, "ops", "notify", "webhook", "test", "--config", cfgPath, whID)
 	if err != nil || !strings.Contains(testOut, "测试投递成功") {
 		t.Fatalf("webhook test: err=%v out=%s", err, testOut)
 	}
@@ -104,13 +104,13 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	mu.Unlock()
 
 	// Disable webhook.
-	disOut, err := execute(t, "ops", "webhook", "set", "--config", cfgPath, "--id", whID, "--disabled")
+	disOut, err := execute(t, "ops", "notify", "webhook", "set", "--config", cfgPath, "--id", whID, "--disabled")
 	if err != nil || !strings.Contains(disOut, "enabled=false") || !strings.Contains(disOut, "has_secret=true") || !strings.Contains(disOut, "headers=X-List,X-Token") {
 		t.Fatalf("webhook disable: err=%v out=%s", err, disOut)
 	}
 
 	// Update URL without --header or --disabled -> preserves disabled, headers, secret.
-	updOut, err := execute(t, "ops", "webhook", "set", "--config", cfgPath, "--id", whID, "--url", target.URL+"/v2")
+	updOut, err := execute(t, "ops", "notify", "webhook", "set", "--config", cfgPath, "--id", whID, "--url", target.URL+"/v2")
 	if err != nil || !strings.Contains(updOut, "enabled=false") || !strings.Contains(updOut, "has_secret=true") || !strings.Contains(updOut, "headers=X-List,X-Token") {
 		t.Fatalf("webhook update url: err=%v out=%s", err, updOut)
 	}
@@ -120,14 +120,14 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	if err := os.WriteFile(secFile, []byte(secret2+"\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rotOut, err := execute(t, "ops", "webhook", "set", "--config", cfgPath, "--id", whID, "--secret-file", secFile, "--disabled=false")
+	rotOut, err := execute(t, "ops", "notify", "webhook", "set", "--config", cfgPath, "--id", whID, "--secret-file", secFile, "--disabled=false")
 	if err != nil || !strings.Contains(rotOut, "enabled=true") || !strings.Contains(rotOut, "has_secret=true") || strings.Contains(rotOut, secret2) {
 		t.Fatalf("webhook rotate: err=%v out=%s", err, rotOut)
 	}
 	mu.Lock()
 	gotPath, gotAuth, gotSig = "", "", ""
 	mu.Unlock()
-	if _, err := execute(t, "ops", "webhook", "test", "--config", cfgPath, whID); err != nil {
+	if _, err := execute(t, "ops", "notify", "webhook", "test", "--config", cfgPath, whID); err != nil {
 		t.Fatalf("webhook test v2: %v", err)
 	}
 	mu.Lock()
@@ -137,58 +137,58 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	mu.Unlock()
 
 	// Clear secret.
-	clrOut, err := execute(t, "ops", "webhook", "set", "--config", cfgPath, "--id", whID, "--clear-secret")
+	clrOut, err := execute(t, "ops", "notify", "webhook", "set", "--config", cfgPath, "--id", whID, "--clear-secret")
 	if err != nil || !strings.Contains(clrOut, "has_secret=false") {
 		t.Fatalf("webhook clear-secret: err=%v out=%s", err, clrOut)
 	}
 
 	// Delete twice (200 then 404) and test missing (404).
-	delOut, err := execute(t, "ops", "webhook", "delete", "--config", cfgPath, whID)
+	delOut, err := execute(t, "ops", "notify", "webhook", "delete", "--config", cfgPath, whID)
 	if err != nil || !strings.Contains(delOut, "已删除 Webhook："+whID) {
 		t.Fatalf("webhook delete: err=%v out=%s", err, delOut)
 	}
-	if _, err := execute(t, "ops", "webhook", "delete", "--config", cfgPath, whID); err == nil || !strings.Contains(err.Error(), "目标资源不存在") {
+	if _, err := execute(t, "ops", "notify", "webhook", "delete", "--config", cfgPath, whID); err == nil || !strings.Contains(err.Error(), "目标资源不存在") {
 		t.Fatalf("second delete err = %v", err)
 	}
-	if _, err := execute(t, "ops", "webhook", "test", "--config", cfgPath, whID); err == nil || !strings.Contains(err.Error(), "目标资源不存在") {
+	if _, err := execute(t, "ops", "notify", "webhook", "test", "--config", cfgPath, whID); err == nil || !strings.Contains(err.Error(), "目标资源不存在") {
 		t.Fatalf("test missing err = %v", err)
 	}
 }
 
 func TestOpsWebhookCLIRejectsPlaintextSecretFlagAndInvalidInput(t *testing.T) {
 	opsCmd := newOpsCmd()
-	whCmd, _, err := opsCmd.Find([]string{"webhook", "set"})
+	whCmd, _, err := opsCmd.Find([]string{"notify", "webhook", "set"})
 	if err != nil {
 		t.Fatalf("find webhook set: %v", err)
 	}
 	if whCmd.Flags().Lookup("secret") != nil {
 		t.Fatal("webhook set must not expose plaintext --secret flag")
 	}
-	if _, err := execute(t, "ops", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret", "bad"); err == nil || !strings.Contains(err.Error(), "unknown flag: --secret") {
+	if _, err := execute(t, "ops", "notify", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret", "bad"); err == nil || !strings.Contains(err.Error(), "unknown flag: --secret") {
 		t.Fatalf("expected --secret flag to be rejected, got: %v", err)
 	}
 
 	t.Setenv("HBOTS_OPS_URL", "http://127.0.0.1:1")
 	t.Setenv("HBOTS_OPS_TOKEN", "dummy")
 
-	if _, err := execute(t, "ops", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret-stdin", "--clear-secret"); err == nil || !strings.Contains(err.Error(), "不能同时使用") {
+	if _, err := execute(t, "ops", "notify", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret-stdin", "--clear-secret"); err == nil || !strings.Contains(err.Error(), "不能同时使用") {
 		t.Fatalf("mutually exclusive secret flags err = %v", err)
 	}
-	if _, err := execute(t, "ops", "webhook", "set"); err == nil || !strings.Contains(err.Error(), "必须指定 --to 和 --url") {
+	if _, err := execute(t, "ops", "notify", "webhook", "set"); err == nil || !strings.Contains(err.Error(), "必须指定 --to 和 --url") {
 		t.Fatalf("missing to/url err = %v", err)
 	}
 	badHdr := "no-equals-secret-value"
-	if _, err := execute(t, "ops", "webhook", "set", "--to", "*", "--url", "https://example.com", "--header", badHdr); err == nil || !strings.Contains(err.Error(), "无效的请求头格式") || strings.Contains(err.Error(), badHdr) {
+	if _, err := execute(t, "ops", "notify", "webhook", "set", "--to", "*", "--url", "https://example.com", "--header", badHdr); err == nil || !strings.Contains(err.Error(), "无效的请求头格式") || strings.Contains(err.Error(), badHdr) {
 		t.Fatalf("bad header err = %v", err)
 	}
-	if _, err := executeIn(t, "\n", "ops", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret-stdin"); err == nil || !strings.Contains(err.Error(), "密钥值不能为空") {
+	if _, err := executeIn(t, "\n", "ops", "notify", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret-stdin"); err == nil || !strings.Contains(err.Error(), "密钥值不能为空") {
 		t.Fatalf("empty stdin secret err = %v", err)
 	}
-	helpOut, err := execute(t, "ops", "webhook", "--help")
+	helpOut, err := execute(t, "ops", "notify", "webhook", "--help")
 	if err != nil || !strings.Contains(helpOut, "远程管理出站 Webhook") {
 		t.Fatalf("webhook help err=%v out=%s", err, helpOut)
 	}
-	setHelpOut, err := execute(t, "ops", "webhook", "set", "--help")
+	setHelpOut, err := execute(t, "ops", "notify", "webhook", "set", "--help")
 	if err != nil {
 		t.Fatalf("webhook set help err=%v out=%s", err, setHelpOut)
 	}
@@ -239,7 +239,7 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 	webhookTestTimeout = 80 * time.Millisecond
 	setDelay(400 * time.Millisecond)
 	start := time.Now()
-	if _, err := execute(t, "ops", "webhook", "test", "wh1"); err == nil {
+	if _, err := execute(t, "ops", "notify", "webhook", "test", "wh1"); err == nil {
 		t.Fatal("expected timeout error when server exceeds webhookTestTimeout")
 	}
 	if elapsed := time.Since(start); elapsed >= 350*time.Millisecond {
@@ -249,10 +249,10 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 	// Explicit --timeout longer than webhookTestTimeout is respected in both subcommand and parent positions.
 	webhookTestTimeout = 50 * time.Millisecond
 	setDelay(120 * time.Millisecond)
-	if out, err := execute(t, "ops", "webhook", "test", "--timeout", "500ms", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
+	if out, err := execute(t, "ops", "notify", "webhook", "test", "--timeout", "500ms", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
 		t.Fatalf("subcommand --timeout 500ms failed: err=%v out=%s", err, out)
 	}
-	if out, err := execute(t, "ops", "--timeout", "500ms", "webhook", "test", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
+	if out, err := execute(t, "ops", "--timeout", "500ms", "notify", "webhook", "test", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
 		t.Fatalf("parent --timeout 500ms failed: err=%v out=%s", err, out)
 	}
 
@@ -260,7 +260,7 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 	webhookTestTimeout = origTimeout
 	setDelay(400 * time.Millisecond)
 	start = time.Now()
-	if _, err := execute(t, "ops", "webhook", "test", "--timeout", "60ms", "wh1"); err == nil {
+	if _, err := execute(t, "ops", "notify", "webhook", "test", "--timeout", "60ms", "wh1"); err == nil {
 		t.Fatal("expected timeout error for explicit --timeout 60ms")
 	}
 	if elapsed := time.Since(start); elapsed >= 350*time.Millisecond {
