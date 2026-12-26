@@ -750,6 +750,23 @@ func TestWebhookLegacyPlaintextPartialUpdateWithoutKey(t *testing.T) {
 	}
 	checkDB("after partial updates")
 
+	// Read views remain available with preserved header names and redacted values.
+	got, err := svc.GetWebhook(ctx, "leg1")
+	if err != nil || got.URL != srv.URL+"/v2" || got.Target != "role:ops" || got.Enabled || got.HasSecret || strings.Join(got.HeaderNames, ",") != wantHeaders {
+		t.Fatalf("get after partial updates = %+v err=%v", got, err)
+	}
+	list, err := svc.ListWebhooks(ctx)
+	if err != nil || len(list) != 1 || list[0].URL != srv.URL+"/v2" || list[0].Target != "role:ops" || list[0].Enabled || list[0].HasSecret || strings.Join(list[0].HeaderNames, ",") != wantHeaders {
+		t.Fatalf("list after partial updates = %+v err=%v", list, err)
+	}
+	gotJSON, _ := json.Marshal(got)
+	listJSON, _ := json.Marshal(list)
+	for _, needle := range []string{"legacy-token", legacyCustom} {
+		if strings.Contains(string(gotJSON), needle) || strings.Contains(string(listJSON), needle) {
+			t.Fatalf("redacted read leaked %q: get=%s list=%s", needle, gotJSON, listJSON)
+		}
+	}
+
 	// Delivery uses the updated URL and preserved plaintext headers.
 	if err := svc.TestWebhook(ctx, "leg1"); err != nil {
 		t.Fatal(err)
