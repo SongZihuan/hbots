@@ -21,7 +21,15 @@ func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 	var id, to, targetURL, secretFile string
 	var secretStdin, clearSecret, disabled bool
 	var rawHeaders []string
-	set := &cobra.Command{Use: "set", Short: "创建或更新出站 Webhook（密钥仅支持从 stdin 或文件读取）", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+	set := &cobra.Command{
+		Use:   "set",
+		Short: "创建或更新出站 Webhook（密钥仅支持从 stdin 或文件读取）",
+		Long: "创建或更新出站 Webhook。\n\n" +
+			"--secret-stdin / --secret-file 仅用于 Standard Webhooks 签名，密钥须为 whsec_... 或标准 base64。\n" +
+			"若接收端使用静态 Authorization: Bearer ... 或 X-Webhook-Secret 等认证头，请改用 --header K=V 传入。\n" +
+			"服务端会加密保存请求头，list 与 set 仅显示请求头名称，不会回显头值。",
+		Args: cobra.NoArgs,
+		RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
 		hasFile := strings.TrimSpace(secretFile) != ""
 		if (secretStdin && hasFile) || (secretStdin && clearSecret) || (hasFile && clearSecret) {
 			return fmt.Errorf("--secret-stdin、--secret-file 与 --clear-secret 不能同时使用")
@@ -60,10 +68,10 @@ func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 	set.Flags().StringVar(&id, "id", "", "Webhook ID（指定时更新已有配置，省略时自动生成）")
 	set.Flags().StringVar(&to, "to", "", "通知目标（user:<id>、role:<role> 或 *）")
 	set.Flags().StringVar(&targetURL, "url", "", "Webhook 接收地址（http:// 或 https://）")
-	set.Flags().BoolVar(&secretStdin, "secret-stdin", false, "从标准输入读取签名密钥（去掉末尾换行）")
-	set.Flags().StringVar(&secretFile, "secret-file", "", "从文件读取签名密钥（去掉末尾换行）")
+	set.Flags().BoolVar(&secretStdin, "secret-stdin", false, "从标准输入读取 Standard Webhooks 签名密钥（whsec_... 或标准 base64，去掉末尾换行）")
+	set.Flags().StringVar(&secretFile, "secret-file", "", "从文件读取 Standard Webhooks 签名密钥（whsec_... 或标准 base64，去掉末尾换行）")
 	set.Flags().BoolVar(&clearSecret, "clear-secret", false, "清除已保存的签名密钥")
-	set.Flags().StringArrayVar(&rawHeaders, "header", nil, "自定义请求头 K=V（可重复；更新时未传则保留原请求头）")
+	set.Flags().StringArrayVar(&rawHeaders, "header", nil, "自定义请求头 K=V（可重复；静态 Authorization: Bearer ... / X-Webhook-Secret 等认证头请用此参数传入；服务端加密保存且列表仅显示头名称；更新时未传则保留原请求头）")
 	set.Flags().BoolVar(&disabled, "disabled", false, "禁用该 Webhook（创建默认启用；更新未传保留原状态；--disabled=false 可重新启用）")
 
 	list := &cobra.Command{Use: "list", Short: "列出所有出站 Webhook（脱敏）", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {

@@ -250,14 +250,44 @@ func TestOpsWebhooksValidationAndKeyRequired(t *testing.T) {
 			t.Errorf("%s: error leaked input: %s", tc.name, rec.Body.String())
 		}
 	}
+	for _, invalidSecret := range []string{badSecret, "Bearer static-token", "whsec_"} {
+		rec := doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/webhooks", token,
+			`{"target":"*","url":"https://example.com","secret":"`+invalidSecret+`"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid secret %q: got %d %s, want 400", invalidSecret, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		for _, want := range []string{"Standard Webhooks", "whsec_", "base64", "--header"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("invalid secret %q: error %q missing %q", invalidSecret, body, want)
+			}
+		}
+		if invalidSecret != "whsec_" && strings.Contains(body, invalidSecret) {
+			t.Errorf("invalid secret %q: error leaked input: %s", invalidSecret, body)
+		}
+	}
+	listRec := doOpsHandlerReq(t, handler, http.MethodGet, "/v1/ops/webhooks", token, "")
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"webhooks":[]`) {
+		t.Fatalf("invalid secret saved webhook: %d %s", listRec.Code, listRec.Body.String())
+	}
 
-	// Keyless notify service returns 400 for ErrWebhookKeyRequired.
+	// Keyless notify service returns 400 for ErrWebhookKeyRequired (secret or non-empty headers).
 	noKeyHandler, noKeyToken := setupOpsWebhookHarness(t, false)
 	validSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 	rec := doOpsHandlerReq(t, noKeyHandler, http.MethodPost, "/v1/ops/webhooks", noKeyToken,
 		`{"target":"*","url":"https://example.com","secret":"`+validSecret+`"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "encryption key") {
-		t.Fatalf("key required = %d %s, want 400", rec.Code, rec.Body.String())
+		t.Fatalf("key required (secret) = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = doOpsHandlerReq(t, noKeyHandler, http.MethodPost, "/v1/ops/webhooks", noKeyToken,
+		`{"target":"*","url":"https://example.com","headers":{"Authorization":"Bearer static"}}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "encryption key") {
+		t.Fatalf("key required (headers) = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = doOpsHandlerReq(t, noKeyHandler, http.MethodPost, "/v1/ops/webhooks", noKeyToken,
+		`{"target":"*","url":"https://example.com","headers":{}}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("empty headers without key = %d %s, want 201", rec.Code, rec.Body.String())
 	}
 
 	// Nil notify service returns 503.

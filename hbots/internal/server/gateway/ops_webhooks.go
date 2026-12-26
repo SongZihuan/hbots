@@ -121,7 +121,7 @@ func writeWebhookErr(w http.ResponseWriter, err error, op string) {
 	case errors.Is(err, notify.ErrWebhookKeyRequired):
 		writeOpsErr(w, http.StatusBadRequest, msg)
 	case op == "save" && strings.HasPrefix(msg, "secret:"):
-		writeOpsErr(w, http.StatusBadRequest, "invalid webhook secret format")
+		writeOpsErr(w, http.StatusBadRequest, "签名密钥格式无效：仅支持 Standard Webhooks 格式（whsec_... 或标准 base64）；若接收端使用静态认证头（如 Authorization: Bearer ... 或 X-Webhook-Secret），请改用 --header 传入")
 	case op == "save" && (strings.Contains(msg, "target must be") || strings.Contains(msg, "url must be") || strings.Contains(msg, "mutually exclusive") || strings.Contains(msg, "webhook id is required")):
 		writeOpsErr(w, http.StatusBadRequest, msg)
 	case op == "test" && strings.HasPrefix(msg, "webhook status "):

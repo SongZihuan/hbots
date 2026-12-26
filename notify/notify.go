@@ -31,7 +31,7 @@ type WebhookInfo = service.WebhookInfo
 // ErrWebhookNotFound is returned when a webhook id does not exist.
 var ErrWebhookNotFound = service.ErrWebhookNotFound
 
-// ErrWebhookKeyRequired is returned when saving a secret without an encryption key.
+// ErrWebhookKeyRequired is returned when saving a signing secret or headers without an encryption key.
 var ErrWebhookKeyRequired = service.ErrWebhookKeyRequired
 
 // ValidateWebhookTarget validates and normalizes a webhook target.
