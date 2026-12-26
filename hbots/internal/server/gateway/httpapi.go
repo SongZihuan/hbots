@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 )
 
@@ -16,52 +17,60 @@ type Gate interface {
 	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 }
 
+// TokenExchanger validates external credentials and issues internal hbsc1: signed contexts.
+type TokenExchanger interface {
+	ExchangeExternalToken(plain, oauthPublicURL string) (string, error)
+}
+
 type executePayload struct {
 	Pipeline string         `json:"pipeline"`
 	Inputs   map[string]any `json:"inputs"`
 }
 
-func newRESTHandler(g Gate) http.Handler {
+func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/command", func(w http.ResponseWriter, r *http.Request) {
-		var body executePayload
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
-			return
+	handle := func(exec func(context.Context, botgate.ExecuteRequest) (*botgate.ExecuteResult, error), allowAccepted bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			secrets, err := resolveRESTSecrets(r, authSvc, publicURL)
+			if err != nil {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+			var body executePayload
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+				return
+			}
+			res, err := exec(r.Context(), botgate.ExecuteRequest{PipelineName: body.Pipeline, Inputs: body.Inputs, Secrets: secrets})
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			status := http.StatusOK
+			if allowAccepted && (res.Status == botgate.RunPending || res.Status == botgate.RunRunning || res.Status == botgate.RunWaiting) {
+				status = http.StatusAccepted
+			}
+			writeJSON(w, status, res)
 		}
-		res, err := g.Command(r.Context(), botgate.ExecuteRequest{
-			PipelineName: body.Pipeline,
-			Inputs:       body.Inputs,
-			Secrets:      extractSecrets(r),
-		})
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		status := http.StatusOK
-		if res.Status == botgate.RunPending || res.Status == botgate.RunRunning || res.Status == botgate.RunWaiting {
-			status = http.StatusAccepted
-		}
-		writeJSON(w, status, res)
-	})
-	mux.HandleFunc("POST /v1/query", func(w http.ResponseWriter, r *http.Request) {
-		var body executePayload
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
-			return
-		}
-		res, err := g.Query(r.Context(), botgate.ExecuteRequest{
-			PipelineName: body.Pipeline,
-			Inputs:       body.Inputs,
-			Secrets:      extractSecrets(r),
-		})
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
-	})
+	}
+	mux.HandleFunc("POST /v1/command", handle(g.Command, true))
+	mux.HandleFunc("POST /v1/query", handle(g.Query, false))
 	return mux
+}
+
+func resolveRESTSecrets(r *http.Request, authSvc TokenExchanger, publicURL string) (map[string]string, error) {
+	secrets := extractSecrets(r)
+	if token := secrets["token"]; token != "" {
+		if authSvc == nil {
+			return nil, auth.ErrUnauthorized
+		}
+		signed, err := authSvc.ExchangeExternalToken(token, publicURL)
+		if err != nil {
+			return nil, err
+		}
+		secrets["token"] = signed
+	}
+	return secrets, nil
 }
 
 func extractSecrets(r *http.Request) map[string]string {

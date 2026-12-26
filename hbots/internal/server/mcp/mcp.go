@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
@@ -24,6 +25,11 @@ type Gate interface {
 	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 }
 
+// TokenExchanger validates external credentials and issues internal hbsc1: signed contexts.
+type TokenExchanger interface {
+	ExchangeExternalToken(plain, oauthPublicURL string) (string, error)
+}
+
 const (
 	protocolVersion = "2025-11-25"
 	sessionTTL      = 30 * time.Minute
@@ -33,6 +39,7 @@ const (
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
 type Handler struct {
 	gate      Gate
+	exchanger TokenExchanger
 	publicURL string
 	mu        sync.Mutex
 	sessions  map[string]time.Time
@@ -45,6 +52,13 @@ type Option func(*Handler)
 func WithPublicURL(publicURL string) Option {
 	return func(h *Handler) {
 		h.publicURL = publicURL
+	}
+}
+
+// WithTokenExchanger configures gateway exchange of external tokens into hbsc1: contexts.
+func WithTokenExchanger(ex TokenExchanger) Option {
+	return func(h *Handler) {
+		h.exchanger = ex
 	}
 }
 
@@ -69,7 +83,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 401, "missing bearer token")
 		return
 	}
-	secrets := map[string]string{"token": token}
+	if auth.IsSignedContext(token) || h.exchanger == nil {
+		if auth.IsSignedContext(token) {
+			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
+		}
+		httpError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	signed, err := h.exchanger.ExchangeExternalToken(token, h.publicURL)
+	if err != nil {
+		if errors.Is(err, auth.ErrUnauthorized) {
+			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
+		}
+		httpError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	secrets := map[string]string{"token": signed}
 	switch r.Method {
 	case http.MethodDelete:
 		h.dropSession(w, r)

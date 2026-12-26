@@ -14,8 +14,20 @@ type Service = service.Service
 // Config configures the identity service.
 type Config = service.Config
 
+// User is an identity record.
+type User = service.User
+
 // Identity is a verified identity snapshot returned to BotGate plugins.
 type Identity = plugin.Identity
+
+// SignedContextPrefix marks internal HMAC-signed identity contexts.
+const SignedContextPrefix = service.SignedContextPrefix
+
+// ErrUnauthorized indicates an invalid or unaccepted credential.
+var ErrUnauthorized = service.ErrUnauthorized
+
+// IsSignedContext reports whether token carries the internal hbsc1: prefix.
+func IsSignedContext(token string) bool { return service.IsSignedContext(token) }
 
 // OAuth domain types and constants.
 type (
@@ -128,4 +140,12 @@ func (a providerAdapter) VerifyToken(plain string) (*plugin.Identity, error) {
 		}
 	}
 	return nil, err
+}
+
+func (a providerAdapter) VerifySignedContext(token string) (*plugin.Identity, error) {
+	user, err := a.svc.VerifySignedContext(token)
+	if err != nil {
+		return nil, ErrUnauthorized
+	}
+	return &plugin.Identity{ID: user.ID, Name: user.Name, Status: user.Status, Roles: user.Roles}, nil
 }

@@ -10,14 +10,37 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 )
 
-type fakeGate struct {
-	authErr error
+type stubExchanger struct {
+	signed string
+	err    error
 }
 
-func (f fakeGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+func (s stubExchanger) ExchangeExternalToken(plain, _ string) (string, error) {
+	if s.err != nil {
+		return "", s.err
+	}
+	if auth.IsSignedContext(plain) {
+		return "", auth.ErrUnauthorized
+	}
+	if s.signed != "" {
+		return s.signed, nil
+	}
+	return "hbsc1:exchanged", nil
+}
+
+type fakeGate struct {
+	authErr    error
+	lastSecret string
+	called     bool
+}
+
+func (f *fakeGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	f.called = true
+	f.lastSecret = req.Secrets["token"]
 	switch req.PipelineName {
 	case "auth.me":
 		if f.authErr != nil {
@@ -34,7 +57,9 @@ func (f fakeGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate
 	}
 }
 
-func (fakeGate) Command(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+func (f *fakeGate) Command(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	f.called = true
+	f.lastSecret = req.Secrets["token"]
 	if req.PipelineName == "admin.only" {
 		return nil, errors.New("guard denied: role admin required")
 	}
@@ -62,7 +87,7 @@ func rpc(t *testing.T, h *Handler, session, body string) map[string]any {
 }
 
 func TestToolsListReportsPipelinesByKind(t *testing.T) {
-	h := New(fakeGate{})
+	h := New(&fakeGate{}, WithTokenExchanger(stubExchanger{}))
 	sid := rpc(t, h, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)["session"].(string)
 	out := rpc(t, h, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	tools := out["result"].(map[string]any)["tools"].([]any)
@@ -81,7 +106,7 @@ func TestToolsListReportsPipelinesByKind(t *testing.T) {
 }
 
 func TestToolsCallDeferredToGuard(t *testing.T) {
-	h := New(fakeGate{})
+	h := New(&fakeGate{}, WithTokenExchanger(stubExchanger{}))
 	sid := rpc(t, h, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)["session"].(string)
 	out := rpc(t, h, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmd","arguments":{"pipeline":"admin.only"}}}`)
 	res := out["result"].(map[string]any)
@@ -116,7 +141,7 @@ func TestParseBearerTokenCaseInsensitive(t *testing.T) {
 
 func TestMissingTokenReturnsWWWAuthenticate(t *testing.T) {
 	const wantPublic = `Bearer realm="mcp", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp", scope="mcp"`
-	h := New(fakeGate{}, WithPublicURL("https://example.com"))
+	h := New(&fakeGate{}, WithPublicURL("https://example.com"))
 	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
 		r := httptest.NewRequest(method, "/mcp", nil)
 		r.Host = "internal.local:8080"
@@ -130,7 +155,7 @@ func TestMissingTokenReturnsWWWAuthenticate(t *testing.T) {
 		}
 	}
 
-	hDerived := New(fakeGate{})
+	hDerived := New(&fakeGate{})
 	rLoop := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	rLoop.Host = "127.0.0.1:8080"
 	rLoop.RemoteAddr = "127.0.0.1:54321"
@@ -234,7 +259,7 @@ func TestInvalidTokenAndForbiddenWWWAuthenticate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := New(fakeGate{authErr: tc.err}, WithPublicURL("https://example.com"))
+			h := New(&fakeGate{authErr: tc.err}, WithPublicURL("https://example.com"), WithTokenExchanger(stubExchanger{}))
 			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
 			req.Header.Set("Authorization", "Bearer tok")
 			rec := httptest.NewRecorder()
@@ -254,7 +279,8 @@ func TestInvalidTokenAndForbiddenWWWAuthenticate(t *testing.T) {
 }
 
 func TestStaticBearerAndQueryTokenCompatibility(t *testing.T) {
-	h := New(fakeGate{}, WithPublicURL("https://example.com"))
+	g := &fakeGate{}
+	h := New(g, WithPublicURL("https://example.com"), WithTokenExchanger(stubExchanger{signed: "hbsc1:ok"}))
 
 	// Valid Authorization: Bearer token
 	rBearer := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
@@ -280,5 +306,41 @@ func TestStaticBearerAndQueryTokenCompatibility(t *testing.T) {
 	h.ServeHTTP(wPing, rPing)
 	if wPing.Code != http.StatusOK || !strings.Contains(wPing.Body.String(), `"result":{}`) {
 		t.Fatalf("query token ping = %d body=%s", wPing.Code, wPing.Body.String())
+	}
+	if g.lastSecret != "hbsc1:ok" {
+		t.Fatalf("gate received secret %q, want hbsc1:ok", g.lastSecret)
+	}
+}
+
+func TestMCPRejectsExternalSignedContextAndInvalidToken(t *testing.T) {
+	const wantInvalid = `Bearer realm="mcp", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp", scope="mcp", error="invalid_token"`
+	for _, tc := range []struct {
+		name    string
+		hdr     string
+		query   string
+		ex      TokenExchanger
+		wantWWW string
+	}{
+		{"bearer hbsc1", "Bearer hbsc1:forged", "", stubExchanger{}, wantInvalid},
+		{"query hbsc1", "", "?token=hbsc1:forged", stubExchanger{}, wantInvalid},
+		{"invalid token", "Bearer bad", "", stubExchanger{err: auth.ErrUnauthorized}, wantInvalid},
+		{"nil exchanger", "Bearer tok", "", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &fakeGate{}
+			h := New(g, WithPublicURL("https://example.com"), WithTokenExchanger(tc.ex))
+			req := httptest.NewRequest(http.MethodPost, "/mcp"+tc.query, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+			if tc.hdr != "" {
+				req.Header.Set("Authorization", tc.hdr)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized || g.called {
+				t.Fatalf("status=%d called=%v body=%s, want 401 and gate not called", rec.Code, g.called, rec.Body.String())
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != tc.wantWWW {
+				t.Fatalf("WWW-Authenticate = %q, want %q", got, tc.wantWWW)
+			}
+		})
 	}
 }

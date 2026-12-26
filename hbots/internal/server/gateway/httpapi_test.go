@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 )
 
@@ -127,32 +128,106 @@ func TestExtractSecretsBearerScheme(t *testing.T) {
 }
 
 type captureGate struct {
+	called  bool
 	lastReq botgate.ExecuteRequest
 }
 
 func (g *captureGate) Command(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	g.called = true
 	g.lastReq = req
 	return &botgate.ExecuteResult{Status: botgate.RunCompleted}, nil
 }
 
 func (g *captureGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	g.called = true
 	g.lastReq = req
 	return &botgate.ExecuteResult{Status: botgate.RunCompleted}, nil
 }
 
+type fakeExchanger struct {
+	tokens map[string]string
+}
+
+func (f fakeExchanger) ExchangeExternalToken(plain, _ string) (string, error) {
+	if auth.IsSignedContext(plain) {
+		return "", auth.ErrUnauthorized
+	}
+	if sc, ok := f.tokens[plain]; ok {
+		return sc, nil
+	}
+	return "", auth.ErrUnauthorized
+}
+
 func TestRESTHandlerForwardsCaseInsensitiveBearerToken(t *testing.T) {
+	ex := fakeExchanger{tokens: map[string]string{"secret-1": "hbsc1:signed-1"}}
 	for _, hdr := range []string{"Bearer secret-1", "bearer secret-1", "BEARER secret-1"} {
 		g := &captureGate{}
-		h := newRESTHandler(g)
+		h := newRESTHandler(g, ex, "")
 		req := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me"}`))
 		req.Header.Set("Authorization", hdr)
+		req.Header.Set("X-Signature", "sig-1")
+		req.Header.Set("X-Hub-Signature-256", "sig-256")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%q: status = %d, body = %s", hdr, rec.Code, rec.Body.String())
 		}
-		if got := g.lastReq.Secrets["token"]; got != "secret-1" {
-			t.Fatalf("%q: forwarded token = %q, want %q", hdr, got, "secret-1")
+		if got := g.lastReq.Secrets["token"]; got != "hbsc1:signed-1" {
+			t.Fatalf("%q: forwarded token = %q, want hbsc1:signed-1", hdr, got)
 		}
+		if g.lastReq.Secrets["signature"] != "sig-1" || g.lastReq.Secrets["hub_signature_256"] != "sig-256" {
+			t.Fatalf("%q: signature headers altered: %#v", hdr, g.lastReq.Secrets)
+		}
+	}
+}
+
+func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
+	ex := fakeExchanger{tokens: map[string]string{"ok": "hbsc1:ok"}}
+
+	// Rejects external hbsc1: and invalid token on both /v1/command and /v1/query without invoking gate.
+	for _, path := range []string{"/v1/command", "/v1/query"} {
+		for _, tc := range []struct {
+			name, authHdr, query string
+		}{
+			{"bearer hbsc1", "Bearer hbsc1:external", ""},
+			{"query hbsc1", "", "?token=hbsc1:external"},
+			{"invalid token", "Bearer nope", ""},
+		} {
+			t.Run(path+"_"+tc.name, func(t *testing.T) {
+				g := &captureGate{}
+				h := newRESTHandler(g, ex, "")
+				req := httptest.NewRequest(http.MethodPost, path+tc.query, strings.NewReader(`{"pipeline":"auth.me"}`))
+				if tc.authHdr != "" {
+					req.Header.Set("Authorization", tc.authHdr)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized || g.called {
+					t.Fatalf("status=%d called=%v body=%s, want 401 and gate not called", rec.Code, g.called, rec.Body.String())
+				}
+			})
+		}
+	}
+
+	// Missing token preserves existing forwarding behavior and signature headers.
+	gMissing := &captureGate{}
+	h := newRESTHandler(gMissing, ex, "")
+	req := httptest.NewRequest(http.MethodPost, "/v1/command", strings.NewReader(`{"pipeline":"webhook.in"}`))
+	req.Header.Set("X-Hub-Signature-256", "sha256=abc")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !gMissing.called || gMissing.lastReq.Secrets["hub_signature_256"] != "sha256=abc" {
+		t.Fatalf("missing token = %d called=%v secrets=%#v", rec.Code, gMissing.called, gMissing.lastReq.Secrets)
+	}
+
+	// Nil exchanger fails closed when token is provided.
+	gNil := &captureGate{}
+	hNil := newRESTHandler(gNil, nil, "")
+	reqNil := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me"}`))
+	reqNil.Header.Set("Authorization", "Bearer ok")
+	recNil := httptest.NewRecorder()
+	hNil.ServeHTTP(recNil, reqNil)
+	if recNil.Code != http.StatusUnauthorized || gNil.called {
+		t.Fatalf("nil exchanger = %d called=%v, want 401 and gate not called", recNil.Code, gNil.called)
 	}
 }
