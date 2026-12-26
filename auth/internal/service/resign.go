@@ -27,6 +27,16 @@ type RequestContext struct {
 // DefaultSignedContextTTL is the lifetime of a gateway-issued signed context ticket.
 const DefaultSignedContextTTL = 5 * time.Minute
 
+// SignedContextPrefix marks serialized gateway-issued HMAC signed context tickets
+// so execution plugins can distinguish them from opaque bearer tokens even when
+// forwarded under runner secret key "token".
+const SignedContextPrefix = "hbsc1:"
+
+// IsSignedContext reports whether raw carries the gateway signed-context prefix.
+func IsSignedContext(raw string) bool {
+	return strings.HasPrefix(raw, SignedContextPrefix)
+}
+
 var (
 	ErrSigningKeyRequired   = errors.New("signing key is required")
 	ErrInvalidSignedContext = errors.New("invalid signed context")
@@ -168,7 +178,7 @@ func (s *Service) IssueSignedContext(user *User, ttl time.Duration) (string, err
 	if err != nil {
 		return "", err
 	}
-	return string(raw), nil
+	return SignedContextPrefix + string(raw), nil
 }
 
 // ExchangeSignedContext authenticates rawToken on the execution plane and returns
@@ -211,8 +221,12 @@ func (s *Service) verifyGatewaySignedContext(raw string, now time.Time, checkExp
 	if err := s.signingReady(); err != nil {
 		return nil, err
 	}
+	payload, ok := strings.CutPrefix(raw, SignedContextPrefix)
+	if !ok {
+		return nil, ErrInvalidSignedContext
+	}
 	var sc GatewaySignedContext
-	dec := json.NewDecoder(strings.NewReader(raw))
+	dec := json.NewDecoder(strings.NewReader(payload))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&sc); err != nil {
 		return nil, ErrInvalidSignedContext

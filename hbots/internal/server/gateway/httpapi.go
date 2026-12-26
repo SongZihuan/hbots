@@ -100,6 +100,7 @@ func exchangeRequestSecrets(r *http.Request, ex TokenExchanger) (map[string]stri
 		secrets = map[string]string{}
 	}
 	secrets[auth.SignedContextSecretKey] = signed
+	secrets["token"] = signed
 	return secrets, 0, ""
 }
 

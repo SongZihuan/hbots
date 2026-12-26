@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -16,10 +17,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
@@ -1107,6 +1111,15 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.sys.emit_event(event = "sc.wake", match_key = inputs["key"], payload = {"go": True})
 `,
+		"token.forward.star": `pipeline(name = "token.forward", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    me = ctx.query("auth.me", {}, secrets = ["token"])
+    sub = ctx.command("async.wait", {"key": inputs["key"]}, secrets = ["token"])
+    return {"me_id": me["id"], "child_run_id": sub["run_id"]}
+`,
 	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(dir, "pipelines", name), []byte(body), 0o644); err != nil {
@@ -1207,7 +1220,17 @@ def run(ctx, inputs, env):
 		t.Fatalf("oauth async start = %d %s", oauthStart.status, oauthStart.body)
 	}
 
-	// Wait until both event watches are persisted in workflows.db.
+	// Explicit secrets=["token"] forwarding to ctx.query and ctx.command works for both static and OAuth tokens.
+	staticFwd := postREST(t, base+"/v1/command", adminToken, map[string]any{"pipeline": "token.forward", "inputs": map[string]any{"key": "k-fwd-static"}})
+	if staticFwd.status != http.StatusOK || !strings.Contains(staticFwd.body, adminUser.ID) {
+		t.Fatalf("static token.forward = %d %s", staticFwd.status, staticFwd.body)
+	}
+	oauthFwd := postREST(t, base+"/v1/command", oauthTok.AccessToken, map[string]any{"pipeline": "token.forward", "inputs": map[string]any{"key": "k-fwd-oauth"}})
+	if oauthFwd.status != http.StatusOK || !strings.Contains(oauthFwd.body, adminUser.ID) {
+		t.Fatalf("oauth token.forward = %d %s", oauthFwd.status, oauthFwd.body)
+	}
+
+	// Wait until all 4 event watches are persisted in workflows.db.
 	wfDB, err := sql.Open("sqlite", cfg.Kernel.WorkflowsDBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1216,7 +1239,7 @@ def run(ctx, inputs, env):
 	watchDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(watchDeadline) {
 		var cnt int
-		if err := wfDB.QueryRow(`SELECT COUNT(*) FROM event_watches`).Scan(&cnt); err == nil && cnt == 2 {
+		if err := wfDB.QueryRow(`SELECT COUNT(*) FROM event_watches`).Scan(&cnt); err == nil && cnt == 4 {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -1293,13 +1316,23 @@ def run(ctx, inputs, env):
 	assertDBNoSecret(cfg.Kernel.WorkflowsDBPath, `SELECT data FROM attributes`, "workflows.attributes", adminToken, oauthTok.AccessToken)
 	assertDBNoSecret(cfg.Kernel.DBPath, `SELECT id, pipeline_name, actor_id, inputs, status, error FROM runs`, "botgate.runs", adminToken, oauthTok.AccessToken)
 
-	// Wake both suspended workflows so guard_2 and run_2 execute and complete.
+	// Wake all suspended workflows (direct and forwarded via secrets=["token"]).
 	var staticRes, oauthRes struct {
 		RunID string `json:"run_id"`
 	}
+	var staticFwdRes, oauthFwdRes struct {
+		Output struct {
+			ChildRunID string `json:"child_run_id"`
+		} `json:"output"`
+	}
 	_ = json.Unmarshal([]byte(staticStart.body), &staticRes)
 	_ = json.Unmarshal([]byte(oauthStart.body), &oauthRes)
-	for _, key := range []string{"k-static", "k-oauth"} {
+	_ = json.Unmarshal([]byte(staticFwd.body), &staticFwdRes)
+	_ = json.Unmarshal([]byte(oauthFwd.body), &oauthFwdRes)
+	if staticFwdRes.Output.ChildRunID == "" || oauthFwdRes.Output.ChildRunID == "" {
+		t.Fatalf("missing child_run_id: static=%s oauth=%s", staticFwd.body, oauthFwd.body)
+	}
+	for _, key := range []string{"k-static", "k-oauth", "k-fwd-static", "k-fwd-oauth"} {
 		w := postREST(t, base+"/v1/command", adminToken, map[string]any{"pipeline": "async.wake", "inputs": map[string]any{"key": key}})
 		if w.status != http.StatusOK {
 			t.Fatalf("wake %s = %d %s", key, w.status, w.body)
@@ -1311,7 +1344,7 @@ def run(ctx, inputs, env):
 	}
 	defer func() { _ = bgDB.Close() }()
 	doneDeadline := time.Now().Add(5 * time.Second)
-	for _, runID := range []string{staticRes.RunID, oauthRes.RunID} {
+	for _, runID := range []string{staticRes.RunID, oauthRes.RunID, staticFwdRes.Output.ChildRunID, oauthFwdRes.Output.ChildRunID} {
 		for {
 			var status, errMsg string
 			_ = bgDB.QueryRow(`SELECT status, error FROM runs WHERE id = ?`, runID).Scan(&status, &errMsg)
@@ -1344,5 +1377,258 @@ def run(ctx, inputs, env):
 				t.Fatalf("raw DB file %s contained plaintext/base64 token", filepath.Base(path))
 			}
 		}
+	}
+}
+
+type clockStepPlugin struct {
+	nowUnixNano *atomic.Int64
+}
+
+func (p clockStepPlugin) Name() string { return "testclock" }
+func (p clockStepPlugin) Register(r contract.Registrar) error {
+	r.RegisterStep(clockAdvanceStep(p))
+	return nil
+}
+
+type clockAdvanceStep struct {
+	nowUnixNano *atomic.Int64
+}
+
+func (clockAdvanceStep) Type() string { return "testclock.advance" }
+func (clockAdvanceStep) Capabilities() contract.StepCapabilities {
+	return contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}
+}
+func (s clockAdvanceStep) Execute(_ context.Context, spec contract.StepSpec, _ *contract.StepState) (map[string]any, error) {
+	durStr, _ := spec.Config["by"].(string)
+	d, err := time.ParseDuration(durStr)
+	if err != nil {
+		return nil, err
+	}
+	s.nowUnixNano.Add(int64(d))
+	return map[string]any{"advanced": durStr}, nil
+}
+
+func TestSignedContextNestedPipelinesAfterExpiry(t *testing.T) {
+	dir := t.TempDir()
+	pipeDir := filepath.Join(dir, "pipelines")
+	if err := os.MkdirAll(pipeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"child.sync.star": `pipeline(name = "child.sync", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    me = env.auth.me(token = ctx.secret("runner", "token"))
+    return {"id": me["id"], "actor": ctx.var("runner", "actor_id")}
+`,
+		"child.async.star": `pipeline(name = "child.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    me = env.auth.me(token = ctx.secret("runner", "token"))
+    return {"id": me["id"]}
+`,
+		"parent.sync.star": `pipeline(name = "parent.sync", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    env.testclock.advance(by = "6m")
+    me = ctx.query("auth.me", {}, secrets = ["token"])
+    sc = ctx.command("child.sync", {}, secrets = ["token"])
+    ac = ctx.command("child.async", {}, secrets = ["token"])
+    return {"me_id": me["id"], "sync_id": sc["output"]["id"], "async_run_id": ac["run_id"]}
+`,
+		"parent.async.star": `pipeline(name = "parent.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    ev = ctx.wait_event(event = "nested.wake", match_key = inputs["key"], timeout = "10s")
+    ctx.assert(ev != None, "timed out")
+    me = ctx.query("auth.me", {}, secrets = ["token"])
+    sc = ctx.command("child.sync", {}, secrets = ["token"])
+    return {"me_id": me["id"], "sync_id": sc["output"]["id"]}
+`,
+		"wake.star": `pipeline(name = "nested.wake", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.sys.emit_event(event = "nested.wake", match_key = inputs["key"], payload = {"ok": True})
+`,
+		"unadmitted.parent.star": `pipeline(name = "unadmitted.parent", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return ctx.query("auth.me", {}, secrets = ["token"])
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(pipeDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var nowUnixNano atomic.Int64
+	baseNow := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	nowUnixNano.Store(baseNow.UnixNano())
+	signKey := make([]byte, 32)
+	if _, err := rand.Read(signKey); err != nil {
+		t.Fatal(err)
+	}
+	authSvc, err := auth.NewService(auth.Config{
+		DBPath:  filepath.Join(dir, "auth.db"),
+		SignKey: signKey,
+		Now:     func() time.Time { return time.Unix(0, nowUnixNano.Load()).UTC() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authSvc.Close() })
+	admin, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticTok, _, err := authSvc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kernel, err := botgate.New(botgate.Config{
+		DBPath:          filepath.Join(dir, "botgate.db"),
+		WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+		PipelinesDir:    pipeDir,
+		WorkerName:      "test-nested-sc",
+	}, botgate.WithPlugin(auth.NewPlugin(authSvc)), botgate.WithPlugin(clockStepPlugin{nowUnixNano: &nowUnixNano}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- kernel.Run(ctx) }()
+	select {
+	case <-kernel.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("kernel start timeout")
+	}
+	t.Cleanup(func() {
+		cancel()
+		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("kernel.Run: %v", err)
+		}
+		_ = kernel.Close()
+	})
+	gate := kernel
+
+	// 1. Sync parent passes guard, clock advances +6m inside run, then nested query/sync/async command
+	// forwarding secrets=["token"] must all succeed.
+	signed1, err := authSvc.ExchangeSignedContext(staticTok, "", false, auth.DefaultSignedContextTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets1 := map[string]string{
+		auth.SignedContextSecretKey: signed1,
+		"token":                     signed1,
+	}
+	resSync, err := gate.Command(ctx, botgate.ExecuteRequest{PipelineName: "parent.sync", Secrets: secrets1})
+	if err != nil {
+		t.Fatalf("parent.sync failed after +6m: %v", err)
+	}
+	if resSync.Output["me_id"] != admin.ID || resSync.Output["sync_id"] != admin.ID {
+		t.Fatalf("parent.sync unexpected output: %#v", resSync.Output)
+	}
+	childAsyncRunID, _ := resSync.Output["async_run_id"].(string)
+	if childAsyncRunID == "" {
+		t.Fatalf("parent.sync missing child async_run_id: %#v", resSync.Output)
+	}
+	waitRunCompleted(t, filepath.Join(dir, "botgate.db"), childAsyncRunID)
+
+	// 2. Async parent starts before expiry, clock advances +6m while suspended, wakes up,
+	// then calls nested ctx.query("auth.me", secrets=["token"]) and ctx.command("child.sync", secrets=["token"]).
+	signed2, err := authSvc.ExchangeSignedContext(staticTok, "", false, auth.DefaultSignedContextTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets2 := map[string]string{
+		auth.SignedContextSecretKey: signed2,
+		"token":                     signed2,
+	}
+	asyncStart, err := gate.Command(ctx, botgate.ExecuteRequest{
+		PipelineName: "parent.async",
+		Inputs:       map[string]any{"key": "k-nested-async"},
+		Secrets:      secrets2,
+	})
+	if err != nil {
+		t.Fatalf("parent.async start: %v", err)
+	}
+	wfDB, err := sql.Open("sqlite", filepath.Join(dir, "workflows.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wfDB.Close() }()
+	watchDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(watchDeadline) {
+		var cnt int
+		if err := wfDB.QueryRow(`SELECT COUNT(*) FROM event_watches WHERE run_id = ?`, asyncStart.RunID).Scan(&cnt); err == nil && cnt == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Advance clock past 5-minute TTL before waking the suspended run.
+	nowUnixNano.Add(int64(6 * time.Minute))
+	if _, err := gate.Command(ctx, botgate.ExecuteRequest{PipelineName: "nested.wake", Inputs: map[string]any{"key": "k-nested-async"}}); err != nil {
+		t.Fatalf("nested.wake: %v", err)
+	}
+	waitRunCompleted(t, filepath.Join(dir, "botgate.db"), asyncStart.RunID)
+
+	// 3. Direct external requests with expired SignedContext (both keys and token-only) must still be rejected.
+	for name, sec := range map[string]map[string]string{
+		"both_keys":   secrets2,
+		"signed_only": {auth.SignedContextSecretKey: signed2},
+		"token_only":  {"token": signed2},
+	} {
+		if _, err := gate.Query(ctx, botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: sec}); err == nil || !strings.Contains(err.Error(), auth.ErrExpiredSignedContext.Error()) {
+			t.Fatalf("external expired query (%s) err = %v, want %q", name, err, auth.ErrExpiredSignedContext.Error())
+		}
+		if _, err := gate.Command(ctx, botgate.ExecuteRequest{PipelineName: "child.sync", Secrets: sec}); err == nil || !strings.Contains(err.Error(), auth.ErrExpiredSignedContext.Error()) {
+			t.Fatalf("external expired command (%s) err = %v, want %q", name, err, auth.ErrExpiredSignedContext.Error())
+		}
+	}
+
+	// 4. An unadmitted parent (no auth.verify) forwarding an expired SignedContext must still be rejected.
+	if _, err := gate.Command(ctx, botgate.ExecuteRequest{PipelineName: "unadmitted.parent", Secrets: secrets2}); err == nil || !strings.Contains(err.Error(), auth.ErrExpiredSignedContext.Error()) {
+		t.Fatalf("unadmitted parent expired signed context err = %v, want %q", err, auth.ErrExpiredSignedContext.Error())
+	}
+}
+
+func waitRunCompleted(t *testing.T, dbPath, runID string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var status, errMsg string
+		_ = db.QueryRow(`SELECT status, error FROM runs WHERE id = ?`, runID).Scan(&status, &errMsg)
+		if status == "completed" {
+			return
+		}
+		if status == "failed" || time.Now().After(deadline) {
+			t.Fatalf("run %s status=%q err=%q", runID, status, errMsg)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

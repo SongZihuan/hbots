@@ -275,6 +275,9 @@ func TestGatewaySignedContextExchangeVerifyAndExpiry(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s ExchangeSignedContext: %v", name, err)
 		}
+		if !auth.IsSignedContext(raw) || !strings.HasPrefix(raw, auth.SignedContextPrefix) {
+			t.Fatalf("%s signed context missing prefix %q: %s", name, auth.SignedContextPrefix, raw)
+		}
 		if strings.Contains(raw, rawTok) || strings.Contains(strings.ToLower(raw), "token") {
 			t.Fatalf("%s signed context leaked token material: %s", name, raw)
 		}
@@ -295,13 +298,20 @@ func TestGatewaySignedContextExchangeVerifyAndExpiry(t *testing.T) {
 		t.Fatalf("unsigned ExchangeSignedContext err = %v, want ErrSigningKeyRequired", err)
 	}
 
-	// Tampering, wrong key, non-active status, unknown JSON field, and trailing garbage are rejected.
+	// Tampering, missing prefix, wrong key, non-active status, unknown JSON field, and trailing garbage are rejected.
 	raw, err := svc.ExchangeSignedContext(staticTok, publicURL, true, time.Minute)
 	if err != nil {
 		t.Fatalf("ExchangeSignedContext: %v", err)
 	}
+	payload, ok := strings.CutPrefix(raw, auth.SignedContextPrefix)
+	if !ok {
+		t.Fatalf("expected prefix %q in %q", auth.SignedContextPrefix, raw)
+	}
+	if _, err := svc.VerifySignedContext(payload); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatalf("unprefixed signed context err = %v, want ErrInvalidSignedContext", err)
+	}
 	var sc auth.GatewaySignedContext
-	if err := json.Unmarshal([]byte(raw), &sc); err != nil {
+	if err := json.Unmarshal([]byte(payload), &sc); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
 	mutations := []struct {
@@ -320,7 +330,7 @@ func TestGatewaySignedContextExchangeVerifyAndExpiry(t *testing.T) {
 		cp.Roles = append([]string{}, sc.Roles...)
 		m.edit(&cp)
 		bad, _ := json.Marshal(cp)
-		if _, err := svc.VerifySignedContext(string(bad)); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		if _, err := svc.VerifySignedContext(auth.SignedContextPrefix + string(bad)); !errors.Is(err, auth.ErrInvalidSignedContext) {
 			t.Fatalf("tampered %s err = %v, want ErrInvalidSignedContext", m.name, err)
 		}
 	}
@@ -366,7 +376,39 @@ func TestGatewaySignedContextExchangeVerifyAndExpiry(t *testing.T) {
 	badSig := sc
 	badSig.Signature = strings.Repeat("bb", 32)
 	badSigRaw, _ := json.Marshal(badSig)
-	if _, err := svc.VerifySignedContextForRun(string(badSigRaw), admin.ID); !errors.Is(err, auth.ErrInvalidSignedContext) {
+	if _, err := svc.VerifySignedContextForRun(auth.SignedContextPrefix+string(badSigRaw), admin.ID); !errors.Is(err, auth.ErrInvalidSignedContext) {
 		t.Fatalf("VerifySignedContextForRun bad sig err = %v, want ErrInvalidSignedContext", err)
+	}
+
+	// Advancing Config.Now past DefaultSignedContextTTL rejects VerifySignedContext while keeping
+	// VerifySignedContextForRun valid for the bound actor.
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clockSvc, err := auth.New(auth.Config{
+		DBPath:  filepath.Join(t.TempDir(), "auth-clock.db"),
+		SignKey: key,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("New clockSvc: %v", err)
+	}
+	t.Cleanup(func() { _ = clockSvc.Close() })
+	cAdmin, err := clockSvc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin clockSvc: %v", err)
+	}
+	cTok, _, err := clockSvc.IssueToken(cAdmin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken clockSvc: %v", err)
+	}
+	cSigned, err := clockSvc.ExchangeSignedContext(cTok, publicURL, false, auth.DefaultSignedContextTTL)
+	if err != nil {
+		t.Fatalf("ExchangeSignedContext clockSvc: %v", err)
+	}
+	now = now.Add(6 * time.Minute)
+	if _, err := clockSvc.VerifySignedContext(cSigned); !errors.Is(err, auth.ErrExpiredSignedContext) {
+		t.Fatalf("clock-advanced VerifySignedContext err = %v, want ErrExpiredSignedContext", err)
+	}
+	if u, err := clockSvc.VerifySignedContextForRun(cSigned, cAdmin.ID); err != nil || u.ID != cAdmin.ID {
+		t.Fatalf("clock-advanced VerifySignedContextForRun = %#v, %v", u, err)
 	}
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/SongZihuan/hbots/contract"
 )
@@ -159,6 +160,26 @@ func markerRef(raw any) (contract.SecretRef, bool) {
 	ns, _ := m["ns"].(string)
 	key, _ := m["key"].(string)
 	return contract.SecretRef{Namespace: ns, Key: key}, key != ""
+}
+
+type parentActorKey struct{}
+
+// WithParentActorID attaches an enclosing parent run's opaque actor ID to ctx.
+func WithParentActorID(ctx context.Context, actorID string) context.Context {
+	trimmed := strings.TrimSpace(actorID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, parentActorKey{}, trimmed)
+}
+
+// ParentActorIDFromContext returns the enclosing parent run's actor ID from ctx, if any.
+func ParentActorIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	actorID, _ := ctx.Value(parentActorKey{}).(string)
+	return actorID
 }
 
 // ActorIDFromState returns the run actor id from Run metadata or vars.runner.

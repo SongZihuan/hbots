@@ -30,13 +30,14 @@ type ScriptRunner interface {
 // StartRunRequest carries inputs, runner vars/secrets, and call budget required to
 // launch a durable pipeline run.
 type StartRunRequest struct {
-	RunID      string
-	Pipeline   *Pipeline
-	Inputs     map[string]any
-	RunVars    map[string]string
-	RunSecrets map[string]string
-	Budget     *CallBudgetSnapshot
-	StartStage int
+	RunID         string
+	Pipeline      *Pipeline
+	Inputs        map[string]any
+	RunVars       map[string]string
+	RunSecrets    map[string]string
+	ParentActorID string
+	Budget        *CallBudgetSnapshot
+	StartStage    int
 }
 
 // WorkflowRunner abstracts the durable async workflow engine (v0.1 go-workflows -> future Temporal).

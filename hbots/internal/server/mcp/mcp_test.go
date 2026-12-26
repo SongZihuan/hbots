@@ -285,8 +285,9 @@ func TestInvalidTokenAndForbiddenWWWAuthenticate(t *testing.T) {
 }
 
 func TestStaticBearerAndQueryTokenCompatibility(t *testing.T) {
+	const signed = auth.SignedContextPrefix + "sc-ticket"
 	fg := &fakeGate{}
-	h := New(fg, WithPublicURL("https://example.com"), WithTokenExchanger(fakeExchanger{signed: "sc-ticket"}))
+	h := New(fg, WithPublicURL("https://example.com"), WithTokenExchanger(fakeExchanger{signed: signed}))
 
 	// Valid Authorization: Bearer token
 	rBearer := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
@@ -296,8 +297,8 @@ func TestStaticBearerAndQueryTokenCompatibility(t *testing.T) {
 	if wBearer.Code != http.StatusOK || wBearer.Header().Get("MCP-Session-Id") == "" {
 		t.Fatalf("bearer init = %d session=%q body=%s", wBearer.Code, wBearer.Header().Get("MCP-Session-Id"), wBearer.Body.String())
 	}
-	if _, hasTok := fg.lastSecrets["token"]; hasTok || fg.lastSecrets[auth.SignedContextSecretKey] != "sc-ticket" {
-		t.Fatalf("expected signed_context only in Gate secrets, got %#v", fg.lastSecrets)
+	if fg.lastSecrets[auth.SignedContextSecretKey] != signed || fg.lastSecrets["token"] != signed || strings.Contains(fg.lastSecrets["token"], "static-tok") {
+		t.Fatalf("expected signed context in both signed_context and token without raw bearer, got %#v", fg.lastSecrets)
 	}
 
 	// Valid ?token= query parameter
@@ -308,8 +309,8 @@ func TestStaticBearerAndQueryTokenCompatibility(t *testing.T) {
 	if wQuery.Code != http.StatusOK || sid == "" {
 		t.Fatalf("query token init = %d session=%q body=%s", wQuery.Code, sid, wQuery.Body.String())
 	}
-	if _, hasTok := fg.lastSecrets["token"]; hasTok || fg.lastSecrets[auth.SignedContextSecretKey] != "sc-ticket" {
-		t.Fatalf("expected signed_context only for query token, got %#v", fg.lastSecrets)
+	if fg.lastSecrets[auth.SignedContextSecretKey] != signed || fg.lastSecrets["token"] != signed || strings.Contains(fg.lastSecrets["token"], "query-tok") {
+		t.Fatalf("expected signed context in both signed_context and token for query token, got %#v", fg.lastSecrets)
 	}
 
 	rPing := httptest.NewRequest(http.MethodPost, "/mcp?token=query-tok", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))

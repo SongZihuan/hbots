@@ -1174,6 +1174,16 @@ func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind core
 	return exec.Execute(childCtx, step, core.ScopeStepState(b.state, exec, step, sys))
 }
 
+func (b *syncBridge) actorID() string {
+	if actor := core.ActorIDFromState(b.ctx, b.state); strings.TrimSpace(actor) != "" {
+		return strings.TrimSpace(actor)
+	}
+	if b.state != nil && strings.TrimSpace(b.state.ParentActorID) != "" {
+		return strings.TrimSpace(b.state.ParentActorID)
+	}
+	return core.ParentActorIDFromContext(b.ctx)
+}
+
 func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
 	if b.gate == nil {
 		return nil, fmt.Errorf("ctx.query: gate not configured")
@@ -1182,6 +1192,7 @@ func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets m
 	if err != nil {
 		return nil, err
 	}
+	childCtx = core.WithParentActorID(childCtx, b.actorID())
 	if secrets == nil {
 		secrets = b.runSecrets.Snapshot()
 	}
@@ -1210,6 +1221,7 @@ func (b *syncBridge) Command(pipelineName string, inputs map[string]any, secrets
 	if err != nil {
 		return nil, err
 	}
+	childCtx = core.WithParentActorID(childCtx, b.actorID())
 	if secrets == nil {
 		secrets = b.runSecrets.Snapshot()
 	}

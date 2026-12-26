@@ -86,14 +86,17 @@ type RunMeta struct {
 
 // StepState holds execution context available to a StepExecutor.
 // For stateless Query pipelines, Run is nil.
+// ParentActorID carries the enclosing parent run's opaque actor ID for nested
+// ctx.query / ctx.command invocations.
 type StepState struct {
-	Run          *RunMeta
-	Inputs       map[string]any
-	StepOut      map[string]map[string]any
-	Vars         ValueResolver
-	Secrets      ValueResolver
-	SetRunVar    func(key, value string)
-	SetRunSecret func(key, value string)
+	Run           *RunMeta
+	ParentActorID string
+	Inputs        map[string]any
+	StepOut       map[string]map[string]any
+	Vars          ValueResolver
+	Secrets       ValueResolver
+	SetRunVar     func(key, value string)
+	SetRunSecret  func(key, value string)
 }
 
 // StepExecutor executes one concrete step type inside a pipeline.

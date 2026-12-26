@@ -100,15 +100,17 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 	// For async Starlark pipelines, run the leading guard_* stage synchronously
 	// before creating a Run or returning 202 Accepted (fail-fast pre-flight check).
 	var (
-		startStage int
-		runVars    map[string]string
-		runSecrets = copySecrets(req.Secrets)
+		startStage  int
+		runVars     map[string]string
+		runSecrets  = copySecrets(req.Secrets)
+		parentActor = ParentActorIDFromContext(ctx)
 	)
 	if pipe.ShouldRunAsync() && pipe.Script != "" && e.scripts != nil {
 		preState := &contract.StepState{
-			Inputs:  req.Inputs,
-			Vars:    AttachSys(e.vars, SysValues("", pipe.Name, "", "")),
-			Secrets: e.secrets,
+			ParentActorID: parentActor,
+			Inputs:        req.Inputs,
+			Vars:          AttachSys(e.vars, SysValues("", pipe.Name, "", "")),
+			Secrets:       e.secrets,
 		}
 		preRes, err := e.scripts.RunPreFlightGuards(ctx, pipe, preState, req.Secrets)
 		if err != nil {
@@ -138,13 +140,14 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 	}
 
 	if err := e.runtime.StartRun(ctx, StartRunRequest{
-		RunID:      run.ID,
-		Pipeline:   pipe,
-		Inputs:     req.Inputs,
-		RunVars:    runVars,
-		RunSecrets: runSecrets,
-		Budget:     CallBudgetFromContext(ctx).Snapshot(),
-		StartStage: startStage,
+		RunID:         run.ID,
+		Pipeline:      pipe,
+		Inputs:        req.Inputs,
+		RunVars:       runVars,
+		RunSecrets:    runSecrets,
+		ParentActorID: parentActor,
+		Budget:        CallBudgetFromContext(ctx).Snapshot(),
+		StartStage:    startStage,
 	}); err != nil {
 		_ = e.store.UpdateRunStatus(ctx, run.ID, RunFailed, err.Error())
 		return nil, err
@@ -165,10 +168,11 @@ func (e *Engine) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult,
 	ctx = e.prepareCallContext(ctx, pipe)
 
 	state := &contract.StepState{
-		Inputs:  req.Inputs,
-		StepOut: make(map[string]map[string]any, len(pipe.Steps)),
-		Vars:    AttachSys(e.vars, SysValues("", pipe.Name, "", "")),
-		Secrets: e.secrets,
+		ParentActorID: ParentActorIDFromContext(ctx),
+		Inputs:        req.Inputs,
+		StepOut:       make(map[string]map[string]any, len(pipe.Steps)),
+		Vars:          AttachSys(e.vars, SysValues("", pipe.Name, "", "")),
+		Secrets:       e.secrets,
 	}
 	out, err := e.runInline(ctx, pipe, state, req.Secrets)
 	if err != nil {
@@ -202,11 +206,12 @@ func (e *Engine) executeSyncCommand(ctx context.Context, pipe *Pipeline, run *Ru
 	}
 
 	state := &contract.StepState{
-		Run:     runMeta(run),
-		Inputs:  run.Inputs,
-		StepOut: make(map[string]map[string]any, len(pipe.Steps)),
-		Vars:    AttachSys(e.vars, SysValues(run.ID, pipe.Name, "", run.ActorID)),
-		Secrets: e.secrets,
+		Run:           runMeta(run),
+		ParentActorID: ParentActorIDFromContext(ctx),
+		Inputs:        run.Inputs,
+		StepOut:       make(map[string]map[string]any, len(pipe.Steps)),
+		Vars:          AttachSys(e.vars, SysValues(run.ID, pipe.Name, "", run.ActorID)),
+		Secrets:       e.secrets,
 	}
 
 	out, err := e.runInline(ctx, pipe, state, secrets)

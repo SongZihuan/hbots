@@ -97,7 +97,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	secrets := map[string]string{auth.SignedContextSecretKey: signed}
+	secrets := map[string]string{
+		auth.SignedContextSecretKey: signed,
+		"token":                     signed,
+	}
 	switch r.Method {
 	case http.MethodDelete:
 		h.dropSession(w, r)

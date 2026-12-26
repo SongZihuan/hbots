@@ -38,6 +38,7 @@ const (
 	DefaultOAuthRefreshTokenTTL = service.DefaultOAuthRefreshTokenTTL
 	DefaultSignedContextTTL     = service.DefaultSignedContextTTL
 	SignedContextSecretKey      = plugin.SignedContextSecretKey
+	SignedContextPrefix         = service.SignedContextPrefix
 )
 
 var (
@@ -57,6 +58,11 @@ var (
 	ErrOAuthUserUnavailable       = service.ErrOAuthUserUnavailable
 	ErrOAuthInvalidGrantCode      = service.ErrOAuthInvalidGrantCode
 )
+
+// IsSignedContext reports whether raw carries the gateway signed-context prefix.
+func IsSignedContext(raw string) bool {
+	return service.IsSignedContext(raw)
+}
 
 // OAuth URI and PKCE validation helpers shared with protocol adapters.
 func ValidateOAuthRedirectURIs(uris []string) error {

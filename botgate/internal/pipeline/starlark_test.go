@@ -271,21 +271,25 @@ func (m *mockAsyncBridge) FilterRunnerSecrets([]string) map[string]string {
 }
 
 type captureGate struct {
-	lastQueryInputs    map[string]any
-	lastQuerySecrets   map[string]string
-	lastCommandInputs  map[string]any
-	lastCommandSecrets map[string]string
+	lastQueryInputs      map[string]any
+	lastQuerySecrets     map[string]string
+	lastQueryParentActor string
+	lastCommandInputs    map[string]any
+	lastCommandSecrets   map[string]string
+	lastCmdParentActor   string
 }
 
-func (g *captureGate) Query(_ context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
+func (g *captureGate) Query(ctx context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
 	g.lastQueryInputs = req.Inputs
 	g.lastQuerySecrets = req.Secrets
+	g.lastQueryParentActor = core.ParentActorIDFromContext(ctx)
 	return &core.ExecuteResult{Status: core.RunCompleted, Output: map[string]any{"ok": true}}, nil
 }
 
-func (g *captureGate) Command(_ context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
+func (g *captureGate) Command(ctx context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
 	g.lastCommandInputs = req.Inputs
 	g.lastCommandSecrets = req.Secrets
+	g.lastCmdParentActor = core.ParentActorIDFromContext(ctx)
 	return &core.ExecuteResult{RunID: "r-sub", Status: core.RunCompleted, Output: map[string]any{"ok": true}}, nil
 }
 
@@ -763,6 +767,50 @@ def run(ctx, inputs, env):
 	}
 	if out["stage"] != "run" || out["actor"] != "bot-9" {
 		t.Fatalf("starlark sys = %#v", out)
+	}
+}
+
+func TestCtxQueryAndCommandPropagateParentActorID(t *testing.T) {
+	gate := &captureGate{}
+	runner := &pipeline.SyncScriptRunner{Registry: pipeline.NewRegistry(), Gate: gate}
+
+	// Without actor_id, ParentActorID stays empty.
+	unadmitted, err := pipeline.ParseStarlark("unadmitted.star", `pipeline(name = "unadmitted", kind = "command", mode = "sync")
+def guard(ctx, inputs):
+    return True
+def run(ctx, inputs):
+    ctx.query("child-q", {})
+    ctx.command("child-c", {})
+    return {"ok": True}
+`)
+	if err != nil {
+		t.Fatalf("parse unadmitted: %v", err)
+	}
+	if _, err := runner.RunSync(context.Background(), unadmitted, &contract.StepState{}, nil); err != nil {
+		t.Fatalf("run unadmitted: %v", err)
+	}
+	if gate.lastQueryParentActor != "" || gate.lastCmdParentActor != "" {
+		t.Fatalf("expected empty ParentActorID without actor_id, got query=%q cmd=%q", gate.lastQueryParentActor, gate.lastCmdParentActor)
+	}
+
+	// After SetRunVar("actor_id", ...), both ctx.query and ctx.command carry ParentActorID.
+	admitted, err := pipeline.ParseStarlark("admitted.star", `pipeline(name = "admitted", kind = "command", mode = "sync")
+def guard(ctx, inputs):
+    return True
+def run(ctx, inputs):
+    ctx.set_var("actor_id", "u-parent")
+    ctx.query("child-q", {})
+    ctx.command("child-c", {})
+    return {"ok": True}
+`)
+	if err != nil {
+		t.Fatalf("parse admitted: %v", err)
+	}
+	if _, err := runner.RunSync(context.Background(), admitted, &contract.StepState{}, nil); err != nil {
+		t.Fatalf("run admitted: %v", err)
+	}
+	if gate.lastQueryParentActor != "u-parent" || gate.lastCmdParentActor != "u-parent" {
+		t.Fatalf("expected ParentActorID=u-parent, got query=%q cmd=%q", gate.lastQueryParentActor, gate.lastCmdParentActor)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/auth/internal/plugin"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -238,6 +239,16 @@ func TestNewPluginSignedContextEndToEnd(t *testing.T) {
 	}
 	time.Sleep(5 * time.Millisecond)
 
+	if !auth.IsSignedContext(signed) || !plugin.IsSignedContext(signed) {
+		t.Fatalf("expected IsSignedContext(%q) = true in both auth and plugin", signed)
+	}
+	if auth.SignedContextPrefix != "hbsc1:" {
+		t.Fatalf("auth.SignedContextPrefix = %q, want hbsc1:", auth.SignedContextPrefix)
+	}
+	if plugin.SignedContextPrefix != "hbsc1:" {
+		t.Fatalf("plugin.SignedContextPrefix = %q, want hbsc1:", plugin.SignedContextPrefix)
+	}
+
 	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
 	if err := auth.NewPlugin(svc).Register(reg); err != nil {
 		t.Fatalf("Register: %v", err)
@@ -253,10 +264,24 @@ func TestNewPluginSignedContextEndToEnd(t *testing.T) {
 		t.Fatalf("auth.me signed_context = %#v, %v", me, err)
 	}
 
+	// Forwarding ONLY runner.token (after explicit secrets=["token"] filtering) succeeds end-to-end.
+	tokenOnlyState := &contract.StepState{Secrets: tokenSecrets{token: signed}}
+	outTok, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker, "role": "admin"}}, tokenOnlyState)
+	if err != nil || outTok["id"] != admin.ID {
+		t.Fatalf("auth.verify via runner.token hbsc1: = %#v, %v", outTok, err)
+	}
+	meTok, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, tokenOnlyState)
+	if err != nil || meTok["id"] != admin.ID {
+		t.Fatalf("auth.me via runner.token hbsc1: = %#v, %v", meTok, err)
+	}
+
 	// Expired signed context fails on normal verify even if a valid plaintext token is also present.
 	expState := &contract.StepState{Secrets: signedAndTokenSecrets{signed: expired, token: staticTok}}
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, expState); !errors.Is(err, auth.ErrExpiredSignedContext) {
 		t.Fatalf("expired signed_context err = %v, want ErrExpiredSignedContext", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, &contract.StepState{Secrets: tokenSecrets{token: expired}}); !errors.Is(err, auth.ErrExpiredSignedContext) {
+		t.Fatalf("expired runner.token hbsc1: err = %v, want ErrExpiredSignedContext", err)
 	}
 	// Resumed async run succeeds when Run.ActorID matches the signed context subject.
 	resumedState := &contract.StepState{
@@ -266,6 +291,21 @@ func TestNewPluginSignedContextEndToEnd(t *testing.T) {
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker, "role": "admin"}}, resumedState); err != nil {
 		t.Fatalf("resumed run verify: %v", err)
 	}
+	// Nested child pipeline succeeds via ParentActorID and same-run post-guard via runner.actor_id.
+	parentState := &contract.StepState{
+		ParentActorID: admin.ID,
+		Secrets:       tokenSecrets{token: expired},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, parentState); err != nil {
+		t.Fatalf("nested child verify via ParentActorID: %v", err)
+	}
+	varsState := &contract.StepState{
+		Vars:    runnerActorVars(admin.ID),
+		Secrets: tokenSecrets{token: expired},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, varsState); err != nil {
+		t.Fatalf("same-run verify via runner.actor_id: %v", err)
+	}
 	wrongActorState := &contract.StepState{
 		Run:     &contract.RunMeta{ID: "run-123", PipelineName: "async", ActorID: "other"},
 		Secrets: signedAndTokenSecrets{signed: expired},
@@ -273,6 +313,15 @@ func TestNewPluginSignedContextEndToEnd(t *testing.T) {
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, wrongActorState); !errors.Is(err, auth.ErrInvalidSignedContext) {
 		t.Fatalf("resumed run wrong actor err = %v, want ErrInvalidSignedContext", err)
 	}
+}
+
+type runnerActorVars string
+
+func (v runnerActorVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" && key == "actor_id" {
+		return string(v), nil
+	}
+	return "", errString("missing")
 }
 
 type signedAndTokenSecrets struct {

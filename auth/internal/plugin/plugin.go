@@ -14,6 +14,16 @@ import (
 // SignedContextSecretKey is the runner secret key carrying a gateway-issued signed context.
 const SignedContextSecretKey = "signed_context"
 
+// SignedContextPrefix marks serialized gateway-issued HMAC signed context tickets
+// so execution plugins can distinguish them from opaque bearer tokens even when
+// forwarded under runner secret key "token".
+const SignedContextPrefix = "hbsc1:"
+
+// IsSignedContext reports whether raw carries the gateway signed-context prefix.
+func IsSignedContext(raw string) bool {
+	return strings.HasPrefix(raw, SignedContextPrefix)
+}
+
 // Identity is the plugin-owned verified identity snapshot.
 type Identity struct {
 	ID     string
@@ -107,7 +117,7 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 				return nil, err
 			}
 			sc, _ := resolved.(string)
-			return s.verifySignedContext(sc, state)
+			return s.verifySignedContext(ctx, sc, state)
 		}
 	}
 	var rawToken any
@@ -117,10 +127,10 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	if isDefaultTokenArg(rawToken) {
 		if secrets != nil {
 			if sc, err := secrets.Get(ctx, "runner", SignedContextSecretKey); err == nil {
-				return s.verifySignedContext(sc, state)
+				return s.verifySignedContext(ctx, sc, state)
 			}
 			if token, err := secrets.Get(ctx, "runner", "token"); err == nil && strings.TrimSpace(token) != "" {
-				return s.provider.VerifyToken(token)
+				return s.verifyTokenOrSignedContext(ctx, token, state)
 			}
 		}
 		return nil, fmt.Errorf("token is required")
@@ -133,10 +143,17 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token is required")
 	}
-	return s.provider.VerifyToken(token)
+	return s.verifyTokenOrSignedContext(ctx, token, state)
 }
 
-func (s step) verifySignedContext(raw string, state *contract.StepState) (*Identity, error) {
+func (s step) verifyTokenOrSignedContext(ctx context.Context, raw string, state *contract.StepState) (*Identity, error) {
+	if IsSignedContext(raw) {
+		return s.verifySignedContext(ctx, raw, state)
+	}
+	return s.provider.VerifyToken(raw)
+}
+
+func (s step) verifySignedContext(ctx context.Context, raw string, state *contract.StepState) (*Identity, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, fmt.Errorf("invalid signed context")
 	}
@@ -144,10 +161,28 @@ func (s step) verifySignedContext(raw string, state *contract.StepState) (*Ident
 	if !ok {
 		return nil, fmt.Errorf("signed context verification is not supported")
 	}
-	if state != nil && state.Run != nil && strings.TrimSpace(state.Run.ID) != "" && strings.TrimSpace(state.Run.ActorID) != "" {
-		return sp.VerifySignedContextForRun(raw, state.Run.ActorID)
+	if actorID := admittedActorID(ctx, state); actorID != "" {
+		return sp.VerifySignedContextForRun(raw, actorID)
 	}
 	return sp.VerifySignedContext(raw)
+}
+
+func admittedActorID(ctx context.Context, state *contract.StepState) string {
+	if state == nil {
+		return ""
+	}
+	if state.Run != nil && strings.TrimSpace(state.Run.ID) != "" && strings.TrimSpace(state.Run.ActorID) != "" {
+		return strings.TrimSpace(state.Run.ActorID)
+	}
+	if state.Vars != nil {
+		if actor, err := state.Vars.Get(ctx, "runner", "actor_id"); err == nil && strings.TrimSpace(actor) != "" {
+			return strings.TrimSpace(actor)
+		}
+	}
+	if strings.TrimSpace(state.ParentActorID) != "" {
+		return strings.TrimSpace(state.ParentActorID)
+	}
+	return ""
 }
 
 func isDefaultTokenArg(raw any) bool {

@@ -156,13 +156,108 @@ func TestNewPluginPrefersSignedContextOverToken(t *testing.T) {
 	}
 }
 
+func TestNewPluginSignedContextInTokenKeyAndAdmittedActors(t *testing.T) {
+	t.Parallel()
+
+	prefixedValid := plugin.SignedContextPrefix + "valid-sc"
+	prefixedExpired := plugin.SignedContextPrefix + "expired-sc"
+	prefixedTampered := plugin.SignedContextPrefix + "tampered-sc"
+	mock := &mockSignedProvider{
+		mockProvider: mockProvider{
+			tokens: map[string]*plugin.Identity{
+				prefixedTampered: {ID: "u-evil", Name: "evil", Status: "active", Roles: []string{"admin"}},
+			},
+		},
+		contexts: map[string]*plugin.Identity{
+			prefixedValid: {ID: "u-sc", Name: "alice", Status: "active", Roles: []string{"admin"}},
+		},
+	}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := plugin.New(mock).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if plugin.SignedContextPrefix != "hbsc1:" {
+		t.Fatalf("SignedContextPrefix = %q, want hbsc1:", plugin.SignedContextPrefix)
+	}
+
+	marker := contract.SecretRef{Namespace: "runner", Key: "token"}.ToMarker()
+	// Default runner.token secret containing hbsc1: routes directly to SignedContextProvider.
+	tokenOnlyState := &contract.StepState{
+		Secrets: mapSecrets{"token": prefixedValid},
+	}
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker, "role": "admin"}}, tokenOnlyState)
+	if err != nil || out["id"] != "u-sc" || mock.verifyTokenCalls != 0 {
+		t.Fatalf("default token hbsc1: out=%#v verifyTokenCalls=%d err=%v", out, mock.verifyTokenCalls, err)
+	}
+	// Explicit non-marker token argument containing hbsc1: also routes directly to SignedContextProvider.
+	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": prefixedValid}}, tokenOnlyState)
+	if err != nil || me["id"] != "u-sc" || mock.verifyTokenCalls != 0 {
+		t.Fatalf("explicit token hbsc1: me=%#v verifyTokenCalls=%d err=%v", me, mock.verifyTokenCalls, err)
+	}
+	// Tampered hbsc1: value in runner.token must fail without ever calling VerifyToken.
+	tamperedState := &contract.StepState{
+		Secrets: mapSecrets{"token": prefixedTampered},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, tamperedState); err == nil {
+		t.Fatal("expected tampered hbsc1: token to fail")
+	}
+	if mock.verifyTokenCalls != 0 {
+		t.Fatalf("expected VerifyToken never called for hbsc1: value, got %d", mock.verifyTokenCalls)
+	}
+
+	// Fresh unadmitted state (Run == nil, no runner.actor_id, empty ParentActorID) enforces expiry via VerifySignedContext.
+	freshState := &contract.StepState{
+		Secrets: mapSecrets{"token": prefixedValid},
+	}
+	mock.lastRunActor = ""
+	mock.verifySCalls = 0
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, freshState); err != nil {
+		t.Fatalf("fresh state verify: %v", err)
+	}
+	if mock.verifySCalls != 1 || mock.lastRunActor != "" {
+		t.Fatalf("expected VerifySignedContext on fresh state, verifySCalls=%d lastRunActor=%q", mock.verifySCalls, mock.lastRunActor)
+	}
+
+	// runner.actor_id on state.Vars invokes VerifySignedContextForRun even when Run is nil.
+	varsState := &contract.StepState{
+		Vars:    mapVars{"actor_id": "u-vars"},
+		Secrets: mapSecrets{"token": prefixedExpired},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, varsState); err != nil {
+		t.Fatalf("vars actor_id verify: %v", err)
+	}
+	if mock.lastRunActor != "u-vars" {
+		t.Fatalf("expected VerifySignedContextForRun(u-vars), got %q", mock.lastRunActor)
+	}
+
+	// ParentActorID invokes VerifySignedContextForRun even when Run is nil and runner.actor_id is absent.
+	parentState := &contract.StepState{
+		ParentActorID: "u-parent",
+		Secrets:       mapSecrets{"token": prefixedExpired},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, parentState); err != nil {
+		t.Fatalf("parent actor verify: %v", err)
+	}
+	if mock.lastRunActor != "u-parent" {
+		t.Fatalf("expected VerifySignedContextForRun(u-parent), got %q", mock.lastRunActor)
+	}
+}
+
 type mockSignedProvider struct {
 	mockProvider
-	contexts     map[string]*plugin.Identity
-	lastRunActor string
+	contexts         map[string]*plugin.Identity
+	lastRunActor     string
+	verifySCalls     int
+	verifyTokenCalls int
+}
+
+func (m *mockSignedProvider) VerifyToken(plain string) (*plugin.Identity, error) {
+	m.verifyTokenCalls++
+	return m.mockProvider.VerifyToken(plain)
 }
 
 func (m *mockSignedProvider) VerifySignedContext(raw string) (*plugin.Identity, error) {
+	m.verifySCalls++
 	if id, ok := m.contexts[raw]; ok {
 		return id, nil
 	}
@@ -171,10 +266,22 @@ func (m *mockSignedProvider) VerifySignedContext(raw string) (*plugin.Identity, 
 
 func (m *mockSignedProvider) VerifySignedContextForRun(raw, expectedActorID string) (*plugin.Identity, error) {
 	m.lastRunActor = expectedActorID
-	if raw == "expired-but-valid-sc" && expectedActorID == "u-sc" {
-		return &plugin.Identity{ID: "u-sc", Name: "alice", Status: "active", Roles: []string{"admin"}}, nil
+	if (raw == "expired-but-valid-sc" && expectedActorID == "u-sc") ||
+		(raw == plugin.SignedContextPrefix+"expired-sc" && (expectedActorID == "u-vars" || expectedActorID == "u-parent")) {
+		return &plugin.Identity{ID: expectedActorID, Name: "alice", Status: "active", Roles: []string{"admin"}}, nil
 	}
 	return nil, errString("invalid signed context")
+}
+
+type mapVars map[string]string
+
+func (m mapVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" {
+		if v, ok := m[key]; ok {
+			return v, nil
+		}
+	}
+	return "", errString("missing")
 }
 
 type mapSecrets map[string]string

@@ -41,6 +41,7 @@ func New(cfg Config) (*Service, error) {
 		db:       db,
 		state:    state,
 		signKey:  append([]byte(nil), cfg.SignKey...),
+		oauthNow: cfg.Now,
 		grantTTL: DefaultOAuthGrantTTL,
 	}, nil
 }

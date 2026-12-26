@@ -5,6 +5,7 @@ package service
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -17,6 +18,7 @@ const (
 type Config struct {
 	DBPath  string
 	SignKey []byte
+	Now     func() time.Time
 }
 
 // Validate checks auth configuration invariants.

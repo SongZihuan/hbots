@@ -171,10 +171,11 @@ func (r *Runner) StartRun(ctx context.Context, req core.StartRunRequest) error {
 		Script:       req.Pipeline.Script,
 		Stages:       req.Pipeline.Stages,
 		StartStage:   req.StartStage,
-		Inputs:       req.Inputs,
-		RunVars:      req.RunVars,
-		RunSecrets:   req.RunSecrets,
-		Budget:       req.Budget,
+		Inputs:        req.Inputs,
+		RunVars:       req.RunVars,
+		RunSecrets:    req.RunSecrets,
+		ParentActorID: req.ParentActorID,
+		Budget:        req.Budget,
 	})
 	return err
 }
@@ -254,10 +255,11 @@ type workflowInput struct {
 	Script       string                      `json:"script"`
 	Stages       []core.PipelineStage     `json:"stages,omitempty"`
 	StartStage   int                         `json:"start_stage,omitempty"`
-	Inputs       map[string]any              `json:"inputs"`
-	RunVars      map[string]string           `json:"run_vars,omitempty"`
-	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
-	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	Inputs        map[string]any           `json:"inputs"`
+	RunVars       map[string]string        `json:"run_vars,omitempty"`
+	RunSecrets    map[string]string        `json:"run_secrets,omitempty"`
+	ParentActorID string                   `json:"parent_actor_id,omitempty"`
+	Budget        *core.CallBudgetSnapshot `json:"budget,omitempty"`
 }
 
 var singleAttemptOpts = workflow.ActivityOptions{
@@ -388,21 +390,29 @@ func (b *workflowBridge) SetRunnerVar(key, value string) error {
 	return nil
 }
 
+func (b *workflowBridge) actorID() string {
+	if actor := b.runVars["actor_id"]; actor != "" {
+		return actor
+	}
+	return b.in.ParentActorID
+}
+
 func (b *workflowBridge) CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error) {
 	childBudget, err := b.deriveBudget()
 	if err != nil {
 		return nil, err
 	}
 	res, err := workflow.ExecuteActivity[execStepOut](b.wfCtx, singleAttemptOpts, b.rt.actExecuteStep, execStepIn{
-		RunID:        b.in.RunID,
-		PipelineName: b.in.PipelineName,
-		Kind:         kind,
-		Mode:         mode,
-		Inputs:       b.in.Inputs,
-		Budget:       childBudget,
-		RunVars:      copyStringMap(b.runVars),
-		RunSecrets:   copyStringMap(b.runSecrets),
-		Stage:        b.stage,
+		RunID:         b.in.RunID,
+		PipelineName:  b.in.PipelineName,
+		Kind:          kind,
+		Mode:          mode,
+		Inputs:        b.in.Inputs,
+		Budget:        childBudget,
+		RunVars:       copyStringMap(b.runVars),
+		RunSecrets:    copyStringMap(b.runSecrets),
+		ParentActorID: b.in.ParentActorID,
+		Stage:         b.stage,
 		Step: core.StepSpec{
 			ID:     stepType,
 			Type:   stepType,
@@ -430,10 +440,11 @@ func (b *workflowBridge) Query(pipelineName string, inputs map[string]any, secre
 		secrets = copyStringMap(b.runSecrets)
 	}
 	return workflow.ExecuteActivity[map[string]any](b.wfCtx, singleAttemptOpts, b.rt.actQueryPipeline, subPipelineIn{
-		PipelineName: pipelineName,
-		Inputs:       inputs,
-		Secrets:      secrets,
-		Budget:       childBudget,
+		PipelineName:  pipelineName,
+		Inputs:        inputs,
+		Secrets:       secrets,
+		ParentActorID: b.actorID(),
+		Budget:        childBudget,
 	}).Get(b.wfCtx)
 }
 
@@ -449,10 +460,11 @@ func (b *workflowBridge) Command(pipelineName string, inputs map[string]any, sec
 		secrets = copyStringMap(b.runSecrets)
 	}
 	return workflow.ExecuteActivity[map[string]any](b.wfCtx, singleAttemptOpts, b.rt.actCommandPipeline, subPipelineIn{
-		PipelineName: pipelineName,
-		Inputs:       inputs,
-		Secrets:      secrets,
-		Budget:       childBudget,
+		PipelineName:  pipelineName,
+		Inputs:        inputs,
+		Secrets:       secrets,
+		ParentActorID: b.actorID(),
+		Budget:        childBudget,
 	}).Get(b.wfCtx)
 }
 
@@ -584,10 +596,11 @@ type execStepIn struct {
 	Mode         core.ExecutionMode       `json:"mode"`
 	Inputs       map[string]any              `json:"inputs"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
-	RunVars      map[string]string           `json:"run_vars,omitempty"`
-	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
-	Stage        string                      `json:"stage,omitempty"`
-	Step         core.StepSpec               `json:"step"`
+	RunVars       map[string]string        `json:"run_vars,omitempty"`
+	RunSecrets    map[string]string        `json:"run_secrets,omitempty"`
+	ParentActorID string                   `json:"parent_actor_id,omitempty"`
+	Stage         string                   `json:"stage,omitempty"`
+	Step          core.StepSpec            `json:"step"`
 }
 
 type execStepOut struct {
@@ -620,10 +633,11 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 	actorID := in.RunVars["actor_id"]
 	sys := core.SysValues(in.RunID, in.PipelineName, in.Stage, actorID)
 	state := &contract.StepState{
-		Run:     &contract.RunMeta{ID: in.RunID, PipelineName: in.PipelineName, ActorID: actorID, Inputs: in.Inputs},
-		Inputs:  in.Inputs,
-		Vars:    core.AttachSys(runVars, sys),
-		Secrets: runSecrets,
+		Run:           &contract.RunMeta{ID: in.RunID, PipelineName: in.PipelineName, ActorID: actorID, Inputs: in.Inputs},
+		ParentActorID: in.ParentActorID,
+		Inputs:        in.Inputs,
+		Vars:          core.AttachSys(runVars, sys),
+		Secrets:       runSecrets,
 		SetRunVar: func(k, v string) {
 			runVars.Set(k, v)
 			if varsDelta == nil {
@@ -663,10 +677,11 @@ func copyStringMap(m map[string]string) map[string]string {
 }
 
 type subPipelineIn struct {
-	PipelineName string                      `json:"pipeline_name"`
-	Inputs       map[string]any              `json:"inputs"`
-	Secrets      map[string]string           `json:"secrets,omitempty"`
-	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	PipelineName  string                   `json:"pipeline_name"`
+	Inputs        map[string]any           `json:"inputs"`
+	Secrets       map[string]string        `json:"secrets,omitempty"`
+	ParentActorID string                   `json:"parent_actor_id,omitempty"`
+	Budget        *core.CallBudgetSnapshot `json:"budget,omitempty"`
 }
 
 func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[string]any, error) {
@@ -675,6 +690,9 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 	}
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+	}
+	if in.ParentActorID != "" {
+		ctx = core.WithParentActorID(ctx, in.ParentActorID)
 	}
 	res, err := r.gate.Query(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,
@@ -696,6 +714,9 @@ func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[
 	}
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+	}
+	if in.ParentActorID != "" {
+		ctx = core.WithParentActorID(ctx, in.ParentActorID)
 	}
 	res, err := r.gate.Command(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,

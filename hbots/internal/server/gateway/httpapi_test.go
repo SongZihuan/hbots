@@ -170,13 +170,13 @@ func (e fakeExchanger) ExchangeSignedContext(raw string) (string, error) {
 }
 
 func TestRESTHandlerExchangesBearerAndQueryTokenWithoutPlaintext(t *testing.T) {
-	const signed = `{"user_id":"u1","username":"alice","roles":["admin"],"status":"active","expires_at":"2027-01-01T00:00:00Z","signature":"sig"}`
+	const signed = auth.SignedContextPrefix + `{"user_id":"u1","username":"alice","roles":["admin"],"status":"active","expires_at":"2027-01-01T00:00:00Z","signature":"sig"}`
 	ex := fakeExchanger{tokens: map[string]string{"secret-1": signed}}
 	for _, tc := range []struct {
-		name  string
-		path  string
-		hdr   string
-		body  string
+		name string
+		path string
+		hdr  string
+		body string
 	}{
 		{"query Bearer", "/v1/query", "Bearer secret-1", `{"pipeline":"auth.me"}`},
 		{"query lowercase bearer", "/v1/query", "bearer secret-1", `{"pipeline":"auth.me"}`},
@@ -195,11 +195,16 @@ func TestRESTHandlerExchangesBearerAndQueryTokenWithoutPlaintext(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 			}
-			if _, hasToken := g.lastReq.Secrets["token"]; hasToken {
-				t.Fatalf("plaintext token leaked into ExecuteRequest.Secrets: %#v", g.lastReq.Secrets)
+			for k, v := range g.lastReq.Secrets {
+				if strings.Contains(v, "secret-1") {
+					t.Fatalf("plaintext token leaked into ExecuteRequest.Secrets[%q]: %q", k, v)
+				}
 			}
-			if got := g.lastReq.Secrets[auth.SignedContextSecretKey]; got != signed || strings.Contains(got, "secret-1") {
+			if got := g.lastReq.Secrets[auth.SignedContextSecretKey]; got != signed {
 				t.Fatalf("signed_context = %q, want %q", got, signed)
+			}
+			if got := g.lastReq.Secrets["token"]; got != signed {
+				t.Fatalf("token = %q, want signed context %q", got, signed)
 			}
 		})
 	}
