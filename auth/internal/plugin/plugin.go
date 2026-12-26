@@ -27,9 +27,9 @@ type Provider interface {
 	VerifyToken(plain string) (*Identity, error)
 }
 
-// SignedContextVerifier verifies internal hbsc1: HMAC-signed identity contexts.
+// SignedContextVerifier verifies internal hbsc1: HMAC-signed contexts bound to pipeline and inputs.
 type SignedContextVerifier interface {
-	VerifySignedContext(token string) (*Identity, error)
+	VerifySignedContext(token, pipelineName string, inputs map[string]any) (*Identity, error)
 }
 
 type plugin struct{ provider Provider }
@@ -116,16 +116,35 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	}
 	if strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix) {
 		verifier, ok := s.provider.(SignedContextVerifier)
-		if !ok {
+		pipeName, inputs := stepRequest(ctx, state)
+		if !ok || pipeName == "" {
 			return nil, fmt.Errorf("unauthorized")
 		}
-		id, err := verifier.VerifySignedContext(token)
-		if err != nil || id == nil {
-			return nil, fmt.Errorf("unauthorized")
+		if id, err := verifier.VerifySignedContext(token, pipeName, inputs); err == nil && id != nil {
+			return id, nil
 		}
-		return id, nil
+		return nil, fmt.Errorf("unauthorized")
 	}
 	return s.provider.VerifyToken(token)
+}
+
+func stepRequest(ctx context.Context, state *contract.StepState) (string, map[string]any) {
+	if state == nil {
+		return "", nil
+	}
+	var name string
+	inputs := state.Inputs
+	if state.Run != nil {
+		name = strings.TrimSpace(state.Run.PipelineName)
+		if inputs == nil {
+			inputs = state.Run.Inputs
+		}
+	}
+	if name == "" && state.Vars != nil {
+		name, _ = state.Vars.Get(ctx, "sys", "pipeline")
+		name = strings.TrimSpace(name)
+	}
+	return name, inputs
 }
 
 func allowedOf(v any) ([]string, error) {

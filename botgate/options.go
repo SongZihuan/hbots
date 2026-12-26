@@ -6,7 +6,8 @@ import "github.com/SongZihuan/hbots/contract"
 type Option func(*options)
 
 type options struct {
-	plugins []contract.Plugin
+	plugins            []contract.Plugin
+	subPipelineSecrets func(string, map[string]any, string, map[string]any, map[string]string) (map[string]string, error)
 }
 
 // WithPlugin mounts a contract.Plugin into the kernel.
@@ -16,4 +17,9 @@ func WithPlugin(p contract.Plugin) Option {
 			o.plugins = append(o.plugins, p)
 		}
 	}
+}
+
+// WithSubPipelineSecrets rewrites forwarded secrets on nested sub-pipeline calls.
+func WithSubPipelineSecrets(fn func(string, map[string]any, string, map[string]any, map[string]string) (map[string]string, error)) Option {
+	return func(o *options) { o.subPipelineSecrets = fn }
 }

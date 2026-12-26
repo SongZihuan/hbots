@@ -87,6 +87,7 @@ func New(cfg Config) (*App, error) {
 	}
 	kernel, err := botgate.New(botgate.Config{DBPath: cfg.Kernel.DBPath, WorkflowsDBPath: cfg.Kernel.WorkflowsDBPath, PipelinesDir: cfg.Kernel.PipelinesDir},
 		botgate.WithPlugin(auth.NewPlugin(a.auth, auth.WithOAuth(cfg.Server.HTTP.PublicURL))),
+		botgate.WithSubPipelineSecrets(a.auth.ResignSubPipelineSecrets),
 		botgate.WithPlugin(secret.NewPlugin(a.secrets, a.ns)),
 		botgate.WithPlugin(ticket.NewPlugin(a.ticket)),
 		botgate.WithPlugin(cron.NewPlugin(a.cron)),

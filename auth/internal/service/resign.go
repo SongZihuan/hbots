@@ -4,14 +4,24 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 )
+
+// SignedContextPrefix marks internal HMAC-signed request contexts (no expiry/TTL).
+const SignedContextPrefix = "hbsc1:"
+
+// ErrUnauthorized indicates an invalid or unaccepted credential.
+var ErrUnauthorized = errors.New("unauthorized")
 
 // RequestContext is the immutable request snapshot used to compute a fingerprint.
 type RequestContext struct {
@@ -25,11 +35,59 @@ type RequestContext struct {
 // It never contains the original token.
 type SignedContext struct {
 	UserID      string    `json:"user_id"`
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`
 	Roles       []string  `json:"roles"`
 	RequestedAt time.Time `json:"requested_at"`
 	Fingerprint string    `json:"fingerprint"`
 	IssuedAt    time.Time `json:"issued_at"`
 	Signature   string    `json:"signature"`
+}
+
+// IsSignedContext reports whether token carries the internal hbsc1: prefix.
+func IsSignedContext(token string) bool { return strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix) }
+
+// EncodeSignedContext serializes a SignedContext as hbsc1:<base64url>.
+func EncodeSignedContext(signed SignedContext) (string, error) {
+	if strings.TrimSpace(signed.UserID) == "" || strings.TrimSpace(signed.Signature) == "" {
+		return "", fmt.Errorf("signed context is incomplete")
+	}
+	raw, err := json.Marshal(signed)
+	if err != nil {
+		return "", err
+	}
+	return SignedContextPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// DecodeSignedContext parses an hbsc1:<base64url> string into a SignedContext.
+func DecodeSignedContext(token string) (SignedContext, error) {
+	body, ok := strings.CutPrefix(strings.TrimSpace(token), SignedContextPrefix)
+	if !ok || body == "" {
+		return SignedContext{}, ErrUnauthorized
+	}
+	var signed SignedContext
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(body)
+	if err != nil || json.Unmarshal(raw, &signed) != nil {
+		return SignedContext{}, ErrUnauthorized
+	}
+	return signed, nil
+}
+
+// CanonicalInputParams normalizes inputs so nil/{} and JSON/Starlark numeric round-trips match.
+func CanonicalInputParams(inputs map[string]any) (map[string]string, error) {
+	if len(inputs) == 0 {
+		return map[string]string{"inputs": "{}"}, nil
+	}
+	var norm any
+	raw, err := json.Marshal(inputs)
+	if err == nil {
+		err = json.Unmarshal(raw, &norm)
+	}
+	if err != nil {
+		return nil, err
+	}
+	canon, err := json.Marshal(norm)
+	return map[string]string{"inputs": string(canon)}, err
 }
 
 // Fingerprint returns a deterministic SHA-256 digest of the canonical request
@@ -43,25 +101,39 @@ func Fingerprint(req RequestContext) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// Exchange authenticates rawToken and returns a signed ticket bound to the
-// request fingerprint. The returned ticket does not include the raw token.
-func (s *Service) Exchange(rawToken string, req RequestContext) (SignedContext, error) {
+// AuthenticateExternalToken validates a static or OAuth access token and rejects hbsc1:.
+func (s *Service) AuthenticateExternalToken(plain, oauthPublicURL string) (*User, error) {
+	if strings.TrimSpace(plain) == "" || IsSignedContext(plain) {
+		return nil, ErrUnauthorized
+	}
+	if err := s.signingReady(); err != nil {
+		return nil, err
+	}
+	if user, err := s.VerifyToken(plain); err == nil {
+		return user, nil
+	}
+	if user, err := s.VerifyOAuthAccessToken(plain, oauthPublicURL); err == nil && user != nil {
+		return user, nil
+	}
+	return nil, ErrUnauthorized
+}
+
+// SignContext issues a signed ticket bound to the request fingerprint for a verified user.
+func (s *Service) SignContext(user User, req RequestContext) (SignedContext, error) {
 	if err := s.signingReady(); err != nil {
 		return SignedContext{}, err
 	}
-	if strings.TrimSpace(rawToken) == "" {
-		return SignedContext{}, fmt.Errorf("token is required")
+	if strings.TrimSpace(user.ID) == "" || user.Status != StatusActive {
+		return SignedContext{}, fmt.Errorf("active user is required")
 	}
 	fp, err := Fingerprint(req)
 	if err != nil {
 		return SignedContext{}, err
 	}
-	user, err := s.VerifyToken(rawToken)
-	if err != nil {
-		return SignedContext{}, err
-	}
 	signed := SignedContext{
 		UserID:      user.ID,
+		Name:        user.Name,
+		Status:      user.Status,
 		Roles:       append([]string{}, user.Roles...),
 		RequestedAt: req.RequestedAt.UTC(),
 		Fingerprint: fp,
@@ -69,6 +141,63 @@ func (s *Service) Exchange(rawToken string, req RequestContext) (SignedContext, 
 	}
 	signed.Signature = s.sign(signed)
 	return signed, nil
+}
+
+// Exchange authenticates rawToken and returns a signed ticket bound to the
+// request fingerprint. The returned ticket does not include the raw token.
+func (s *Service) Exchange(rawToken string, req RequestContext) (SignedContext, error) {
+	if strings.TrimSpace(rawToken) == "" || IsSignedContext(rawToken) {
+		return SignedContext{}, fmt.Errorf("token is required")
+	}
+	if err := s.signingReady(); err != nil {
+		return SignedContext{}, err
+	}
+	user, err := s.VerifyToken(rawToken)
+	if err != nil {
+		return SignedContext{}, err
+	}
+	return s.SignContext(*user, req)
+}
+
+// SignPipelineContext signs and encodes an hbsc1: token bound to pipeline and inputs.
+func (s *Service) SignPipelineContext(user User, pipeline string, inputs map[string]any) (string, error) {
+	params, err := CanonicalInputParams(inputs)
+	if err != nil {
+		return "", err
+	}
+	signed, err := s.SignContext(user, RequestContext{Action: pipeline, Params: params, RequestedAt: time.Now().UTC()})
+	if err != nil {
+		return "", err
+	}
+	return EncodeSignedContext(signed)
+}
+
+// VerifyPipelineContext decodes and verifies an hbsc1: token against pipeline and inputs.
+func (s *Service) VerifyPipelineContext(token, pipeline string, inputs map[string]any) (*User, error) {
+	signed, err := DecodeSignedContext(token)
+	params, pErr := CanonicalInputParams(inputs)
+	if err != nil || pErr != nil || s.Verify(signed, RequestContext{Action: pipeline, Params: params, RequestedAt: signed.RequestedAt}) != nil {
+		return nil, ErrUnauthorized
+	}
+	return &User{ID: signed.UserID, Name: signed.Name, Status: signed.Status, Roles: append([]string{}, signed.Roles...)}, nil
+}
+
+// ResignSubPipelineSecrets verifies parent hbsc1: and issues a fresh child hbsc1:.
+func (s *Service) ResignSubPipelineSecrets(parentPipeline string, parentInputs map[string]any, childPipeline string, childInputs map[string]any, secrets map[string]string) (map[string]string, error) {
+	if !IsSignedContext(secrets["token"]) {
+		return secrets, nil
+	}
+	user, err := s.VerifyPipelineContext(secrets["token"], parentPipeline, parentInputs)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := s.SignPipelineContext(*user, childPipeline, childInputs)
+	if err != nil {
+		return nil, err
+	}
+	out := maps.Clone(secrets)
+	out["token"] = encoded
+	return out, nil
 }
 
 // Verify checks the ticket signature, recomputes the request fingerprint, and
@@ -84,6 +213,9 @@ func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles
 	want, err := hex.DecodeString(s.sign(signed))
 	if err != nil || !hmac.Equal(got, want) {
 		return fmt.Errorf("invalid signature")
+	}
+	if strings.TrimSpace(signed.UserID) == "" || signed.Status != StatusActive {
+		return fmt.Errorf("inactive user")
 	}
 	fp, err := Fingerprint(req)
 	if err != nil {
@@ -150,6 +282,8 @@ func canonicalRequest(req RequestContext) ([]byte, error) {
 func canonicalTicket(signed SignedContext) []byte {
 	var buf bytes.Buffer
 	writeString(&buf, signed.UserID)
+	writeString(&buf, signed.Name)
+	writeString(&buf, signed.Status)
 	roles := append([]string{}, signed.Roles...)
 	_ = binary.Write(&buf, binary.BigEndian, uint32(len(roles)))
 	for _, role := range roles {
