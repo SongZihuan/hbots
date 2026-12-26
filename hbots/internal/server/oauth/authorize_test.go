@@ -121,7 +121,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 	if strings.Contains(body, `<script>alert("x")</script>`) || strings.Contains(body, `st"><script>`) {
 		t.Fatalf("unescaped HTML detected in body: %s", body)
 	}
-	if !strings.Contains(body, "&lt;script&gt;") || !strings.Contains(body, "hbots ops oauth grant") {
+	if !strings.Contains(body, "&lt;script&gt;") || !strings.Contains(body, "hbots ops auth oauth grant") {
 		t.Fatalf("expected escaped script tag and ops grant prompt in body: %s", body)
 	}
 	csrfCookie, csrfVal := extractCSRF(t, wGet)

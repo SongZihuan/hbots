@@ -89,8 +89,8 @@ hbots ops pipeline template export github-pr-triage
 hbots ops pipeline push ./github-pr-triage/*.star
 
 # 创建 Bot 账号并签发 Token
-hbots ops user create --name ci-bot --role bot
-hbots ops user issue-token <bot_user_id>
+hbots ops auth user create --name ci-bot --role bot
+hbots ops auth user issue-token <bot_user_id>
 ```
 
 ### 3. Bot 端（MCP）与人类审批端（TUI / Client）协同

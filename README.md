@@ -114,14 +114,14 @@ hbots ops pair --ops-url http://127.0.0.1:8080 <配对码>
 read -rs GITHUB_TOKEN && printf '%s' "$GITHUB_TOKEN" | hbots ops secret set github_token && unset GITHUB_TOKEN
 
 # 创建 Bot 账号并签发一次性 Bot Token
-hbots ops user create --name ci-bot --role bot
-hbots ops user issue-token <bot_user_id>
+hbots ops auth user create --name ci-bot --role bot
+hbots ops auth user issue-token <bot_user_id>
 ```
 
 审批人登录并打开 TUI 审批工作台：
 
 ```bash
-hbots ops user issue-token <admin_user_id>
+hbots ops auth user issue-token <admin_user_id>
 hbots client login --url http://127.0.0.1:8080
 hbots client daemon start && hbots client tui
 ```

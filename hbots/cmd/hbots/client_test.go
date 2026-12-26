@@ -113,12 +113,12 @@ def run(ctx, inputs, env):
 	}
 
 	// Create ordinary non-admin user bob and issue a token.
-	createdOut, err := execute(t, "ops", "user", "create", "--config", cfgPath, "--name", "bob", "--role", "user")
+	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "bob", "--role", "user")
 	if err != nil {
 		t.Fatalf("create bob: %v\n%s", err, createdOut)
 	}
 	bobID := fieldValue(t, createdOut, "id=")
-	issueOut, err := execute(t, "ops", "user", "issue-token", "--config", cfgPath, bobID)
+	issueOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", cfgPath, bobID)
 	if err != nil {
 		t.Fatalf("issue bob token: %v\n%s", err, issueOut)
 	}
@@ -240,7 +240,7 @@ def run(ctx, inputs, env):
 	}
 
 	// 5d. Revoke bob's token -> 401 Unauthorized -> ExitAuth (3) without leaking token.
-	if out, err := execute(t, "ops", "user", "revoke-token", "--config", cfgPath, bobID, bobTokID); err != nil {
+	if out, err := execute(t, "ops", "auth", "user", "revoke-token", "--config", cfgPath, bobID, bobTokID); err != nil {
 		t.Fatalf("revoke bob token: %v\n%s", err, out)
 	}
 	unauthOut, err := execute(t, "client", "query", "auth.me", "--config", cfgPath, "--json")

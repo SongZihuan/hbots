@@ -35,7 +35,7 @@ var authorizeTmpl = template.Must(template.New("authorize").Parse(`<!doctype htm
 {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
 <form id="auth_form" method="post" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="{{.ClientID}}"><input type="hidden" name="redirect_uri" value="{{.RedirectURI}}"><input type="hidden" name="response_type" value="{{.ResponseType}}"><input type="hidden" name="code_challenge" value="{{.CodeChallenge}}"><input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}"><input type="hidden" name="resource" value="{{.Resource}}"><input type="hidden" name="scope" value="{{.Scope}}"><input type="hidden" name="state" value="{{.State}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" id="action_input" value="">
-<label for="grant_code">一次性授权码（管理员运行 <code>hbots ops oauth grant &lt;user&gt;</code> 签发）：</label><input id="grant_code" name="grant_code" type="text" autocomplete="off">
+<label for="grant_code">一次性授权码（管理员运行 <code>hbots ops auth oauth grant &lt;user&gt;</code> 签发）：</label><input id="grant_code" name="grant_code" type="text" autocomplete="off">
 <div class="actions"><button type="submit" name="action" value="approve">确认授权</button><button type="submit" name="action" value="deny">拒绝</button></div>
 <div id="pending" class="hint" aria-live="polite"></div>
 </form>
