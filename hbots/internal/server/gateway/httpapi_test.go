@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -243,5 +245,74 @@ func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
 	hNil.ServeHTTP(recNil, reqNil)
 	if recNil.Code != http.StatusUnauthorized || gNil.called {
 		t.Fatalf("nil exchanger = %d called=%v, want 401 and gate not called", recNil.Code, gNil.called)
+	}
+}
+
+func TestRESTHandlerPreservesLargeIntegerPrecision(t *testing.T) {
+	// Verify UseNumber() preserves json.Number on both /v1/query and /v1/command.
+	for _, path := range []string{"/v1/query", "/v1/command"} {
+		t.Run(path, func(t *testing.T) {
+			ex := &fakeExchanger{tokens: map[string]*auth.User{"ok": {ID: "u1", Status: "active"}}}
+			g := &captureGate{}
+			h := newRESTHandler(g, ex, "")
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"pipeline":"order.get","inputs":{"id":9007199254740993}}`))
+			req.Header.Set("Authorization", "Bearer ok")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			gotSign, ok := ex.lastIn["id"].(json.Number)
+			if !ok || gotSign.String() != "9007199254740993" {
+				t.Fatalf("SignPipelineContext inputs[id] = %T(%v), want json.Number(9007199254740993)", ex.lastIn["id"], ex.lastIn["id"])
+			}
+			gotGate, ok := g.lastReq.Inputs["id"].(json.Number)
+			if !ok || gotGate.String() != "9007199254740993" {
+				t.Fatalf("gate inputs[id] = %T(%v), want json.Number(9007199254740993)", g.lastReq.Inputs["id"], g.lastReq.Inputs["id"])
+			}
+		})
+	}
+
+	// Verify real auth.Service signs distinct non-interchangeable tokens for 2^53 and 2^53+1.
+	svc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db"), SignKey: []byte("rest-sign-key")})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	admin, err := svc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	plain, _, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	g := &captureGate{}
+	h := newRESTHandler(g, svc, "")
+
+	issue := func(body string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/command", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return g.lastReq.Secrets["token"]
+	}
+	tokA := issue(`{"pipeline":"order.get","inputs":{"id":9007199254740992}}`)
+	tokB := issue(`{"pipeline":"order.get","inputs":{"id":9007199254740993}}`)
+	if tokA == tokB {
+		t.Fatal("expected distinct hbsc1 tokens for 9007199254740992 and 9007199254740993")
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.get", map[string]any{"id": int64(9007199254740992)}); err != nil {
+		t.Fatalf("tokA failed self-verification: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.get", map[string]any{"id": int64(9007199254740993)}); err == nil {
+		t.Fatal("expected tokA to fail verification against 9007199254740993")
+	}
+	if _, err := svc.VerifyPipelineContext(tokB, "order.get", map[string]any{"id": int64(9007199254740992)}); err == nil {
+		t.Fatal("expected tokB to fail verification against 9007199254740992")
 	}
 }

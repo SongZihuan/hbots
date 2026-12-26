@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -358,6 +359,115 @@ func TestCanonicalInputParamsAndNumericRoundTrips(t *testing.T) {
 	}
 	if fp, _ := auth.Fingerprint(auth.RequestContext{Action: "pipe", Params: params, RequestedAt: now}); fp != wantFP {
 		t.Fatalf("UseNumber round-trip mismatch: %s vs %s", fp, wantFP)
+	}
+}
+
+func TestCanonicalInputParamsLargeIntegerPrecision(t *testing.T) {
+	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	fpFor := func(in map[string]any) (string, string) {
+		t.Helper()
+		params, err := auth.CanonicalInputParams(in)
+		if err != nil {
+			t.Fatalf("CanonicalInputParams(%#v): %v", in, err)
+		}
+		fp, err := auth.Fingerprint(auth.RequestContext{Action: "pipe", Params: params, RequestedAt: now})
+		if err != nil {
+			t.Fatalf("Fingerprint(%#v): %v", in, err)
+		}
+		return params["inputs"], fp
+	}
+
+	// Distinct large integers (>2^53) must yield distinct canonical JSON and fingerprints.
+	distinctPairs := []struct {
+		name string
+		a, b map[string]any
+	}{
+		{"top_level_2p53", map[string]any{"id": int64(9007199254740992)}, map[string]any{"id": int64(9007199254740993)}},
+		{"nested_map_2p53", map[string]any{"meta": map[string]any{"id": int64(9007199254740992)}}, map[string]any{"meta": map[string]any{"id": int64(9007199254740993)}}},
+		{"nested_slice_2p53", map[string]any{"ids": []any{int64(1), int64(9007199254740992)}}, map[string]any{"ids": []any{int64(1), int64(9007199254740993)}}},
+		{"negative_2p53", map[string]any{"id": int64(-9007199254740992)}, map[string]any{"id": int64(-9007199254740993)}},
+		{"max_int64", map[string]any{"id": int64(math.MaxInt64)}, map[string]any{"id": int64(math.MaxInt64 - 1)}},
+		{"beyond_int64", map[string]any{"id": json.Number("18446744073709551615")}, map[string]any{"id": json.Number("18446744073709551616")}},
+	}
+	for _, tc := range distinctPairs {
+		t.Run(tc.name, func(t *testing.T) {
+			canonA, fpA := fpFor(tc.a)
+			canonB, fpB := fpFor(tc.b)
+			if canonA == canonB || fpA == fpB {
+				t.Fatalf("expected distinct canonical/fp, got A=(%s, %s) B=(%s, %s)", canonA, fpA, canonB, fpB)
+			}
+		})
+	}
+
+	// Equivalent representations of 9007199254740993 must match identically.
+	equiv := []map[string]any{
+		{"id": int64(9007199254740993)},
+		{"id": json.Number("9007199254740993")},
+		{"id": json.Number("9007199254740993.0")},
+		{"id": json.Number("9.007199254740993e15")},
+	}
+	wantCanon, wantFP := fpFor(equiv[0])
+	for i, v := range equiv[1:] {
+		gotCanon, gotFP := fpFor(v)
+		if gotCanon != wantCanon || gotFP != wantFP {
+			t.Fatalf("equiv[%d] mismatch: got (%s, %s), want (%s, %s)", i+1, gotCanon, gotFP, wantCanon, wantFP)
+		}
+	}
+
+	// Boundary floats and zeros normalize identically across float64 and json.Number.
+	floatPairs := []struct {
+		name string
+		a, b map[string]any
+	}{
+		{"neg_zero", map[string]any{"x": math.Copysign(0, -1)}, map[string]any{"x": json.Number("0")}},
+		{"zero_huge_exp", map[string]any{"x": float64(0)}, map[string]any{"x": json.Number("0e999999999999999999999")}},
+		{"trailing_zero_frac", map[string]any{"x": float64(1.5)}, map[string]any{"x": json.Number("1.50")}},
+		{"exp_1e_6", map[string]any{"x": float64(1e-6)}, map[string]any{"x": json.Number("1e-6")}},
+		{"exp_1e_7", map[string]any{"x": float64(1e-7)}, map[string]any{"x": json.Number("1e-7")}},
+		{"exp_1e20", map[string]any{"x": float64(1e20)}, map[string]any{"x": json.Number("1e20")}},
+		{"exp_1e21", map[string]any{"x": float64(1e21)}, map[string]any{"x": json.Number("1e21")}},
+	}
+	for _, tc := range floatPairs {
+		t.Run(tc.name, func(t *testing.T) {
+			canonA, fpA := fpFor(tc.a)
+			canonB, fpB := fpFor(tc.b)
+			if canonA != canonB || fpA != fpB {
+				t.Fatalf("expected matching canonical/fp, got A=(%s, %s) B=(%s, %s)", canonA, fpA, canonB, fpB)
+			}
+		})
+	}
+
+	// SignPipelineContext / VerifyPipelineContext must reject any single-digit mutation of large integers.
+	svc := openSignedService(t, []byte("gateway-signing-key"))
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	inA := map[string]any{"id": int64(9007199254740992), "nested": map[string]any{"seq": int64(9007199254740992)}}
+	inANum := map[string]any{"id": json.Number("9007199254740992"), "nested": map[string]any{"seq": json.Number("9007199254740992.0")}}
+	inBTop := map[string]any{"id": int64(9007199254740993), "nested": map[string]any{"seq": int64(9007199254740992)}}
+	inBNested := map[string]any{"id": int64(9007199254740992), "nested": map[string]any{"seq": int64(9007199254740993)}}
+
+	tokA, err := svc.SignPipelineContext(*admin, "order.update", inA)
+	if err != nil {
+		t.Fatalf("SignPipelineContext(inA): %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.update", inANum); err != nil {
+		t.Fatalf("expected equivalent json.Number inputs to verify: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.update", inBTop); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected tampered top-level large int to fail with ErrUnauthorized, got %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.update", inBNested); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected tampered nested large int to fail with ErrUnauthorized, got %v", err)
+	}
+
+	tokB, err := svc.SignPipelineContext(*admin, "order.update", inBTop)
+	if err != nil {
+		t.Fatalf("SignPipelineContext(inBTop): %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(tokB, "order.update", inA); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected reverse tampered large int to fail with ErrUnauthorized, got %v", err)
 	}
 }
 

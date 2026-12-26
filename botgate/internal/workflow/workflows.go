@@ -1,8 +1,10 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -175,7 +177,7 @@ func (r *Runner) StartRun(ctx context.Context, req core.StartRunRequest) error {
 		Script:       req.Pipeline.Script,
 		Stages:       req.Pipeline.Stages,
 		StartStage:   req.StartStage,
-		Inputs:       req.Inputs,
+		Inputs:       exactJSONMap(req.Inputs),
 		RunVars:      req.RunVars,
 		RunSecrets:   req.RunSecrets,
 		Budget:       req.Budget,
@@ -249,6 +251,19 @@ func (r *Runner) HasEventWatch(ctx context.Context, eventName, matchKey string) 
 
 // --- Durable Starlark Workflow ---
 
+type exactJSONMap map[string]any
+
+func (m *exactJSONMap) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return err
+	}
+	*m = out
+	return nil
+}
+
 type workflowInput struct {
 	RunID        string                `json:"run_id"`
 	PipelineName string                `json:"pipeline_name"`
@@ -258,7 +273,7 @@ type workflowInput struct {
 	Script       string                      `json:"script"`
 	Stages       []core.PipelineStage     `json:"stages,omitempty"`
 	StartStage   int                         `json:"start_stage,omitempty"`
-	Inputs       map[string]any              `json:"inputs"`
+	Inputs       exactJSONMap                `json:"inputs"`
 	RunVars      map[string]string           `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
@@ -305,7 +320,7 @@ func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) err
 	if endStage == 0 {
 		endStage = 2
 	}
-	_, err := pipeline.RunStarlarkStages(pipe, in.Inputs, bridge, in.StartStage, endStage)
+	_, err := pipeline.RunStarlarkStages(pipe, map[string]any(in.Inputs), bridge, in.StartStage, endStage)
 	if err != nil {
 		_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
 			RunID: in.RunID, Status: core.RunFailed, ErrMsg: err.Error(),
@@ -437,7 +452,7 @@ func (b *workflowBridge) Query(pipelineName string, inputs map[string]any, secre
 		ParentPipeline: b.in.PipelineName,
 		ParentInputs:   b.in.Inputs,
 		PipelineName:   pipelineName,
-		Inputs:         inputs,
+		Inputs:         exactJSONMap(inputs),
 		Secrets:        secrets,
 		Budget:         childBudget,
 	}).Get(b.wfCtx)
@@ -458,7 +473,7 @@ func (b *workflowBridge) Command(pipelineName string, inputs map[string]any, sec
 		ParentPipeline: b.in.PipelineName,
 		ParentInputs:   b.in.Inputs,
 		PipelineName:   pipelineName,
-		Inputs:         inputs,
+		Inputs:         exactJSONMap(inputs),
 		Secrets:        secrets,
 		Budget:         childBudget,
 	}).Get(b.wfCtx)
@@ -590,7 +605,7 @@ type execStepIn struct {
 	PipelineName string                      `json:"pipeline_name"`
 	Kind         core.PipelineKind        `json:"kind"`
 	Mode         core.ExecutionMode       `json:"mode"`
-	Inputs       map[string]any              `json:"inputs"`
+	Inputs       exactJSONMap                `json:"inputs"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
 	RunVars      map[string]string           `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string           `json:"run_secrets,omitempty"`
@@ -628,8 +643,8 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 	actorID := in.RunVars["actor_id"]
 	sys := core.SysValues(in.RunID, in.PipelineName, in.Stage, actorID)
 	state := &contract.StepState{
-		Run:     &contract.RunMeta{ID: in.RunID, PipelineName: in.PipelineName, ActorID: actorID, Inputs: in.Inputs},
-		Inputs:  in.Inputs,
+		Run:     &contract.RunMeta{ID: in.RunID, PipelineName: in.PipelineName, ActorID: actorID, Inputs: map[string]any(in.Inputs)},
+		Inputs:  map[string]any(in.Inputs),
 		Vars:    core.AttachSys(runVars, sys),
 		Secrets: runSecrets,
 		SetRunVar: func(k, v string) {
@@ -672,16 +687,16 @@ func copyStringMap(m map[string]string) map[string]string {
 
 type subPipelineIn struct {
 	ParentPipeline string                   `json:"parent_pipeline,omitempty"`
-	ParentInputs   map[string]any           `json:"parent_inputs,omitempty"`
+	ParentInputs   exactJSONMap             `json:"parent_inputs,omitempty"`
 	PipelineName   string                   `json:"pipeline_name"`
-	Inputs         map[string]any           `json:"inputs"`
+	Inputs         exactJSONMap             `json:"inputs"`
 	Secrets        map[string]string        `json:"secrets,omitempty"`
 	Budget         *core.CallBudgetSnapshot `json:"budget,omitempty"`
 }
 
 func (r *Runner) prepareSubSecrets(in subPipelineIn) (map[string]string, error) {
 	if r.subSecrets != nil && len(in.Secrets) > 0 {
-		return r.subSecrets(in.ParentPipeline, in.ParentInputs, in.PipelineName, in.Inputs, in.Secrets)
+		return r.subSecrets(in.ParentPipeline, map[string]any(in.ParentInputs), in.PipelineName, map[string]any(in.Inputs), in.Secrets)
 	}
 	return in.Secrets, nil
 }
@@ -699,7 +714,7 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 	}
 	res, err := r.gate.Query(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,
-		Inputs:       in.Inputs,
+		Inputs:       map[string]any(in.Inputs),
 		Secrets:      in.Secrets,
 	})
 	if err != nil {
@@ -724,7 +739,7 @@ func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[
 	}
 	res, err := r.gate.Command(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,
-		Inputs:       in.Inputs,
+		Inputs:       map[string]any(in.Inputs),
 		Secrets:      in.Secrets,
 	})
 	if err != nil {

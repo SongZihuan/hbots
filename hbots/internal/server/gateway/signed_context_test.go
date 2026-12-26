@@ -131,6 +131,13 @@ def run(ctx, inputs, env):
 	if _, err := authSetup.VerifyPipelineContext(forgedExternalSC, "auth.me", map[string]any{"x": 1}); err == nil {
 		t.Fatal("expected hbsc1: bound to nil inputs to fail on mutated inputs")
 	}
+	bigIntSC, err := authSetup.SignPipelineContext(*adminUser, "auth.me", map[string]any{"id": int64(9007199254740992)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authSetup.VerifyPipelineContext(bigIntSC, "auth.me", map[string]any{"id": int64(9007199254740993)}); err == nil {
+		t.Fatal("expected hbsc1: bound to 9007199254740992 to fail on 9007199254740993")
+	}
 	if err := authSetup.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +209,35 @@ def run(ctx, inputs, env):
 		})
 	}
 
+	// 1b. Large integers (>2^53) stay exact across /mcp, /v1/command sync, and /v1/command async sub-pipeline re-signing.
+	t.Run("large_int_end_to_end", func(t *testing.T) {
+		init := postMCP(t, base, staticToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25"}})
+		if init.status != http.StatusOK || init.session == "" {
+			t.Fatalf("/mcp init = %d %s", init.status, init.body)
+		}
+		req, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmd","arguments":{"pipeline":"parent.sync","inputs":{"n":9007199254740993}}}}`))
+		req.Header.Set("Authorization", "Bearer "+staticToken)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("MCP-Session-Id", init.session)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"completed\"`) {
+			t.Fatalf("/mcp parent.sync large int = %d %s", resp.StatusCode, body)
+		}
+		syncBig := postRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.sync","inputs":{"n":9007199254740993}}`)
+		if syncBig.status != http.StatusOK || !strings.Contains(syncBig.body, `"completed"`) {
+			t.Fatalf("/v1/command parent.sync large int = %d %s", syncBig.status, syncBig.body)
+		}
+		asyncBig := postRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.async","inputs":{"n":9007199254740993}}`)
+		if asyncBig.status != http.StatusAccepted {
+			t.Fatalf("/v1/command parent.async large int = %d %s", asyncBig.status, asyncBig.body)
+		}
+	})
+
 	// 2. Wait for all async parent.async and child.action runs to finish with actor_id populated.
 	db, err := sql.Open("sqlite", cfg.Kernel.DBPath)
 	if err != nil {
@@ -210,14 +246,15 @@ def run(ctx, inputs, env):
 	t.Cleanup(func() { _ = db.Close() })
 	waitDeadline := time.Now().Add(10 * time.Second)
 	for {
-		var asyncCompleted, childCompleted int
+		var asyncCompleted, childCompleted, bigIntChildCompleted int
 		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.async' AND status = 'completed' AND actor_id = ?`, adminUser.ID).Scan(&asyncCompleted)
 		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.action' AND status = 'completed'`).Scan(&childCompleted)
-		if asyncCompleted >= 2 && childCompleted >= 4 {
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.action' AND status = 'completed' AND inputs LIKE '%9007199254740994%'`).Scan(&bigIntChildCompleted)
+		if asyncCompleted >= 3 && childCompleted >= 7 && bigIntChildCompleted >= 3 {
 			break
 		}
 		if time.Now().After(waitDeadline) {
-			t.Fatalf("timed out waiting for runs: parent.async=%d child.action=%d", asyncCompleted, childCompleted)
+			t.Fatalf("timed out waiting for runs: parent.async=%d child.action=%d bigIntChild=%d", asyncCompleted, childCompleted, bigIntChildCompleted)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
