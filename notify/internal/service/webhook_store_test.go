@@ -657,3 +657,115 @@ func TestWebhookHeadersRequireKey(t *testing.T) {
 		t.Fatalf("clearing headers rejected without key: %v", err)
 	}
 }
+
+func TestWebhookLegacyPlaintextPartialUpdateWithoutKey(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath, gotAuth, gotLegacy string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotLegacy = r.Header.Get("X-Legacy")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	path := filepath.Join(t.TempDir(), "legacy-partial-no-key.db")
+	rawDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySchema := `CREATE TABLE webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	legacyAuth := "Bearer legacy-token"
+	legacyCustom := "legacy-val"
+	legacyJSON := `{"Authorization":"` + legacyAuth + `","X-Legacy":"` + legacyCustom + `"}`
+	if _, err := rawDB.Exec(
+		`INSERT INTO webhooks(id, target, url, secret_ct, secret_nonce, headers_json, enabled, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, 1, 1000, 1000)`,
+		"leg1", "user:alice", srv.URL+"/v1", []byte("dummy-ct"), []byte("dummy-nonce"), legacyJSON,
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := notify.Open(notify.Config{DBPath: path, WebhookRetryInitialInterval: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	ctx := context.Background()
+	wantHeaders := "Authorization,X-Legacy"
+
+	// 1. Update URL only.
+	info, created, err := svc.SaveWebhook(ctx, notify.WebhookInput{ID: "leg1", URL: srv.URL + "/v2", KeepEnabled: true, UpdateOnly: true})
+	if err != nil || created || info.URL != srv.URL+"/v2" || info.Target != "user:alice" || !info.Enabled || !info.HasSecret || strings.Join(info.HeaderNames, ",") != wantHeaders {
+		t.Fatalf("update url = %+v created=%t err=%v", info, created, err)
+	}
+
+	// 2. Update Target only.
+	info, created, err = svc.SaveWebhook(ctx, notify.WebhookInput{ID: "leg1", Target: "role:ops", KeepEnabled: true, UpdateOnly: true})
+	if err != nil || created || info.URL != srv.URL+"/v2" || info.Target != "role:ops" || !info.Enabled || !info.HasSecret || strings.Join(info.HeaderNames, ",") != wantHeaders {
+		t.Fatalf("update target = %+v created=%t err=%v", info, created, err)
+	}
+
+	// 3. Update Enabled only.
+	info, created, err = svc.SaveWebhook(ctx, notify.WebhookInput{ID: "leg1", Enabled: false, UpdateOnly: true})
+	if err != nil || created || info.URL != srv.URL+"/v2" || info.Target != "role:ops" || info.Enabled || !info.HasSecret || strings.Join(info.HeaderNames, ",") != wantHeaders {
+		t.Fatalf("update enabled = %+v created=%t err=%v", info, created, err)
+	}
+
+	// 4. Clear secret only.
+	info, created, err = svc.SaveWebhook(ctx, notify.WebhookInput{ID: "leg1", ClearSecret: true, KeepEnabled: true, UpdateOnly: true})
+	if err != nil || created || info.URL != srv.URL+"/v2" || info.Target != "role:ops" || info.Enabled || info.HasSecret || strings.Join(info.HeaderNames, ",") != wantHeaders {
+		t.Fatalf("clear secret = %+v created=%t err=%v", info, created, err)
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var hdrJSON string
+	var hdrCT, hdrNonce, secCT, secNonce []byte
+	checkDB := func(label string) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT headers_json, headers_ct, headers_nonce, secret_ct, secret_nonce FROM webhooks WHERE id='leg1'`).
+			Scan(&hdrJSON, &hdrCT, &hdrNonce, &secCT, &secNonce); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if hdrJSON != legacyJSON || len(hdrCT) != 0 || len(hdrNonce) != 0 {
+			t.Fatalf("%s: headers mutated: json=%q ct=%x nonce=%x", label, hdrJSON, hdrCT, hdrNonce)
+		}
+		if len(secCT) != 0 || len(secNonce) != 0 {
+			t.Fatalf("%s: secret not cleared: ct=%x nonce=%x", label, secCT, secNonce)
+		}
+	}
+	checkDB("after partial updates")
+
+	// Delivery uses the updated URL and preserved plaintext headers.
+	if err := svc.TestWebhook(ctx, "leg1"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if gotPath != "/v2" || gotAuth != legacyAuth || gotLegacy != legacyCustom {
+		mu.Unlock()
+		t.Fatalf("delivered = (path=%q, auth=%q, legacy=%q), want (/v2, %q, %q)", gotPath, gotAuth, gotLegacy, legacyAuth, legacyCustom)
+	}
+	mu.Unlock()
+
+	// Explicit non-empty Headers still requires WebhookKey and leaves DB unchanged.
+	if _, _, err := svc.SaveWebhook(ctx, notify.WebhookInput{
+		ID: "leg1", Headers: map[string]string{"X-New": "1"}, KeepEnabled: true, UpdateOnly: true,
+	}); !errors.Is(err, notify.ErrWebhookKeyRequired) {
+		t.Fatalf("explicit headers update err = %v, want ErrWebhookKeyRequired", err)
+	}
+	checkDB("after rejected explicit headers update")
+}
