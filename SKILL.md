@@ -128,19 +128,27 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 ### 出站 Webhook 推送（可选）
 
-除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端：
+除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端。`--secret-stdin` / `--secret-file` 仅用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64；若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用 `--header K=V` 传入：
 
 ```bash
+# Standard Webhooks 签名（whsec_... 或标准 base64）
 printf '%s' "$WEBHOOK_SECRET" | hbots ops webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --secret-stdin
+
+# 静态认证头（如 Authorization: Bearer ... 或 X-Webhook-Secret）
+hbots ops webhook set \
+  --to user:<bot_user_id> \
+  --url https://example.com/webhook \
+  --header "Authorization=Bearer <token>"
+
 hbots ops webhook list
 hbots ops webhook test <webhook_id>
 hbots ops webhook delete <webhook_id>
 ```
 
-支持 `--secret-file <path>`、`--clear-secret`、可重复的 `--header K=V` 与 `--disabled`。所有响应与输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
+支持 `--secret-file <path>`、`--clear-secret`、可重复的 `--header K=V` 与 `--disabled`。服务端会加密保存请求头，所有响应与输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
 
 ## 六、推荐的 Bot 工作流
 

@@ -25,11 +25,11 @@ import (
 var (
 	// ErrWebhookNotFound is returned when a webhook id does not exist.
 	ErrWebhookNotFound = errors.New("webhook not found")
-	// ErrWebhookKeyRequired is returned when a signing secret is saved without an encryption key.
-	ErrWebhookKeyRequired = errors.New("webhook encryption key is not configured; cannot store a signing secret")
+	// ErrWebhookKeyRequired is returned when a signing secret or headers are saved without an encryption key.
+	ErrWebhookKeyRequired = errors.New("webhook encryption key is not configured; cannot store a signing secret or headers")
 )
 
-const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, enabled, created_at, updated_at`
+const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at, updated_at`
 
 // WebhookInput creates or updates a persistent webhook. On update, empty
 // Target/URL/Secret or nil Headers keep stored values; ClearSecret removes the
@@ -75,26 +75,34 @@ func ValidateTarget(target string) (string, error) {
 	return "", fmt.Errorf("target must be user:<id>, role:<name> or *")
 }
 
-func deriveWebhookKey(master []byte) ([]byte, error) {
+func deriveHKDFKey(master []byte, info string) ([]byte, error) {
 	if len(master) == 0 {
 		return nil, nil
 	}
-	return hkdf.Key(sha256.New, master, nil, "hbots/notify/webhook", 32)
+	return hkdf.Key(sha256.New, master, nil, info, 32)
 }
 
-func (s *Service) gcm() (cipher.AEAD, error) {
-	if len(s.key) == 0 {
+func deriveWebhookKey(master []byte) ([]byte, error) {
+	return deriveHKDFKey(master, "hbots/notify/webhook")
+}
+
+func deriveWebhookHeadersKey(master []byte) ([]byte, error) {
+	return deriveHKDFKey(master, "hbots/notify/webhook-headers")
+}
+
+func gcmWithKey(key []byte) (cipher.AEAD, error) {
+	if len(key) == 0 {
 		return nil, ErrWebhookKeyRequired
 	}
-	block, err := aes.NewCipher(s.key)
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
 	return cipher.NewGCM(block)
 }
 
-func (s *Service) seal(id, secret string) (nonce, ct []byte, err error) {
-	g, err := s.gcm()
+func sealWithKey(key []byte, aad string, plain []byte) (nonce, ct []byte, err error) {
+	g, err := gcmWithKey(key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,7 +110,48 @@ func (s *Service) seal(id, secret string) (nonce, ct []byte, err error) {
 	if _, err = rand.Read(nonce); err != nil {
 		return nil, nil, err
 	}
-	return nonce, g.Seal(nil, nonce, []byte(secret), []byte("hbots/notify/webhook:"+id)), nil
+	return nonce, g.Seal(nil, nonce, plain, []byte(aad)), nil
+}
+
+func openWithKey(key []byte, aad string, nonce, ct []byte) ([]byte, error) {
+	g, err := gcmWithKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(nonce) != g.NonceSize() {
+		return nil, fmt.Errorf("invalid nonce size")
+	}
+	return g.Open(nil, nonce, ct, []byte(aad))
+}
+
+func (s *Service) seal(id, secret string) (nonce, ct []byte, err error) {
+	return sealWithKey(s.key, "hbots/notify/webhook:"+id, []byte(secret))
+}
+
+func (s *Service) sealHeaders(id string, raw []byte) (nonce, ct []byte, err error) {
+	return sealWithKey(s.headersKey, "hbots/notify/webhook-headers:"+id, raw)
+}
+
+func (s *Service) decodeHeaders(id, rawJSON string, nonce, ct []byte) (map[string]string, error) {
+	var payload []byte
+	if len(ct) > 0 {
+		var err error
+		if payload, err = openWithKey(s.headersKey, "hbots/notify/webhook-headers:"+id, nonce, ct); err != nil {
+			return nil, err
+		}
+	} else if strings.TrimSpace(rawJSON) == "" {
+		return map[string]string{}, nil
+	} else {
+		payload = []byte(rawJSON)
+	}
+	var hdrs map[string]string
+	if err := json.Unmarshal(payload, &hdrs); err != nil {
+		return nil, err
+	}
+	if hdrs == nil {
+		hdrs = map[string]string{}
+	}
+	return hdrs, nil
 }
 
 func (s *Service) config(r webhookRow) (WebhookConfig, error) {
@@ -110,25 +159,24 @@ func (s *Service) config(r webhookRow) (WebhookConfig, error) {
 	if len(r.ct) == 0 {
 		return cfg, nil
 	}
-	g, err := s.gcm()
-	if err != nil {
-		return cfg, err
-	}
-	plain, err := g.Open(nil, r.nonce, r.ct, []byte("hbots/notify/webhook:"+r.info.ID))
+	plain, err := openWithKey(s.key, "hbots/notify/webhook:"+r.info.ID, r.nonce, r.ct)
 	cfg.Secret = string(plain)
 	return cfg, err
 }
 
-func scanWebhook(sc interface{ Scan(...any) error }) (webhookRow, error) {
+func (s *Service) scanWebhook(sc interface{ Scan(...any) error }) (webhookRow, error) {
 	var r webhookRow
 	var raw string
+	var headersCT, headersNonce []byte
 	var created, updated int64
-	if err := sc.Scan(&r.info.ID, &r.info.Target, &r.info.URL, &r.ct, &r.nonce, &raw, &r.info.Enabled, &created, &updated); err != nil {
+	if err := sc.Scan(&r.info.ID, &r.info.Target, &r.info.URL, &r.ct, &r.nonce, &raw, &headersCT, &headersNonce, &r.info.Enabled, &created, &updated); err != nil {
 		return r, err
 	}
-	if err := json.Unmarshal([]byte(raw), &r.headers); err != nil {
+	hdrs, err := s.decodeHeaders(r.info.ID, raw, headersNonce, headersCT)
+	if err != nil {
 		return r, err
 	}
+	r.headers = hdrs
 	r.info.HasSecret = len(r.ct) > 0
 	r.info.HeaderNames = slices.Sorted(maps.Keys(r.headers))
 	r.info.CreatedAt, r.info.UpdatedAt = time.Unix(created, 0).UTC(), time.Unix(updated, 0).UTC()
@@ -148,7 +196,7 @@ func (s *Service) queryWebhooks(ctx context.Context, where string, args ...any) 
 	defer func() { _ = rows.Close() }()
 	var out []webhookRow
 	for rows.Next() {
-		r, err := scanWebhook(rows)
+		r, err := s.scanWebhook(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -180,6 +228,9 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 			return WebhookInfo{}, false, fmt.Errorf("secret: %w", err)
 		}
 	}
+	if len(in.Headers) > 0 && len(s.headersKey) == 0 {
+		return WebhookInfo{}, false, ErrWebhookKeyRequired
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -190,12 +241,12 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 		return WebhookInfo{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var ct, nonce []byte
+	var ct, nonce, existingHeadersCT, existingHeadersNonce []byte
 	var existingTarget, existingURL, existingHeaders string
 	var existingEnabled bool
 	now, created := time.Now().Unix(), time.Now().Unix()
-	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_json, enabled, created_at FROM webhooks WHERE id = ?`, id).
-		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeaders, &existingEnabled, &created)
+	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at FROM webhooks WHERE id = ?`, id).
+		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeaders, &existingHeadersCT, &existingHeadersNonce, &existingEnabled, &created)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return WebhookInfo{}, false, err
 	}
@@ -220,17 +271,25 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 		enabled = !existed || existingEnabled
 	}
 	hdrs := in.Headers
-	if hdrs == nil && existingHeaders != "" {
-		if err := json.Unmarshal([]byte(existingHeaders), &hdrs); err != nil {
+	if hdrs == nil && existed {
+		hdrs, err = s.decodeHeaders(id, existingHeaders, existingHeadersNonce, existingHeadersCT)
+		if err != nil {
 			return WebhookInfo{}, false, err
 		}
 	}
 	if hdrs == nil {
 		hdrs = map[string]string{}
 	}
-	headers, err := json.Marshal(hdrs)
-	if err != nil {
-		return WebhookInfo{}, false, err
+	headersJSON := "{}"
+	var headersCT, headersNonce []byte
+	if len(hdrs) > 0 {
+		rawHeaders, err := json.Marshal(hdrs)
+		if err != nil {
+			return WebhookInfo{}, false, err
+		}
+		if headersNonce, headersCT, err = s.sealHeaders(id, rawHeaders); err != nil {
+			return WebhookInfo{}, false, err
+		}
 	}
 	if in.ClearSecret {
 		ct, nonce = nil, nil
@@ -239,9 +298,9 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 			return WebhookInfo{}, false, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_json=excluded.headers_json, enabled=excluded.enabled, updated_at=excluded.updated_at`,
-		id, target, u.String(), ct, nonce, string(headers), enabled, created, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_json=excluded.headers_json, headers_ct=excluded.headers_ct, headers_nonce=excluded.headers_nonce, enabled=excluded.enabled, updated_at=excluded.updated_at`,
+		id, target, u.String(), ct, nonce, headersJSON, headersCT, headersNonce, enabled, created, now); err != nil {
 		return WebhookInfo{}, false, err
 	}
 	if err = tx.Commit(); err != nil {

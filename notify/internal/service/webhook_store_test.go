@@ -5,9 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -444,5 +446,214 @@ func TestWebhookConcurrentPartialUpdatesDoNotLoseFields(t *testing.T) {
 		if got.Target != "role:new" || got.URL != "https://example.com/new" || got.Enabled || strings.Join(got.HeaderNames, ",") != "X-Keep" {
 			t.Fatalf("round %d lost concurrent update: %+v", i, got)
 		}
+	}
+}
+
+func TestWebhookHeadersEncryptedAtRest(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuth, gotCustom string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotCustom = r.Header.Get("X-Webhook-Secret")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	svc, path := openNotify(t, notify.Config{WebhookKey: testKey, WebhookRetryInitialInterval: time.Millisecond})
+	ctx := context.Background()
+	authVal := "Bearer super-secret-token"
+	customVal := "custom-val"
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "hsec", Target: "*", URL: srv.URL, Secret: testSecret,
+		Headers: map[string]string{"Authorization": authVal, "X-Webhook-Secret": customVal}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var hdrJSON string
+	var hdrCT, hdrNonce, secCT, secNonce []byte
+	if err := db.QueryRow(`SELECT headers_json, headers_ct, headers_nonce, secret_ct, secret_nonce FROM webhooks WHERE id='hsec'`).
+		Scan(&hdrJSON, &hdrCT, &hdrNonce, &secCT, &secNonce); err != nil {
+		t.Fatal(err)
+	}
+	if hdrJSON != "{}" {
+		t.Fatalf("headers_json = %q, want {}", hdrJSON)
+	}
+	if len(hdrCT) == 0 || len(hdrNonce) == 0 {
+		t.Fatalf("headers ciphertext/nonce empty: ct=%x nonce=%x", hdrCT, hdrNonce)
+	}
+	for _, needle := range []string{"Bearer", "super-secret-token", customVal} {
+		if strings.Contains(hdrJSON, needle) || bytes.Contains(hdrCT, []byte(needle)) {
+			t.Fatalf("stored headers leaked %q: json=%q ct=%x", needle, hdrJSON, hdrCT)
+		}
+	}
+
+	list, err := svc.ListWebhooks(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v err=%v", list, err)
+	}
+	listJSON, _ := json.Marshal(list)
+	getInfo, err := svc.GetWebhook(ctx, "hsec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getJSON, _ := json.Marshal(getInfo)
+	if strings.Join(list[0].HeaderNames, ",") != "Authorization,X-Webhook-Secret" {
+		t.Fatalf("HeaderNames = %v", list[0].HeaderNames)
+	}
+	for _, needle := range []string{"Bearer", "super-secret-token", customVal} {
+		if strings.Contains(string(listJSON), needle) || strings.Contains(string(getJSON), needle) {
+			t.Fatalf("redacted view leaked %q: list=%s get=%s", needle, listJSON, getJSON)
+		}
+	}
+
+	if err := svc.TestWebhook(ctx, "hsec"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if gotAuth != authVal || gotCustom != customVal {
+		t.Fatalf("delivered headers = (%q, %q), want (%q, %q)", gotAuth, gotCustom, authVal, customVal)
+	}
+	mu.Unlock()
+
+	// Domain separation: secret ciphertext/nonce cannot decrypt as headers.
+	if _, err := db.Exec(`UPDATE webhooks SET headers_ct = ?, headers_nonce = ? WHERE id='hsec'`, secCT, secNonce); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetWebhook(ctx, "hsec"); err == nil {
+		t.Fatal("expected secret ciphertext swapped into headers_ct to fail decryption")
+	}
+}
+
+func TestWebhookLegacyPlaintextHeadersReadAndMigrateOnUpdate(t *testing.T) {
+	var mu sync.Mutex
+	var gotAuth, gotLegacy string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotLegacy = r.Header.Get("X-Legacy")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	path := filepath.Join(t.TempDir(), "legacy-notify.db")
+	rawDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySchema := `CREATE TABLE webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	legacyAuth := "Bearer legacy-token"
+	legacyCustom := "legacy-custom-val"
+	legacyJSON := `{"Authorization":"` + legacyAuth + `","X-Legacy":"` + legacyCustom + `"}`
+	if _, err := rawDB.Exec(`INSERT INTO webhooks(id, target, url, headers_json, enabled, created_at, updated_at) VALUES(?, ?, ?, ?, 1, 1000, 1000)`,
+		"leg1", "user:alice", srv.URL+"/v1", legacyJSON); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	checkReadAndDeliver := func(svc *notify.Service) {
+		t.Helper()
+		list, err := svc.ListWebhooks(ctx)
+		if err != nil || len(list) != 1 || strings.Join(list[0].HeaderNames, ",") != "Authorization,X-Legacy" {
+			t.Fatalf("list = %+v err=%v", list, err)
+		}
+		listJSON, _ := json.Marshal(list)
+		if strings.Contains(string(listJSON), "legacy-token") || strings.Contains(string(listJSON), legacyCustom) {
+			t.Fatalf("list leaked legacy header value: %s", listJSON)
+		}
+		got, err := svc.GetWebhook(ctx, "leg1")
+		if err != nil || strings.Join(got.HeaderNames, ",") != "Authorization,X-Legacy" {
+			t.Fatalf("get = %+v err=%v", got, err)
+		}
+		if err := svc.TestWebhook(ctx, "leg1"); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gotAuth != legacyAuth || gotLegacy != legacyCustom {
+			t.Fatalf("delivered legacy headers = (%q, %q), want (%q, %q)", gotAuth, gotLegacy, legacyAuth, legacyCustom)
+		}
+		gotAuth, gotLegacy = "", ""
+	}
+
+	// Readable even without WebhookKey.
+	noKeySvc, err := notify.Open(notify.Config{DBPath: path, WebhookRetryInitialInterval: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkReadAndDeliver(noKeySvc)
+	if err := noKeySvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Readable with WebhookKey, and migrated to ciphertext on next update even when Headers is nil.
+	svc, err := notify.Open(notify.Config{DBPath: path, WebhookKey: testKey, WebhookRetryInitialInterval: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	checkReadAndDeliver(svc)
+
+	if _, _, err := svc.SaveWebhook(ctx, notify.WebhookInput{ID: "leg1", URL: srv.URL + "/v2", KeepEnabled: true, UpdateOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var hdrJSON string
+	var hdrCT, hdrNonce []byte
+	if err := db.QueryRow(`SELECT headers_json, headers_ct, headers_nonce FROM webhooks WHERE id='leg1'`).Scan(&hdrJSON, &hdrCT, &hdrNonce); err != nil {
+		t.Fatal(err)
+	}
+	if hdrJSON != "{}" || len(hdrCT) == 0 || len(hdrNonce) == 0 {
+		t.Fatalf("legacy row not migrated: json=%q ct=%x nonce=%x", hdrJSON, hdrCT, hdrNonce)
+	}
+	if strings.Contains(hdrJSON, "Bearer") || strings.Contains(hdrJSON, "legacy-token") || bytes.Contains(hdrCT, []byte("Bearer")) || bytes.Contains(hdrCT, []byte("legacy-token")) {
+		t.Fatalf("migrated row leaked plaintext: json=%q ct=%x", hdrJSON, hdrCT)
+	}
+	checkReadAndDeliver(svc)
+}
+
+func TestWebhookHeadersRequireKey(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{})
+	ctx := context.Background()
+	_, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "h1", Target: "*", URL: "https://example.com",
+		Headers: map[string]string{"Authorization": "Bearer secret"},
+	})
+	if !errors.Is(err, notify.ErrWebhookKeyRequired) {
+		t.Fatalf("err = %v, want ErrWebhookKeyRequired", err)
+	}
+	if list, err := svc.ListWebhooks(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("webhook saved despite ErrWebhookKeyRequired: list=%+v err=%v", list, err)
+	}
+
+	// Empty headers are allowed without WebhookKey.
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{ID: "plain1", Target: "*", URL: "https://example.com"}); err != nil {
+		t.Fatalf("nil headers rejected without key: %v", err)
+	}
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{ID: "plain2", Target: "*", URL: "https://example.com", Headers: map[string]string{}}); err != nil {
+		t.Fatalf("empty headers rejected without key: %v", err)
+	}
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{ID: "plain1", Target: "*", URL: "https://example.com", Headers: map[string]string{}}); err != nil {
+		t.Fatalf("clearing headers rejected without key: %v", err)
 	}
 }

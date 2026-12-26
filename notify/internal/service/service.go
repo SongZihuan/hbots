@@ -21,6 +21,7 @@ type Service struct {
 	retryInitial time.Duration
 	hooks        []WebhookConfig
 	key          []byte
+	headersKey   []byte
 	resolve      RoleResolver
 	onFail       func(WebhookFailure)
 	mu           sync.Mutex
@@ -51,7 +52,12 @@ func Open(cfg Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Service{db: db, key: key, client: client, timeout: timeout, maxRetries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
+	headersKey, err := deriveWebhookHeadersKey(cfg.WebhookKey)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Service{db: db, key: key, headersKey: headersKey, client: client, timeout: timeout, maxRetries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
 }
 
 func (s *Service) Close() error {

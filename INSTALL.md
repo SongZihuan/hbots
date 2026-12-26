@@ -348,22 +348,28 @@ hbots ops pipeline push ./github-pr-triage/*.star
 
 ### 4. 出站 Webhook 推送（可选）
 
-除了让 Bot 主动调用 `notify.pull` 拉取回执外，也可以配置出站 Webhook，将指定目标（`user:<id>`、`role:<role>` 或 `*`）的通知推送到外部 HTTPS 接口。签名密钥仅支持从 stdin 或文件读取，不会出现在命令行参数或回显输出中：
+除了让 Bot 主动调用 `notify.pull` 拉取回执外，也可以配置出站 Webhook，将指定目标（`user:<id>`、`role:<role>` 或 `*`）的通知推送到外部 HTTPS 接口。`--secret-stdin` 与 `--secret-file` 仅用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64，不会出现在命令行参数或回显输出中；若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用可重复的 `--header K=V` 传入：
 
 ```bash
-# 交互输入或从密钥管理工具读取后通过 stdin 传入
+# Standard Webhooks 签名：密钥须为 whsec_... 或标准 base64
 printf '%s' "$WEBHOOK_SECRET" | hbots ops webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --secret-stdin
 
-# 也可使用 --secret-file <path>、可重复的 --header K=V 或 --disabled
+# 静态认证头（如 Bearer Token / X-Webhook-Secret）：改用 --header 传入
+hbots ops webhook set \
+  --to user:<bot_user_id> \
+  --url https://example.com/webhook \
+  --header "Authorization=Bearer <token>"
+
+# 也可使用 --secret-file <path> 或 --disabled
 hbots ops webhook list
 hbots ops webhook test <webhook_id>
 hbots ops webhook delete <webhook_id>
 ```
 
-更新已有 Webhook 时传入 `--id <webhook_id>`；未传 `--header` 会保留原请求头，未传 `--disabled` 会保留原启用状态，传入 `--clear-secret` 可清除已保存的签名密钥。`list` 与 `set` 输出均为脱敏视图（不含密钥明文或请求头值）。
+服务端会加密保存请求头（包括自定义认证头）。更新已有 Webhook 时传入 `--id <webhook_id>`；未传 `--header` 会保留原请求头，未传 `--disabled` 会保留原启用状态，传入 `--clear-secret` 可清除已保存的签名密钥。`list` 与 `set` 输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
 
 ### 5. 远程 HTTPS 访问（可选）
 

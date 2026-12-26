@@ -67,6 +67,25 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected set output: %s", setOut)
 	}
 
+	// Invalid Standard Webhooks secret fails at save time with a clear Chinese error and creates nothing.
+	badSecret := "Bearer my-static-token"
+	_, err = executeIn(t, badSecret+"\n", "ops", "webhook", "set", "--config", cfgPath,
+		"--to", "user:bot-bad", "--url", target.URL+"/bad", "--secret-stdin")
+	if err == nil {
+		t.Fatal("expected invalid secret to fail at save time")
+	}
+	for _, want := range []string{"Standard Webhooks", "whsec_", "base64", "--header"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("invalid secret error %q missing %q", err.Error(), want)
+		}
+	}
+	if strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("invalid secret error leaked input: %v", err)
+	}
+	if out, err := execute(t, "ops", "webhook", "list", "--config", cfgPath); err != nil || strings.Contains(out, "bot-bad") {
+		t.Fatalf("invalid secret should not create webhook: err=%v out=%s", err, out)
+	}
+
 	// List is redacted.
 	listOut, err := execute(t, "ops", "webhook", "list", "--config", cfgPath)
 	if err != nil || !strings.Contains(listOut, whID) || strings.Contains(listOut, secret1) || strings.Contains(listOut, hdrSecret) {
@@ -168,6 +187,15 @@ func TestOpsWebhookCLIRejectsPlaintextSecretFlagAndInvalidInput(t *testing.T) {
 	helpOut, err := execute(t, "ops", "webhook", "--help")
 	if err != nil || !strings.Contains(helpOut, "远程管理出站 Webhook") {
 		t.Fatalf("webhook help err=%v out=%s", err, helpOut)
+	}
+	setHelpOut, err := execute(t, "ops", "webhook", "set", "--help")
+	if err != nil {
+		t.Fatalf("webhook set help err=%v out=%s", err, setHelpOut)
+	}
+	for _, want := range []string{"Standard Webhooks", "whsec_", "base64", "--header", "加密保存", "仅显示请求头名称"} {
+		if !strings.Contains(setHelpOut, want) {
+			t.Errorf("webhook set help missing %q:\n%s", want, setHelpOut)
+		}
 	}
 }
 

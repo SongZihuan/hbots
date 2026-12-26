@@ -19,7 +19,7 @@ type Config struct {
 	WebhookMaxRetries           int
 	WebhookRetryInitialInterval time.Duration
 	RoleResolver                RoleResolver
-	WebhookKey                  []byte // optional 32-byte master key encrypting stored webhook secrets
+	WebhookKey                  []byte // optional 32-byte master key encrypting stored webhook secrets and headers
 	OnWebhookError              func(WebhookFailure)
 }
 
