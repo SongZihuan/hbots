@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -114,7 +115,9 @@ func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*core.Run, error) 
 		return nil, err
 	}
 	r.Status = core.RunStatus(statusStr)
-	_ = json.Unmarshal([]byte(inputsJSON), &r.Inputs)
+	dec := json.NewDecoder(strings.NewReader(inputsJSON))
+	dec.UseNumber()
+	_ = dec.Decode(&r.Inputs)
 	r.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 	r.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
 	return &r, nil

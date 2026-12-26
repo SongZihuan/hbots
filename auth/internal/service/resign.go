@@ -13,6 +13,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -73,21 +74,138 @@ func DecodeSignedContext(token string) (SignedContext, error) {
 	return signed, nil
 }
 
-// CanonicalInputParams normalizes inputs so nil/{} and JSON/Starlark numeric round-trips match.
+// CanonicalInputParams normalizes inputs so nil/{} and JSON/Starlark numeric round-trips match
+// without losing integer precision through float64.
 func CanonicalInputParams(inputs map[string]any) (map[string]string, error) {
 	if len(inputs) == 0 {
 		return map[string]string{"inputs": "{}"}, nil
 	}
-	var norm any
 	raw, err := json.Marshal(inputs)
-	if err == nil {
-		err = json.Unmarshal(raw, &norm)
+	if err != nil {
+		return nil, err
 	}
+	var norm any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&norm); err != nil {
+		return nil, err
+	}
+	norm, err = canonicalizeJSONValue(norm)
 	if err != nil {
 		return nil, err
 	}
 	canon, err := json.Marshal(norm)
 	return map[string]string{"inputs": string(canon)}, err
+}
+
+func canonicalizeJSONValue(v any) (any, error) {
+	switch val := v.(type) {
+	case map[string]any:
+		for k, item := range val {
+			norm, err := canonicalizeJSONValue(item)
+			if err != nil {
+				return nil, err
+			}
+			val[k] = norm
+		}
+		return val, nil
+	case []any:
+		for i, item := range val {
+			norm, err := canonicalizeJSONValue(item)
+			if err != nil {
+				return nil, err
+			}
+			val[i] = norm
+		}
+		return val, nil
+	case json.Number:
+		return normalizeJSONNumber(val)
+	default:
+		return val, nil
+	}
+}
+
+func normalizeJSONNumber(n json.Number) (json.Number, error) {
+	s := strings.TrimSpace(n.String())
+	if s == "" {
+		return "", fmt.Errorf("empty json number")
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	}
+	mantissa, expStr, hasExp := s, "", false
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		mantissa = s[:idx]
+		expStr = s[idx+1:]
+		hasExp = true
+	}
+	intPart, fracPart, hasDot := strings.Cut(mantissa, ".")
+	if intPart == "" || !allASCIIDigits(intPart) || (hasDot && (fracPart == "" || !allASCIIDigits(fracPart))) {
+		return "", fmt.Errorf("invalid json number %q", n)
+	}
+	digits := strings.TrimLeft(intPart+fracPart, "0")
+	if digits == "" {
+		return json.Number("0"), nil
+	}
+	var exp int64
+	if hasExp {
+		var err error
+		exp, err = strconv.ParseInt(expStr, 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("invalid json number exponent %q: %w", n, err)
+		}
+		const maxSafeExp = 1 << 60
+		if exp > maxSafeExp || exp < -maxSafeExp {
+			return "", fmt.Errorf("json number exponent out of range: %q", n)
+		}
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	trailingZeros := int64(len(digits) - len(trimmed))
+	digits = trimmed
+	exp += trailingZeros - int64(len(fracPart))
+	sciExp := exp + int64(len(digits)) - 1
+
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	switch {
+	case sciExp >= 21 || sciExp < -6:
+		b.WriteByte(digits[0])
+		if len(digits) > 1 {
+			b.WriteByte('.')
+			b.WriteString(digits[1:])
+		}
+		b.WriteByte('e')
+		if sciExp >= 0 {
+			b.WriteByte('+')
+		}
+		b.WriteString(strconv.FormatInt(sciExp, 10))
+	case exp >= 0:
+		b.WriteString(digits)
+		b.WriteString(strings.Repeat("0", int(exp)))
+	case sciExp >= 0:
+		split := int(sciExp) + 1
+		b.WriteString(digits[:split])
+		b.WriteByte('.')
+		b.WriteString(digits[split:])
+	default:
+		b.WriteString("0.")
+		b.WriteString(strings.Repeat("0", int(-sciExp-1)))
+		b.WriteString(digits)
+	}
+	return json.Number(b.String()), nil
+}
+
+func allASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Fingerprint returns a deterministic SHA-256 digest of the canonical request

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -930,6 +931,9 @@ func starlarkToGo(v starlark.Value, allowSecretMarkers bool) any {
 		if i, ok := val.Int64(); ok {
 			return i
 		}
+		if u, ok := val.Uint64(); ok {
+			return u
+		}
 		return float64(val.Float())
 	case starlark.Float:
 		return float64(val)
@@ -982,6 +986,17 @@ func goToStarlark(v any) (starlark.Value, error) {
 		return starlark.MakeInt(val), nil
 	case int64:
 		return starlark.MakeInt64(val), nil
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return starlark.MakeInt64(i), nil
+		}
+		if u, err := strconv.ParseUint(val.String(), 10, 64); err == nil {
+			return starlark.MakeUint64(u), nil
+		}
+		if f, err := val.Float64(); err == nil {
+			return starlark.Float(f), nil
+		}
+		return starlark.String(val.String()), nil
 	case float64:
 		return starlark.Float(val), nil
 	case string:

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -357,5 +358,118 @@ func TestMCPRejectsExternalSignedContextAndInvalidToken(t *testing.T) {
 				t.Fatalf("WWW-Authenticate = %q, want %q", got, tc.wantWWW)
 			}
 		})
+	}
+}
+
+type captureExchanger struct {
+	lastPipe string
+	lastIn   map[string]any
+	inner    TokenExchanger
+}
+
+func (c *captureExchanger) AuthenticateExternalToken(plain, oauthPublicURL string) (*auth.User, error) {
+	return c.inner.AuthenticateExternalToken(plain, oauthPublicURL)
+}
+
+func (c *captureExchanger) SignPipelineContext(user auth.User, pipeline string, inputs map[string]any) (string, error) {
+	c.lastPipe = pipeline
+	c.lastIn = inputs
+	return c.inner.SignPipelineContext(user, pipeline, inputs)
+}
+
+type captureMCPGate struct {
+	lastPipe   string
+	lastInputs map[string]any
+	lastSecret string
+}
+
+func (g *captureMCPGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	switch req.PipelineName {
+	case "auth.me":
+		return &botgate.ExecuteResult{Output: map[string]any{}}, nil
+	case "pipeline.list":
+		return &botgate.ExecuteResult{Output: map[string]any{"pipelines": []any{
+			map[string]any{"name": "order.get", "kind": "query"},
+		}}}, nil
+	default:
+		g.lastPipe = req.PipelineName
+		g.lastInputs = req.Inputs
+		g.lastSecret = req.Secrets["token"]
+		return &botgate.ExecuteResult{Output: map[string]any{"ok": true}}, nil
+	}
+}
+
+func (g *captureMCPGate) Command(_ context.Context, _ botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
+	return &botgate.ExecuteResult{Output: map[string]any{}}, nil
+}
+
+func TestMCPToolsCallPreservesLargeIntegerPrecision(t *testing.T) {
+	svc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db"), SignKey: []byte("mcp-sign-key")})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	admin, err := svc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	plain, _, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+
+	g := &captureMCPGate{}
+	ex := &captureExchanger{inner: svc}
+	h := New(g, WithPublicURL("https://example.com"), WithTokenExchanger(ex))
+
+	post := func(session, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		req.Header.Set("Accept", "application/json")
+		if session != "" {
+			req.Header.Set("MCP-Session-Id", session)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	initRec := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	sid := initRec.Header().Get("MCP-Session-Id")
+	if initRec.Code != http.StatusOK || sid == "" {
+		t.Fatalf("init = %d sid=%q body=%s", initRec.Code, sid, initRec.Body.String())
+	}
+
+	call := func(id string) string {
+		t.Helper()
+		rec := post(sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"pipeline":"order.get","inputs":{"id":`+id+`}}}}`)
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"isError":true`) {
+			t.Fatalf("tools/call(%s) = %d body=%s", id, rec.Code, rec.Body.String())
+		}
+		gotSign, ok := ex.lastIn["id"].(json.Number)
+		if !ok || gotSign.String() != id {
+			t.Fatalf("SignPipelineContext inputs[id] = %T(%v), want json.Number(%s)", ex.lastIn["id"], ex.lastIn["id"], id)
+		}
+		gotGate, ok := g.lastInputs["id"].(json.Number)
+		if !ok || gotGate.String() != id {
+			t.Fatalf("gate inputs[id] = %T(%v), want json.Number(%s)", g.lastInputs["id"], g.lastInputs["id"], id)
+		}
+		return g.lastSecret
+	}
+
+	tokA := call("9007199254740992")
+	tokB := call("9007199254740993")
+	if tokA == tokB {
+		t.Fatal("expected distinct hbsc1 tokens for 9007199254740992 and 9007199254740993")
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.get", map[string]any{"id": int64(9007199254740992)}); err != nil {
+		t.Fatalf("tokA failed self-verification: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(tokA, "order.get", map[string]any{"id": int64(9007199254740993)}); err == nil {
+		t.Fatal("expected tokA to fail verification against 9007199254740993")
+	}
+	if _, err := svc.VerifyPipelineContext(tokB, "order.get", map[string]any{"id": int64(9007199254740992)}); err == nil {
+		t.Fatal("expected tokB to fail verification against 9007199254740992")
 	}
 }

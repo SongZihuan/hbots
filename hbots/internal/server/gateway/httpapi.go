@@ -46,7 +46,9 @@ func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string) http.Handl
 				}
 			}
 			var body executePayload
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			dec := json.NewDecoder(r.Body)
+			dec.UseNumber()
+			if err := dec.Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 				return
 			}

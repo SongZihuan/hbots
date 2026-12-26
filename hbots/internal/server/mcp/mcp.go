@@ -2,6 +2,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -200,7 +201,9 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User)
 			Inputs   map[string]any `json:"inputs"`
 		} `json:"arguments"`
 	}
-	if json.Unmarshal(params, &in) != nil || strings.TrimSpace(in.Arguments.Pipeline) == "" {
+	dec := json.NewDecoder(bytes.NewReader(params))
+	dec.UseNumber()
+	if dec.Decode(&in) != nil || strings.TrimSpace(in.Arguments.Pipeline) == "" {
 		return nil, -32602, "tools/call requires name and arguments.pipeline"
 	}
 	kinds, err := h.pipelineKinds(r, user)
