@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -616,15 +617,21 @@ type execStepOut struct {
 	RunSecretsDelta map[string]string `json:"run_secrets_delta,omitempty"`
 }
 
-func (r *Runner) persistedRunActorID(ctx context.Context, runID string) string {
+func (r *Runner) persistedRunActorID(ctx context.Context, runID string) (string, error) {
 	if r.store == nil || strings.TrimSpace(runID) == "" {
-		return ""
+		return "", nil
 	}
 	run, err := r.store.GetRun(ctx, runID)
-	if err != nil || run == nil {
-		return ""
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
 	}
-	return strings.TrimSpace(run.ActorID)
+	if run == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(run.ActorID), nil
 }
 
 func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut, error) {
@@ -648,7 +655,11 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 	runVars := pipeline.NewRunScopedResolver(r.vars, in.RunVars)
 	runSecrets := pipeline.NewRunScopedResolver(r.secrets, in.RunSecrets)
 	var varsDelta, secretsDelta map[string]string
-	actorID := r.persistedRunActorID(ctx, in.RunID)
+	actorID, err := r.persistedRunActorID(ctx, in.RunID)
+	if err != nil {
+		log.Printf("[workflow] run=%s pipeline=%s step=%s load actor failed: %v", in.RunID, in.PipelineName, in.Step.ID, err)
+		return execStepOut{}, err
+	}
 	admittedActor := actorID
 	sys := core.SysValues(in.RunID, in.PipelineName, in.Stage, actorID)
 	state := &contract.StepState{
@@ -719,11 +730,15 @@ type subPipelineIn struct {
 	Budget        *core.CallBudgetSnapshot `json:"budget,omitempty"`
 }
 
-func (r *Runner) subPipelineParentActorID(ctx context.Context, in subPipelineIn) string {
-	if actor := r.persistedRunActorID(ctx, in.RunID); actor != "" {
-		return actor
+func (r *Runner) subPipelineParentActorID(ctx context.Context, in subPipelineIn) (string, error) {
+	actor, err := r.persistedRunActorID(ctx, in.RunID)
+	if err != nil {
+		return "", err
 	}
-	return strings.TrimSpace(in.ParentActorID)
+	if actor != "" {
+		return actor, nil
+	}
+	return strings.TrimSpace(in.ParentActorID), nil
 }
 
 func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[string]any, error) {
@@ -733,7 +748,12 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
 	}
-	if parentActor := r.subPipelineParentActorID(ctx, in); parentActor != "" {
+	parentActor, err := r.subPipelineParentActorID(ctx, in)
+	if err != nil {
+		log.Printf("[workflow] run=%s pipeline=%s ctx.query load actor failed: %v", in.RunID, in.PipelineName, err)
+		return nil, err
+	}
+	if parentActor != "" {
 		ctx = core.WithParentActorID(ctx, parentActor)
 	}
 	res, err := r.gate.Query(ctx, core.ExecuteRequest{
@@ -757,7 +777,12 @@ func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
 	}
-	if parentActor := r.subPipelineParentActorID(ctx, in); parentActor != "" {
+	parentActor, err := r.subPipelineParentActorID(ctx, in)
+	if err != nil {
+		log.Printf("[workflow] run=%s pipeline=%s ctx.command load actor failed: %v", in.RunID, in.PipelineName, err)
+		return nil, err
+	}
+	if parentActor != "" {
 		ctx = core.WithParentActorID(ctx, parentActor)
 	}
 	res, err := r.gate.Command(ctx, core.ExecuteRequest{

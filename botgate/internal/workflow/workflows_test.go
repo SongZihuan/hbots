@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -12,8 +14,9 @@ import (
 )
 
 type memRunStore struct {
-	mu   sync.Mutex
-	runs map[string]*core.Run
+	mu     sync.Mutex
+	runs   map[string]*core.Run
+	getErr error
 }
 
 func newMemRunStore() *memRunStore {
@@ -31,6 +34,9 @@ func (s *memRunStore) CreateRun(_ context.Context, run *core.Run) error {
 func (s *memRunStore) GetRun(_ context.Context, id string) (*core.Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
 	r, ok := s.runs[id]
 	if !ok {
 		return nil, core.ErrNotFound
@@ -61,19 +67,24 @@ func (s *memRunStore) UpdateRunActorID(_ context.Context, id string, actorID str
 type captureParentGate struct {
 	lastQueryParent string
 	lastCmdParent   string
+	queryCalls      int
+	cmdCalls        int
 }
 
 func (g *captureParentGate) Query(ctx context.Context, _ core.ExecuteRequest) (*core.ExecuteResult, error) {
+	g.queryCalls++
 	g.lastQueryParent = core.ParentActorIDFromContext(ctx)
 	return &core.ExecuteResult{Status: core.RunCompleted, Output: map[string]any{"parent": g.lastQueryParent}}, nil
 }
 
 func (g *captureParentGate) Command(ctx context.Context, _ core.ExecuteRequest) (*core.ExecuteResult, error) {
+	g.cmdCalls++
 	g.lastCmdParent = core.ParentActorIDFromContext(ctx)
 	return &core.ExecuteResult{RunID: "child-1", Status: core.RunCompleted, Output: map[string]any{"parent": g.lastCmdParent}}, nil
 }
 
 type inspectActorStep struct {
+	calls            int
 	gotRunActor      string
 	gotAdmittedActor string
 	gotParentActor   string
@@ -85,6 +96,7 @@ func (s *inspectActorStep) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}
 }
 func (s *inspectActorStep) Execute(_ context.Context, _ contract.StepSpec, state *contract.StepState) (map[string]any, error) {
+	s.calls++
 	if state.Run != nil {
 		s.gotRunActor = state.Run.ActorID
 	}
@@ -197,5 +209,109 @@ func TestWorkflowActivitiesUsePersistedActorOnly(t *testing.T) {
 	saved, err := st.GetRun(ctx, "run-late-admit")
 	if err != nil || saved.ActorID != "u-new" || res.AdmittedActorID != "u-new" {
 		t.Fatalf("expected persisted ActorID=u-new, got saved=%#v out=%q err=%v", saved, res.AdmittedActorID, err)
+	}
+}
+
+func TestWorkflowActivitiesPropagateStoreReadErrors(t *testing.T) {
+	ctx := context.Background()
+	storeErr := errors.New("sqlite busy")
+	st := newMemRunStore()
+	if err := st.CreateRun(ctx, &core.Run{ID: "run-admitted", PipelineName: "p", ActorID: "u-persisted"}); err != nil {
+		t.Fatal(err)
+	}
+	st.getErr = storeErr
+
+	step := &inspectActorStep{}
+	gate := &captureParentGate{}
+	rt := &Runner{
+		store:    st,
+		registry: pipeline.NewRegistry(step),
+		gate:     gate,
+	}
+
+	if _, err := rt.actExecuteStep(ctx, execStepIn{
+		RunID:        "run-admitted",
+		PipelineName: "p",
+		Kind:         core.KindCommand,
+		Mode:         core.ModeAsync,
+		Step:         core.StepSpec{ID: "s1", Type: "test.inspect"},
+	}); !errors.Is(err, storeErr) {
+		t.Fatalf("actExecuteStep err = %v, want %v", err, storeErr)
+	}
+	if step.calls != 0 {
+		t.Fatalf("expected step not to execute on store read error, got %d calls", step.calls)
+	}
+
+	if _, err := rt.actQueryPipeline(ctx, subPipelineIn{
+		RunID:         "run-admitted",
+		PipelineName:  "child",
+		ParentActorID: "u-old-parent",
+	}); !errors.Is(err, storeErr) {
+		t.Fatalf("actQueryPipeline err = %v, want %v", err, storeErr)
+	}
+	if gate.queryCalls != 0 {
+		t.Fatalf("expected gate.Query not to be called on store read error, got %d calls", gate.queryCalls)
+	}
+
+	if _, err := rt.actCommandPipeline(ctx, subPipelineIn{
+		RunID:         "run-admitted",
+		PipelineName:  "child",
+		ParentActorID: "u-old-parent",
+	}); !errors.Is(err, storeErr) {
+		t.Fatalf("actCommandPipeline err = %v, want %v", err, storeErr)
+	}
+	if gate.cmdCalls != 0 {
+		t.Fatalf("expected gate.Command not to be called on store read error, got %d calls", gate.cmdCalls)
+	}
+
+	// Nil store and empty runID return empty actor with no error.
+	nilStoreRunner := &Runner{}
+	if actor, err := nilStoreRunner.persistedRunActorID(ctx, "run-admitted"); err != nil || actor != "" {
+		t.Fatalf("nil store persistedRunActorID = (%q, %v), want (\"\", nil)", actor, err)
+	}
+	st.getErr = nil
+	if actor, err := rt.persistedRunActorID(ctx, "  "); err != nil || actor != "" {
+		t.Fatalf("empty runID persistedRunActorID = (%q, %v), want (\"\", nil)", actor, err)
+	}
+
+	// Not-found errors (core.ErrNotFound and sql.ErrNoRows) are treated as no persisted actor.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "core.ErrNotFound", err: core.ErrNotFound},
+		{name: "sql.ErrNoRows", err: sql.ErrNoRows},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st.getErr = tc.err
+			step.calls = 0
+
+			actor, err := rt.persistedRunActorID(ctx, "run-missing")
+			if err != nil || actor != "" {
+				t.Fatalf("persistedRunActorID = (%q, %v), want (\"\", nil)", actor, err)
+			}
+
+			parent, err := rt.subPipelineParentActorID(ctx, subPipelineIn{
+				RunID:         "run-missing",
+				PipelineName:  "child",
+				ParentActorID: "u-old-parent",
+			})
+			if err != nil || parent != "u-old-parent" {
+				t.Fatalf("subPipelineParentActorID = (%q, %v), want (\"u-old-parent\", nil)", parent, err)
+			}
+
+			if _, err := rt.actExecuteStep(ctx, execStepIn{
+				RunID:        "run-missing",
+				PipelineName: "p",
+				Kind:         core.KindCommand,
+				Mode:         core.ModeAsync,
+				Step:         core.StepSpec{ID: "s-missing", Type: "test.inspect"},
+			}); err != nil {
+				t.Fatalf("actExecuteStep err = %v, want nil", err)
+			}
+			if step.calls != 1 {
+				t.Fatalf("expected step to execute once on not-found, got %d calls", step.calls)
+			}
+		})
 	}
 }
