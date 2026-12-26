@@ -271,18 +271,23 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 		enabled = !existed || existingEnabled
 	}
 	hdrs := in.Headers
+	headersJSON := "{}"
+	var headersCT, headersNonce []byte
+	preservePlaintextHeaders := false
 	if hdrs == nil && existed {
 		hdrs, err = s.decodeHeaders(id, existingHeaders, existingHeadersNonce, existingHeadersCT)
 		if err != nil {
 			return WebhookInfo{}, false, err
 		}
+		if len(s.headersKey) == 0 {
+			headersJSON, headersCT, headersNonce = existingHeaders, existingHeadersCT, existingHeadersNonce
+			preservePlaintextHeaders = true
+		}
 	}
 	if hdrs == nil {
 		hdrs = map[string]string{}
 	}
-	headersJSON := "{}"
-	var headersCT, headersNonce []byte
-	if len(hdrs) > 0 {
+	if len(hdrs) > 0 && !preservePlaintextHeaders {
 		rawHeaders, err := json.Marshal(hdrs)
 		if err != nil {
 			return WebhookInfo{}, false, err
