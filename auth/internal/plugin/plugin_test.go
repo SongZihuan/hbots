@@ -82,6 +82,93 @@ func TestNewPluginRejectsNilProvider(t *testing.T) {
 	}
 }
 
+func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
+	t.Parallel()
+
+	signedTok := plugin.SignedContextPrefix + "valid"
+	tamperedTok := plugin.SignedContextPrefix + "tampered"
+
+	// Even if VerifyToken would accept the exact hbsc1: string, plugin must never call it.
+	p := &signedMockProvider{
+		tokens: map[string]*plugin.Identity{
+			tamperedTok: {ID: "u-wrong", Name: "wrong", Status: "active", Roles: []string{"admin"}},
+		},
+		signed: map[string]*plugin.Identity{
+			signedTok: {ID: "u1", Name: "alice", Status: "active", Roles: []string{"admin"}},
+		},
+	}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := plugin.New(p).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	vars := map[string]string{}
+	validState := &contract.StepState{
+		Secrets:   tokenSecrets{token: signedTok},
+		SetRunVar: func(k, v string) { vars[k] = v },
+	}
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin", "allowed": []any{"alice"}}}, validState)
+	if err != nil || out["id"] != "u1" || vars["actor_id"] != "u1" || vars["actor_name"] != "alice" {
+		t.Fatalf("signed auth.verify = %#v vars=%#v err=%v", out, vars, err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "owner"}}, validState); err == nil {
+		t.Fatal("expected missing role to fail")
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("tampered hbsc1 err = %v, want unauthorized", err)
+	}
+	if p.verifyTokenCalls != 0 {
+		t.Fatalf("VerifyToken must never be called for hbsc1:, got %d calls", p.verifyTokenCalls)
+	}
+
+	// Provider without SignedContextVerifier also rejects hbsc1: without calling VerifyToken.
+	plainMock := &countingMockProvider{tokens: map[string]*plugin.Identity{tamperedTok: {ID: "u-wrong", Status: "active"}}}
+	plainReg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := plugin.New(plainMock).Register(plainReg); err != nil {
+		t.Fatalf("Register plain: %v", err)
+	}
+	if _, err := plainReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("non-verifier hbsc1 err = %v, want unauthorized", err)
+	}
+	if plainMock.calls != 0 {
+		t.Fatalf("VerifyToken must not be called when SignedContextVerifier missing, got %d", plainMock.calls)
+	}
+}
+
+type signedMockProvider struct {
+	tokens           map[string]*plugin.Identity
+	signed           map[string]*plugin.Identity
+	verifyTokenCalls int
+}
+
+func (m *signedMockProvider) VerifyToken(plain string) (*plugin.Identity, error) {
+	m.verifyTokenCalls++
+	if id, ok := m.tokens[plain]; ok {
+		return id, nil
+	}
+	return nil, errString("unauthorized")
+}
+
+func (m *signedMockProvider) VerifySignedContext(token string) (*plugin.Identity, error) {
+	if id, ok := m.signed[token]; ok {
+		return id, nil
+	}
+	return nil, errString("unauthorized")
+}
+
+type countingMockProvider struct {
+	tokens map[string]*plugin.Identity
+	calls  int
+}
+
+func (m *countingMockProvider) VerifyToken(plain string) (*plugin.Identity, error) {
+	m.calls++
+	if id, ok := m.tokens[plain]; ok {
+		return id, nil
+	}
+	return nil, errString("unauthorized")
+}
+
 type mockProvider struct {
 	tokens map[string]*plugin.Identity
 }

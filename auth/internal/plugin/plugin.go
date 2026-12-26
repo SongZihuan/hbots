@@ -11,6 +11,9 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
+// SignedContextPrefix marks internal HMAC-signed identity contexts.
+const SignedContextPrefix = "hbsc1:"
+
 // Identity is the plugin-owned verified identity snapshot.
 type Identity struct {
 	ID     string
@@ -22,6 +25,11 @@ type Identity struct {
 // Provider verifies opaque bearer tokens into Identity values.
 type Provider interface {
 	VerifyToken(plain string) (*Identity, error)
+}
+
+// SignedContextVerifier verifies internal hbsc1: HMAC-signed identity contexts.
+type SignedContextVerifier interface {
+	VerifySignedContext(token string) (*Identity, error)
 }
 
 type plugin struct{ provider Provider }
@@ -105,6 +113,17 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	}
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token is required")
+	}
+	if strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix) {
+		verifier, ok := s.provider.(SignedContextVerifier)
+		if !ok {
+			return nil, fmt.Errorf("unauthorized")
+		}
+		id, err := verifier.VerifySignedContext(token)
+		if err != nil || id == nil {
+			return nil, fmt.Errorf("unauthorized")
+		}
+		return id, nil
 	}
 	return s.provider.VerifyToken(token)
 }

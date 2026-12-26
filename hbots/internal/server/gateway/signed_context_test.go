@@ -1,0 +1,457 @@
+package gateway_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SongZihuan/hbots/auth"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
+)
+
+func TestGatewaySignedContextEndToEnd(t *testing.T) {
+	const (
+		publicURL   = "https://example.com"
+		redirectURI = "https://client.example.com/cb"
+		verifier    = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	dir := t.TempDir()
+	for _, sub := range []string{"data", "keys", "pipelines"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"auth.sign", "secret.master", "secret.private"} {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pipelines := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"pipeline.list.star": `pipeline(name = "pipeline.list", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`,
+		"child.action.star": `pipeline(name = "child.action", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"parent.sync.star": `pipeline(name = "parent.sync", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return ctx.command("child.action", {}, secrets = ["token"])
+`,
+		"parent.async.star": `pipeline(name = "parent.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return ctx.command("child.action", {}, secrets = ["token"])
+`,
+	}
+	for name, body := range pipelines {
+		if err := os.WriteFile(filepath.Join(dir, "pipelines", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n    public_url: \"" + publicURL + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSetup, err := auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminUser, err := authSetup.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticToken, _, err := authSetup.IssueToken(adminUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mint a real signed hbsc1: context with the server's signing key to test external rejection.
+	forgedExternalSC, err := authSetup.IssueSignedContext(adminUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authSetup.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gateway.ServeApp(ctx, cfg) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("gateway ServeApp: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("gateway did not stop")
+		}
+	})
+
+	base := "http://" + addr
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, err := http.Get(base + "/healthz"); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Obtain a real OAuth access token for adminUser via full DCR + grant + authorize + token flow.
+	oauthToken := issueOAuthAccessToken(t, base, staticToken, adminUser.ID, publicURL, redirectURI, challenge, verifier)
+
+	// 1. Static and OAuth tokens both work across /mcp, /v1/query, /v1/command (sync & async nested secrets=["token"]).
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"static", staticToken},
+		{"oauth", oauthToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			init := postMCP(t, base, tc.token, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25"}})
+			if init.status != http.StatusOK || init.session == "" {
+				t.Fatalf("/mcp init = %d %s", init.status, init.body)
+			}
+			meMCP := postMCP(t, base, tc.token, init.session, map[string]any{
+				"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+				"params": map[string]any{"name": "query", "arguments": map[string]any{"pipeline": "auth.me"}},
+			})
+			if meMCP.status != http.StatusOK || !strings.Contains(meMCP.body, adminUser.ID) || strings.Contains(meMCP.body, `"isError":true`) {
+				t.Fatalf("/mcp auth.me = %d %s", meMCP.status, meMCP.body)
+			}
+			qResp := postREST(t, base+"/v1/query", tc.token, map[string]any{"pipeline": "auth.me"})
+			if qResp.status != http.StatusOK || !strings.Contains(qResp.body, adminUser.ID) {
+				t.Fatalf("/v1/query auth.me = %d %s", qResp.status, qResp.body)
+			}
+			syncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.sync"})
+			if syncResp.status != http.StatusOK || !strings.Contains(syncResp.body, `"completed"`) {
+				t.Fatalf("/v1/command parent.sync = %d %s", syncResp.status, syncResp.body)
+			}
+			asyncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.async"})
+			if asyncResp.status != http.StatusAccepted {
+				t.Fatalf("/v1/command parent.async = %d %s", asyncResp.status, asyncResp.body)
+			}
+		})
+	}
+
+	// 2. Wait for all async parent.async and child.action runs to finish with actor_id populated.
+	db, err := sql.Open("sqlite", cfg.Kernel.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	waitDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var asyncCompleted, childCompleted int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.async' AND status = 'completed' AND actor_id = ?`, adminUser.ID).Scan(&asyncCompleted)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.action' AND status = 'completed'`).Scan(&childCompleted)
+		if asyncCompleted >= 2 && childCompleted >= 4 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for runs: parent.async=%d child.action=%d", asyncCompleted, childCompleted)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 3. Raw SQLite bytes and decoded go-workflows attribute payloads must never contain plaintext tokens,
+	// and decoded workflows.db attributes must contain hbsc1:.
+	for _, p := range []string{cfg.Kernel.WorkflowsDBPath, cfg.Kernel.WorkflowsDBPath + "-wal", cfg.Kernel.DBPath, cfg.Kernel.DBPath + "-wal"} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if bytes.Contains(raw, []byte(staticToken)) {
+			t.Fatalf("plaintext static token leaked into %s", filepath.Base(p))
+		}
+		if bytes.Contains(raw, []byte(oauthToken)) {
+			t.Fatalf("plaintext OAuth token leaked into %s", filepath.Base(p))
+		}
+	}
+	wfDB, err := sql.Open("sqlite", cfg.Kernel.WorkflowsDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wfDB.Close() })
+	rows, err := wfDB.Query(`SELECT data FROM attributes`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundSignedContextInWorkflows := false
+	for rows.Next() {
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		decoded := expandBase64JSON(data)
+		if strings.Contains(decoded, staticToken) {
+			_ = rows.Close()
+			t.Fatal("plaintext static token leaked into decoded workflows.db attributes")
+		}
+		if strings.Contains(decoded, oauthToken) {
+			_ = rows.Close()
+			t.Fatal("plaintext OAuth token leaked into decoded workflows.db attributes")
+		}
+		if strings.Contains(decoded, auth.SignedContextPrefix) {
+			foundSignedContextInWorkflows = true
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !foundSignedContextInWorkflows {
+		t.Fatal("expected decoded workflows.db attributes to contain hbsc1: signed context")
+	}
+
+	// 4. External requests carrying a genuinely valid hbsc1: must be rejected with 401.
+	wantInvalidWWW := `Bearer realm="mcp", resource_metadata="` + publicURL + `/.well-known/oauth-protected-resource/mcp", scope="mcp", error="invalid_token"`
+	for _, target := range []struct {
+		url, authHdr string
+	}{
+		{base + "/mcp", "Bearer " + forgedExternalSC},
+		{base + "/mcp?token=" + url.QueryEscape(forgedExternalSC), ""},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, target.url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+		if target.authHdr != "" {
+			req.Header.Set("Authorization", target.authHdr)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != wantInvalidWWW {
+			t.Fatalf("%s hbsc1 = %d WWW=%q, want 401 %q", target.url, resp.StatusCode, resp.Header.Get("WWW-Authenticate"), wantInvalidWWW)
+		}
+	}
+	for _, target := range []struct {
+		url, authHdr string
+	}{
+		{base + "/v1/command", "Bearer " + forgedExternalSC},
+		{base + "/v1/command?token=" + url.QueryEscape(forgedExternalSC), ""},
+		{base + "/v1/query", "Bearer " + forgedExternalSC},
+		{base + "/v1/query?token=" + url.QueryEscape(forgedExternalSC), ""},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, target.url, strings.NewReader(`{"pipeline":"auth.me"}`))
+		if target.authHdr != "" {
+			req.Header.Set("Authorization", target.authHdr)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s hbsc1 = %d, want 401", target.url, resp.StatusCode)
+		}
+	}
+
+	// 5. /v1/ops/* strictly accepts static admin token and rejects both hbsc1: and OAuth token.
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"static admin", staticToken, http.StatusOK},
+		{"hbsc1", forgedExternalSC, http.StatusUnauthorized},
+		{"oauth admin", oauthToken, http.StatusUnauthorized},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, base+"/v1/ops/status", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("/v1/ops/status (%s) = %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+}
+
+func issueOAuthAccessToken(t *testing.T, base, adminToken, userID, publicURL, redirectURI, challenge, verifier string) string {
+	t.Helper()
+	reg := postRaw(t, base+oauth.RegistrationPath, "", `{"client_name":"E2E","redirect_uris":["`+redirectURI+`"],"grant_types":["authorization_code","refresh_token"]}`)
+	if reg.status != http.StatusCreated {
+		t.Fatalf("DCR = %d %s", reg.status, reg.body)
+	}
+	var client oauth.Client
+	if err := json.Unmarshal([]byte(reg.body), &client); err != nil {
+		t.Fatal(err)
+	}
+	grantResp := postRaw(t, base+"/v1/ops/oauth/grants", adminToken, `{"user":"`+userID+`"}`)
+	if grantResp.status != http.StatusCreated {
+		t.Fatalf("grant = %d %s", grantResp.status, grantResp.body)
+	}
+	var grant auth.OAuthGrant
+	if err := json.Unmarshal([]byte(grantResp.body), &grant); err != nil {
+		t.Fatal(err)
+	}
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {client.ClientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {publicURL + "/mcp"},
+		"scope":                 {"mcp"},
+		"state":                 {"s1"},
+	}
+	getResp, err := http.Get(base + oauth.AuthorizePath + "?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	var csrfCookie *http.Cookie
+	for _, c := range getResp.Cookies() {
+		if c.Name == "hbots_oauth_csrf" {
+			csrfCookie = c
+		}
+	}
+	m := regexp.MustCompile(`name="csrf_token"\s+value="([^"]+)"`).FindStringSubmatch(string(getBody))
+	if csrfCookie == nil || len(m) != 2 {
+		t.Fatalf("missing CSRF cookie/field")
+	}
+	form := url.Values{
+		"client_id":             {client.ClientID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {publicURL + "/mcp"},
+		"scope":                 {"mcp"},
+		"state":                 {"s1"},
+		"csrf_token":            {m[1]},
+		"grant_code":            {grant.Code},
+		"action":                {"approve"},
+	}
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, _ := http.NewRequest(http.MethodPost, base+oauth.AuthorizePath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(csrfCookie)
+	postResp, err := noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, postResp.Body)
+	_ = postResp.Body.Close()
+	loc, err := url.Parse(postResp.Header.Get("Location"))
+	if err != nil || loc.Query().Get("code") == "" {
+		t.Fatalf("authorize redirect = %d loc=%q err=%v", postResp.StatusCode, postResp.Header.Get("Location"), err)
+	}
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {loc.Query().Get("code")},
+		"client_id":     {client.ClientID},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {publicURL + "/mcp"},
+	}
+	tokResp, err := http.PostForm(base+oauth.TokenPath, tokForm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokBody, _ := io.ReadAll(tokResp.Body)
+	_ = tokResp.Body.Close()
+	var tok oauth.TokenResponse
+	if tokResp.StatusCode != http.StatusOK || json.Unmarshal(tokBody, &tok) != nil || tok.AccessToken == "" {
+		t.Fatalf("token exchange = %d %s", tokResp.StatusCode, tokBody)
+	}
+	return tok.AccessToken
+}
+
+func expandBase64JSON(raw []byte) string {
+	var buf strings.Builder
+	buf.Write(raw)
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return buf.String()
+	}
+	var walk func(any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case map[string]any:
+			for _, val := range t {
+				walk(val)
+			}
+		case []any:
+			for _, val := range t {
+				walk(val)
+			}
+		case string:
+			if dec, err := base64.StdEncoding.DecodeString(t); err == nil && len(dec) > 0 && (dec[0] == '{' || dec[0] == '[' || dec[0] == '"') {
+				buf.WriteByte('\n')
+				buf.Write(dec)
+			}
+		}
+	}
+	walk(v)
+	return buf.String()
+}

@@ -206,6 +206,60 @@ func TestNewPluginWithOAuth(t *testing.T) {
 	}
 }
 
+func TestNewPluginSignedContext(t *testing.T) {
+	t.Parallel()
+
+	svc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db"), SignKey: []byte("0123456789abcdef0123456789abcdef")})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	sc, err := svc.IssueSignedContext(admin)
+	if err != nil {
+		t.Fatalf("IssueSignedContext: %v", err)
+	}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(svc).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	vars := map[string]string{}
+	state := &contract.StepState{
+		Secrets:   tokenSecrets{token: sc},
+		SetRunVar: func(k, v string) { vars[k] = v },
+	}
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, state)
+	if err != nil || out["id"] != admin.ID || vars["actor_id"] != admin.ID {
+		t.Fatalf("auth.verify(hbsc1) = %#v vars=%#v err=%v", out, vars, err)
+	}
+	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, state)
+	if err != nil || me["id"] != admin.ID || me["name"] != "root" {
+		t.Fatalf("auth.me(hbsc1) = %#v err=%v", me, err)
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: sc + "tamper"}}); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("tampered hbsc1 err = %v, want unauthorized", err)
+	}
+
+	// Plugin with empty SignKey fails closed on hbsc1:.
+	noKeySvc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "nokey.db")})
+	if err != nil {
+		t.Fatalf("NewService(noKey): %v", err)
+	}
+	t.Cleanup(func() { _ = noKeySvc.Close() })
+	noKeyReg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(noKeySvc).Register(noKeyReg); err != nil {
+		t.Fatalf("Register(noKey): %v", err)
+	}
+	if _, err := noKeyReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, state); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("noKey hbsc1 err = %v, want unauthorized", err)
+	}
+}
+
 type tokenSecrets struct{ token string }
 
 func (s tokenSecrets) Get(_ context.Context, ns, key string) (string, error) {
