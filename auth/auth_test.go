@@ -291,7 +291,7 @@ func TestNewPluginSignedContextEndToEnd(t *testing.T) {
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker, "role": "admin"}}, resumedState); err != nil {
 		t.Fatalf("resumed run verify: %v", err)
 	}
-	// Nested child pipeline succeeds via ParentActorID and same-run post-guard via runner.actor_id.
+	// Nested child pipeline succeeds via ParentActorID and same-run post-guard via AdmittedActorID.
 	parentState := &contract.StepState{
 		ParentActorID: admin.ID,
 		Secrets:       tokenSecrets{token: expired},
@@ -299,12 +299,20 @@ func TestNewPluginSignedContextEndToEnd(t *testing.T) {
 	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, parentState); err != nil {
 		t.Fatalf("nested child verify via ParentActorID: %v", err)
 	}
+	admittedState := &contract.StepState{
+		AdmittedActorID: admin.ID,
+		Secrets:         tokenSecrets{token: expired},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, admittedState); err != nil {
+		t.Fatalf("same-run verify via AdmittedActorID: %v", err)
+	}
+	// Mutable runner.actor_id in Vars alone must NOT bypass signed context expiry.
 	varsState := &contract.StepState{
 		Vars:    runnerActorVars(admin.ID),
 		Secrets: tokenSecrets{token: expired},
 	}
-	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, varsState); err != nil {
-		t.Fatalf("same-run verify via runner.actor_id: %v", err)
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, varsState); !errors.Is(err, auth.ErrExpiredSignedContext) {
+		t.Fatalf("mutable vars actor_id err = %v, want ErrExpiredSignedContext", err)
 	}
 	wrongActorState := &contract.StepState{
 		Run:     &contract.RunMeta{ID: "run-123", PipelineName: "async", ActorID: "other"},

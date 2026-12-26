@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,10 +101,11 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 	// For async Starlark pipelines, run the leading guard_* stage synchronously
 	// before creating a Run or returning 202 Accepted (fail-fast pre-flight check).
 	var (
-		startStage  int
-		runVars     map[string]string
-		runSecrets  = copySecrets(req.Secrets)
-		parentActor = ParentActorIDFromContext(ctx)
+		startStage    int
+		admittedActor string
+		runVars       map[string]string
+		runSecrets    = copySecrets(req.Secrets)
+		parentActor   = ParentActorIDFromContext(ctx)
 	)
 	if pipe.ShouldRunAsync() && pipe.Script != "" && e.scripts != nil {
 		preState := &contract.StepState{
@@ -117,6 +119,7 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 			return nil, err
 		}
 		startStage = preRes.NextStage
+		admittedActor = strings.TrimSpace(preRes.AdmittedActorID)
 		runVars = preRes.RunVars
 		runSecrets = preRes.RunSecrets
 	}
@@ -125,7 +128,7 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 	run := &Run{
 		ID:           e.newID(),
 		PipelineName: pipe.Name,
-		ActorID:      runVars["actor_id"],
+		ActorID:      admittedActor,
 		Inputs:       req.Inputs,
 		Status:       RunPending,
 		CreatedAt:    now,
@@ -140,14 +143,15 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 	}
 
 	if err := e.runtime.StartRun(ctx, StartRunRequest{
-		RunID:         run.ID,
-		Pipeline:      pipe,
-		Inputs:        req.Inputs,
-		RunVars:       runVars,
-		RunSecrets:    runSecrets,
-		ParentActorID: parentActor,
-		Budget:        CallBudgetFromContext(ctx).Snapshot(),
-		StartStage:    startStage,
+		RunID:           run.ID,
+		Pipeline:        pipe,
+		Inputs:          req.Inputs,
+		AdmittedActorID: run.ActorID,
+		RunVars:         runVars,
+		RunSecrets:      runSecrets,
+		ParentActorID:   parentActor,
+		Budget:          CallBudgetFromContext(ctx).Snapshot(),
+		StartStage:      startStage,
 	}); err != nil {
 		_ = e.store.UpdateRunStatus(ctx, run.ID, RunFailed, err.Error())
 		return nil, err
@@ -206,12 +210,21 @@ func (e *Engine) executeSyncCommand(ctx context.Context, pipe *Pipeline, run *Ru
 	}
 
 	state := &contract.StepState{
-		Run:           runMeta(run),
-		ParentActorID: ParentActorIDFromContext(ctx),
-		Inputs:        run.Inputs,
-		StepOut:       make(map[string]map[string]any, len(pipe.Steps)),
-		Vars:          AttachSys(e.vars, SysValues(run.ID, pipe.Name, "", run.ActorID)),
-		Secrets:       e.secrets,
+		Run:             runMeta(run),
+		AdmittedActorID: run.ActorID,
+		ParentActorID:   ParentActorIDFromContext(ctx),
+		Inputs:          run.Inputs,
+		StepOut:         make(map[string]map[string]any, len(pipe.Steps)),
+		Vars:            AttachSys(e.vars, SysValues(run.ID, pipe.Name, "", run.ActorID)),
+		Secrets:         e.secrets,
+		SetAdmittedActor: func(actorID string) {
+			trimmed := strings.TrimSpace(actorID)
+			if trimmed == "" {
+				return
+			}
+			run.ActorID = trimmed
+			_ = e.store.UpdateRunActorID(ctx, run.ID, trimmed)
+		},
 	}
 
 	out, err := e.runInline(ctx, pipe, state, secrets)
@@ -242,6 +255,20 @@ func (e *Engine) runInline(ctx context.Context, pipe *Pipeline, state *contract.
 	// Built-in step-based pipelines also receive inbound Secrets under the "runner" namespace.
 	if len(secrets) > 0 {
 		state.Secrets = &inlineSecretResolver{local: secrets, fallback: state.Secrets}
+	}
+	prevSetAdmitted := state.SetAdmittedActor
+	state.SetAdmittedActor = func(actorID string) {
+		trimmed := strings.TrimSpace(actorID)
+		if trimmed == "" {
+			return
+		}
+		state.AdmittedActorID = trimmed
+		if state.Run != nil {
+			state.Run.ActorID = trimmed
+		}
+		if prevSetAdmitted != nil {
+			prevSetAdmitted(trimmed)
+		}
 	}
 
 	var lastOut map[string]any

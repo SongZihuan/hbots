@@ -127,6 +127,13 @@ func (s *SQLiteStore) UpdateRunStatus(ctx context.Context, id string, status cor
 	return err
 }
 
+func (s *SQLiteStore) UpdateRunActorID(ctx context.Context, id string, actorID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE runs SET actor_id = ?, updated_at = ? WHERE id = ?
+	`, actorID, time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
 func nonNilAnyMap(m map[string]any) map[string]any {
 	if m == nil {
 		return map[string]any{}

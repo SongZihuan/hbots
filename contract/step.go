@@ -86,17 +86,22 @@ type RunMeta struct {
 
 // StepState holds execution context available to a StepExecutor.
 // For stateless Query pipelines, Run is nil.
+// AdmittedActorID carries the kernel-verified actor ID admitted during this run
+// (set only via SetAdmittedActor by Go-layer admission steps or restored from the
+// persisted runs.actor_id column, never from mutable Starlark vars).
 // ParentActorID carries the enclosing parent run's opaque actor ID for nested
 // ctx.query / ctx.command invocations.
 type StepState struct {
-	Run           *RunMeta
-	ParentActorID string
-	Inputs        map[string]any
-	StepOut       map[string]map[string]any
-	Vars          ValueResolver
-	Secrets       ValueResolver
-	SetRunVar     func(key, value string)
-	SetRunSecret  func(key, value string)
+	Run              *RunMeta
+	AdmittedActorID  string
+	ParentActorID    string
+	Inputs           map[string]any
+	StepOut          map[string]map[string]any
+	Vars             ValueResolver
+	Secrets          ValueResolver
+	SetRunVar        func(key, value string)
+	SetRunSecret     func(key, value string)
+	SetAdmittedActor func(actorID string)
 }
 
 // StepExecutor executes one concrete step type inside a pipeline.

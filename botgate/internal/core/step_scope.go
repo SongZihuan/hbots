@@ -182,13 +182,30 @@ func ParentActorIDFromContext(ctx context.Context) string {
 	return actorID
 }
 
-// ActorIDFromState returns the run actor id from Run metadata or vars.runner.
+// AdmittedActorIDFromState returns the kernel-verified actor ID from state.AdmittedActorID
+// or state.Run.ActorID, never reading mutable Starlark vars.
+func AdmittedActorIDFromState(state *contract.StepState) string {
+	if state == nil {
+		return ""
+	}
+	if actor := strings.TrimSpace(state.AdmittedActorID); actor != "" {
+		return actor
+	}
+	if state.Run != nil {
+		if actor := strings.TrimSpace(state.Run.ActorID); actor != "" {
+			return actor
+		}
+	}
+	return ""
+}
+
+// ActorIDFromState returns the run actor id from kernel admission, Run metadata, or vars.runner.
 func ActorIDFromState(ctx context.Context, state *contract.StepState) string {
 	if state == nil {
 		return ""
 	}
-	if state.Run != nil && state.Run.ActorID != "" {
-		return state.Run.ActorID
+	if actor := AdmittedActorIDFromState(state); actor != "" {
+		return actor
 	}
 	if state.Vars != nil {
 		if actor, err := state.Vars.Get(ctx, RunNamespace, "actor_id"); err == nil {

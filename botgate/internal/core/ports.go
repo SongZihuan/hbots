@@ -15,9 +15,10 @@ type PipelineRepository interface {
 // PreFlightResult carries runner vars and secrets produced during leading guard_*
 // execution so they persist into the async workflow runtime.
 type PreFlightResult struct {
-	NextStage  int
-	RunVars    map[string]string
-	RunSecrets map[string]string
+	NextStage       int
+	AdmittedActorID string
+	RunVars         map[string]string
+	RunSecrets      map[string]string
 }
 
 // ScriptRunner executes synchronous Starlark pipelines (kind="query" or mode="sync") inline,
@@ -30,14 +31,15 @@ type ScriptRunner interface {
 // StartRunRequest carries inputs, runner vars/secrets, and call budget required to
 // launch a durable pipeline run.
 type StartRunRequest struct {
-	RunID         string
-	Pipeline      *Pipeline
-	Inputs        map[string]any
-	RunVars       map[string]string
-	RunSecrets    map[string]string
-	ParentActorID string
-	Budget        *CallBudgetSnapshot
-	StartStage    int
+	RunID           string
+	Pipeline        *Pipeline
+	Inputs          map[string]any
+	AdmittedActorID string
+	RunVars         map[string]string
+	RunSecrets      map[string]string
+	ParentActorID   string
+	Budget          *CallBudgetSnapshot
+	StartStage      int
 }
 
 // WorkflowRunner abstracts the durable async workflow engine (v0.1 go-workflows -> future Temporal).
@@ -66,4 +68,5 @@ type Store interface {
 	CreateRun(ctx context.Context, run *Run) error
 	GetRun(ctx context.Context, id string) (*Run, error)
 	UpdateRunStatus(ctx context.Context, id string, status RunStatus, errMsg string) error
+	UpdateRunActorID(ctx context.Context, id string, actorID string) error
 }

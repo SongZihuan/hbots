@@ -377,6 +377,9 @@ func (s *stageBridge) SetRunnerVar(key, value string) error {
 	if s.isGuard || s.PipelineKind() != core.KindCommand {
 		return fmt.Errorf("ctx.set_var is not allowed in guard or query stage")
 	}
+	if IsReservedRunnerVarKey(key) {
+		return fmt.Errorf("ctx.set_var: key %q is reserved", key)
+	}
 	return s.parent.SetRunnerVar(key, value)
 }
 func (s *stageBridge) CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error) {
@@ -556,6 +559,9 @@ func (c *starCtx) fnSetVar(_ *starlark.Thread, _ *starlark.Builtin, args starlar
 	}
 	if key == "" {
 		return nil, fmt.Errorf("ctx.set_var: key is required")
+	}
+	if IsReservedRunnerVarKey(key) {
+		return nil, fmt.Errorf("ctx.set_var: key %q is reserved", key)
 	}
 	var strVal string
 	if s, ok := starlark.AsString(val); ok {
@@ -1080,40 +1086,64 @@ func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *core.Pipel
 		return nil, err
 	}
 	return &core.PreFlightResult{
-		NextStage:  guardCount,
-		RunVars:    bridge.runVars.Snapshot(),
-		RunSecrets: bridge.runSecrets.Snapshot(),
+		NextStage:       guardCount,
+		AdmittedActorID: bridge.admittedActor,
+		RunVars:         bridge.runVars.Snapshot(),
+		RunSecrets:      bridge.runSecrets.Snapshot(),
 	}, nil
 }
 
 func newSyncBridge(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string, reg *Registry, gate core.Gate) *syncBridge {
+	if state == nil {
+		state = &contract.StepState{}
+	}
 	runVars := NewRunScopedResolver(state.Vars, nil)
 	runSecrets := NewRunScopedResolver(state.Secrets, initialSecrets)
+	admitted := core.AdmittedActorIDFromState(state)
 	scopedState := *state
-	scopedState.Vars = core.AttachSys(runVars, core.SysValues(runIDOf(state), p.Name, "", core.ActorIDFromState(ctx, state)))
+	b := &syncBridge{
+		ctx:             ctx,
+		pipeline:        p,
+		state:           &scopedState,
+		runVars:         runVars,
+		runSecrets:      runSecrets,
+		admittedActor:   admitted,
+		onAdmittedActor: state.SetAdmittedActor,
+		registry:        reg,
+		gate:            gate,
+	}
+	scopedState.AdmittedActorID = admitted
+	scopedState.Vars = core.AttachSys(runVars, core.SysValues(runIDOf(state), p.Name, "", core.ActorIDFromState(ctx, &scopedState)))
 	scopedState.Secrets = runSecrets
 	scopedState.SetRunVar = runVars.Set
 	scopedState.SetRunSecret = runSecrets.Set
-	return &syncBridge{
-		ctx:        ctx,
-		pipeline:   p,
-		state:      &scopedState,
-		runVars:    runVars,
-		runSecrets: runSecrets,
-		registry:   reg,
-		gate:       gate,
-	}
+	scopedState.SetAdmittedActor = b.setAdmittedActor
+	return b
 }
 
 type syncBridge struct {
-	ctx        context.Context
-	pipeline   *core.Pipeline
-	state      *contract.StepState
-	runVars    *RunScopedResolver
-	runSecrets *RunScopedResolver
-	registry   *Registry
-	gate       core.Gate
-	stage      string
+	ctx             context.Context
+	pipeline        *core.Pipeline
+	state           *contract.StepState
+	runVars         *RunScopedResolver
+	runSecrets      *RunScopedResolver
+	admittedActor   string
+	onAdmittedActor func(string)
+	registry        *Registry
+	gate            core.Gate
+	stage           string
+}
+
+func (b *syncBridge) setAdmittedActor(actorID string) {
+	trimmed := strings.TrimSpace(actorID)
+	if trimmed == "" {
+		return
+	}
+	b.admittedActor = trimmed
+	b.state.AdmittedActorID = trimmed
+	if b.onAdmittedActor != nil {
+		b.onAdmittedActor(trimmed)
+	}
 }
 
 func (b *syncBridge) UseStage(name string) { b.stage = name }
@@ -1152,6 +1182,9 @@ func (b *syncBridge) GetVar(namespace, key string) (string, error) {
 }
 
 func (b *syncBridge) SetRunnerVar(key, value string) error {
+	if IsReservedRunnerVarKey(key) {
+		return fmt.Errorf("ctx.set_var: key %q is reserved", key)
+	}
 	b.runVars.Set(key, value)
 	return nil
 }
@@ -1170,13 +1203,15 @@ func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind core
 		Type:   stepType,
 		Config: args,
 	}
-	sys := core.SysValues(b.RunID(), b.PipelineName(), b.StageName(), core.ActorIDFromState(b.ctx, b.state))
-	return exec.Execute(childCtx, step, core.ScopeStepState(b.state, exec, step, sys))
+	stepState := *b.state
+	stepState.AdmittedActorID = b.admittedActor
+	sys := core.SysValues(b.RunID(), b.PipelineName(), b.StageName(), core.ActorIDFromState(b.ctx, &stepState))
+	return exec.Execute(childCtx, step, core.ScopeStepState(&stepState, exec, step, sys))
 }
 
-func (b *syncBridge) actorID() string {
-	if actor := core.ActorIDFromState(b.ctx, b.state); strings.TrimSpace(actor) != "" {
-		return strings.TrimSpace(actor)
+func (b *syncBridge) parentActorForChild() string {
+	if actor := strings.TrimSpace(b.admittedActor); actor != "" {
+		return actor
 	}
 	if b.state != nil && strings.TrimSpace(b.state.ParentActorID) != "" {
 		return strings.TrimSpace(b.state.ParentActorID)
@@ -1192,7 +1227,7 @@ func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets m
 	if err != nil {
 		return nil, err
 	}
-	childCtx = core.WithParentActorID(childCtx, b.actorID())
+	childCtx = core.WithParentActorID(childCtx, b.parentActorForChild())
 	if secrets == nil {
 		secrets = b.runSecrets.Snapshot()
 	}
@@ -1221,7 +1256,7 @@ func (b *syncBridge) Command(pipelineName string, inputs map[string]any, secrets
 	if err != nil {
 		return nil, err
 	}
-	childCtx = core.WithParentActorID(childCtx, b.actorID())
+	childCtx = core.WithParentActorID(childCtx, b.parentActorForChild())
 	if secrets == nil {
 		secrets = b.runSecrets.Snapshot()
 	}

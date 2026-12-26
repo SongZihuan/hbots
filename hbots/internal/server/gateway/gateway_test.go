@@ -1472,6 +1472,29 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return ctx.query("auth.me", {}, secrets = ["token"])
 `,
+		"spoof.sync.star": `pipeline(name = "spoof.sync", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    ctx.set_var(inputs.get("key", "actor_id"), inputs["actor"])
+    if inputs.get("mode", "me") == "query":
+        return ctx.query("auth.me", {}, secrets = ["token"])
+    if inputs.get("mode") == "command":
+        return ctx.command("child.sync", {}, secrets = ["token"])
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"spoof.async.star": `pipeline(name = "spoof.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    if inputs.get("spoof", False):
+        ctx.set_var(inputs.get("key", "actor_id"), inputs["actor"])
+    if inputs.get("mode", "me") == "query":
+        return ctx.query("auth.me", {}, secrets = ["token"])
+    if inputs.get("mode") == "command":
+        return ctx.command("child.sync", {}, secrets = ["token"])
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
 	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(pipeDir, name), []byte(body), 0o644); err != nil {
@@ -1609,6 +1632,218 @@ def run(ctx, inputs, env):
 	// 4. An unadmitted parent (no auth.verify) forwarding an expired SignedContext must still be rejected.
 	if _, err := gate.Command(ctx, botgate.ExecuteRequest{PipelineName: "unadmitted.parent", Secrets: secrets2}); err == nil || !strings.Contains(err.Error(), auth.ErrExpiredSignedContext.Error()) {
 		t.Fatalf("unadmitted parent expired signed context err = %v, want %q", err, auth.ErrExpiredSignedContext.Error())
+	}
+
+	// 5. Unadmitted sync pipelines attempting ctx.set_var("actor_id"/"runner.actor_id", admin.ID)
+	// must be rejected and cannot revive an expired SignedContext in current or nested calls.
+	for _, key := range []string{"actor_id", "runner.actor_id"} {
+		for _, mode := range []string{"me", "query", "command"} {
+			if _, err := gate.Command(ctx, botgate.ExecuteRequest{
+				PipelineName: "spoof.sync",
+				Inputs:       map[string]any{"key": key, "actor": admin.ID, "mode": mode},
+				Secrets:      secrets2,
+			}); err == nil || !strings.Contains(err.Error(), "reserved") {
+				t.Fatalf("spoof.sync key=%s mode=%s err = %v, want reserved error", key, mode, err)
+			}
+		}
+	}
+
+	// 6. Unadmitted async pipelines cannot spoof actor_id or revive an expired SignedContext.
+	for _, tc := range []struct {
+		name  string
+		spoof bool
+		key   string
+		mode  string
+		want  string
+	}{
+		{name: "spoof_actor_id", spoof: true, key: "actor_id", mode: "me", want: "reserved"},
+		{name: "spoof_runner_actor_id", spoof: true, key: "runner.actor_id", mode: "query", want: "reserved"},
+		{name: "direct_me_expired", spoof: false, mode: "me", want: auth.ErrExpiredSignedContext.Error()},
+		{name: "nested_query_expired", spoof: false, mode: "query", want: auth.ErrExpiredSignedContext.Error()},
+		{name: "nested_command_expired", spoof: false, mode: "command", want: auth.ErrExpiredSignedContext.Error()},
+	} {
+		start, err := gate.Command(ctx, botgate.ExecuteRequest{
+			PipelineName: "spoof.async",
+			Inputs:       map[string]any{"spoof": tc.spoof, "key": tc.key, "actor": admin.ID, "mode": tc.mode},
+			Secrets:      secrets2,
+		})
+		if err != nil {
+			t.Fatalf("spoof.async (%s) start: %v", tc.name, err)
+		}
+		waitRunFailed(t, filepath.Join(dir, "botgate.db"), start.RunID, tc.want)
+	}
+}
+
+func TestSignedContextAsyncResumeAfterKernelRestart(t *testing.T) {
+	dir := t.TempDir()
+	pipeDir := filepath.Join(dir, "pipelines")
+	if err := os.MkdirAll(pipeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"child.sync.star": `pipeline(name = "child.sync", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    me = env.auth.me(token = ctx.secret("runner", "token"))
+    return {"id": me["id"]}
+`,
+		"parent.async.star": `pipeline(name = "parent.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    ev = ctx.wait_event(event = "restart.wake", match_key = inputs["key"], timeout = "10s")
+    ctx.assert(ev != None, "timed out")
+    direct = env.auth.me(token = ctx.secret("runner", "token"))
+    me = ctx.query("auth.me", {}, secrets = ["token"])
+    sc = ctx.command("child.sync", {}, secrets = ["token"])
+    return {"direct_id": direct["id"], "me_id": me["id"], "sync_id": sc["output"]["id"]}
+`,
+		"wake.star": `pipeline(name = "restart.wake", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return env.sys.emit_event(event = "restart.wake", match_key = inputs["key"], payload = {"ok": True})
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(pipeDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var nowUnixNano atomic.Int64
+	baseNow := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	nowUnixNano.Store(baseNow.UnixNano())
+	signKey := make([]byte, 32)
+	if _, err := rand.Read(signKey); err != nil {
+		t.Fatal(err)
+	}
+	authSvc, err := auth.NewService(auth.Config{
+		DBPath:  filepath.Join(dir, "auth.db"),
+		SignKey: signKey,
+		Now:     func() time.Time { return time.Unix(0, nowUnixNano.Load()).UTC() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authSvc.Close() })
+	admin, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticTok, _, err := authSvc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := authSvc.ExchangeSignedContext(staticTok, "", false, auth.DefaultSignedContextTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := func() (*botgate.Instance, context.CancelFunc, <-chan error) {
+		k, err := botgate.New(botgate.Config{
+			DBPath:          filepath.Join(dir, "botgate.db"),
+			WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+			PipelinesDir:    pipeDir,
+			WorkerName:      "test-restart-sc",
+		}, botgate.WithPlugin(auth.NewPlugin(authSvc)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- k.Run(kctx) }()
+		select {
+		case <-k.Ready():
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("kernel start timeout")
+		}
+		return k, cancel, done
+	}
+
+	k1, cancel1, done1 := boot()
+	start, err := k1.Command(context.Background(), botgate.ExecuteRequest{
+		PipelineName: "parent.async",
+		Inputs:       map[string]any{"key": "k-restart"},
+		Secrets: map[string]string{
+			auth.SignedContextSecretKey: signed,
+			"token":                     signed,
+		},
+	})
+	if err != nil {
+		cancel1()
+		t.Fatalf("parent.async start: %v", err)
+	}
+	wfDB, err := sql.Open("sqlite", filepath.Join(dir, "workflows.db"))
+	if err != nil {
+		cancel1()
+		t.Fatal(err)
+	}
+	watchDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(watchDeadline) {
+		var cnt int
+		if err := wfDB.QueryRow(`SELECT COUNT(*) FROM event_watches WHERE run_id = ?`, start.RunID).Scan(&cnt); err == nil && cnt == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = wfDB.Close()
+	cancel1()
+	if err := <-done1; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("k1.Run: %v", err)
+	}
+	_ = k1.Close()
+
+	// Advance clock past 5-minute TTL, reopen kernel, and wake the suspended run.
+	nowUnixNano.Add(int64(6 * time.Minute))
+	k2, cancel2, done2 := boot()
+	defer func() {
+		cancel2()
+		if err := <-done2; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("k2.Run: %v", err)
+		}
+		_ = k2.Close()
+	}()
+	if _, err := k2.Command(context.Background(), botgate.ExecuteRequest{
+		PipelineName: "restart.wake",
+		Inputs:       map[string]any{"key": "k-restart"},
+	}); err != nil {
+		t.Fatalf("restart.wake: %v", err)
+	}
+	waitRunCompleted(t, filepath.Join(dir, "botgate.db"), start.RunID)
+}
+
+func waitRunFailed(t *testing.T, dbPath, runID, wantSubstr string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var status, errMsg string
+		_ = db.QueryRow(`SELECT status, error FROM runs WHERE id = ?`, runID).Scan(&status, &errMsg)
+		if status == "failed" {
+			if wantSubstr != "" && !strings.Contains(errMsg, wantSubstr) {
+				t.Fatalf("run %s failed with err=%q, want substring %q", runID, errMsg, wantSubstr)
+			}
+			return
+		}
+		if status == "completed" || time.Now().After(deadline) {
+			t.Fatalf("run %s status=%q err=%q, want failed containing %q", runID, status, errMsg, wantSubstr)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 

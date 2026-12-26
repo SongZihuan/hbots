@@ -74,6 +74,9 @@ func (s *mockAuthVerify) Execute(ctx context.Context, step contract.StepSpec, st
 	if !ok {
 		return nil, fmt.Errorf("%w: invalid token", botgate.ErrUnauthorized)
 	}
+	if state.SetAdmittedActor != nil {
+		state.SetAdmittedActor(actor)
+	}
 	if state.SetRunVar != nil {
 		state.SetRunVar("actor_id", actor)
 	}

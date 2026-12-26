@@ -124,8 +124,9 @@ const (
 )
 
 // Run is a durable execution instance of a Pipeline.
-// ActorID is an opaque optional audit label populated from vars.runner["actor_id"]
-// (e.g. written by an auth plugin in guard_*); Core assigns no meaning to it.
+// ActorID is an opaque optional audit and admission label populated strictly from
+// kernel-level admission (SetAdmittedActor, e.g. invoked by auth.verify in guard_*),
+// never from mutable Starlark vars. Core assigns no meaning to it.
 type Run struct {
 	ID           string         `json:"id"`
 	PipelineName string         `json:"pipeline_name"`

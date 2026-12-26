@@ -26,7 +26,7 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 		t.Fatalf("Register: %v", err)
 	}
 
-	var actor string
+	var actor, admitted string
 	state := &contract.StepState{
 		Secrets: tokenSecrets{token: "tok-admin"},
 		SetRunVar: func(key, value string) {
@@ -34,17 +34,21 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 				actor = value
 			}
 		},
+		SetAdmittedActor: func(id string) {
+			admitted = id
+		},
 	}
 	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, state)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
-	if out["id"] != "u1" || actor != "u1" {
-		t.Fatalf("verify out=%#v actor=%q", out, actor)
+	if out["id"] != "u1" || actor != "u1" || admitted != "u1" {
+		t.Fatalf("verify out=%#v actor=%q admitted=%q", out, actor, admitted)
 	}
+	admitted = ""
 	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, state)
-	if err != nil || me["name"] != "root" {
-		t.Fatalf("me = %#v, %v", me, err)
+	if err != nil || me["name"] != "root" || admitted != "" {
+		t.Fatalf("me = %#v, admitted=%q, err=%v", me, admitted, err)
 	}
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
 		"allowed": []any{"someone-else"},
@@ -218,16 +222,30 @@ func TestNewPluginSignedContextInTokenKeyAndAdmittedActors(t *testing.T) {
 		t.Fatalf("expected VerifySignedContext on fresh state, verifySCalls=%d lastRunActor=%q", mock.verifySCalls, mock.lastRunActor)
 	}
 
-	// runner.actor_id on state.Vars invokes VerifySignedContextForRun even when Run is nil.
+	// Mutable runner.actor_id on state.Vars alone must NOT bypass expiry or call VerifySignedContextForRun.
 	varsState := &contract.StepState{
 		Vars:    mapVars{"actor_id": "u-vars"},
 		Secrets: mapSecrets{"token": prefixedExpired},
 	}
-	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, varsState); err != nil {
-		t.Fatalf("vars actor_id verify: %v", err)
+	mock.lastRunActor = ""
+	mock.verifySCalls = 0
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, varsState); err == nil {
+		t.Fatal("expected mutable runner.actor_id on state.Vars to NOT bypass signed context expiry")
 	}
-	if mock.lastRunActor != "u-vars" {
-		t.Fatalf("expected VerifySignedContextForRun(u-vars), got %q", mock.lastRunActor)
+	if mock.lastRunActor != "" || mock.verifySCalls != 1 {
+		t.Fatalf("expected VerifySignedContext on vars-only state, verifySCalls=%d lastRunActor=%q", mock.verifySCalls, mock.lastRunActor)
+	}
+
+	// Kernel-level AdmittedActorID invokes VerifySignedContextForRun even when Run is nil.
+	admittedState := &contract.StepState{
+		AdmittedActorID: "u-admitted",
+		Secrets:         mapSecrets{"token": prefixedExpired},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, admittedState); err != nil {
+		t.Fatalf("admitted actor verify: %v", err)
+	}
+	if mock.lastRunActor != "u-admitted" {
+		t.Fatalf("expected VerifySignedContextForRun(u-admitted), got %q", mock.lastRunActor)
 	}
 
 	// ParentActorID invokes VerifySignedContextForRun even when Run is nil and runner.actor_id is absent.
@@ -267,7 +285,7 @@ func (m *mockSignedProvider) VerifySignedContext(raw string) (*plugin.Identity, 
 func (m *mockSignedProvider) VerifySignedContextForRun(raw, expectedActorID string) (*plugin.Identity, error) {
 	m.lastRunActor = expectedActorID
 	if (raw == "expired-but-valid-sc" && expectedActorID == "u-sc") ||
-		(raw == plugin.SignedContextPrefix+"expired-sc" && (expectedActorID == "u-vars" || expectedActorID == "u-parent")) {
+		(raw == plugin.SignedContextPrefix+"expired-sc" && (expectedActorID == "u-admitted" || expectedActorID == "u-parent")) {
 		return &plugin.Identity{ID: expectedActorID, Name: "alice", Status: "active", Roles: []string{"admin"}}, nil
 	}
 	return nil, errString("invalid signed context")

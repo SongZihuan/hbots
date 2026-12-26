@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/SongZihuan/hbots/botgate/internal/core"
@@ -15,6 +16,18 @@ const RunNamespace = core.RunNamespace
 
 // SysNamespace is the reserved read-only namespace for run metadata.
 const SysNamespace = core.SysNamespace
+
+// IsReservedRunnerVarKey reports whether key targets a kernel-reserved identity
+// variable that Starlark scripts must never overwrite via ctx.set_var.
+func IsReservedRunnerVarKey(key string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(key), RunNamespace+".")
+	switch trimmed {
+	case "actor_id", "actor_name", "actor_roles":
+		return true
+	default:
+		return false
+	}
+}
 
 // RunScopedResolver resolves keys from a per-run map when namespace == "runner"
 // and falls back to the global ValueResolver for all other namespaces.

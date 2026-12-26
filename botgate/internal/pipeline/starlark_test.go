@@ -770,11 +770,38 @@ def run(ctx, inputs, env):
 	}
 }
 
+type admitStep struct{ actor string }
+
+func (s admitStep) Type() string { return "testauth.admit" }
+func (s admitStep) Capabilities() contract.StepCapabilities {
+	return contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}
+}
+func (s admitStep) Execute(_ context.Context, _ contract.StepSpec, state *contract.StepState) (map[string]any, error) {
+	if state.SetAdmittedActor != nil {
+		state.SetAdmittedActor(s.actor)
+	}
+	if state.SetRunVar != nil {
+		state.SetRunVar("actor_id", s.actor)
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+type staticRunnerVars map[string]string
+
+func (m staticRunnerVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" {
+		if v, ok := m[key]; ok {
+			return v, nil
+		}
+	}
+	return "", errors.New("not set")
+}
+
 func TestCtxQueryAndCommandPropagateParentActorID(t *testing.T) {
 	gate := &captureGate{}
-	runner := &pipeline.SyncScriptRunner{Registry: pipeline.NewRegistry(), Gate: gate}
+	runner := &pipeline.SyncScriptRunner{Registry: pipeline.NewRegistry(admitStep{actor: "u-parent"}), Gate: gate}
 
-	// Without actor_id, ParentActorID stays empty.
+	// Without admission, ParentActorID stays empty.
 	unadmitted, err := pipeline.ParseStarlark("unadmitted.star", `pipeline(name = "unadmitted", kind = "command", mode = "sync")
 def guard(ctx, inputs):
     return True
@@ -790,15 +817,42 @@ def run(ctx, inputs):
 		t.Fatalf("run unadmitted: %v", err)
 	}
 	if gate.lastQueryParentActor != "" || gate.lastCmdParentActor != "" {
-		t.Fatalf("expected empty ParentActorID without actor_id, got query=%q cmd=%q", gate.lastQueryParentActor, gate.lastCmdParentActor)
+		t.Fatalf("expected empty ParentActorID without admission, got query=%q cmd=%q", gate.lastQueryParentActor, gate.lastCmdParentActor)
 	}
 
-	// After SetRunVar("actor_id", ...), both ctx.query and ctx.command carry ParentActorID.
-	admitted, err := pipeline.ParseStarlark("admitted.star", `pipeline(name = "admitted", kind = "command", mode = "sync")
+	// Starlark ctx.set_var must reject all kernel-reserved identity keys.
+	for _, key := range []string{"actor_id", "runner.actor_id", "actor_name", "actor_roles"} {
+		spoof, err := pipeline.ParseStarlark("spoof.star", `pipeline(name = "spoof", kind = "command", mode = "sync")
 def guard(ctx, inputs):
     return True
 def run(ctx, inputs):
-    ctx.set_var("actor_id", "u-parent")
+    ctx.set_var("`+key+`", "u-evil")
+    return {"ok": True}
+`)
+		if err != nil {
+			t.Fatalf("parse spoof %q: %v", key, err)
+		}
+		if _, err := runner.RunSync(context.Background(), spoof, &contract.StepState{}, nil); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("ctx.set_var(%q) err = %v, want reserved error", key, err)
+		}
+	}
+
+	// Pre-populated runner.actor_id in state.Vars without kernel admission must NOT propagate ParentActorID.
+	if _, err := runner.RunSync(context.Background(), unadmitted, &contract.StepState{
+		Vars: staticRunnerVars{"actor_id": "u-spoofed"},
+	}, nil); err != nil {
+		t.Fatalf("run with poisoned vars: %v", err)
+	}
+	if gate.lastQueryParentActor != "" || gate.lastCmdParentActor != "" {
+		t.Fatalf("expected empty ParentActorID with vars-only actor_id, got query=%q cmd=%q", gate.lastQueryParentActor, gate.lastCmdParentActor)
+	}
+
+	// After a Go-layer step calls SetAdmittedActor, both ctx.query and ctx.command carry ParentActorID.
+	admitted, err := pipeline.ParseStarlark("admitted.star", `pipeline(name = "admitted", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.testauth.admit()
+    return True
+def run(ctx, inputs):
     ctx.query("child-q", {})
     ctx.command("child-c", {})
     return {"ok": True}
@@ -806,11 +860,14 @@ def run(ctx, inputs):
 	if err != nil {
 		t.Fatalf("parse admitted: %v", err)
 	}
-	if _, err := runner.RunSync(context.Background(), admitted, &contract.StepState{}, nil); err != nil {
+	var gotAdmitted string
+	if _, err := runner.RunSync(context.Background(), admitted, &contract.StepState{
+		SetAdmittedActor: func(id string) { gotAdmitted = id },
+	}, nil); err != nil {
 		t.Fatalf("run admitted: %v", err)
 	}
-	if gate.lastQueryParentActor != "u-parent" || gate.lastCmdParentActor != "u-parent" {
-		t.Fatalf("expected ParentActorID=u-parent, got query=%q cmd=%q", gate.lastQueryParentActor, gate.lastCmdParentActor)
+	if gotAdmitted != "u-parent" || gate.lastQueryParentActor != "u-parent" || gate.lastCmdParentActor != "u-parent" {
+		t.Fatalf("expected admitted/ParentActorID=u-parent, got admitted=%q query=%q cmd=%q", gotAdmitted, gate.lastQueryParentActor, gate.lastCmdParentActor)
 	}
 }
 

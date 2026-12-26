@@ -93,14 +93,19 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 			}
 		}
 	}
-	if state != nil && state.SetRunVar != nil {
-		roles, err := json.Marshal(user.Roles)
-		if err != nil {
-			return nil, err
+	if state != nil {
+		if state.SetAdmittedActor != nil {
+			state.SetAdmittedActor(user.ID)
 		}
-		state.SetRunVar("actor_id", user.ID)
-		state.SetRunVar("actor_name", user.Name)
-		state.SetRunVar("actor_roles", string(roles))
+		if state.SetRunVar != nil {
+			roles, err := json.Marshal(user.Roles)
+			if err != nil {
+				return nil, err
+			}
+			state.SetRunVar("actor_id", user.ID)
+			state.SetRunVar("actor_name", user.Name)
+			state.SetRunVar("actor_roles", string(roles))
+		}
 	}
 	return map[string]any{"ok": true, "id": user.ID, "name": user.Name, "roles": user.Roles}, nil
 }
@@ -117,7 +122,7 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 				return nil, err
 			}
 			sc, _ := resolved.(string)
-			return s.verifySignedContext(ctx, sc, state)
+			return s.verifySignedContext(sc, state)
 		}
 	}
 	var rawToken any
@@ -127,10 +132,10 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	if isDefaultTokenArg(rawToken) {
 		if secrets != nil {
 			if sc, err := secrets.Get(ctx, "runner", SignedContextSecretKey); err == nil {
-				return s.verifySignedContext(ctx, sc, state)
+				return s.verifySignedContext(sc, state)
 			}
 			if token, err := secrets.Get(ctx, "runner", "token"); err == nil && strings.TrimSpace(token) != "" {
-				return s.verifyTokenOrSignedContext(ctx, token, state)
+				return s.verifyTokenOrSignedContext(token, state)
 			}
 		}
 		return nil, fmt.Errorf("token is required")
@@ -143,17 +148,17 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token is required")
 	}
-	return s.verifyTokenOrSignedContext(ctx, token, state)
+	return s.verifyTokenOrSignedContext(token, state)
 }
 
-func (s step) verifyTokenOrSignedContext(ctx context.Context, raw string, state *contract.StepState) (*Identity, error) {
+func (s step) verifyTokenOrSignedContext(raw string, state *contract.StepState) (*Identity, error) {
 	if IsSignedContext(raw) {
-		return s.verifySignedContext(ctx, raw, state)
+		return s.verifySignedContext(raw, state)
 	}
 	return s.provider.VerifyToken(raw)
 }
 
-func (s step) verifySignedContext(ctx context.Context, raw string, state *contract.StepState) (*Identity, error) {
+func (s step) verifySignedContext(raw string, state *contract.StepState) (*Identity, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, fmt.Errorf("invalid signed context")
 	}
@@ -161,23 +166,21 @@ func (s step) verifySignedContext(ctx context.Context, raw string, state *contra
 	if !ok {
 		return nil, fmt.Errorf("signed context verification is not supported")
 	}
-	if actorID := admittedActorID(ctx, state); actorID != "" {
+	if actorID := admittedActorID(state); actorID != "" {
 		return sp.VerifySignedContextForRun(raw, actorID)
 	}
 	return sp.VerifySignedContext(raw)
 }
 
-func admittedActorID(ctx context.Context, state *contract.StepState) string {
+func admittedActorID(state *contract.StepState) string {
 	if state == nil {
 		return ""
 	}
+	if actor := strings.TrimSpace(state.AdmittedActorID); actor != "" {
+		return actor
+	}
 	if state.Run != nil && strings.TrimSpace(state.Run.ID) != "" && strings.TrimSpace(state.Run.ActorID) != "" {
 		return strings.TrimSpace(state.Run.ActorID)
-	}
-	if state.Vars != nil {
-		if actor, err := state.Vars.Get(ctx, "runner", "actor_id"); err == nil && strings.TrimSpace(actor) != "" {
-			return strings.TrimSpace(actor)
-		}
 	}
 	if strings.TrimSpace(state.ParentActorID) != "" {
 		return strings.TrimSpace(state.ParentActorID)
