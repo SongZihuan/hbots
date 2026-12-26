@@ -32,8 +32,9 @@ type Runner struct {
 	store    core.Store
 	vars     contract.ValueResolver
 	secrets  contract.ValueResolver
-	registry *pipeline.Registry
-	gate     core.Gate
+	registry   *pipeline.Registry
+	gate       core.Gate
+	subSecrets core.SubPipelineSecretsFunc
 
 	workerCancel  context.CancelFunc
 	workerStarted bool
@@ -108,6 +109,9 @@ func NewRunner(workflowsDBPath string, workerName string, st core.Store, vars, s
 func (r *Runner) SetGate(g core.Gate) {
 	r.gate = g
 }
+
+// SetSubPipelineSecrets binds the optional hook invoked before nested sub-pipeline calls.
+func (r *Runner) SetSubPipelineSecrets(fn core.SubPipelineSecretsFunc) { r.subSecrets = fn }
 
 // Start launches the durable workflow and activity worker.
 func (r *Runner) Start(ctx context.Context) error {
@@ -430,10 +434,12 @@ func (b *workflowBridge) Query(pipelineName string, inputs map[string]any, secre
 		secrets = copyStringMap(b.runSecrets)
 	}
 	return workflow.ExecuteActivity[map[string]any](b.wfCtx, singleAttemptOpts, b.rt.actQueryPipeline, subPipelineIn{
-		PipelineName: pipelineName,
-		Inputs:       inputs,
-		Secrets:      secrets,
-		Budget:       childBudget,
+		ParentPipeline: b.in.PipelineName,
+		ParentInputs:   b.in.Inputs,
+		PipelineName:   pipelineName,
+		Inputs:         inputs,
+		Secrets:        secrets,
+		Budget:         childBudget,
 	}).Get(b.wfCtx)
 }
 
@@ -449,10 +455,12 @@ func (b *workflowBridge) Command(pipelineName string, inputs map[string]any, sec
 		secrets = copyStringMap(b.runSecrets)
 	}
 	return workflow.ExecuteActivity[map[string]any](b.wfCtx, singleAttemptOpts, b.rt.actCommandPipeline, subPipelineIn{
-		PipelineName: pipelineName,
-		Inputs:       inputs,
-		Secrets:      secrets,
-		Budget:       childBudget,
+		ParentPipeline: b.in.PipelineName,
+		ParentInputs:   b.in.Inputs,
+		PipelineName:   pipelineName,
+		Inputs:         inputs,
+		Secrets:        secrets,
+		Budget:         childBudget,
 	}).Get(b.wfCtx)
 }
 
@@ -663,10 +671,19 @@ func copyStringMap(m map[string]string) map[string]string {
 }
 
 type subPipelineIn struct {
-	PipelineName string                      `json:"pipeline_name"`
-	Inputs       map[string]any              `json:"inputs"`
-	Secrets      map[string]string           `json:"secrets,omitempty"`
-	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	ParentPipeline string                   `json:"parent_pipeline,omitempty"`
+	ParentInputs   map[string]any           `json:"parent_inputs,omitempty"`
+	PipelineName   string                   `json:"pipeline_name"`
+	Inputs         map[string]any           `json:"inputs"`
+	Secrets        map[string]string        `json:"secrets,omitempty"`
+	Budget         *core.CallBudgetSnapshot `json:"budget,omitempty"`
+}
+
+func (r *Runner) prepareSubSecrets(in subPipelineIn) (map[string]string, error) {
+	if r.subSecrets != nil && len(in.Secrets) > 0 {
+		return r.subSecrets(in.ParentPipeline, in.ParentInputs, in.PipelineName, in.Inputs, in.Secrets)
+	}
+	return in.Secrets, nil
 }
 
 func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[string]any, error) {
@@ -675,6 +692,10 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 	}
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+	}
+	var err error
+	if in.Secrets, err = r.prepareSubSecrets(in); err != nil {
+		return nil, err
 	}
 	res, err := r.gate.Query(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,
@@ -696,6 +717,10 @@ func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[
 	}
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+	}
+	var err error
+	if in.Secrets, err = r.prepareSubSecrets(in); err != nil {
+		return nil, err
 	}
 	res, err := r.gate.Command(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,

@@ -76,14 +76,14 @@ def guard(ctx, inputs, env):
     env.auth.verify(token = ctx.secret("runner", "token"))
     return True
 def run(ctx, inputs, env):
-    return ctx.command("child.action", {}, secrets = ["token"])
+    return ctx.command("child.action", {"from": "parent.sync", "n": inputs.get("n", 0) + 1}, secrets = ["token"])
 `,
 		"parent.async.star": `pipeline(name = "parent.async", kind = "command", mode = "async")
 def guard(ctx, inputs, env):
     env.auth.verify(token = ctx.secret("runner", "token"))
     return True
 def run(ctx, inputs, env):
-    return ctx.command("child.action", {}, secrets = ["token"])
+    return ctx.command("child.action", {"from": "parent.async", "n": inputs.get("n", 0) + 1}, secrets = ["token"])
 `,
 	}
 	for name, body := range pipelines {
@@ -120,10 +120,16 @@ def run(ctx, inputs, env):
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Mint a real signed hbsc1: context with the server's signing key to test external rejection.
-	forgedExternalSC, err := authSetup.IssueSignedContext(adminUser)
+	// Mint a real signed hbsc1: context with the server's signing key to test external rejection & fingerprint binding.
+	forgedExternalSC, err := authSetup.SignPipelineContext(*adminUser, "auth.me", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := authSetup.VerifyPipelineContext(forgedExternalSC, "other.pipeline", nil); err == nil {
+		t.Fatal("expected hbsc1: bound to auth.me to fail on other.pipeline")
+	}
+	if _, err := authSetup.VerifyPipelineContext(forgedExternalSC, "auth.me", map[string]any{"x": 1}); err == nil {
+		t.Fatal("expected hbsc1: bound to nil inputs to fail on mutated inputs")
 	}
 	if err := authSetup.Close(); err != nil {
 		t.Fatal(err)
@@ -185,11 +191,11 @@ def run(ctx, inputs, env):
 			if qResp.status != http.StatusOK || !strings.Contains(qResp.body, adminUser.ID) {
 				t.Fatalf("/v1/query auth.me = %d %s", qResp.status, qResp.body)
 			}
-			syncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.sync"})
+			syncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.sync", "inputs": map[string]any{"n": 10}})
 			if syncResp.status != http.StatusOK || !strings.Contains(syncResp.body, `"completed"`) {
 				t.Fatalf("/v1/command parent.sync = %d %s", syncResp.status, syncResp.body)
 			}
-			asyncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.async"})
+			asyncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.async", "inputs": map[string]any{"n": 20}})
 			if asyncResp.status != http.StatusAccepted {
 				t.Fatalf("/v1/command parent.async = %d %s", asyncResp.status, asyncResp.body)
 			}

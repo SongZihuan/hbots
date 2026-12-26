@@ -83,7 +83,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	}
 	sysEmitExec.Workflow = wf
 
-	scriptRunner := &pipeline.SyncScriptRunner{Registry: registry}
+	scriptRunner := &pipeline.SyncScriptRunner{Registry: registry, SubPipelineSecrets: o.subPipelineSecrets}
 	eng := core.NewEngine(core.EngineDeps{
 		Store:      st,
 		Pipelines:  repo,
@@ -96,6 +96,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	})
 	scriptRunner.SetGate(eng)
 	wf.SetGate(eng)
+	wf.SetSubPipelineSecrets(o.subPipelineSecrets)
 
 	sup := supervisor.New()
 	reg := &registrar{

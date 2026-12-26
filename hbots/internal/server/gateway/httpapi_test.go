@@ -145,25 +145,36 @@ func (g *captureGate) Query(_ context.Context, req botgate.ExecuteRequest) (*bot
 }
 
 type fakeExchanger struct {
-	tokens map[string]string
+	tokens   map[string]*auth.User
+	lastPipe string
+	lastIn   map[string]any
 }
 
-func (f fakeExchanger) ExchangeExternalToken(plain, _ string) (string, error) {
+func (f *fakeExchanger) AuthenticateExternalToken(plain, _ string) (*auth.User, error) {
 	if auth.IsSignedContext(plain) {
+		return nil, auth.ErrUnauthorized
+	}
+	if u, ok := f.tokens[plain]; ok {
+		return u, nil
+	}
+	return nil, auth.ErrUnauthorized
+}
+
+func (f *fakeExchanger) SignPipelineContext(user auth.User, pipeline string, inputs map[string]any) (string, error) {
+	if strings.TrimSpace(pipeline) == "" {
 		return "", auth.ErrUnauthorized
 	}
-	if sc, ok := f.tokens[plain]; ok {
-		return sc, nil
-	}
-	return "", auth.ErrUnauthorized
+	f.lastPipe = pipeline
+	f.lastIn = inputs
+	return "hbsc1:" + user.ID + ":" + pipeline, nil
 }
 
 func TestRESTHandlerForwardsCaseInsensitiveBearerToken(t *testing.T) {
-	ex := fakeExchanger{tokens: map[string]string{"secret-1": "hbsc1:signed-1"}}
+	ex := &fakeExchanger{tokens: map[string]*auth.User{"secret-1": {ID: "u1", Status: "active"}}}
 	for _, hdr := range []string{"Bearer secret-1", "bearer secret-1", "BEARER secret-1"} {
 		g := &captureGate{}
 		h := newRESTHandler(g, ex, "")
-		req := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me","inputs":{"k":"v"}}`))
 		req.Header.Set("Authorization", hdr)
 		req.Header.Set("X-Signature", "sig-1")
 		req.Header.Set("X-Hub-Signature-256", "sig-256")
@@ -172,8 +183,11 @@ func TestRESTHandlerForwardsCaseInsensitiveBearerToken(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%q: status = %d, body = %s", hdr, rec.Code, rec.Body.String())
 		}
-		if got := g.lastReq.Secrets["token"]; got != "hbsc1:signed-1" {
-			t.Fatalf("%q: forwarded token = %q, want hbsc1:signed-1", hdr, got)
+		if got := g.lastReq.Secrets["token"]; got != "hbsc1:u1:auth.me" {
+			t.Fatalf("%q: forwarded token = %q, want hbsc1:u1:auth.me", hdr, got)
+		}
+		if ex.lastPipe != "auth.me" || ex.lastIn["k"] != "v" {
+			t.Fatalf("%q: signed wrong request pipe=%q in=%#v", hdr, ex.lastPipe, ex.lastIn)
 		}
 		if g.lastReq.Secrets["signature"] != "sig-1" || g.lastReq.Secrets["hub_signature_256"] != "sig-256" {
 			t.Fatalf("%q: signature headers altered: %#v", hdr, g.lastReq.Secrets)
@@ -182,7 +196,7 @@ func TestRESTHandlerForwardsCaseInsensitiveBearerToken(t *testing.T) {
 }
 
 func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
-	ex := fakeExchanger{tokens: map[string]string{"ok": "hbsc1:ok"}}
+	ex := &fakeExchanger{tokens: map[string]*auth.User{"ok": {ID: "u1", Status: "active"}}}
 
 	// Rejects external hbsc1: and invalid token on both /v1/command and /v1/query without invoking gate.
 	for _, path := range []string{"/v1/command", "/v1/query"} {

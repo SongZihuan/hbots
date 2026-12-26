@@ -11,6 +11,9 @@ type Gate interface {
 	Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error)
 }
 
+// SubPipelineSecretsFunc transforms forwarded secrets for a nested sub-pipeline call.
+type SubPipelineSecretsFunc func(parentPipeline string, parentInputs map[string]any, childPipeline string, childInputs map[string]any, secrets map[string]string) (map[string]string, error)
+
 // PipelineStore is a storage-agnostic domain port for reading user-defined pipelines
 // regardless of whether they live on disk, in SQLite/Postgres, Git, or object storage.
 type PipelineStore interface {

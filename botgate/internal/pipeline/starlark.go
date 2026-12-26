@@ -1050,8 +1050,9 @@ func goToStarlark(v any) (starlark.Value, error) {
 
 // SyncScriptRunner executes sync Starlark pipelines (kind="query" or mode="sync") inline.
 type SyncScriptRunner struct {
-	Registry *Registry
-	Gate     core.Gate
+	Registry           *Registry
+	Gate               core.Gate
+	SubPipelineSecrets core.SubPipelineSecretsFunc
 }
 
 // SetGate wires the Gate used by ctx.query and ctx.command inside sync pipelines.
@@ -1060,8 +1061,7 @@ func (r *SyncScriptRunner) SetGate(g core.Gate) {
 }
 
 func (r *SyncScriptRunner) RunSync(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error) {
-	bridge := newSyncBridge(ctx, p, state, initialSecrets, r.Registry, r.Gate)
-	return RunStarlark(p, state.Inputs, bridge)
+	return RunStarlark(p, state.Inputs, r.newBridge(ctx, p, state, initialSecrets))
 }
 
 // RunPreFlightGuards executes the leading guard_* stage synchronously before
@@ -1075,7 +1075,7 @@ func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *core.Pipel
 			RunSecrets: initialSecrets,
 		}, nil
 	}
-	bridge := newSyncBridge(ctx, p, state, initialSecrets, r.Registry, r.Gate)
+	bridge := r.newBridge(ctx, p, state, initialSecrets)
 	if _, err := RunStarlarkStages(p, state.Inputs, bridge, 0, guardCount); err != nil {
 		return nil, err
 	}
@@ -1086,7 +1086,7 @@ func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *core.Pipel
 	}, nil
 }
 
-func newSyncBridge(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string, reg *Registry, gate core.Gate) *syncBridge {
+func (r *SyncScriptRunner) newBridge(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string) *syncBridge {
 	runVars := NewRunScopedResolver(state.Vars, nil)
 	runSecrets := NewRunScopedResolver(state.Secrets, initialSecrets)
 	scopedState := *state
@@ -1094,15 +1094,7 @@ func newSyncBridge(ctx context.Context, p *core.Pipeline, state *contract.StepSt
 	scopedState.Secrets = runSecrets
 	scopedState.SetRunVar = runVars.Set
 	scopedState.SetRunSecret = runSecrets.Set
-	return &syncBridge{
-		ctx:        ctx,
-		pipeline:   p,
-		state:      &scopedState,
-		runVars:    runVars,
-		runSecrets: runSecrets,
-		registry:   reg,
-		gate:       gate,
-	}
+	return &syncBridge{ctx: ctx, pipeline: p, state: &scopedState, runVars: runVars, runSecrets: runSecrets, registry: r.Registry, gate: r.Gate, subSecrets: r.SubPipelineSecrets}
 }
 
 type syncBridge struct {
@@ -1113,6 +1105,7 @@ type syncBridge struct {
 	runSecrets *RunScopedResolver
 	registry   *Registry
 	gate       core.Gate
+	subSecrets core.SubPipelineSecretsFunc
 	stage      string
 }
 
@@ -1174,6 +1167,16 @@ func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind core
 	return exec.Execute(childCtx, step, core.ScopeStepState(b.state, exec, step, sys))
 }
 
+func (b *syncBridge) prepareSubSecrets(childPipeline string, childInputs map[string]any, secrets map[string]string) (map[string]string, error) {
+	if secrets == nil {
+		secrets = b.runSecrets.Snapshot()
+	}
+	if b.subSecrets != nil && len(secrets) > 0 {
+		return b.subSecrets(b.PipelineName(), b.state.Inputs, childPipeline, childInputs, secrets)
+	}
+	return secrets, nil
+}
+
 func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
 	if b.gate == nil {
 		return nil, fmt.Errorf("ctx.query: gate not configured")
@@ -1182,8 +1185,8 @@ func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets m
 	if err != nil {
 		return nil, err
 	}
-	if secrets == nil {
-		secrets = b.runSecrets.Snapshot()
+	if secrets, err = b.prepareSubSecrets(pipelineName, inputs, secrets); err != nil {
+		return nil, err
 	}
 	res, err := b.gate.Query(childCtx, core.ExecuteRequest{
 		PipelineName: pipelineName,
@@ -1210,8 +1213,8 @@ func (b *syncBridge) Command(pipelineName string, inputs map[string]any, secrets
 	if err != nil {
 		return nil, err
 	}
-	if secrets == nil {
-		secrets = b.runSecrets.Snapshot()
+	if secrets, err = b.prepareSubSecrets(pipelineName, inputs, secrets); err != nil {
+		return nil, err
 	}
 	res, err := b.gate.Command(childCtx, core.ExecuteRequest{
 		PipelineName: pipelineName,

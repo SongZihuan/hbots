@@ -25,9 +25,10 @@ type Gate interface {
 	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 }
 
-// TokenExchanger validates external credentials and issues internal hbsc1: signed contexts.
+// TokenExchanger authenticates external credentials and signs request-bound hbsc1: contexts.
 type TokenExchanger interface {
-	ExchangeExternalToken(plain, oauthPublicURL string) (string, error)
+	AuthenticateExternalToken(plain, oauthPublicURL string) (*auth.User, error)
+	SignPipelineContext(user auth.User, pipeline string, inputs map[string]any) (string, error)
 }
 
 const (
@@ -56,11 +57,7 @@ func WithPublicURL(publicURL string) Option {
 }
 
 // WithTokenExchanger configures gateway exchange of external tokens into hbsc1: contexts.
-func WithTokenExchanger(ex TokenExchanger) Option {
-	return func(h *Handler) {
-		h.exchanger = ex
-	}
-}
+func WithTokenExchanger(ex TokenExchanger) Option { return func(h *Handler) { h.exchanger = ex } }
 
 // New returns an MCP handler that forwards tools to g.
 func New(g Gate, opts ...Option) *Handler {
@@ -83,14 +80,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 401, "missing bearer token")
 		return
 	}
-	if auth.IsSignedContext(token) || h.exchanger == nil {
-		if auth.IsSignedContext(token) {
-			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
-		}
-		httpError(w, http.StatusUnauthorized, "unauthorized")
-		return
+	var (
+		user *auth.User
+		err  error
+	)
+	switch {
+	case auth.IsSignedContext(token):
+		err = auth.ErrUnauthorized
+	case h.exchanger == nil:
+		err = errors.New("unauthorized")
+	default:
+		user, err = h.exchanger.AuthenticateExternalToken(token, h.publicURL)
 	}
-	signed, err := h.exchanger.ExchangeExternalToken(token, h.publicURL)
 	if err != nil {
 		if errors.Is(err, auth.ErrUnauthorized) {
 			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
@@ -98,21 +99,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
-	secrets := map[string]string{"token": signed}
 	switch r.Method {
 	case http.MethodDelete:
 		h.dropSession(w, r)
 	case http.MethodGet:
 		http.Error(w, "sse listen is not offered", http.StatusMethodNotAllowed)
 	case http.MethodPost:
-		h.post(w, r, secrets)
+		h.post(w, r, user)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[string]string) {
-	if _, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: secrets}); err != nil {
+func (h *Handler) signSecrets(user *auth.User, pipeline string, inputs map[string]any) (map[string]string, error) {
+	encoded, err := h.exchanger.SignPipelineContext(*user, pipeline, inputs)
+	return map[string]string{"token": encoded}, err
+}
+
+func (h *Handler) post(w http.ResponseWriter, r *http.Request, user *auth.User) {
+	meSecrets, err := h.signSecrets(user, "auth.me", nil)
+	if err != nil {
+		httpError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if _, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: meSecrets}); err != nil {
 		switch {
 		case isInvalidCredentialError(err):
 			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
@@ -145,7 +155,7 @@ func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[strin
 	}
 	var id any
 	_ = json.Unmarshal(raw["id"], &id)
-	result, code, msg := h.dispatch(r, method, raw["params"], secrets)
+	result, code, msg := h.dispatch(r, method, raw["params"], user)
 	if method == "initialize" && code == 0 {
 		var b [16]byte
 		_, _ = rand.Read(b[:])
@@ -163,26 +173,26 @@ func (h *Handler) post(w http.ResponseWriter, r *http.Request, secrets map[strin
 	writeRPC(w, r, map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessage, secrets map[string]string) (any, int, string) {
+func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessage, user *auth.User) (any, int, string) {
 	switch method {
 	case "initialize":
 		return map[string]any{"protocolVersion": protocolVersion, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "hbots", "version": "0.0.0-dev"}}, 0, ""
 	case "ping":
 		return map[string]any{}, 0, ""
 	case "tools/list":
-		kinds, err := h.pipelineKinds(r, secrets)
+		kinds, err := h.pipelineKinds(r, user)
 		if err != nil {
 			return nil, -32000, err.Error()
 		}
 		return map[string]any{"tools": []map[string]any{toolSchema("query", kinds, contract.KindQuery), toolSchema("cmd", kinds, contract.KindCommand)}}, 0, ""
 	case "tools/call":
-		return h.call(r, params, secrets)
+		return h.call(r, params, user)
 	default:
 		return nil, -32601, "method not found"
 	}
 }
 
-func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[string]string) (any, int, string) {
+func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User) (any, int, string) {
 	var in struct {
 		Name      string `json:"name"`
 		Arguments struct {
@@ -193,13 +203,17 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[stri
 	if json.Unmarshal(params, &in) != nil || strings.TrimSpace(in.Arguments.Pipeline) == "" {
 		return nil, -32602, "tools/call requires name and arguments.pipeline"
 	}
-	kinds, err := h.pipelineKinds(r, secrets)
+	kinds, err := h.pipelineKinds(r, user)
 	if err != nil {
 		return toolErr(err.Error()), 0, ""
 	}
 	kind, ok := kinds[in.Arguments.Pipeline]
 	if !ok {
 		return toolErr("pipeline not found"), 0, ""
+	}
+	secrets, err := h.signSecrets(user, in.Arguments.Pipeline, in.Arguments.Inputs)
+	if err != nil {
+		return toolErr(err.Error()), 0, ""
 	}
 	req := botgate.ExecuteRequest{PipelineName: in.Arguments.Pipeline, Inputs: in.Arguments.Inputs, Secrets: secrets}
 	var res *botgate.ExecuteResult
@@ -224,7 +238,11 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, secrets map[stri
 	return map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}, 0, ""
 }
 
-func (h *Handler) pipelineKinds(r *http.Request, secrets map[string]string) (map[string]string, error) {
+func (h *Handler) pipelineKinds(r *http.Request, user *auth.User) (map[string]string, error) {
+	secrets, err := h.signSecrets(user, "pipeline.list", nil)
+	if err != nil {
+		return nil, err
+	}
 	listed, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "pipeline.list", Secrets: secrets})
 	if err != nil {
 		return nil, err

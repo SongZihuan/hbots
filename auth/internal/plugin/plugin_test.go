@@ -96,6 +96,7 @@ func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
 		signed: map[string]*plugin.Identity{
 			signedTok: {ID: "u1", Name: "alice", Status: "active", Roles: []string{"admin"}},
 		},
+		wantPipeline: "demo.query",
 	}
 	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
 	if err := plugin.New(p).Register(reg); err != nil {
@@ -103,18 +104,39 @@ func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
 	}
 
 	vars := map[string]string{}
-	validState := &contract.StepState{
+	// Query path: Run is nil, pipeline name comes from vars sys.pipeline.
+	queryState := &contract.StepState{
+		Inputs:    map[string]any{"x": 1},
+		Vars:      sysPipelineVar{name: "demo.query"},
 		Secrets:   tokenSecrets{token: signedTok},
 		SetRunVar: func(k, v string) { vars[k] = v },
 	}
-	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin", "allowed": []any{"alice"}}}, validState)
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin", "allowed": []any{"alice"}}}, queryState)
 	if err != nil || out["id"] != "u1" || vars["actor_id"] != "u1" || vars["actor_name"] != "alice" {
-		t.Fatalf("signed auth.verify = %#v vars=%#v err=%v", out, vars, err)
+		t.Fatalf("signed auth.verify(query) = %#v vars=%#v err=%v", out, vars, err)
 	}
-	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "owner"}}, validState); err == nil {
+	// Command path: Run.PipelineName takes precedence.
+	cmdState := &contract.StepState{
+		Run:     &contract.RunMeta{PipelineName: "demo.query", Inputs: map[string]any{"x": 1}},
+		Secrets: tokenSecrets{token: signedTok},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, cmdState); err != nil {
+		t.Fatalf("signed auth.me(cmd): %v", err)
+	}
+	// Missing pipeline name is rejected without calling VerifyToken.
+	noPipeState := &contract.StepState{Secrets: tokenSecrets{token: signedTok}}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, noPipeState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("missing pipeline name err = %v, want unauthorized", err)
+	}
+	// Wrong pipeline name rejected.
+	wrongPipeState := &contract.StepState{Vars: sysPipelineVar{name: "other.pipe"}, Secrets: tokenSecrets{token: signedTok}}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, wrongPipeState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("wrong pipeline name err = %v, want unauthorized", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "owner"}}, queryState); err == nil {
 		t.Fatal("expected missing role to fail")
 	}
-	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Vars: sysPipelineVar{name: "demo.query"}, Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("tampered hbsc1 err = %v, want unauthorized", err)
 	}
 	if p.verifyTokenCalls != 0 {
@@ -127,7 +149,7 @@ func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
 	if err := plugin.New(plainMock).Register(plainReg); err != nil {
 		t.Fatalf("Register plain: %v", err)
 	}
-	if _, err := plainReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
+	if _, err := plainReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Vars: sysPipelineVar{name: "demo.query"}, Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("non-verifier hbsc1 err = %v, want unauthorized", err)
 	}
 	if plainMock.calls != 0 {
@@ -138,6 +160,7 @@ func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
 type signedMockProvider struct {
 	tokens           map[string]*plugin.Identity
 	signed           map[string]*plugin.Identity
+	wantPipeline     string
 	verifyTokenCalls int
 }
 
@@ -149,11 +172,23 @@ func (m *signedMockProvider) VerifyToken(plain string) (*plugin.Identity, error)
 	return nil, errString("unauthorized")
 }
 
-func (m *signedMockProvider) VerifySignedContext(token string) (*plugin.Identity, error) {
+func (m *signedMockProvider) VerifySignedContext(token, pipelineName string, _ map[string]any) (*plugin.Identity, error) {
+	if m.wantPipeline != "" && pipelineName != m.wantPipeline {
+		return nil, errString("unauthorized")
+	}
 	if id, ok := m.signed[token]; ok {
 		return id, nil
 	}
 	return nil, errString("unauthorized")
+}
+
+type sysPipelineVar struct{ name string }
+
+func (s sysPipelineVar) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "sys" && key == "pipeline" {
+		return s.name, nil
+	}
+	return "", errString("missing")
 }
 
 type countingMockProvider struct {

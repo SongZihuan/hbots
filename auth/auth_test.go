@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/contract"
@@ -219,30 +221,70 @@ func TestNewPluginSignedContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitFirstAdmin: %v", err)
 	}
-	sc, err := svc.IssueSignedContext(admin)
-	if err != nil {
-		t.Fatalf("IssueSignedContext: %v", err)
-	}
 	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
 	if err := auth.NewPlugin(svc).Register(reg); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
+	// Query path (Run == nil, pipeline from sys.pipeline) and nil vs {} match.
+	meSC, err := svc.SignPipelineContext(*admin, "auth.me", nil)
+	if err != nil {
+		t.Fatalf("SignPipelineContext(auth.me): %v", err)
+	}
 	vars := map[string]string{}
-	state := &contract.StepState{
-		Secrets:   tokenSecrets{token: sc},
+	queryState := &contract.StepState{
+		Inputs:    map[string]any{},
+		Vars:      sysVars{pipeline: "auth.me"},
+		Secrets:   tokenSecrets{token: meSC},
 		SetRunVar: func(k, v string) { vars[k] = v },
 	}
-	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, state)
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, queryState)
 	if err != nil || out["id"] != admin.ID || vars["actor_id"] != admin.ID {
-		t.Fatalf("auth.verify(hbsc1) = %#v vars=%#v err=%v", out, vars, err)
+		t.Fatalf("auth.verify(hbsc1 query) = %#v vars=%#v err=%v", out, vars, err)
 	}
-	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, state)
+	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, queryState)
 	if err != nil || me["id"] != admin.ID || me["name"] != "root" {
 		t.Fatalf("auth.me(hbsc1) = %#v err=%v", me, err)
 	}
-	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: sc + "tamper"}}); err == nil || err.Error() != "unauthorized" {
-		t.Fatalf("tampered hbsc1 err = %v, want unauthorized", err)
+
+	// Command path with numeric round-trip matching.
+	cmdSC, err := svc.SignPipelineContext(*admin, "deploy.apply", map[string]any{"count": json.Number("42.0")})
+	if err != nil {
+		t.Fatalf("SignPipelineContext(deploy.apply): %v", err)
+	}
+	cmdState := &contract.StepState{
+		Run:     &contract.RunMeta{PipelineName: "deploy.apply", Inputs: map[string]any{"count": int64(42)}},
+		Inputs:  map[string]any{"count": int64(42)},
+		Secrets: tokenSecrets{token: cmdSC},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, cmdState); err != nil {
+		t.Fatalf("auth.verify(hbsc1 cmd numeric): %v", err)
+	}
+
+	// Pipeline mismatch, input mutation, missing pipeline name, and tampering all fail.
+	for name, st := range map[string]*contract.StepState{
+		"pipeline mismatch": {Vars: sysVars{pipeline: "other.pipe"}, Secrets: tokenSecrets{token: meSC}},
+		"input mutation":    {Run: &contract.RunMeta{PipelineName: "deploy.apply"}, Inputs: map[string]any{"count": 43}, Secrets: tokenSecrets{token: cmdSC}},
+		"missing pipeline":  {Secrets: tokenSecrets{token: meSC}},
+		"tampered token":    {Vars: sysVars{pipeline: "auth.me"}, Secrets: tokenSecrets{token: meSC + "x"}},
+	} {
+		if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, st); err == nil || err.Error() != "unauthorized" {
+			t.Fatalf("%s err = %v, want unauthorized", name, err)
+		}
+	}
+
+	// Aged ticket (30 days old) still passes when fingerprint matches.
+	oldParams, _ := auth.CanonicalInputParams(nil)
+	oldSigned, err := svc.SignContext(*admin, auth.RequestContext{Action: "auth.me", Params: oldParams, RequestedAt: time.Now().UTC().Add(-30 * 24 * time.Hour)})
+	if err != nil {
+		t.Fatalf("SignContext(old): %v", err)
+	}
+	oldSC, err := auth.EncodeSignedContext(oldSigned)
+	if err != nil {
+		t.Fatalf("EncodeSignedContext(old): %v", err)
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Vars: sysVars{pipeline: "auth.me"}, Secrets: tokenSecrets{token: oldSC}}); err != nil {
+		t.Fatalf("aged ticket rejected: %v", err)
 	}
 
 	// Plugin with empty SignKey fails closed on hbsc1:.
@@ -255,9 +297,18 @@ func TestNewPluginSignedContext(t *testing.T) {
 	if err := auth.NewPlugin(noKeySvc).Register(noKeyReg); err != nil {
 		t.Fatalf("Register(noKey): %v", err)
 	}
-	if _, err := noKeyReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, state); err == nil || err.Error() != "unauthorized" {
+	if _, err := noKeyReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, queryState); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("noKey hbsc1 err = %v, want unauthorized", err)
 	}
+}
+
+type sysVars struct{ pipeline string }
+
+func (s sysVars) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "sys" && key == "pipeline" {
+		return s.pipeline, nil
+	}
+	return "", errString("missing")
 }
 
 type tokenSecrets struct{ token string }

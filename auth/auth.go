@@ -14,20 +14,26 @@ type Service = service.Service
 // Config configures the identity service.
 type Config = service.Config
 
-// User is an identity record.
-type User = service.User
-
 // Identity is a verified identity snapshot returned to BotGate plugins.
 type Identity = plugin.Identity
 
-// SignedContextPrefix marks internal HMAC-signed identity contexts.
+// RequestContext, SignedContext, and User re-exports for request-bound internal tickets.
+type (
+	User           = service.User
+	RequestContext = service.RequestContext
+	SignedContext  = service.SignedContext
+)
+
 const SignedContextPrefix = service.SignedContextPrefix
 
-// ErrUnauthorized indicates an invalid or unaccepted credential.
 var ErrUnauthorized = service.ErrUnauthorized
 
-// IsSignedContext reports whether token carries the internal hbsc1: prefix.
-func IsSignedContext(token string) bool { return service.IsSignedContext(token) }
+func IsSignedContext(token string) bool                           { return service.IsSignedContext(token) }
+func EncodeSignedContext(s SignedContext) (string, error)         { return service.EncodeSignedContext(s) }
+func DecodeSignedContext(tok string) (SignedContext, error)       { return service.DecodeSignedContext(tok) }
+func CanonicalInputParams(in map[string]any) (map[string]string, error) {
+	return service.CanonicalInputParams(in)
+}
 
 // OAuth domain types and constants.
 type (
@@ -142,8 +148,8 @@ func (a providerAdapter) VerifyToken(plain string) (*plugin.Identity, error) {
 	return nil, err
 }
 
-func (a providerAdapter) VerifySignedContext(token string) (*plugin.Identity, error) {
-	user, err := a.svc.VerifySignedContext(token)
+func (a providerAdapter) VerifySignedContext(token, pipelineName string, inputs map[string]any) (*plugin.Identity, error) {
+	user, err := a.svc.VerifyPipelineContext(token, pipelineName, inputs)
 	if err != nil {
 		return nil, ErrUnauthorized
 	}

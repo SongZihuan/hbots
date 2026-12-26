@@ -17,9 +17,10 @@ type Gate interface {
 	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 }
 
-// TokenExchanger validates external credentials and issues internal hbsc1: signed contexts.
+// TokenExchanger authenticates external credentials and signs request-bound hbsc1: contexts.
 type TokenExchanger interface {
-	ExchangeExternalToken(plain, oauthPublicURL string) (string, error)
+	AuthenticateExternalToken(plain, oauthPublicURL string) (*auth.User, error)
+	SignPipelineContext(user auth.User, pipeline string, inputs map[string]any) (string, error)
 }
 
 type executePayload struct {
@@ -31,15 +32,31 @@ func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string) http.Handl
 	mux := http.NewServeMux()
 	handle := func(exec func(context.Context, botgate.ExecuteRequest) (*botgate.ExecuteResult, error), allowAccepted bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			secrets, err := resolveRESTSecrets(r, authSvc, publicURL)
-			if err != nil {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-				return
+			secrets := extractSecrets(r)
+			var user *auth.User
+			if rawToken := secrets["token"]; rawToken != "" {
+				delete(secrets, "token")
+				var err error
+				if authSvc != nil {
+					user, err = authSvc.AuthenticateExternalToken(rawToken, publicURL)
+				}
+				if err != nil || user == nil {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+					return
+				}
 			}
 			var body executePayload
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
 				return
+			}
+			if user != nil {
+				encoded, err := authSvc.SignPipelineContext(*user, body.Pipeline, body.Inputs)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+				secrets["token"] = encoded
 			}
 			res, err := exec(r.Context(), botgate.ExecuteRequest{PipelineName: body.Pipeline, Inputs: body.Inputs, Secrets: secrets})
 			if err != nil {
@@ -56,21 +73,6 @@ func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string) http.Handl
 	mux.HandleFunc("POST /v1/command", handle(g.Command, true))
 	mux.HandleFunc("POST /v1/query", handle(g.Query, false))
 	return mux
-}
-
-func resolveRESTSecrets(r *http.Request, authSvc TokenExchanger, publicURL string) (map[string]string, error) {
-	secrets := extractSecrets(r)
-	if token := secrets["token"]; token != "" {
-		if authSvc == nil {
-			return nil, auth.ErrUnauthorized
-		}
-		signed, err := authSvc.ExchangeExternalToken(token, publicURL)
-		if err != nil {
-			return nil, err
-		}
-		secrets["token"] = signed
-	}
-	return secrets, nil
 }
 
 func extractSecrets(r *http.Request) map[string]string {

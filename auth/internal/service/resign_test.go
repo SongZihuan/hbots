@@ -1,7 +1,10 @@
 package service_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -216,5 +219,229 @@ func TestExchangeRejectsFrozenUserAndRevokedToken(t *testing.T) {
 	}
 	if _, err := svc.Exchange(plain, req); err == nil {
 		t.Fatal("expected revoked token exchange to fail")
+	}
+}
+
+func TestSignedContextEncodeDecodeAndNameStatusBound(t *testing.T) {
+	svc := openSignedService(t, []byte("gateway-signing-key"))
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	req := auth.RequestContext{
+		Action:      "auth.me",
+		Params:      map[string]string{"inputs": "{}"},
+		RequestedAt: time.Now().UTC(),
+	}
+	signed, err := svc.SignContext(*admin, req)
+	if err != nil {
+		t.Fatalf("SignContext: %v", err)
+	}
+	if signed.Name != admin.Name || signed.Status != admin.Status {
+		t.Fatalf("missing Name/Status: %+v", signed)
+	}
+	tok, err := auth.EncodeSignedContext(signed)
+	if err != nil || !auth.IsSignedContext(tok) || !strings.HasPrefix(tok, auth.SignedContextPrefix) {
+		t.Fatalf("EncodeSignedContext = %q, err=%v", tok, err)
+	}
+	decoded, err := auth.DecodeSignedContext(tok)
+	if err != nil {
+		t.Fatalf("DecodeSignedContext: %v", err)
+	}
+	if err := svc.Verify(decoded, req, auth.RoleAdmin); err != nil {
+		t.Fatalf("Verify decoded: %v", err)
+	}
+
+	// Name and Status are covered by HMAC.
+	tamperedName := decoded
+	tamperedName.Name = "imposter"
+	if err := svc.Verify(tamperedName, req); err == nil {
+		t.Fatal("expected tampered Name to fail")
+	}
+	tamperedStatus := decoded
+	tamperedStatus.Status = auth.StatusFrozen
+	if err := svc.Verify(tamperedStatus, req); err == nil {
+		t.Fatal("expected tampered Status to fail")
+	}
+
+	// Inactive user cannot be signed.
+	frozenUser := *admin
+	frozenUser.Status = auth.StatusFrozen
+	if _, err := svc.SignContext(frozenUser, req); err == nil {
+		t.Fatal("expected frozen user SignContext to fail")
+	}
+
+	// Malformed hbsc1: strings rejected.
+	for _, bad := range []string{"", "not-hbsc1", auth.SignedContextPrefix, auth.SignedContextPrefix + "!!!", auth.SignedContextPrefix + base64.RawURLEncoding.EncodeToString([]byte(`{`))} {
+		if _, err := auth.DecodeSignedContext(bad); !errors.Is(err, auth.ErrUnauthorized) {
+			t.Fatalf("DecodeSignedContext(%q) err=%v, want ErrUnauthorized", bad, err)
+		}
+	}
+
+	// Aged ticket (30 days old) still verifies as long as fingerprint matches.
+	oldReq := auth.RequestContext{
+		Action:      "github.pr.approval_merge",
+		Params:      map[string]string{"inputs": `{"pr":42}`},
+		RequestedAt: time.Now().UTC().Add(-30 * 24 * time.Hour),
+	}
+	oldSigned, err := svc.SignContext(*admin, oldReq)
+	if err != nil {
+		t.Fatalf("SignContext(old): %v", err)
+	}
+	if err := svc.Verify(oldSigned, oldReq, auth.RoleAdmin); err != nil {
+		t.Fatalf("Verify(30d old): %v", err)
+	}
+	// Replaying for a different pipeline or modified inputs fails.
+	if err := svc.Verify(oldSigned, auth.RequestContext{Action: "other.pipe", Params: oldReq.Params, RequestedAt: oldReq.RequestedAt}); err == nil {
+		t.Fatal("expected different pipeline name to fail")
+	}
+	if err := svc.Verify(oldSigned, auth.RequestContext{Action: oldReq.Action, Params: map[string]string{"inputs": `{"pr":43}`}, RequestedAt: oldReq.RequestedAt}); err == nil {
+		t.Fatal("expected modified inputs to fail")
+	}
+}
+
+func TestCanonicalInputParamsAndNumericRoundTrips(t *testing.T) {
+	pNil, err := auth.CanonicalInputParams(nil)
+	if err != nil {
+		t.Fatalf("CanonicalInputParams(nil): %v", err)
+	}
+	pEmpty, err := auth.CanonicalInputParams(map[string]any{})
+	if err != nil {
+		t.Fatalf("CanonicalInputParams({}): %v", err)
+	}
+	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	fpNil, err := auth.Fingerprint(auth.RequestContext{Action: "a", Params: pNil, RequestedAt: now})
+	if err != nil {
+		t.Fatalf("fpNil: %v", err)
+	}
+	fpEmpty, err := auth.Fingerprint(auth.RequestContext{Action: "a", Params: pEmpty, RequestedAt: now})
+	if err != nil {
+		t.Fatalf("fpEmpty: %v", err)
+	}
+	if fpNil != fpEmpty {
+		t.Fatalf("nil vs {} fingerprint mismatch: %s vs %s", fpNil, fpEmpty)
+	}
+
+	// int, int64, float64, json.Number("42"), json.Number("42.0"), json.Number("1e2") round-trip identically.
+	variants := []map[string]any{
+		{"n": int(42), "h": float64(100), "b": true, "m": map[string]any{"y": 2, "x": 1}},
+		{"m": map[string]any{"x": int64(1), "y": float64(2)}, "b": true, "h": json.Number("1e2"), "n": int64(42)},
+		{"n": float64(42), "h": int(100), "b": true, "m": map[string]any{"x": json.Number("1.0"), "y": json.Number("2")}},
+		{"n": json.Number("42.0"), "h": json.Number("100.0"), "b": true, "m": map[string]any{"x": 1, "y": int64(2)}},
+	}
+	var wantFP string
+	for i, v := range variants {
+		params, err := auth.CanonicalInputParams(v)
+		if err != nil {
+			t.Fatalf("variant[%d]: %v", i, err)
+		}
+		fp, err := auth.Fingerprint(auth.RequestContext{Action: "pipe", Params: params, RequestedAt: now})
+		if err != nil {
+			t.Fatalf("fp[%d]: %v", i, err)
+		}
+		if i == 0 {
+			wantFP = fp
+		} else if fp != wantFP {
+			t.Fatalf("variant[%d] fingerprint mismatch: got %s (params=%v), want %s", i, fp, params, wantFP)
+		}
+	}
+	// JSON decode with UseNumber matches too.
+	dec := json.NewDecoder(strings.NewReader(`{"n":42.0,"h":1e2,"b":true,"m":{"y":2,"x":1}}`))
+	dec.UseNumber()
+	var decoded map[string]any
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	params, err := auth.CanonicalInputParams(decoded)
+	if err != nil {
+		t.Fatalf("CanonicalInputParams(decoded): %v", err)
+	}
+	if fp, _ := auth.Fingerprint(auth.RequestContext{Action: "pipe", Params: params, RequestedAt: now}); fp != wantFP {
+		t.Fatalf("UseNumber round-trip mismatch: %s vs %s", fp, wantFP)
+	}
+}
+
+func TestAuthenticateExternalAndResignSubPipeline(t *testing.T) {
+	const publicURL = "https://hbots.example.com"
+	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	svc := openSignedService(t, []byte("gateway-signing-key"))
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	staticTok, _, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	client, err := svc.RegisterOAuthClient(auth.OAuthClient{ClientName: "t", RedirectURIs: []string{"https://c.example/cb"}})
+	if err != nil {
+		t.Fatalf("RegisterOAuthClient: %v", err)
+	}
+	code, err := svc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID: client.ClientID, UserID: admin.ID, RedirectURI: "https://c.example/cb",
+		CodeChallenge: challenge, CodeChallengeMethod: "S256", Resource: publicURL + "/mcp", Scope: "mcp",
+	})
+	if err != nil {
+		t.Fatalf("IssueOAuthAuthCode: %v", err)
+	}
+	oauthTok, err := svc.ExchangeOAuthAuthCode(auth.OAuthCodeExchangeRequest{
+		Code: code, ClientID: client.ClientID, RedirectURI: "https://c.example/cb",
+		CodeVerifier: verifier, ExpectedResource: publicURL + "/mcp",
+	})
+	if err != nil {
+		t.Fatalf("ExchangeOAuthAuthCode: %v", err)
+	}
+
+	if u, err := svc.AuthenticateExternalToken(staticTok, publicURL); err != nil || u.ID != admin.ID {
+		t.Fatalf("static auth = %+v, err=%v", u, err)
+	}
+	if u, err := svc.AuthenticateExternalToken(oauthTok.AccessToken, publicURL); err != nil || u.ID != admin.ID {
+		t.Fatalf("oauth auth = %+v, err=%v", u, err)
+	}
+	parentIn := map[string]any{"pr_number": 7, "manual": true}
+	childIn := map[string]any{"pr_number": 7, "manual": true, "extra": "v"}
+	parentSC, err := svc.SignPipelineContext(*admin, "github.pr.poll", parentIn)
+	if err != nil {
+		t.Fatalf("SignPipelineContext: %v", err)
+	}
+	if _, err := svc.AuthenticateExternalToken(parentSC, publicURL); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected hbsc1: rejected as external token, got %v", err)
+	}
+	if _, err := svc.AuthenticateExternalToken("bad-token", publicURL); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("expected invalid token rejected, got %v", err)
+	}
+
+	// Resign sub-pipeline secrets mints a fresh child token bound to child pipeline + inputs.
+	resigned, err := svc.ResignSubPipelineSecrets("github.pr.poll", parentIn, "github.pr.approval_merge", childIn, map[string]string{"token": parentSC, "other": "keep"})
+	if err != nil {
+		t.Fatalf("ResignSubPipelineSecrets: %v", err)
+	}
+	if resigned["other"] != "keep" || resigned["token"] == parentSC {
+		t.Fatalf("unexpected resigned secrets: %+v", resigned)
+	}
+	if _, err := svc.VerifyPipelineContext(resigned["token"], "github.pr.approval_merge", childIn); err != nil {
+		t.Fatalf("child token verify failed: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContext(resigned["token"], "github.pr.poll", parentIn); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("child token must not verify against parent: %v", err)
+	}
+	if _, err := svc.ResignSubPipelineSecrets("github.pr.poll", map[string]any{"pr_number": 8}, "github.pr.approval_merge", childIn, map[string]string{"token": parentSC}); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("mismatched parent inputs must fail resign: %v", err)
+	}
+	plainSecrets := map[string]string{"cron_token": "abc"}
+	if got, err := svc.ResignSubPipelineSecrets("p", nil, "c", nil, plainSecrets); err != nil || got["cron_token"] != "abc" {
+		t.Fatalf("non-hbsc1 secrets altered: %+v, err=%v", got, err)
+	}
+
+	// Empty signing key fails closed.
+	unsigned, _ := openService(t)
+	if _, err := unsigned.AuthenticateExternalToken(staticTok, publicURL); err == nil {
+		t.Fatal("expected unsigned service AuthenticateExternalToken to fail")
+	}
+	if _, err := unsigned.SignPipelineContext(*admin, "p", nil); err == nil {
+		t.Fatal("expected unsigned service SignPipelineContext to fail")
 	}
 }
