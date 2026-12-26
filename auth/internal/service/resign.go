@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
 	"strings"
@@ -19,6 +22,26 @@ type RequestContext struct {
 	Target      string
 	Params      map[string]string
 	RequestedAt time.Time
+}
+
+// DefaultSignedContextTTL is the lifetime of a gateway-issued signed context ticket.
+const DefaultSignedContextTTL = 5 * time.Minute
+
+var (
+	ErrSigningKeyRequired   = errors.New("signing key is required")
+	ErrInvalidSignedContext = errors.New("invalid signed context")
+	ErrExpiredSignedContext = errors.New("signed context expired")
+)
+
+// GatewaySignedContext is the short-lived immutable HMAC ticket issued by the
+// gateway after authenticating a bearer token. It never carries the raw token.
+type GatewaySignedContext struct {
+	UserID    string    `json:"user_id"`
+	Username  string    `json:"username"`
+	Roles     []string  `json:"roles"`
+	Status    string    `json:"status"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Signature string    `json:"signature"`
 }
 
 // SignedContext is the gateway ticket issued after stripping the raw token.
@@ -106,9 +129,149 @@ func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles
 	return nil
 }
 
+// VerifyExecutionToken validates a static token or, when oauthEnabled is true,
+// an OAuth access token bound to oauthPublicURL. Service.VerifyToken remains
+// strictly limited to static tokens.
+func (s *Service) VerifyExecutionToken(plain, oauthPublicURL string, oauthEnabled bool) (*User, error) {
+	user, err := s.VerifyToken(plain)
+	if err == nil {
+		return user, nil
+	}
+	if oauthEnabled {
+		if oauthUser, oErr := s.VerifyOAuthAccessToken(plain, oauthPublicURL); oErr == nil && oauthUser != nil {
+			return oauthUser, nil
+		}
+	}
+	return nil, err
+}
+
+// IssueSignedContext signs a short-lived immutable identity context for user.
+func (s *Service) IssueSignedContext(user *User, ttl time.Duration) (string, error) {
+	if err := s.signingReady(); err != nil {
+		return "", err
+	}
+	if user == nil || strings.TrimSpace(user.ID) == "" || user.Status != StatusActive {
+		return "", fmt.Errorf("unauthorized")
+	}
+	if ttl <= 0 {
+		ttl = DefaultSignedContextTTL
+	}
+	sc := GatewaySignedContext{
+		UserID:    user.ID,
+		Username:  user.Name,
+		Roles:     append([]string{}, user.Roles...),
+		Status:    user.Status,
+		ExpiresAt: s.oauthNowTime().UTC().Add(ttl),
+	}
+	sc.Signature = s.signGatewayContext(sc)
+	raw, err := json.Marshal(sc)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ExchangeSignedContext authenticates rawToken on the execution plane and returns
+// a short-lived HMAC-signed identity context JSON string without the raw token.
+func (s *Service) ExchangeSignedContext(rawToken, oauthPublicURL string, oauthEnabled bool, ttl time.Duration) (string, error) {
+	if err := s.signingReady(); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(rawToken) == "" {
+		return "", fmt.Errorf("token is required")
+	}
+	user, err := s.VerifyExecutionToken(rawToken, oauthPublicURL, oauthEnabled)
+	if err != nil {
+		return "", err
+	}
+	return s.IssueSignedContext(user, ttl)
+}
+
+// VerifySignedContext validates signature, active status, and expiration at the current time.
+func (s *Service) VerifySignedContext(raw string) (*User, error) {
+	return s.VerifySignedContextAt(raw, s.oauthNowTime())
+}
+
+// VerifySignedContextAt validates signature, active status, and expiration at now.
+func (s *Service) VerifySignedContextAt(raw string, now time.Time) (*User, error) {
+	return s.verifyGatewaySignedContext(raw, now, true, "")
+}
+
+// VerifySignedContextForRun validates a signed context for a previously admitted
+// durable run resuming after suspension. It verifies signing key, strict JSON shape,
+// HMAC signature, active status, and actor binding without rejecting admission TTL expiry.
+func (s *Service) VerifySignedContextForRun(raw, expectedActorID string) (*User, error) {
+	if strings.TrimSpace(expectedActorID) == "" {
+		return nil, ErrInvalidSignedContext
+	}
+	return s.verifyGatewaySignedContext(raw, s.oauthNowTime(), false, expectedActorID)
+}
+
+func (s *Service) verifyGatewaySignedContext(raw string, now time.Time, checkExpiry bool, expectedActorID string) (*User, error) {
+	if err := s.signingReady(); err != nil {
+		return nil, err
+	}
+	var sc GatewaySignedContext
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&sc); err != nil {
+		return nil, ErrInvalidSignedContext
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, ErrInvalidSignedContext
+	}
+	if strings.TrimSpace(sc.UserID) == "" || sc.ExpiresAt.IsZero() {
+		return nil, ErrInvalidSignedContext
+	}
+	got, err := hex.DecodeString(sc.Signature)
+	if err != nil || len(got) != sha256.Size {
+		return nil, ErrInvalidSignedContext
+	}
+	want, err := hex.DecodeString(s.signGatewayContext(sc))
+	if err != nil || !hmac.Equal(got, want) {
+		return nil, ErrInvalidSignedContext
+	}
+	if sc.Status != StatusActive {
+		return nil, ErrInvalidSignedContext
+	}
+	if expectedActorID != "" && sc.UserID != expectedActorID {
+		return nil, ErrInvalidSignedContext
+	}
+	if checkExpiry && !now.UTC().Before(sc.ExpiresAt.UTC()) {
+		return nil, ErrExpiredSignedContext
+	}
+	return &User{
+		ID:     sc.UserID,
+		Name:   sc.Username,
+		Status: sc.Status,
+		Roles:  append([]string{}, sc.Roles...),
+	}, nil
+}
+
+func (s *Service) signGatewayContext(sc GatewaySignedContext) string {
+	mac := hmac.New(sha256.New, s.signKey)
+	_, _ = mac.Write(canonicalGatewayContext(sc))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func canonicalGatewayContext(sc GatewaySignedContext) []byte {
+	var buf bytes.Buffer
+	writeString(&buf, "hbots.signed_context.v1")
+	writeString(&buf, sc.UserID)
+	writeString(&buf, sc.Username)
+	writeString(&buf, sc.Status)
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(sc.Roles)))
+	for _, role := range sc.Roles {
+		writeString(&buf, role)
+	}
+	_ = binary.Write(&buf, binary.BigEndian, sc.ExpiresAt.UTC().UnixNano())
+	return buf.Bytes()
+}
+
 func (s *Service) signingReady() error {
 	if s == nil || len(s.signKey) == 0 {
-		return fmt.Errorf("signing key is required")
+		return ErrSigningKeyRequired
 	}
 	return nil
 }

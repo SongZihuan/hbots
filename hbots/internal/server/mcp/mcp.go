@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
@@ -24,6 +25,11 @@ type Gate interface {
 	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 }
 
+// TokenExchanger exchanges a raw bearer token for a short-lived signed context.
+type TokenExchanger interface {
+	ExchangeSignedContext(rawToken string) (string, error)
+}
+
 const (
 	protocolVersion = "2025-11-25"
 	sessionTTL      = 30 * time.Minute
@@ -33,6 +39,7 @@ const (
 // Handler serves JSON-RPC MCP methods over Streamable HTTP.
 type Handler struct {
 	gate      Gate
+	exchanger TokenExchanger
 	publicURL string
 	mu        sync.Mutex
 	sessions  map[string]time.Time
@@ -45,6 +52,13 @@ type Option func(*Handler)
 func WithPublicURL(publicURL string) Option {
 	return func(h *Handler) {
 		h.publicURL = publicURL
+	}
+}
+
+// WithTokenExchanger configures the gateway token exchanger for /mcp requests.
+func WithTokenExchanger(ex TokenExchanger) Option {
+	return func(h *Handler) {
+		h.exchanger = ex
 	}
 }
 
@@ -69,7 +83,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 401, "missing bearer token")
 		return
 	}
-	secrets := map[string]string{"token": token}
+	if h.exchanger == nil {
+		httpError(w, http.StatusServiceUnavailable, auth.ErrSigningKeyRequired.Error())
+		return
+	}
+	signed, err := h.exchanger.ExchangeSignedContext(token)
+	if errors.Is(err, auth.ErrSigningKeyRequired) {
+		httpError(w, http.StatusServiceUnavailable, auth.ErrSigningKeyRequired.Error())
+		return
+	}
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
+		httpError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	secrets := map[string]string{auth.SignedContextSecretKey: signed}
 	switch r.Method {
 	case http.MethodDelete:
 		h.dropSession(w, r)
@@ -295,7 +323,7 @@ func isInvalidCredentialError(err error) bool {
 	}
 	for _, seg := range strings.Split(lower, ":") {
 		switch strings.TrimSpace(seg) {
-		case "unauthorized", "token is required":
+		case "unauthorized", "token is required", "invalid signed context", "signed context expired":
 			return true
 		}
 	}

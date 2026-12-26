@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -1045,4 +1046,303 @@ def run(ctx, inputs, env):
 			t.Fatalf("rotated admin OAuth token on /v1/ops/status = %d, want 401", st)
 		}
 	})
+}
+
+func TestGatewaySignedContextNoPlaintextTokenPersisted(t *testing.T) {
+	const publicURL = "https://hbots.example.com"
+	const redirectURI = "http://127.0.0.1:43211/cb"
+	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	dir := t.TempDir()
+	for _, sub := range []string{"data", "keys", "pipelines"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"auth.sign", "secret.master", "secret.private"} {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"auth.me.star": `pipeline(name = "auth.me", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.auth.me(token = ctx.secret("runner", "token"))
+`,
+		"pipeline.list.star": `pipeline(name = "pipeline.list", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return env.sys.list_pipelines()
+`,
+		"async.wait.star": `pipeline(name = "async.wait", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    ev = ctx.wait_event(event = "sc.wake", match_key = inputs["key"], timeout = "10s")
+    ctx.assert(ev != None, "event timed out")
+    return {"woke": True, "actor": ctx.var("runner", "actor_id")}
+def guard_2(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run_2(ctx, inputs, env):
+    me = env.auth.me(token = ctx.secret("runner", "token"))
+    return {"ok": True, "id": me["id"]}
+`,
+		"async.wake.star": `pipeline(name = "async.wake", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    return env.sys.emit_event(event = "sc.wake", match_key = inputs["key"], payload = {"go": True})
+`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, "pipelines", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n    public_url: \"" + publicURL + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing sign_key_file must fail loudly during config load / app.New.
+	missingCfgPath := filepath.Join(dir, "missing-key.yaml")
+	missingYAML := "workspace: .\nauth:\n  sign_key_file: ./keys/does-not-exist\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+	if err := os.WriteFile(missingCfgPath, []byte(missingYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Load(missingCfgPath); err == nil {
+		t.Fatal("expected app.Load to fail when sign_key_file is missing")
+	}
+
+	authSvc, err := auth.NewService(auth.Config{DBPath: cfg.Auth.DBPath, SignKey: cfg.Auth.SignKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminUser, err := authSvc.InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminToken, _, err := authSvc.IssueToken(adminUser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := authSvc.RegisterOAuthClient(auth.OAuthClient{ClientName: "SC Test", RedirectURIs: []string{redirectURI}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := authSvc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID:            client.ClientID,
+		UserID:              adminUser.ID,
+		RedirectURI:         redirectURI,
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: "S256",
+		Resource:            publicURL + "/mcp",
+		Scope:               "mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oauthTok, err := authSvc.ExchangeOAuthAuthCode(auth.OAuthCodeExchangeRequest{
+		Code:             code,
+		ClientID:         client.ClientID,
+		RedirectURI:      redirectURI,
+		CodeVerifier:     verifier,
+		ExpectedResource: publicURL + "/mcp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authSvc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- gateway.ServeApp(ctx, cfg) }()
+	base := "http://" + addr
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, err := http.Get(base + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Start async runs with both static token and OAuth access token.
+	staticStart := postREST(t, base+"/v1/command", adminToken, map[string]any{"pipeline": "async.wait", "inputs": map[string]any{"key": "k-static"}})
+	if staticStart.status != http.StatusAccepted {
+		t.Fatalf("static async start = %d %s", staticStart.status, staticStart.body)
+	}
+	oauthStart := postREST(t, base+"/v1/command", oauthTok.AccessToken, map[string]any{"pipeline": "async.wait", "inputs": map[string]any{"key": "k-oauth"}})
+	if oauthStart.status != http.StatusAccepted {
+		t.Fatalf("oauth async start = %d %s", oauthStart.status, oauthStart.body)
+	}
+
+	// Wait until both event watches are persisted in workflows.db.
+	wfDB, err := sql.Open("sqlite", cfg.Kernel.WorkflowsDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = wfDB.Close() }()
+	watchDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(watchDeadline) {
+		var cnt int
+		if err := wfDB.QueryRow(`SELECT COUNT(*) FROM event_watches`).Scan(&cnt); err == nil && cnt == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify workflows.db contains signed_context and ZERO plaintext bearer/oauth tokens.
+	assertDBNoSecret := func(dbPath, tableQuery, label string, secrets ...string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		rows, err := db.Query(tableQuery)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var buf bytes.Buffer
+		cols, _ := rows.Columns()
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		decodePayloads := func(raw []byte) {
+			buf.Write(raw)
+			var obj map[string]any
+			if json.Unmarshal(raw, &obj) != nil {
+				return
+			}
+			var walk func(v any)
+			walk = func(v any) {
+				switch tv := v.(type) {
+				case string:
+					if dec, err := base64.StdEncoding.DecodeString(tv); err == nil && len(dec) > 0 {
+						buf.Write(dec)
+					}
+				case []any:
+					for _, item := range tv {
+						walk(item)
+					}
+				case map[string]any:
+					for _, item := range tv {
+						walk(item)
+					}
+				}
+			}
+			walk(obj)
+		}
+		for rows.Next() {
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range vals {
+				switch tv := v.(type) {
+				case []byte:
+					decodePayloads(tv)
+				case string:
+					decodePayloads([]byte(tv))
+				}
+			}
+		}
+		content := buf.String()
+		for _, sec := range secrets {
+			if strings.Contains(content, sec) {
+				t.Fatalf("%s leaked plaintext token", label)
+			}
+		}
+		if label == "workflows.attributes" && !strings.Contains(content, auth.SignedContextSecretKey) {
+			t.Fatalf("expected workflows.db attributes to carry %q", auth.SignedContextSecretKey)
+		}
+	}
+	assertDBNoSecret(cfg.Kernel.WorkflowsDBPath, `SELECT data FROM attributes`, "workflows.attributes", adminToken, oauthTok.AccessToken)
+	assertDBNoSecret(cfg.Kernel.DBPath, `SELECT id, pipeline_name, actor_id, inputs, status, error FROM runs`, "botgate.runs", adminToken, oauthTok.AccessToken)
+
+	// Wake both suspended workflows so guard_2 and run_2 execute and complete.
+	var staticRes, oauthRes struct {
+		RunID string `json:"run_id"`
+	}
+	_ = json.Unmarshal([]byte(staticStart.body), &staticRes)
+	_ = json.Unmarshal([]byte(oauthStart.body), &oauthRes)
+	for _, key := range []string{"k-static", "k-oauth"} {
+		w := postREST(t, base+"/v1/command", adminToken, map[string]any{"pipeline": "async.wake", "inputs": map[string]any{"key": key}})
+		if w.status != http.StatusOK {
+			t.Fatalf("wake %s = %d %s", key, w.status, w.body)
+		}
+	}
+	bgDB, err := sql.Open("sqlite", cfg.Kernel.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bgDB.Close() }()
+	doneDeadline := time.Now().Add(5 * time.Second)
+	for _, runID := range []string{staticRes.RunID, oauthRes.RunID} {
+		for {
+			var status, errMsg string
+			_ = bgDB.QueryRow(`SELECT status, error FROM runs WHERE id = ?`, runID).Scan(&status, &errMsg)
+			if status == "completed" {
+				break
+			}
+			if status == "failed" || time.Now().After(doneDeadline) {
+				t.Fatalf("async run %s status=%q err=%q", runID, status, errMsg)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	// Re-check persisted DBs and raw files after completion.
+	assertDBNoSecret(cfg.Kernel.WorkflowsDBPath, `SELECT data FROM attributes`, "workflows.attributes", adminToken, oauthTok.AccessToken)
+	assertDBNoSecret(cfg.Kernel.DBPath, `SELECT id, pipeline_name, actor_id, inputs, status, error FROM runs`, "botgate.runs", adminToken, oauthTok.AccessToken)
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("gateway ServeApp: %v", err)
+	}
+	for _, path := range []string{cfg.Kernel.WorkflowsDBPath, cfg.Kernel.WorkflowsDBPath + "-wal", cfg.Kernel.DBPath, cfg.Kernel.DBPath + "-wal"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, tok := range []string{adminToken, oauthTok.AccessToken} {
+			b64 := base64.StdEncoding.EncodeToString([]byte(tok))
+			if bytes.Contains(raw, []byte(tok)) || bytes.Contains(raw, []byte(b64)) {
+				t.Fatalf("raw DB file %s contained plaintext/base64 token", filepath.Base(path))
+			}
+		}
+	}
 }

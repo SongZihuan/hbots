@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/contract"
@@ -204,6 +206,90 @@ func TestNewPluginWithOAuth(t *testing.T) {
 	if _, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: "unknown"}}); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("unknown token err = %v, want unauthorized", err)
 	}
+}
+
+func TestNewPluginSignedContextEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	svc, err := auth.NewService(auth.Config{
+		DBPath:  filepath.Join(t.TempDir(), "auth.db"),
+		SignKey: []byte("0123456789abcdef0123456789abcdef"),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	staticTok, _, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	signed, err := svc.ExchangeSignedContext(staticTok, "", false, auth.DefaultSignedContextTTL)
+	if err != nil {
+		t.Fatalf("ExchangeSignedContext: %v", err)
+	}
+	expired, err := svc.IssueSignedContext(admin, time.Millisecond)
+	if err != nil {
+		t.Fatalf("IssueSignedContext(short): %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(svc).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	marker := contract.SecretRef{Namespace: "runner", Key: "token"}.ToMarker()
+	state := &contract.StepState{Secrets: signedAndTokenSecrets{signed: signed}}
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker, "role": "admin"}}, state)
+	if err != nil || out["id"] != admin.ID {
+		t.Fatalf("auth.verify signed_context = %#v, %v", out, err)
+	}
+	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, state)
+	if err != nil || me["id"] != admin.ID || me["name"] != "root" {
+		t.Fatalf("auth.me signed_context = %#v, %v", me, err)
+	}
+
+	// Expired signed context fails on normal verify even if a valid plaintext token is also present.
+	expState := &contract.StepState{Secrets: signedAndTokenSecrets{signed: expired, token: staticTok}}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, expState); !errors.Is(err, auth.ErrExpiredSignedContext) {
+		t.Fatalf("expired signed_context err = %v, want ErrExpiredSignedContext", err)
+	}
+	// Resumed async run succeeds when Run.ActorID matches the signed context subject.
+	resumedState := &contract.StepState{
+		Run:     &contract.RunMeta{ID: "run-123", PipelineName: "async", ActorID: admin.ID},
+		Secrets: signedAndTokenSecrets{signed: expired},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker, "role": "admin"}}, resumedState); err != nil {
+		t.Fatalf("resumed run verify: %v", err)
+	}
+	wrongActorState := &contract.StepState{
+		Run:     &contract.RunMeta{ID: "run-123", PipelineName: "async", ActorID: "other"},
+		Secrets: signedAndTokenSecrets{signed: expired},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, wrongActorState); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatalf("resumed run wrong actor err = %v, want ErrInvalidSignedContext", err)
+	}
+}
+
+type signedAndTokenSecrets struct {
+	signed string
+	token  string
+}
+
+func (s signedAndTokenSecrets) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" {
+		if key == auth.SignedContextSecretKey {
+			return s.signed, nil
+		}
+		if key == "token" && s.token != "" {
+			return s.token, nil
+		}
+	}
+	return "", errString("missing")
 }
 
 type tokenSecrets struct{ token string }

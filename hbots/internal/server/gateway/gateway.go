@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
@@ -63,7 +64,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	rest := newRESTHandler(hosted.Gate())
+	exchanger := authTokenExchanger{svc: hosted.Auth(), publicURL: cfg.Server.HTTP.PublicURL}
+	rest := newRESTHandler(hosted.Gate(), exchanger)
 	mux.Handle("POST /v1/command", rest)
 	mux.Handle("POST /v1/query", rest)
 	resolver := oauth.NewClientResolver(hosted.Auth())
@@ -72,7 +74,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	oauth.RegisterAuthorizeRoute(mux, hosted.Auth(), resolver, cfg.Server.HTTP.PublicURL)
 	oauth.RegisterTokenRoute(mux, hosted.Auth(), cfg.Server.HTTP.PublicURL)
 	oauth.RegisterRevokeRoute(mux, hosted.Auth())
-	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL)))
+	mux.Handle("/mcp", mcp.New(hosted.Gate(), mcp.WithPublicURL(cfg.Server.HTTP.PublicURL), mcp.WithTokenExchanger(exchanger)))
 	if opsAddr == "" {
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 		mux.Handle("/v1/ops/", ops)
@@ -127,6 +129,18 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		_ = hosted.Stop(context.Background())
 		return err
 	}
+}
+
+type authTokenExchanger struct {
+	svc       *auth.Service
+	publicURL string
+}
+
+func (e authTokenExchanger) ExchangeSignedContext(rawToken string) (string, error) {
+	if e.svc == nil {
+		return "", auth.ErrSigningKeyRequired
+	}
+	return e.svc.ExchangeSignedContext(rawToken, e.publicURL, true, auth.DefaultSignedContextTTL)
 }
 
 func waitAppReady(ctx context.Context, hosted *app.App, errCh <-chan error) error {

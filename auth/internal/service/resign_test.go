@@ -1,7 +1,10 @@
 package service_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -216,5 +219,154 @@ func TestExchangeRejectsFrozenUserAndRevokedToken(t *testing.T) {
 	}
 	if _, err := svc.Exchange(plain, req); err == nil {
 		t.Fatal("expected revoked token exchange to fail")
+	}
+}
+
+func TestGatewaySignedContextExchangeVerifyAndExpiry(t *testing.T) {
+	const publicURL = "https://hbots.example.com"
+	key := []byte("gateway-signing-key-for-ticket")
+	svc := openSignedService(t, key)
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	staticTok, _, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+
+	// Issue OAuth access token for the same user.
+	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	client, err := svc.RegisterOAuthClient(auth.OAuthClient{
+		ClientName:   "Test",
+		RedirectURIs: []string{"https://client.example.com/cb"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterOAuthClient: %v", err)
+	}
+	code, err := svc.IssueOAuthAuthCode(auth.OAuthAuthCode{
+		ClientID:            client.ClientID,
+		UserID:              admin.ID,
+		RedirectURI:         "https://client.example.com/cb",
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: "S256",
+		Resource:            publicURL + "/mcp",
+		Scope:               "mcp",
+	})
+	if err != nil {
+		t.Fatalf("IssueOAuthAuthCode: %v", err)
+	}
+	oauthTok, err := svc.ExchangeOAuthAuthCode(auth.OAuthCodeExchangeRequest{
+		Code:             code,
+		ClientID:         client.ClientID,
+		RedirectURI:      "https://client.example.com/cb",
+		CodeVerifier:     verifier,
+		ExpectedResource: publicURL + "/mcp",
+	})
+	if err != nil {
+		t.Fatalf("ExchangeOAuthAuthCode: %v", err)
+	}
+
+	// Static token and OAuth access token both exchange into a short-lived HMAC ticket without token material.
+	for name, rawTok := range map[string]string{"static": staticTok, "oauth": oauthTok.AccessToken} {
+		raw, err := svc.ExchangeSignedContext(rawTok, publicURL, true, auth.DefaultSignedContextTTL)
+		if err != nil {
+			t.Fatalf("%s ExchangeSignedContext: %v", name, err)
+		}
+		if strings.Contains(raw, rawTok) || strings.Contains(strings.ToLower(raw), "token") {
+			t.Fatalf("%s signed context leaked token material: %s", name, raw)
+		}
+		got, err := svc.VerifySignedContext(raw)
+		if err != nil || got.ID != admin.ID || got.Name != admin.Name || got.Status != auth.StatusActive {
+			t.Fatalf("%s VerifySignedContext = %#v, %v", name, got, err)
+		}
+	}
+
+	// OAuth disabled rejects OAuth access token.
+	if _, err := svc.ExchangeSignedContext(oauthTok.AccessToken, publicURL, false, auth.DefaultSignedContextTTL); err == nil {
+		t.Fatal("expected OAuth token to fail when oauthEnabled=false")
+	}
+
+	// Missing signing key fails closed with ErrSigningKeyRequired.
+	unsigned, _ := openService(t)
+	if _, err := unsigned.ExchangeSignedContext(staticTok, publicURL, true, auth.DefaultSignedContextTTL); !errors.Is(err, auth.ErrSigningKeyRequired) {
+		t.Fatalf("unsigned ExchangeSignedContext err = %v, want ErrSigningKeyRequired", err)
+	}
+
+	// Tampering, wrong key, non-active status, unknown JSON field, and trailing garbage are rejected.
+	raw, err := svc.ExchangeSignedContext(staticTok, publicURL, true, time.Minute)
+	if err != nil {
+		t.Fatalf("ExchangeSignedContext: %v", err)
+	}
+	var sc auth.GatewaySignedContext
+	if err := json.Unmarshal([]byte(raw), &sc); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	mutations := []struct {
+		name string
+		edit func(*auth.GatewaySignedContext)
+	}{
+		{"user_id", func(c *auth.GatewaySignedContext) { c.UserID = "other" }},
+		{"username", func(c *auth.GatewaySignedContext) { c.Username = "other" }},
+		{"roles", func(c *auth.GatewaySignedContext) { c.Roles = []string{"bot"} }},
+		{"status", func(c *auth.GatewaySignedContext) { c.Status = auth.StatusFrozen }},
+		{"expires_at", func(c *auth.GatewaySignedContext) { c.ExpiresAt = c.ExpiresAt.Add(time.Hour) }},
+		{"signature", func(c *auth.GatewaySignedContext) { c.Signature = strings.Repeat("aa", 32) }},
+	}
+	for _, m := range mutations {
+		cp := sc
+		cp.Roles = append([]string{}, sc.Roles...)
+		m.edit(&cp)
+		bad, _ := json.Marshal(cp)
+		if _, err := svc.VerifySignedContext(string(bad)); !errors.Is(err, auth.ErrInvalidSignedContext) {
+			t.Fatalf("tampered %s err = %v, want ErrInvalidSignedContext", m.name, err)
+		}
+	}
+	other := openSignedService(t, []byte("different-key"))
+	if _, err := other.VerifySignedContext(raw); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatalf("wrong key err = %v, want ErrInvalidSignedContext", err)
+	}
+	frozenRaw, err := svc.IssueSignedContext(&auth.User{ID: admin.ID, Name: admin.Name, Status: auth.StatusFrozen, Roles: admin.Roles}, time.Minute)
+	if err == nil || frozenRaw != "" {
+		t.Fatal("expected IssueSignedContext to reject non-active user")
+	}
+	if _, err := svc.VerifySignedContext(strings.TrimSuffix(raw, "}") + `,"extra":"x"}`); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatal("expected unknown JSON field to fail")
+	}
+	if _, err := svc.VerifySignedContext(raw + " {}"); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatal("expected trailing JSON data to fail")
+	}
+
+	// Expired ticket is rejected on VerifySignedContextAt, accepted on VerifySignedContextForRun
+	// only when signature and actor binding match.
+	past := sc.ExpiresAt.Add(time.Second)
+	if _, err := svc.VerifySignedContextAt(raw, past); !errors.Is(err, auth.ErrExpiredSignedContext) {
+		t.Fatalf("expired VerifySignedContextAt err = %v, want ErrExpiredSignedContext", err)
+	}
+	expiredRaw, err := svc.IssueSignedContext(admin, time.Millisecond)
+	if err != nil {
+		t.Fatalf("IssueSignedContext short: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := svc.VerifySignedContext(expiredRaw); !errors.Is(err, auth.ErrExpiredSignedContext) {
+		t.Fatalf("expired VerifySignedContext err = %v, want ErrExpiredSignedContext", err)
+	}
+	runUser, err := svc.VerifySignedContextForRun(expiredRaw, admin.ID)
+	if err != nil || runUser.ID != admin.ID {
+		t.Fatalf("VerifySignedContextForRun = %#v, %v", runUser, err)
+	}
+	if _, err := svc.VerifySignedContextForRun(expiredRaw, "someone-else"); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatalf("VerifySignedContextForRun actor mismatch err = %v, want ErrInvalidSignedContext", err)
+	}
+	if _, err := svc.VerifySignedContextForRun(expiredRaw, ""); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatalf("VerifySignedContextForRun empty actor err = %v, want ErrInvalidSignedContext", err)
+	}
+	badSig := sc
+	badSig.Signature = strings.Repeat("bb", 32)
+	badSigRaw, _ := json.Marshal(badSig)
+	if _, err := svc.VerifySignedContextForRun(string(badSigRaw), admin.ID); !errors.Is(err, auth.ErrInvalidSignedContext) {
+		t.Fatalf("VerifySignedContextForRun bad sig err = %v, want ErrInvalidSignedContext", err)
 	}
 }

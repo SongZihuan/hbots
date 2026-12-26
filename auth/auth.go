@@ -17,6 +17,9 @@ type Config = service.Config
 // Identity is a verified identity snapshot returned to BotGate plugins.
 type Identity = plugin.Identity
 
+// GatewaySignedContext is the short-lived HMAC ticket issued by the gateway.
+type GatewaySignedContext = service.GatewaySignedContext
+
 // OAuth domain types and constants.
 type (
 	OAuthClient              = service.OAuthClient
@@ -33,9 +36,14 @@ const (
 	DefaultOAuthAuthCodeTTL     = service.DefaultOAuthAuthCodeTTL
 	DefaultOAuthAccessTokenTTL  = service.DefaultOAuthAccessTokenTTL
 	DefaultOAuthRefreshTokenTTL = service.DefaultOAuthRefreshTokenTTL
+	DefaultSignedContextTTL     = service.DefaultSignedContextTTL
+	SignedContextSecretKey      = plugin.SignedContextSecretKey
 )
 
 var (
+	ErrSigningKeyRequired   = service.ErrSigningKeyRequired
+	ErrInvalidSignedContext = service.ErrInvalidSignedContext
+	ErrExpiredSignedContext = service.ErrExpiredSignedContext
 	ErrOAuthClientNotFound        = service.ErrOAuthClientNotFound
 	ErrOAuthInvalidRedirectURI    = service.ErrOAuthInvalidRedirectURI
 	ErrOAuthInvalidClientMetadata = service.ErrOAuthInvalidClientMetadata
@@ -118,14 +126,32 @@ type providerAdapter struct {
 }
 
 func (a providerAdapter) VerifyToken(plain string) (*plugin.Identity, error) {
-	user, err := a.svc.VerifyToken(plain)
-	if err == nil {
-		return &plugin.Identity{ID: user.ID, Name: user.Name, Status: user.Status, Roles: user.Roles}, nil
+	user, err := a.svc.VerifyExecutionToken(plain, a.oauthPublicURL, a.oauthEnabled)
+	if err != nil {
+		return nil, err
 	}
-	if a.oauthEnabled {
-		if oauthUser, oErr := a.svc.VerifyOAuthAccessToken(plain, a.oauthPublicURL); oErr == nil && oauthUser != nil {
-			return &plugin.Identity{ID: oauthUser.ID, Name: oauthUser.Name, Status: oauthUser.Status, Roles: oauthUser.Roles}, nil
-		}
+	return toIdentity(user), nil
+}
+
+func (a providerAdapter) VerifySignedContext(raw string) (*plugin.Identity, error) {
+	user, err := a.svc.VerifySignedContext(raw)
+	if err != nil {
+		return nil, err
 	}
-	return nil, err
+	return toIdentity(user), nil
+}
+
+func (a providerAdapter) VerifySignedContextForRun(raw, expectedActorID string) (*plugin.Identity, error) {
+	user, err := a.svc.VerifySignedContextForRun(raw, expectedActorID)
+	if err != nil {
+		return nil, err
+	}
+	return toIdentity(user), nil
+}
+
+func toIdentity(user *service.User) *plugin.Identity {
+	if user == nil {
+		return nil
+	}
+	return &plugin.Identity{ID: user.ID, Name: user.Name, Status: user.Status, Roles: user.Roles}
 }

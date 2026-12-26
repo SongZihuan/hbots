@@ -82,6 +82,112 @@ func TestNewPluginRejectsNilProvider(t *testing.T) {
 	}
 }
 
+func TestNewPluginPrefersSignedContextOverToken(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockSignedProvider{
+		mockProvider: mockProvider{
+			tokens: map[string]*plugin.Identity{
+				"plain-tok": {ID: "u-plain", Name: "plain", Status: "active", Roles: []string{"bot"}},
+			},
+		},
+		contexts: map[string]*plugin.Identity{
+			"valid-sc": {ID: "u-sc", Name: "alice", Status: "active", Roles: []string{"admin"}},
+		},
+	}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := plugin.New(mock).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	// Default token marker transparently resolves signed_context instead of token.
+	marker := contract.SecretRef{Namespace: "runner", Key: "token"}.ToMarker()
+	vars := map[string]string{}
+	state := &contract.StepState{
+		Secrets: mapSecrets{
+			plugin.SignedContextSecretKey: "valid-sc",
+			"token":                       "plain-tok",
+		},
+		SetRunVar: func(k, v string) { vars[k] = v },
+	}
+	out, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"token":   marker,
+		"role":    "admin",
+		"allowed": []any{"role:admin"},
+	}}, state)
+	if err != nil || out["id"] != "u-sc" || vars["actor_id"] != "u-sc" || vars["actor_name"] != "alice" {
+		t.Fatalf("verify signed_context out=%#v vars=%#v err=%v", out, vars, err)
+	}
+	me, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, state)
+	if err != nil || me["id"] != "u-sc" || me["name"] != "alice" {
+		t.Fatalf("me signed_context = %#v, %v", me, err)
+	}
+
+	// Invalid/expired signed_context must never fall back to a valid plaintext token.
+	badState := &contract.StepState{
+		Secrets: mapSecrets{
+			plugin.SignedContextSecretKey: "tampered-sc",
+			"token":                       "plain-tok",
+		},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, badState); err == nil {
+		t.Fatal("expected tampered signed_context to fail without falling back to token")
+	}
+	emptySCState := &contract.StepState{
+		Secrets: mapSecrets{
+			plugin.SignedContextSecretKey: "",
+			"token":                       "plain-tok",
+		},
+	}
+	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, emptySCState); err == nil {
+		t.Fatal("expected empty signed_context to fail without falling back to token")
+	}
+
+	// Resumed async run with Run.ID and Run.ActorID calls VerifySignedContextForRun.
+	runState := &contract.StepState{
+		Run:     &contract.RunMeta{ID: "run-1", PipelineName: "p", ActorID: "u-sc"},
+		Secrets: mapSecrets{plugin.SignedContextSecretKey: "expired-but-valid-sc"},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"token": marker}}, runState); err != nil {
+		t.Fatalf("resumed run verify: %v", err)
+	}
+	if mock.lastRunActor != "u-sc" {
+		t.Fatalf("expected VerifySignedContextForRun with u-sc, got %q", mock.lastRunActor)
+	}
+}
+
+type mockSignedProvider struct {
+	mockProvider
+	contexts     map[string]*plugin.Identity
+	lastRunActor string
+}
+
+func (m *mockSignedProvider) VerifySignedContext(raw string) (*plugin.Identity, error) {
+	if id, ok := m.contexts[raw]; ok {
+		return id, nil
+	}
+	return nil, errString("invalid signed context")
+}
+
+func (m *mockSignedProvider) VerifySignedContextForRun(raw, expectedActorID string) (*plugin.Identity, error) {
+	m.lastRunActor = expectedActorID
+	if raw == "expired-but-valid-sc" && expectedActorID == "u-sc" {
+		return &plugin.Identity{ID: "u-sc", Name: "alice", Status: "active", Roles: []string{"admin"}}, nil
+	}
+	return nil, errString("invalid signed context")
+}
+
+type mapSecrets map[string]string
+
+func (m mapSecrets) Get(_ context.Context, ns, key string) (string, error) {
+	if ns == "runner" {
+		if v, ok := m[key]; ok {
+			return v, nil
+		}
+	}
+	return "", errString("missing")
+}
+
 type mockProvider struct {
 	tokens map[string]*plugin.Identity
 }
