@@ -1,10 +1,12 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -934,7 +936,7 @@ func starlarkToGo(v starlark.Value, allowSecretMarkers bool) any {
 		if u, ok := val.Uint64(); ok {
 			return u
 		}
-		return float64(val.Float())
+		return json.Number(val.String())
 	case starlark.Float:
 		return float64(val)
 	case starlark.String:
@@ -984,19 +986,37 @@ func goToStarlark(v any) (starlark.Value, error) {
 		return starlark.Bool(val), nil
 	case int:
 		return starlark.MakeInt(val), nil
+	case int8:
+		return starlark.MakeInt(int(val)), nil
+	case int16:
+		return starlark.MakeInt(int(val)), nil
+	case int32:
+		return starlark.MakeInt(int(val)), nil
 	case int64:
 		return starlark.MakeInt64(val), nil
+	case uint:
+		return starlark.MakeUint(val), nil
+	case uint8:
+		return starlark.MakeUint(uint(val)), nil
+	case uint16:
+		return starlark.MakeUint(uint(val)), nil
+	case uint32:
+		return starlark.MakeUint(uint(val)), nil
+	case uint64:
+		return starlark.MakeUint64(val), nil
+	case uintptr:
+		return starlark.MakeUint64(uint64(val)), nil
+	case *big.Int:
+		if val == nil {
+			return starlark.None, nil
+		}
+		return starlark.MakeBigInt(val), nil
+	case big.Int:
+		return starlark.MakeBigInt(&val), nil
 	case json.Number:
-		if i, err := val.Int64(); err == nil {
-			return starlark.MakeInt64(i), nil
-		}
-		if u, err := strconv.ParseUint(val.String(), 10, 64); err == nil {
-			return starlark.MakeUint64(u), nil
-		}
-		if f, err := val.Float64(); err == nil {
-			return starlark.Float(f), nil
-		}
-		return starlark.String(val.String()), nil
+		return jsonNumberToStarlark(val), nil
+	case float32:
+		return starlark.Float(float64(val)), nil
 	case float64:
 		return starlark.Float(val), nil
 	case string:
@@ -1050,15 +1070,95 @@ func goToStarlark(v any) (starlark.Value, error) {
 	default:
 		if raw, err := json.Marshal(val); err == nil {
 			var normalized any
-			if err := json.Unmarshal(raw, &normalized); err == nil {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&normalized); err == nil {
 				switch normalized.(type) {
-				case map[string]any, []any, bool, float64, string, nil:
+				case map[string]any, []any, bool, json.Number, float64, string, nil:
 					return goToStarlark(normalized)
 				}
 			}
 		}
 		return starlark.String(fmt.Sprint(val)), nil
 	}
+}
+
+const (
+	maxJSONNumberLen = 1024
+	maxExactIntExp   = 1000
+)
+
+func jsonNumberToStarlark(n json.Number) starlark.Value {
+	if i, err := n.Int64(); err == nil {
+		return starlark.MakeInt64(i)
+	}
+	s := n.String()
+	if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return starlark.MakeUint64(u)
+	}
+	if bi, ok := parseExactJSONBigInt(s); ok {
+		return starlark.MakeBigInt(bi)
+	}
+	if f, err := n.Float64(); err == nil {
+		return starlark.Float(f)
+	}
+	return starlark.String(s)
+}
+
+func parseExactJSONBigInt(s string) (*big.Int, bool) {
+	if len(s) == 0 || len(s) > maxJSONNumberLen {
+		return nil, false
+	}
+	body := s
+	if body[0] == '-' {
+		body = body[1:]
+	}
+	mantissa, expStr, hasExp := body, "", false
+	if idx := strings.IndexAny(body, "eE"); idx >= 0 {
+		mantissa = body[:idx]
+		expStr = body[idx+1:]
+		hasExp = true
+	}
+	intPart, fracPart, hasDot := strings.Cut(mantissa, ".")
+	if intPart == "" || !allASCIIDigits(intPart) || (hasDot && (fracPart == "" || !allASCIIDigits(fracPart))) {
+		return nil, false
+	}
+	if hasExp {
+		expDigits := expStr
+		if expDigits != "" && (expDigits[0] == '+' || expDigits[0] == '-') {
+			expDigits = expDigits[1:]
+		}
+		if expDigits == "" || !allASCIIDigits(expDigits) {
+			return nil, false
+		}
+	}
+	if !hasDot && !hasExp {
+		bi, ok := new(big.Int).SetString(s, 10)
+		return bi, ok
+	}
+	if strings.TrimLeft(intPart+fracPart, "0") == "" {
+		return new(big.Int), true
+	}
+	if hasExp {
+		exp, err := strconv.ParseInt(expStr, 10, 64)
+		if err != nil || exp > maxExactIntExp || exp < -maxExactIntExp {
+			return nil, false
+		}
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok || !rat.IsInt() {
+		return nil, false
+	}
+	return new(big.Int).Set(rat.Num()), true
+}
+
+func allASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // --- Inline Sync ScriptRunner ---
