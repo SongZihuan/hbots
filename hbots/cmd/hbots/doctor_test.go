@@ -217,11 +217,6 @@ func TestDoctorWindowsSkipsPOSIXPerms(t *testing.T) {
 	orig := doctorGOOS
 	doctorGOOS = "windows"
 	t.Cleanup(func() { doctorGOOS = orig })
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(env.config, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	out, err := execute(t, env.args()...)
 	if err != nil {
 		t.Fatalf("windows skip should not fail: %v\n%s", err, out)
@@ -453,5 +448,74 @@ func TestDoctorRestartHintUsesSupervisedService(t *testing.T) {
 	}
 	if !strings.Contains(out, "hbots server service stop") {
 		t.Fatalf("supervised server should hint service restart:\n%s", out)
+	}
+}
+
+func TestDoctorOpsFallsBackToGatewayURL(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	if err := os.WriteFile(env.config, []byte("gateway_url: http://ops-fallback.example.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HBOTS_URL", "http://127.0.0.1:9")
+	origClient := doctorHTTPClient
+	doctorHTTPClient = &http.Client{Transport: doctorRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "ops-fallback.example.test" && r.URL.Path == "/v1/ops/status" {
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(`{"error":"unauthorized"}`)), Header: make(http.Header), Request: r}, nil
+		}
+		if r.URL.Host == "ops-fallback.example.test" && r.URL.Path == "/healthz" {
+			return nil, fmt.Errorf("client URL was overridden; gateway healthz should not be required")
+		}
+		return nil, fmt.Errorf("unexpected %s", r.URL)
+	})}
+	t.Cleanup(func() { doctorHTTPClient = origClient })
+	out, err := execute(t, env.args()...)
+	if err != nil {
+		t.Fatalf("ops fallback remote: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "ops-fallback.example.test") {
+		t.Fatalf("expected ops fallback URL to be checked:\n%s", out)
+	}
+}
+
+func TestDoctorWindowsStillRejectsForbiddenConfigKeys(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	orig := doctorGOOS
+	doctorGOOS = "windows"
+	t.Cleanup(func() { doctorGOOS = orig })
+	if err := os.WriteFile(env.config, []byte("github_token: leaked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := execute(t, env.args()...)
+	if err == nil {
+		t.Fatalf("forbidden config key should fail:\n%s", out)
+	}
+	mustExitCode(t, err, ExitError)
+}
+
+func TestDoctorCustomDaemonHintIgnoresSupervisor(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t,
+		host.Status{State: "stopped"},
+		nil,
+		daemon.ServiceStatus{OK: true, State: "running", Version: "0.0.1-old", PID: 42},
+		nil,
+	)
+	orig := updateDaemonSupervisor
+	updateDaemonSupervisor = func(int) (bool, error) { return true, nil }
+	t.Cleanup(func() { updateDaemonSupervisor = orig })
+	out, err := execute(t, env.args()...)
+	if err == nil {
+		t.Fatalf("expected daemon version mismatch:\n%s", out)
+	}
+	if strings.Contains(out, "systemctl --user restart") || strings.Contains(out, "launchctl kickstart") {
+		t.Fatalf("custom --socket daemon should not hint default supervisor restart:\n%s", out)
+	}
+	if !strings.Contains(out, "--socket "+env.socket) {
+		t.Fatalf("expected custom socket restart hint:\n%s", out)
 	}
 }

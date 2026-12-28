@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
@@ -118,7 +117,7 @@ func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 	daemonSt, daemonErr := doctorProbeDaemon(ctx, sock, state, "")
 	checks := []doctorCheck{
 		checkDoctorVersion("version.server", "hbots server", serverSt.State, serverSt.Version, serverErr, serverRestartHint()),
-		checkDoctorVersion("version.daemon", "hbots client daemon", daemonSt.State, daemonSt.Version, daemonErr, daemonRestartHint()),
+		checkDoctorVersion("version.daemon", "hbots client daemon", daemonSt.State, daemonSt.Version, daemonErr, doctorDaemonRestartHint(daemonSt, opts, sock, state)),
 		checkDoctorService("service.server", "hbots server", serverSt.State, serverErr),
 		checkDoctorService("service.daemon", "hbots client daemon", daemonSt.State, daemonErr),
 	}
@@ -242,18 +241,7 @@ func checkDoctorClientConfig(cfgPath string) doctorCheck {
 }
 
 func loadDoctorClientConfig(cfgPath string) (config.Config, error) {
-	if doctorGOOS != "windows" {
-		return config.Load(cfgPath)
-	}
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return config.Config{}, err
-	}
-	var cfg config.Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return config.Config{}, err
-	}
-	return cfg, nil
+	return config.Load(cfgPath)
 }
 
 func checkDoctorRemoteHealth(ctx context.Context, cfgPath string) doctorCheck {
@@ -293,7 +281,7 @@ func doctorResolvedRemoteURLs(cfgPath string) (gatewayURL, opsURL string) {
 		cfg = config.Config{}
 	}
 	gatewayURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL"), cfg.GatewayURL), "/")
-	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL), "/")
+	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL, cfg.GatewayURL), "/")
 	if doctorLoopbackURL(gatewayURL) {
 		gatewayURL = ""
 	}
@@ -372,6 +360,21 @@ func doctorLoopbackAddr(addr string) bool {
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+func doctorDaemonRestartHint(st daemon.ServiceStatus, opts doctorOpts, sock, state string) string {
+	if strings.TrimSpace(opts.socket) != "" || strings.TrimSpace(opts.state) != "" {
+		return fmt.Sprintf("hbots client daemon stop --socket %s && hbots client daemon start --socket %s --state-file %s", sock, sock, state)
+	}
+	if owned, err := updateDaemonSupervisor(st.PID); err == nil && owned {
+		switch runtime.GOOS {
+		case "linux":
+			return "systemctl --user restart " + daemon.SystemdUnitName
+		case "darwin":
+			return "launchctl kickstart -k gui/$(id -u)/" + daemon.LaunchAgentLabel
+		}
+	}
+	return "hbots client daemon stop && hbots client daemon start"
 }
 
 func doctorLoopbackURL(raw string) bool {
