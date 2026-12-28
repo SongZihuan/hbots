@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,10 +20,13 @@ import (
 var (
 	errRestartSkipped        = errors.New("restart skipped")
 	updateReadProcessArgs    = readProcessArgs
+	updateReadProcessEnv     = readProcessEnv
 	updateServerServiceState = localServerServiceState
-	updateDaemonSupervised   = localDaemonSupervised
+	updateDaemonSupervisor   = localDaemonSupervisor
 	updateRestartSupervisor  = restartSupervisedDaemon
 	updateServerServiceCmd   = host.ControlService
+	updateServerProbe        = host.Probe
+	updateDaemonProbe        = daemon.Probe
 )
 
 func handleUpdatedProcesses(ctx context.Context, out io.Writer, restart bool) error {
@@ -125,7 +129,7 @@ func probeLocalServer() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	st, err := host.Probe(context.Background(), home)
+	st, err := updateServerProbe(context.Background(), home)
 	if err != nil {
 		return false, err
 	}
@@ -137,7 +141,7 @@ func probeLocalDaemon() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	st, err := daemon.Probe(context.Background(), sock, state, "")
+	st, err := updateDaemonProbe(context.Background(), sock, state, "")
 	if err != nil {
 		return false, err
 	}
@@ -147,7 +151,7 @@ func probeLocalDaemon() (bool, error) {
 func serverRestartHint() string {
 	home, _, _, err := resolveUpdateProbePaths()
 	if err == nil {
-		if st, serr := updateServerServiceState(home); serr == nil && st == "running" {
+		if st, serr := updateServerServiceState(home); serr == nil && st == "running" && strings.TrimSpace(updateServerHome) == "" {
 			return "hbots server service stop && hbots server service start"
 		}
 	}
@@ -159,7 +163,7 @@ func serverRestartHint() string {
 }
 
 func daemonRestartHint() string {
-	if updateDaemonSupervised() {
+	if owned, err := updateDaemonSupervisor(0); err == nil && owned {
 		switch runtime.GOOS {
 		case "linux":
 			return "systemctl --user restart " + daemon.SystemdUnitName
@@ -180,20 +184,24 @@ func restartLocalServer(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	st, err := host.Probe(ctx, home)
+	st, err := updateServerProbe(ctx, home)
 	if err != nil {
 		return err
 	}
-	if svc, serr := updateServerServiceState(home); serr == nil && svc == "running" {
+	svc, serr := updateServerServiceState(home)
+	if serr != nil && !serviceQueryMeansUnmanaged(serr) {
+		return fmt.Errorf("%w: 无法确认 hbots server 是否由系统服务监管，已避免停掉后拉成孤立进程。请手动执行：hbots server service stop && hbots server service start。原因：%v", errRestartSkipped, serr)
+	}
+	args, argErr := updateReadProcessArgs(st.PID)
+	if serr == nil && svc == "running" && serverProcessMatchesService(home, st, args, argErr) {
 		if _, err := updateServerServiceCmd(home, "", "stop"); err != nil {
 			return err
 		}
 		_, err = updateServerServiceCmd(home, "", "start")
 		return err
 	}
-	args, err := updateReadProcessArgs(st.PID)
-	if err != nil {
-		return fmt.Errorf("%w: 无法读取运行中 server 的启动参数，已避免用默认配置盲目拉起。请手动执行：%s。原因：%v", errRestartSkipped, serverRestartHint(), err)
+	if argErr != nil {
+		return fmt.Errorf("%w: 无法读取运行中 server 的启动参数，已避免用默认配置盲目拉起。请手动执行：%s。原因：%v", errRestartSkipped, serverRestartHint(), argErr)
 	}
 	if st.Home != "" {
 		home = st.Home
@@ -217,12 +225,16 @@ func restartLocalDaemon(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if updateDaemonSupervised() {
-		return updateRestartSupervisor(ctx)
-	}
-	st, err := daemon.Probe(ctx, sock, state, "")
+	st, err := updateDaemonProbe(ctx, sock, state, "")
 	if err != nil {
 		return err
+	}
+	owned, superErr := updateDaemonSupervisor(st.PID)
+	if superErr != nil {
+		return fmt.Errorf("%w: 无法确认 daemon 是否由 launchd/systemd 监管，已避免停掉后拉成孤立进程。请按原监管方式手动重启。原因：%v", errRestartSkipped, superErr)
+	}
+	if owned {
+		return updateRestartSupervisor(ctx)
 	}
 	args, err := updateReadProcessArgs(st.PID)
 	if err != nil {
@@ -230,6 +242,13 @@ func restartLocalDaemon(ctx context.Context) error {
 	}
 	if processFlag(args, "--token") != "" || hasProcessFlag(args, "--token") {
 		return fmt.Errorf("%w: 原 daemon 通过 --token 启动，无法在不回显凭据的前提下无损还原。请按原参数手动重启", errRestartSkipped)
+	}
+	env, envErr := updateReadProcessEnv(st.PID)
+	if envErr != nil {
+		return fmt.Errorf("%w: 无法读取运行中 daemon 的环境变量，不能确认是否通过 HBOTS_TOKEN 启动。请按原参数手动重启。原因：%v", errRestartSkipped, envErr)
+	}
+	if strings.TrimSpace(env["HBOTS_TOKEN"]) != "" || strings.TrimSpace(env["BOTGATE_TOKEN"]) != "" {
+		return fmt.Errorf("%w: 原 daemon 环境中带有 Token，无法在不回显凭据的前提下无损还原。请按原参数手动重启", errRestartSkipped)
 	}
 	opts := daemon.SpawnOptions{SocketPath: sock, StatePath: state, ConfigPath: processFlag(args, "--config")}
 	if opts.ConfigPath == "" {
@@ -279,14 +298,78 @@ func localServerServiceState(home string) (string, error) {
 	return host.ControlService(home, "", "status")
 }
 
-func localDaemonSupervised() bool {
+func serviceQueryMeansUnmanaged(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not installed") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not found")
+}
+
+func serverProcessMatchesService(home string, st host.Status, args []string, argErr error) bool {
+	if argErr != nil {
+		return false
+	}
+	if !hasProcessFlag(args, "--foreground") {
+		return false
+	}
+	argHome := processFlag(args, "--home")
+	if argHome == "" {
+		argHome = st.Home
+	}
+	if argHome == "" {
+		argHome = home
+	}
+	return filepathCleanEqual(argHome, home)
+}
+
+func filepathCleanEqual(a, b string) bool {
+	aa, aerr := filepath.Abs(a)
+	bb, berr := filepath.Abs(b)
+	if aerr != nil || berr != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return aa == bb
+}
+
+func localDaemonSupervisor(pid int) (bool, error) {
 	switch runtime.GOOS {
 	case "linux":
-		return exec.Command("systemctl", "--user", "is-active", "--quiet", daemon.SystemdUnitName).Run() == nil
+		out, err := exec.Command("systemctl", "--user", "show", "-p", "MainPID", "-p", "ActiveState", daemon.SystemdUnitName).Output()
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok && (ee.ExitCode() == 1 || ee.ExitCode() == 4 || ee.ExitCode() == 5) {
+				return false, nil
+			}
+			return false, err
+		}
+		text := string(out)
+		if !strings.Contains(text, "ActiveState=active") {
+			return false, nil
+		}
+		mainPID := 0
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(line, "MainPID=") {
+				mainPID, _ = strconv.Atoi(strings.TrimPrefix(line, "MainPID="))
+			}
+		}
+		if pid > 0 && mainPID > 0 && pid != mainPID {
+			return false, nil
+		}
+		return mainPID > 0, nil
 	case "darwin":
-		return exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/"+daemon.LaunchAgentLabel).Run() == nil
+		out, err := exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/"+daemon.LaunchAgentLabel).Output()
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() != 0 {
+				msg := strings.ToLower(string(ee.Stderr) + err.Error())
+				if strings.Contains(msg, "could not find") || strings.Contains(msg, "no such") {
+					return false, nil
+				}
+			}
+			return false, err
+		}
+		if pid <= 0 {
+			return true, nil
+		}
+		return strings.Contains(string(out), "pid = "+strconv.Itoa(pid)), nil
 	default:
-		return false
+		return false, nil
 	}
 }
 

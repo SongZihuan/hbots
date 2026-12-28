@@ -17,6 +17,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
+	"github.com/SongZihuan/hbots/hbots/internal/server/host"
 )
 
 func TestNormalizeAndCompareVersions(t *testing.T) {
@@ -284,7 +287,10 @@ func TestRestartLocalServerUsesServiceManager(t *testing.T) {
 	home := t.TempDir()
 	updateServerHome = home
 	t.Cleanup(func() { updateServerHome = "" })
-	updateProbeServer = probeLocalServer
+	origProbe := updateServerProbe
+	updateServerProbe = func(context.Context, string) (host.Status, error) {
+		return host.Status{State: "running", PID: 42, Home: home}, nil
+	}
 	var actions []string
 	updateServerServiceState = func(string) (string, error) { return "running", nil }
 	origCmd := updateServerServiceCmd
@@ -292,13 +298,12 @@ func TestRestartLocalServerUsesServiceManager(t *testing.T) {
 		actions = append(actions, action)
 		return "", nil
 	}
-	spawned := false
 	origArgs := updateReadProcessArgs
 	updateReadProcessArgs = func(int) ([]string, error) {
-		spawned = true
-		return nil, fmt.Errorf("should not read args for supervised server")
+		return []string{"hbots", "server", "start", "--foreground", "--home", home}, nil
 	}
 	t.Cleanup(func() {
+		updateServerProbe = origProbe
 		updateServerServiceState = localServerServiceState
 		updateServerServiceCmd = origCmd
 		updateReadProcessArgs = origArgs
@@ -306,21 +311,57 @@ func TestRestartLocalServerUsesServiceManager(t *testing.T) {
 	if err := restartLocalServer(context.Background()); err != nil {
 		t.Fatalf("supervised restart: %v", err)
 	}
-	if spawned {
-		t.Fatal("supervised restart fell through to process-arg recovery")
-	}
 	if len(actions) != 2 || actions[0] != "stop" || actions[1] != "start" {
 		t.Fatalf("service actions = %v", actions)
 	}
 }
 
+func TestRestartLocalServerIgnoresUnrelatedService(t *testing.T) {
+	home := t.TempDir()
+	updateServerHome = home
+	t.Cleanup(func() { updateServerHome = "" })
+	origProbe := updateServerProbe
+	updateServerProbe = func(context.Context, string) (host.Status, error) {
+		return host.Status{State: "running", PID: 7, Home: home}, nil
+	}
+	updateServerServiceState = func(string) (string, error) { return "running", nil }
+	called := false
+	origCmd := updateServerServiceCmd
+	updateServerServiceCmd = func(_, _, action string) (string, error) {
+		called = true
+		return "", nil
+	}
+	origArgs := updateReadProcessArgs
+	updateReadProcessArgs = func(int) ([]string, error) {
+		return []string{"hbots", "server", "start", "--home", home, "--config", filepath.Join(home, "custom.yaml")}, nil
+	}
+	t.Cleanup(func() {
+		updateServerProbe = origProbe
+		updateServerServiceState = localServerServiceState
+		updateServerServiceCmd = origCmd
+		updateReadProcessArgs = origArgs
+	})
+	err := restartLocalServer(context.Background())
+	if called {
+		t.Fatal("unrelated service should not be restarted")
+	}
+	if err == nil {
+		t.Fatal("expected halt/spawn against missing custom server to fail")
+	}
+}
+
 func TestRestartLocalDaemonSkipsWhenTokenFlagPresent(t *testing.T) {
-	updateDaemonSupervised = func() bool { return false }
+	origProbe := updateDaemonProbe
+	updateDaemonProbe = func(context.Context, string, string, string) (daemon.ServiceStatus, error) {
+		return daemon.ServiceStatus{State: "running", PID: 9}, nil
+	}
+	updateDaemonSupervisor = func(int) (bool, error) { return false, nil }
 	updateReadProcessArgs = func(int) ([]string, error) {
 		return []string{"hbots", "client", "daemon", "start", "--foreground", "--token", "secret"}, nil
 	}
 	t.Cleanup(func() {
-		updateDaemonSupervised = localDaemonSupervised
+		updateDaemonProbe = origProbe
+		updateDaemonSupervisor = localDaemonSupervisor
 		updateReadProcessArgs = readProcessArgs
 	})
 	err := restartLocalDaemon(context.Background())
@@ -329,12 +370,41 @@ func TestRestartLocalDaemonSkipsWhenTokenFlagPresent(t *testing.T) {
 	}
 }
 
+func TestRestartLocalDaemonSkipsWhenEnvTokenPresent(t *testing.T) {
+	origProbe := updateDaemonProbe
+	updateDaemonProbe = func(context.Context, string, string, string) (daemon.ServiceStatus, error) {
+		return daemon.ServiceStatus{State: "running", PID: 11}, nil
+	}
+	updateDaemonSupervisor = func(int) (bool, error) { return false, nil }
+	updateReadProcessArgs = func(int) ([]string, error) {
+		return []string{"hbots", "client", "daemon", "start", "--foreground"}, nil
+	}
+	updateReadProcessEnv = func(int) (map[string]string, error) {
+		return map[string]string{"HBOTS_TOKEN": "secret"}, nil
+	}
+	t.Cleanup(func() {
+		updateDaemonProbe = origProbe
+		updateDaemonSupervisor = localDaemonSupervisor
+		updateReadProcessArgs = readProcessArgs
+		updateReadProcessEnv = readProcessEnv
+	})
+	err := restartLocalDaemon(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "Token") {
+		t.Fatalf("expected env token skip, got %v", err)
+	}
+}
+
 func TestRestartLocalDaemonUsesSupervisor(t *testing.T) {
-	updateDaemonSupervised = func() bool { return true }
+	origProbe := updateDaemonProbe
+	updateDaemonProbe = func(context.Context, string, string, string) (daemon.ServiceStatus, error) {
+		return daemon.ServiceStatus{State: "running", PID: 15}, nil
+	}
+	updateDaemonSupervisor = func(pid int) (bool, error) { return pid == 15, nil }
 	called := false
 	updateRestartSupervisor = func(context.Context) error { called = true; return nil }
 	t.Cleanup(func() {
-		updateDaemonSupervised = localDaemonSupervised
+		updateDaemonProbe = origProbe
+		updateDaemonSupervisor = localDaemonSupervisor
 		updateRestartSupervisor = restartSupervisedDaemon
 	})
 	if err := restartLocalDaemon(context.Background()); err != nil {
@@ -342,6 +412,28 @@ func TestRestartLocalDaemonUsesSupervisor(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("expected supervised daemon restart")
+	}
+}
+
+func TestRestartLocalDaemonSkipsWhenSupervisorQueryFails(t *testing.T) {
+	origProbe := updateDaemonProbe
+	updateDaemonProbe = func(context.Context, string, string, string) (daemon.ServiceStatus, error) {
+		return daemon.ServiceStatus{State: "running", PID: 21}, nil
+	}
+	updateDaemonSupervisor = func(int) (bool, error) { return false, fmt.Errorf("user bus unavailable") }
+	called := false
+	updateRestartSupervisor = func(context.Context) error { called = true; return nil }
+	t.Cleanup(func() {
+		updateDaemonProbe = origProbe
+		updateDaemonSupervisor = localDaemonSupervisor
+		updateRestartSupervisor = restartSupervisedDaemon
+	})
+	err := restartLocalDaemon(context.Background())
+	if called {
+		t.Fatal("supervisor restart should not run after query failure")
+	}
+	if err == nil || !strings.Contains(err.Error(), "监管") {
+		t.Fatalf("expected supervisor query skip, got %v", err)
 	}
 }
 
