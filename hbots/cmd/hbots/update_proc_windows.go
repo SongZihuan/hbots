@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func readProcessArgs(pid int) ([]string, error) {
@@ -26,7 +29,80 @@ func readProcessArgs(pid int) ([]string, error) {
 }
 
 func readProcessEnv(pid int) (map[string]string, error) {
-	return nil, fmt.Errorf("当前平台无法读取进程 %d 的环境变量", pid)
+	if pid <= 0 {
+		return nil, fmt.Errorf("无效进程 ID")
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_VM_READ, false, uint32(pid))
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(handle)
+
+	var pbi windows.PROCESS_BASIC_INFORMATION
+	var retLen uint32
+	if err := windows.NtQueryInformationProcess(handle, windows.ProcessBasicInformation, unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), &retLen); err != nil {
+		return nil, err
+	}
+	peb := uintptr(unsafe.Pointer(pbi.PebBaseAddress))
+	if peb == 0 {
+		return nil, fmt.Errorf("进程 %d 缺少 PEB", pid)
+	}
+	var params uintptr
+	if err := readProcessUintptr(handle, peb+0x20, &params); err != nil {
+		return nil, err
+	}
+	var envPtr uintptr
+	if err := readProcessUintptr(handle, params+0x80, &envPtr); err != nil {
+		return nil, err
+	}
+	raw, err := readProcessEnvBlock(handle, envPtr)
+	if err != nil {
+		return nil, err
+	}
+	return parseWindowsEnvBlock(raw), nil
+}
+
+func readProcessUintptr(handle windows.Handle, addr uintptr, dest *uintptr) error {
+	var n uintptr
+	return windows.ReadProcessMemory(handle, addr, (*byte)(unsafe.Pointer(dest)), unsafe.Sizeof(*dest), &n)
+}
+
+func readProcessEnvBlock(handle windows.Handle, addr uintptr) ([]uint16, error) {
+	const chunk = 256
+	var out []uint16
+	for offset := uintptr(0); offset < 1<<20; offset += chunk * 2 {
+		buf := make([]uint16, chunk)
+		var n uintptr
+		if err := windows.ReadProcessMemory(handle, addr+offset, (*byte)(unsafe.Pointer(&buf[0])), chunk*2, &n); err != nil && len(out) == 0 {
+			return nil, err
+		}
+		out = append(out, buf...)
+		for i := 1; i < len(out); i++ {
+			if out[i-1] == 0 && out[i] == 0 {
+				return out[:i+1], nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("进程环境块过长或无法结束")
+}
+
+func parseWindowsEnvBlock(raw []uint16) map[string]string {
+	out := map[string]string{}
+	start := 0
+	for i, v := range raw {
+		if v != 0 {
+			continue
+		}
+		if i == start {
+			break
+		}
+		item := windows.UTF16ToString(raw[start:i])
+		if k, val, ok := strings.Cut(item, "="); ok && k != "" {
+			out[k] = val
+		}
+		start = i + 1
+	}
+	return out
 }
 
 func splitWindowsCmdline(s string) []string {

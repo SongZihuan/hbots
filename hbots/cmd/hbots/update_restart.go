@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -25,6 +24,7 @@ var (
 	updateDaemonSupervisor   = localDaemonSupervisor
 	updateRestartSupervisor  = restartSupervisedDaemon
 	updateServerServiceCmd   = host.ControlService
+	updateServerServiceMatch = serverProcessMatchesService
 	updateServerProbe        = host.Probe
 	updateDaemonProbe        = daemon.Probe
 )
@@ -193,12 +193,18 @@ func restartLocalServer(ctx context.Context) error {
 		return fmt.Errorf("%w: 无法确认 hbots server 是否由系统服务监管，已避免停掉后拉成孤立进程。请手动执行：hbots server service stop && hbots server service start。原因：%v", errRestartSkipped, serr)
 	}
 	args, argErr := updateReadProcessArgs(st.PID)
-	if serr == nil && svc == "running" && serverProcessMatchesService(home, st, args, argErr) {
-		if _, err := updateServerServiceCmd(home, "", "stop"); err != nil {
+	if serr == nil && svc == "running" {
+		matched, matchErr := updateServerServiceMatch(st)
+		if matchErr != nil {
+			return fmt.Errorf("%w: 无法确认探测到的 server 是否就是系统服务进程，已避免重启错误目标。请手动执行：hbots server service status。原因：%v", errRestartSkipped, matchErr)
+		}
+		if matched {
+			if _, err := updateServerServiceCmd(home, "", "stop"); err != nil {
+				return err
+			}
+			_, err = updateServerServiceCmd(home, "", "start")
 			return err
 		}
-		_, err = updateServerServiceCmd(home, "", "start")
-		return err
 	}
 	if argErr != nil {
 		return fmt.Errorf("%w: 无法读取运行中 server 的启动参数，已避免用默认配置盲目拉起。请手动执行：%s。原因：%v", errRestartSkipped, serverRestartHint(), argErr)
@@ -247,8 +253,10 @@ func restartLocalDaemon(ctx context.Context) error {
 	if envErr != nil {
 		return fmt.Errorf("%w: 无法读取运行中 daemon 的环境变量，不能确认是否通过 HBOTS_TOKEN 启动。请按原参数手动重启。原因：%v", errRestartSkipped, envErr)
 	}
-	if strings.TrimSpace(env["HBOTS_TOKEN"]) != "" || strings.TrimSpace(env["BOTGATE_TOKEN"]) != "" {
-		return fmt.Errorf("%w: 原 daemon 环境中带有 Token，无法在不回显凭据的前提下无损还原。请按原参数手动重启", errRestartSkipped)
+	origToken := firstNonEmpty(env["HBOTS_TOKEN"], env["BOTGATE_TOKEN"])
+	updaterToken := firstNonEmpty(os.Getenv("HBOTS_TOKEN"), os.Getenv("BOTGATE_TOKEN"))
+	if origToken != "" || updaterToken != "" {
+		return fmt.Errorf("%w: 原 daemon 或当前 update 进程环境中带有 Token，无法在不改变凭据的前提下自动重启。请按原参数手动重启", errRestartSkipped)
 	}
 	opts := daemon.SpawnOptions{SocketPath: sock, StatePath: state, ConfigPath: processFlag(args, "--config")}
 	if opts.ConfigPath == "" {
@@ -300,47 +308,26 @@ func localServerServiceState(home string) (string, error) {
 
 func serviceQueryMeansUnmanaged(err error) bool {
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not installed") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not found")
+	return strings.Contains(msg, "not installed") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not found") || strings.Contains(msg, "could not find")
 }
 
-func serverProcessMatchesService(home string, st host.Status, args []string, argErr error) bool {
-	if argErr != nil {
-		return false
+func serverProcessMatchesService(st host.Status) (bool, error) {
+	pid, err := localServerServicePID()
+	if err != nil {
+		return false, err
 	}
-	if !hasProcessFlag(args, "--foreground") {
-		return false
-	}
-	argHome := processFlag(args, "--home")
-	if argHome == "" {
-		argHome = st.Home
-	}
-	if argHome == "" {
-		argHome = home
-	}
-	return filepathCleanEqual(argHome, home)
-}
-
-func filepathCleanEqual(a, b string) bool {
-	aa, aerr := filepath.Abs(a)
-	bb, berr := filepath.Abs(b)
-	if aerr != nil || berr != nil {
-		return filepath.Clean(a) == filepath.Clean(b)
-	}
-	return aa == bb
+	return pid > 0 && st.PID == pid, nil
 }
 
 func localDaemonSupervisor(pid int) (bool, error) {
 	switch runtime.GOOS {
 	case "linux":
-		out, err := exec.Command("systemctl", "--user", "show", "-p", "MainPID", "-p", "ActiveState", daemon.SystemdUnitName).Output()
+		out, err := exec.Command("systemctl", "--user", "show", "-p", "MainPID", "-p", "ActiveState", "-p", "LoadState", daemon.SystemdUnitName).Output()
 		if err != nil {
-			if ee, ok := err.(*exec.ExitError); ok && (ee.ExitCode() == 1 || ee.ExitCode() == 4 || ee.ExitCode() == 5) {
-				return false, nil
-			}
 			return false, err
 		}
 		text := string(out)
-		if !strings.Contains(text, "ActiveState=active") {
+		if strings.Contains(text, "LoadState=not-found") || !strings.Contains(text, "ActiveState=active") {
 			return false, nil
 		}
 		mainPID := 0
@@ -367,7 +354,7 @@ func localDaemonSupervisor(pid int) (bool, error) {
 		if pid <= 0 {
 			return true, nil
 		}
-		return strings.Contains(string(out), "pid = "+strconv.Itoa(pid)), nil
+		return launchdOutputHasPID(string(out), pid), nil
 	default:
 		return false, nil
 	}
@@ -382,6 +369,51 @@ func restartSupervisedDaemon(ctx context.Context) error {
 	default:
 		return fmt.Errorf("%w: 当前平台的 daemon 监管进程无法自动重启，请按原监管方式手动重启", errRestartSkipped)
 	}
+}
+
+func localServerServicePID() (int, error) {
+	switch runtime.GOOS {
+	case "linux":
+		out, err := exec.Command("systemctl", "--user", "show", "-p", "MainPID", "-p", "ActiveState", "hbots-server.service").Output()
+		if err != nil {
+			return 0, err
+		}
+		if !strings.Contains(string(out), "ActiveState=active") {
+			return 0, nil
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "MainPID=") {
+				pid, _ := strconv.Atoi(strings.TrimPrefix(line, "MainPID="))
+				return pid, nil
+			}
+		}
+		return 0, nil
+	case "darwin":
+		out, err := exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/hbots-server").Output()
+		if err != nil {
+			return 0, err
+		}
+		return parseLaunchdPID(string(out)), nil
+	default:
+		return 0, fmt.Errorf("当前平台无法读取 hbots-server 服务进程 ID")
+	}
+}
+
+func launchdOutputHasPID(out string, pid int) bool {
+	return parseLaunchdPID(out) == pid && pid > 0
+}
+
+func parseLaunchdPID(out string) int {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "pid = ") {
+			pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "pid = ")))
+			if err == nil {
+				return pid
+			}
+		}
+	}
+	return 0
 }
 
 func processFlag(args []string, name string) string {
