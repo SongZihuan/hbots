@@ -285,7 +285,19 @@ Remove-Item Env:HBOTS_TOKEN
 
 ### 1. 升级 `hbots`
 
-升级只需重新运行一键安装脚本（macOS / Linux 使用 `scripts/install.sh`，Windows 使用 `scripts/install.ps1`），默认安装 `latest`，也可用 `--version` / `-Version` 指定目标版本。脚本会从 GitHub Release 下载对应平台归档、校验 SHA256，并以原子替换方式覆盖已安装的二进制文件，**不会覆盖或清除 `~/.hbots/` 下已有的配置、密钥与 SQLite 数据**。
+已安装的 `hbots` 可直接运行顶层命令 `hbots update` 自升级。它与一键安装脚本使用同一套公开 GitHub Release 协议：默认读取 `/releases/latest`（自动跳过 Pre-release），按当前 OS / Arch 下载归档，强制校验同一 Release 的 `checksums.txt`（SHA256），通过后原子替换当前可执行文件，**不会覆盖或清除 `~/.hbots/` 下已有的配置、密钥与 SQLite 数据**。
+
+```bash
+hbots update --check              # 只检查并打印当前版本与目标版本
+hbots update                      # 升级到最新正式版
+hbots update --version vX.Y.Z     # 升级到指定版本（兼容 0.1.0 与 v0.1.0）
+hbots update --rc                 # 升级到最新滚动 rc 预发布
+hbots update --restart            # 升级后平滑重启正在运行的 server / daemon
+```
+
+`--rc` 与 `--version` 同时出现时会报错（`--version rc` 除外，行为与安装脚本一致）。校验失败会立即中止，不会替换当前可执行文件。
+
+也可以继续重新运行一键安装脚本（macOS / Linux 使用 `scripts/install.sh`，Windows 使用 `scripts/install.ps1`），默认安装 `latest`，也可用 `--version` / `-Version` 指定目标版本。
 
 **macOS / Linux**
 
@@ -305,7 +317,7 @@ irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version vX.Y.Z
 ```
 
-替换二进制后，正在运行的进程仍为旧版本，需要重启相关进程，最后用 `hbots version` 核对版本：
+替换二进制后，正在运行的进程仍为旧版本。`hbots update` 默认只提示并打印下面的重启命令；仅在传入 `--restart` 时才会自动重启已在运行的进程（没有在运行的进程不会被启动）。也可手动重启，最后用 `hbots version` 核对版本：
 
 ```bash
 # 1. 重启服务端（直接后台运行）
