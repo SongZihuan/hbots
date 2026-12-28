@@ -293,6 +293,7 @@ hbots update                      # 升级到最新正式版
 hbots update --version vX.Y.Z     # 升级到指定版本（兼容 0.1.0 与 v0.1.0）
 hbots update --rc                 # 升级到最新滚动 rc 预发布
 hbots update --restart            # 升级后平滑重启正在运行的 server / daemon
+hbots update --home /path --socket /path/daemon.sock --state-file /path/daemon-state.json
 ```
 
 `--rc` 与 `--version` 同时出现时会报错（`--version rc` 除外，行为与安装脚本一致）。校验失败会立即中止，不会替换当前可执行文件。
@@ -317,7 +318,7 @@ irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1))) -Version vX.Y.Z
 ```
 
-替换二进制后，正在运行的进程仍为旧版本。`hbots update` 默认只提示并打印下面的重启命令；仅在传入 `--restart` 时才会自动重启已在运行的进程（没有在运行的进程不会被启动）。也可手动重启，最后用 `hbots version` 核对版本：
+替换二进制后，正在运行的进程仍为旧版本。`hbots update` 会打印当前探测的 server home 与 daemon socket / state 路径；默认只提示并打印下面的重启命令。仅在传入 `--restart` 时才会自动重启已在运行的进程（没有在运行的进程不会被启动）。若进程由 `hbots server service` 或 launchd / systemd 监管，`--restart` 会走对应的服务管理方式，不会把受管服务停掉后拉成孤立进程。若无法无损还原自定义 `--config` 或其他启动参数，会跳过自动重启并提示手动按原参数重启。状态探测失败时会明确告警，不会当成未运行。也可手动重启，最后用 `hbots version` 核对版本：
 
 ```bash
 # 1. 重启服务端（直接后台运行）

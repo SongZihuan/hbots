@@ -201,12 +201,166 @@ func TestUpdateRestartOnlyRunningProcesses(t *testing.T) {
 	}
 }
 
+func TestCleanupUpdateBackupsRemovesUnlockedOldFiles(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "hbots")
+	if err := os.WriteFile(dest, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := dest + ".old.1-2"
+	if err := os.WriteFile(old, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cleanupUpdateBackups(dest)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("expected unlocked backup to be removed, err=%v", err)
+	}
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatalf("current binary should stay: %v", err)
+	}
+}
+
+func TestUpdateProbeErrorIsNotTreatedAsStopped(t *testing.T) {
+	_ = newUpdateTestEnv(t, "0.4.0", "v0.4.1")
+	updateProbeServer = func() (bool, error) { return false, fmt.Errorf("status timeout") }
+	updateProbeDaemon = func() (bool, error) { return false, nil }
+	out, err := execute(t, "update", "--version", "0.4.1")
+	if err != nil {
+		t.Fatalf("update: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "探测 hbots server 失败") || !strings.Contains(out, "未视为未运行") {
+		t.Fatalf("missing probe failure warning:\n%s", out)
+	}
+	if !strings.Contains(out, "hbots server stop") {
+		t.Fatalf("probe failure should still print restart hint:\n%s", out)
+	}
+}
+
+func TestUpdatePrintsProbeScopeAndHonorsHomeFlag(t *testing.T) {
+	_ = newUpdateTestEnv(t, "0.4.0", "v0.4.1")
+	home := filepath.Join(t.TempDir(), "custom-home")
+	updateProbeServer = probeLocalServer
+	updateProbeDaemon = func() (bool, error) { return false, nil }
+	out, err := execute(t, "update", "--version", "0.4.1", "--home", home)
+	if err != nil {
+		t.Fatalf("update: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "探测范围：") || !strings.Contains(out, home) {
+		t.Fatalf("missing custom probe scope:\n%s", out)
+	}
+}
+
+func TestProcessFlagParsing(t *testing.T) {
+	args := []string{"hbots", "server", "start", "--foreground", "--home", "/tmp/srv", "--config", "/tmp/custom.yaml"}
+	if got := processFlag(args, "--home"); got != "/tmp/srv" {
+		t.Fatalf("home = %q", got)
+	}
+	if got := processFlag(args, "--config"); got != "/tmp/custom.yaml" {
+		t.Fatalf("config = %q", got)
+	}
+	if !hasProcessFlag([]string{"--token", "secret"}, "--token") {
+		t.Fatal("expected --token to be detected")
+	}
+}
+
+func TestRestartLocalServerSkipsWhenArgsUnknown(t *testing.T) {
+	home := t.TempDir()
+	updateServerHome = home
+	t.Cleanup(func() { updateServerHome = "" })
+	updateServerServiceState = func(string) (string, error) { return "stopped", nil }
+	updateReadProcessArgs = func(int) ([]string, error) { return nil, fmt.Errorf("permission denied") }
+	t.Cleanup(func() {
+		updateServerServiceState = localServerServiceState
+		updateReadProcessArgs = readProcessArgs
+	})
+	// No running server: Probe reports stopped, restart should fail before spawn.
+	err := restartLocalServer(context.Background())
+	if err == nil {
+		t.Fatal("expected restart to fail or skip without a running server")
+	}
+}
+
+func TestRestartLocalServerUsesServiceManager(t *testing.T) {
+	home := t.TempDir()
+	updateServerHome = home
+	t.Cleanup(func() { updateServerHome = "" })
+	updateProbeServer = probeLocalServer
+	var actions []string
+	updateServerServiceState = func(string) (string, error) { return "running", nil }
+	origCmd := updateServerServiceCmd
+	updateServerServiceCmd = func(_, _, action string) (string, error) {
+		actions = append(actions, action)
+		return "", nil
+	}
+	spawned := false
+	origArgs := updateReadProcessArgs
+	updateReadProcessArgs = func(int) ([]string, error) {
+		spawned = true
+		return nil, fmt.Errorf("should not read args for supervised server")
+	}
+	t.Cleanup(func() {
+		updateServerServiceState = localServerServiceState
+		updateServerServiceCmd = origCmd
+		updateReadProcessArgs = origArgs
+	})
+	if err := restartLocalServer(context.Background()); err != nil {
+		t.Fatalf("supervised restart: %v", err)
+	}
+	if spawned {
+		t.Fatal("supervised restart fell through to process-arg recovery")
+	}
+	if len(actions) != 2 || actions[0] != "stop" || actions[1] != "start" {
+		t.Fatalf("service actions = %v", actions)
+	}
+}
+
+func TestRestartLocalDaemonSkipsWhenTokenFlagPresent(t *testing.T) {
+	updateDaemonSupervised = func() bool { return false }
+	updateReadProcessArgs = func(int) ([]string, error) {
+		return []string{"hbots", "client", "daemon", "start", "--foreground", "--token", "secret"}, nil
+	}
+	t.Cleanup(func() {
+		updateDaemonSupervised = localDaemonSupervised
+		updateReadProcessArgs = readProcessArgs
+	})
+	err := restartLocalDaemon(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "--token") {
+		t.Fatalf("expected token skip, got %v", err)
+	}
+}
+
+func TestRestartLocalDaemonUsesSupervisor(t *testing.T) {
+	updateDaemonSupervised = func() bool { return true }
+	called := false
+	updateRestartSupervisor = func(context.Context) error { called = true; return nil }
+	t.Cleanup(func() {
+		updateDaemonSupervised = localDaemonSupervised
+		updateRestartSupervisor = restartSupervisedDaemon
+	})
+	if err := restartLocalDaemon(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("expected supervised daemon restart")
+	}
+}
+
+func TestReadProcessArgsSelf(t *testing.T) {
+	args, err := readProcessArgs(os.Getpid())
+	if err != nil {
+		t.Fatalf("read self args: %v", err)
+	}
+	if len(args) == 0 {
+		t.Fatal("expected process args")
+	}
+}
+
 func TestUpdateHelpAndRootListing(t *testing.T) {
 	out, err := execute(t, "update", "--help")
 	if err != nil {
 		t.Fatalf("update --help: %v", err)
 	}
-	for _, want := range []string{"--check", "--rc", "--version", "--restart"} {
+	for _, want := range []string{"--check", "--rc", "--version", "--restart", "--home", "--socket", "--state-file"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("update --help missing %q:\n%s", want, out)
 		}
@@ -249,6 +403,7 @@ func newUpdateTestEnv(t *testing.T, current, latestTag string) *updateTestEnv {
 	origDL := updateDownloadBase
 	origGOOS, origGOARCH := updateGOOS, updateGOARCH
 	origProbeS, origProbeD := updateProbeServer, updateProbeDaemon
+	origHome, origSock, origState := updateServerHome, updateDaemonSocket, updateDaemonState
 	version = current
 	updateExecutable = func() (string, error) { return exe, nil }
 	updateAPIBase = env.server.URL
@@ -263,6 +418,7 @@ func newUpdateTestEnv(t *testing.T, current, latestTag string) *updateTestEnv {
 		updateDownloadBase = origDL
 		updateGOOS, updateGOARCH = origGOOS, origGOARCH
 		updateProbeServer, updateProbeDaemon = origProbeS, origProbeD
+		updateServerHome, updateDaemonSocket, updateDaemonState = origHome, origSock, origState
 		env.server.Close()
 	})
 	return env

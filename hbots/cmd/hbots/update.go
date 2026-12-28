@@ -14,13 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
 )
 
 const updateRepo = "SongZihuan/hbots"
@@ -32,24 +30,30 @@ var (
 	updateExecutable                         = os.Executable
 	updateProbeServer, updateProbeDaemon     = probeLocalServer, probeLocalDaemon
 	updateRestartServer, updateRestartDaemon = restartLocalServer, restartLocalDaemon
+	updateServerHome, updateDaemonSocket     = "", ""
+	updateDaemonState                        = ""
 )
 
 func newUpdateCmd() *cobra.Command {
 	var check, rc, restart bool
-	var wantVersion string
+	var wantVersion, home, socketPath, statePath string
 	cmd := &cobra.Command{Use: "update", Short: "从 GitHub Releases 检查并升级 hbots 二进制", Args: cobra.NoArgs,
-		Long: "从 SongZihuan/hbots 公开 Release 下载当前系统与架构归档，校验 checksums.txt 的 SHA256 后原子替换当前可执行文件。不会改写或删除 ~/.hbots/ 下的配置、数据与密钥。\n\n默认安装最新正式版（/releases/latest，跳过 Pre-release）。--rc 安装滚动 rc 预发布；--version 安装指定版本（兼容 0.1.0 与 v0.1.0）。--check 只打印当前版本与目标版本。替换后默认仅提示重启命令；--restart 才会重启已在运行的后台进程。",
+		Long: "从 SongZihuan/hbots 公开 Release 下载当前系统与架构归档，校验 checksums.txt 的 SHA256 后原子替换当前可执行文件。不会改写或删除 ~/.hbots/ 下的配置、数据与密钥。\n\n默认安装最新正式版（/releases/latest，跳过 Pre-release）。--rc 安装滚动 rc 预发布；--version 安装指定版本（兼容 0.1.0 与 v0.1.0）。--check 只打印当前版本与目标版本。替换后默认仅提示重启命令；--restart 才会重启已在运行的后台进程。探测 server / daemon 时默认使用 ~/.hbots/server、~/.hbots/daemon.sock 与 ~/.hbots/daemon-state.json，可用 --home / --socket / --state-file 覆盖。",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
 			}
+			updateServerHome, updateDaemonSocket, updateDaemonState = home, socketPath, statePath
 			return runUpdate(ctx, cmd.OutOrStdout(), check, rc, restart, wantVersion, cmd.Flags().Changed("version"))
 		}}
 	cmd.Flags().BoolVar(&check, "check", false, "只检查并打印当前版本与目标版本，不下载、不解压、不替换")
 	cmd.Flags().BoolVar(&rc, "rc", false, "安装最新滚动 rc 预发布（标签 rc）")
 	cmd.Flags().StringVar(&wantVersion, "version", "", "安装指定版本（兼容 0.1.0 与 v0.1.0）")
 	cmd.Flags().BoolVar(&restart, "restart", false, "替换成功后平滑重启正在运行的 hbots server 与 hbots client daemon")
+	cmd.Flags().StringVar(&home, "home", "", "探测/重启 server 使用的数据目录（默认 ~/.hbots/server）")
+	cmd.Flags().StringVar(&socketPath, "socket", "", "探测/重启 daemon 使用的控制 Socket 路径（默认 ~/.hbots/daemon.sock）")
+	cmd.Flags().StringVar(&statePath, "state-file", "", "探测/重启 daemon 使用的游标状态文件路径（默认 ~/.hbots/daemon-state.json）")
 	return cmd
 }
 
@@ -307,11 +311,11 @@ func replaceExecutable(dest, src string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	cleanupUpdateBackups(dest)
 	if err := os.Rename(tmpName, dest); err == nil {
 		return nil
 	}
-	backup := dest + ".old"
-	_ = os.Remove(backup)
+	backup := dest + ".old." + strconv.FormatInt(time.Now().UnixNano(), 10) + "-" + strconv.Itoa(os.Getpid())
 	if err := os.Rename(dest, backup); err != nil && !os.IsNotExist(err) {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("原子替换二进制失败：%w", err)
@@ -322,93 +326,16 @@ func replaceExecutable(dest, src string) error {
 		return fmt.Errorf("原子替换二进制失败：%w", err)
 	}
 	_ = os.Remove(backup)
+	cleanupUpdateBackups(dest)
 	return nil
 }
 
-func handleUpdatedProcesses(ctx context.Context, out io.Writer, restart bool) error {
-	serverOn, _ := updateProbeServer()
-	daemonOn, _ := updateProbeDaemon()
-	if !serverOn && !daemonOn {
-		return nil
-	}
-	if restart {
-		if serverOn {
-			if err := updateRestartServer(ctx); err != nil {
-				return fmt.Errorf("重启 hbots server 失败：%w", err)
-			}
-			if _, err := fmt.Fprintln(out, "已重启 hbots server"); err != nil {
-				return err
-			}
-		}
-		if daemonOn {
-			if err := updateRestartDaemon(ctx); err != nil {
-				return fmt.Errorf("重启 hbots client daemon 失败：%w", err)
-			}
-			if _, err := fmt.Fprintln(out, "已重启 hbots client daemon"); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if _, err := fmt.Fprintln(out, "后台仍在运行旧进程，请执行："); err != nil {
-		return err
-	}
-	if serverOn {
-		if _, err := fmt.Fprintln(out, "  hbots server stop && hbots server start"); err != nil {
-			return err
-		}
-	}
-	if daemonOn {
-		if _, err := fmt.Fprintln(out, "  hbots client daemon stop && hbots client daemon start"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func probeLocalServer() (bool, error) {
-	home, err := host.ResolveHome("")
+func cleanupUpdateBackups(dest string) {
+	matches, err := filepath.Glob(dest + ".old*")
 	if err != nil {
-		return false, err
+		return
 	}
-	st, err := host.Probe(context.Background(), home)
-	return err == nil && (st.State == "running" || st.State == "starting"), err
-}
-
-func probeLocalDaemon() (bool, error) {
-	sock, err := daemon.DefaultSocketPath()
-	if err != nil {
-		return false, err
+	for _, path := range matches {
+		_ = os.Remove(path)
 	}
-	state, _ := daemon.DefaultStatePath()
-	st, err := daemon.Probe(context.Background(), sock, state, "")
-	return err == nil && st.State == "running", err
-}
-
-func restartLocalServer(ctx context.Context) error {
-	home, err := host.ResolveHome("")
-	if err != nil {
-		return err
-	}
-	if err := host.Halt(ctx, home); err != nil {
-		return err
-	}
-	host.SetVersion(version)
-	return host.Spawn(ctx, home, "")
-}
-
-func restartLocalDaemon(ctx context.Context) error {
-	sock, err := daemon.DefaultSocketPath()
-	if err != nil {
-		return err
-	}
-	state, err := daemon.DefaultStatePath()
-	if err != nil {
-		return err
-	}
-	if err := daemon.Stop(ctx, sock); err != nil {
-		return err
-	}
-	_, err = daemon.Spawn(ctx, daemon.SpawnOptions{SocketPath: sock, StatePath: state})
-	return err
 }
