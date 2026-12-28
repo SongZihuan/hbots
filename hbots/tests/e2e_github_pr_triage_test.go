@@ -1,4 +1,4 @@
-package server_test
+package tests_test
 
 import (
 	"bytes"
@@ -33,7 +33,7 @@ import (
 
 func templateRoot(t *testing.T) string {
 	t.Helper()
-	root, err := filepath.Abs(filepath.Join("..", "..", "..", "templates", "github-pr-triage"))
+	root, err := filepath.Abs(filepath.Join("..", "..", "templates", "github-pr-triage"))
 	if err != nil {
 		t.Fatalf("resolve template dir: %v", err)
 	}
