@@ -134,6 +134,7 @@ func (df *clientDaemonFlags) doStart(c *cobra.Command, f *clientFlags, args []st
 	if err != nil {
 		return nil, "", err
 	}
+	daemon.SetVersion(version)
 	if foreground {
 		cfgPath := effectiveConfigOverride(f.configPath)
 		urlFlag, urlSet := f.url, flagChanged(c, "url")
