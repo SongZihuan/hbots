@@ -253,7 +253,7 @@ func restartLocalDaemon(ctx context.Context) error {
 	if envErr != nil {
 		return fmt.Errorf("%w: 无法读取运行中 daemon 的环境变量，不能确认是否通过 HBOTS_TOKEN 启动。请按原参数手动重启。原因：%v", errRestartSkipped, envErr)
 	}
-	origToken := firstNonEmpty(env["HBOTS_TOKEN"], env["BOTGATE_TOKEN"])
+	origToken := firstNonEmpty(envValueFold(env, "HBOTS_TOKEN"), envValueFold(env, "BOTGATE_TOKEN"))
 	updaterToken := firstNonEmpty(os.Getenv("HBOTS_TOKEN"), os.Getenv("BOTGATE_TOKEN"))
 	if origToken != "" || updaterToken != "" {
 		return fmt.Errorf("%w: 原 daemon 或当前 update 进程环境中带有 Token，无法在不改变凭据的前提下自动重启。请按原参数手动重启", errRestartSkipped)
@@ -394,9 +394,34 @@ func localServerServicePID() (int, error) {
 			return 0, err
 		}
 		return parseLaunchdPID(string(out)), nil
+	case "windows":
+		out, err := exec.Command("sc", "queryex", "hbots-server").Output()
+		if err != nil {
+			return 0, err
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) >= 3 && strings.EqualFold(fields[0], "PID") {
+				pid, _ := strconv.Atoi(fields[len(fields)-1])
+				return pid, nil
+			}
+		}
+		return 0, nil
 	default:
 		return 0, fmt.Errorf("当前平台无法读取 hbots-server 服务进程 ID")
 	}
+}
+
+func envValueFold(env map[string]string, key string) string {
+	if v, ok := env[key]; ok {
+		return v
+	}
+	for k, v := range env {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return ""
 }
 
 func launchdOutputHasPID(out string, pid int) bool {

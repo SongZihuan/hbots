@@ -438,6 +438,13 @@ func TestRestartLocalDaemonSkipsWhenSupervisorQueryFails(t *testing.T) {
 	}
 }
 
+func TestEnvValueFoldMatchesWindowsCase(t *testing.T) {
+	env := map[string]string{"hbots_token": "secret"}
+	if got := envValueFold(env, "HBOTS_TOKEN"); got != "secret" {
+		t.Fatalf("folded token = %q", got)
+	}
+}
+
 func TestLaunchdPIDMatchIsExact(t *testing.T) {
 	out := "gui/501/com.hbots.client.daemon = {\n\tpid = 1234\n}\n"
 	if !launchdOutputHasPID(out, 1234) {
