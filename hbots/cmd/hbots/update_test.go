@@ -293,20 +293,18 @@ func TestRestartLocalServerUsesServiceManager(t *testing.T) {
 	}
 	var actions []string
 	updateServerServiceState = func(string) (string, error) { return "running", nil }
+	origMatch := updateServerServiceMatch
+	updateServerServiceMatch = func(st host.Status) (bool, error) { return st.PID == 42, nil }
 	origCmd := updateServerServiceCmd
 	updateServerServiceCmd = func(_, _, action string) (string, error) {
 		actions = append(actions, action)
 		return "", nil
 	}
-	origArgs := updateReadProcessArgs
-	updateReadProcessArgs = func(int) ([]string, error) {
-		return []string{"hbots", "server", "start", "--foreground", "--home", home}, nil
-	}
 	t.Cleanup(func() {
 		updateServerProbe = origProbe
 		updateServerServiceState = localServerServiceState
+		updateServerServiceMatch = origMatch
 		updateServerServiceCmd = origCmd
-		updateReadProcessArgs = origArgs
 	})
 	if err := restartLocalServer(context.Background()); err != nil {
 		t.Fatalf("supervised restart: %v", err)
@@ -325,6 +323,8 @@ func TestRestartLocalServerIgnoresUnrelatedService(t *testing.T) {
 		return host.Status{State: "running", PID: 7, Home: home}, nil
 	}
 	updateServerServiceState = func(string) (string, error) { return "running", nil }
+	origMatch := updateServerServiceMatch
+	updateServerServiceMatch = func(host.Status) (bool, error) { return false, nil }
 	called := false
 	origCmd := updateServerServiceCmd
 	updateServerServiceCmd = func(_, _, action string) (string, error) {
@@ -338,6 +338,7 @@ func TestRestartLocalServerIgnoresUnrelatedService(t *testing.T) {
 	t.Cleanup(func() {
 		updateServerProbe = origProbe
 		updateServerServiceState = localServerServiceState
+		updateServerServiceMatch = origMatch
 		updateServerServiceCmd = origCmd
 		updateReadProcessArgs = origArgs
 	})
@@ -434,6 +435,45 @@ func TestRestartLocalDaemonSkipsWhenSupervisorQueryFails(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "监管") {
 		t.Fatalf("expected supervisor query skip, got %v", err)
+	}
+}
+
+func TestLaunchdPIDMatchIsExact(t *testing.T) {
+	out := "gui/501/com.hbots.client.daemon = {\n\tpid = 1234\n}\n"
+	if !launchdOutputHasPID(out, 1234) {
+		t.Fatal("expected exact pid match")
+	}
+	if launchdOutputHasPID(out, 123) || launchdOutputHasPID(out, 234) {
+		t.Fatal("substring pid must not match")
+	}
+}
+
+func TestServiceQueryCouldNotFindIsUnmanaged(t *testing.T) {
+	if !serviceQueryMeansUnmanaged(fmt.Errorf("Could not find service")) {
+		t.Fatal("macOS stopped/missing service should be treated as unmanaged")
+	}
+}
+
+func TestRestartLocalDaemonSkipsWhenUpdaterHasToken(t *testing.T) {
+	t.Setenv("HBOTS_TOKEN", "updater-token")
+	origProbe := updateDaemonProbe
+	updateDaemonProbe = func(context.Context, string, string, string) (daemon.ServiceStatus, error) {
+		return daemon.ServiceStatus{State: "running", PID: 31}, nil
+	}
+	updateDaemonSupervisor = func(int) (bool, error) { return false, nil }
+	updateReadProcessArgs = func(int) ([]string, error) {
+		return []string{"hbots", "client", "daemon", "start", "--foreground"}, nil
+	}
+	updateReadProcessEnv = func(int) (map[string]string, error) { return map[string]string{}, nil }
+	t.Cleanup(func() {
+		updateDaemonProbe = origProbe
+		updateDaemonSupervisor = localDaemonSupervisor
+		updateReadProcessArgs = readProcessArgs
+		updateReadProcessEnv = readProcessEnv
+	})
+	err := restartLocalDaemon(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "Token") {
+		t.Fatalf("expected updater token skip, got %v", err)
 	}
 }
 
