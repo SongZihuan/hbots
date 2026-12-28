@@ -1,0 +1,323 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
+	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+)
+
+var (
+	errRestartSkipped        = errors.New("restart skipped")
+	updateReadProcessArgs    = readProcessArgs
+	updateServerServiceState = localServerServiceState
+	updateDaemonSupervised   = localDaemonSupervised
+	updateRestartSupervisor  = restartSupervisedDaemon
+	updateServerServiceCmd   = host.ControlService
+)
+
+func handleUpdatedProcesses(ctx context.Context, out io.Writer, restart bool) error {
+	home, sock, state, pathErr := resolveUpdateProbePaths()
+	if pathErr != nil {
+		_, _ = fmt.Fprintf(out, "警告：解析探测路径失败：%v\n", pathErr)
+	} else if _, err := fmt.Fprintf(out, "探测范围：server home=%s；daemon socket=%s state=%s\n", home, sock, state); err != nil {
+		return err
+	}
+	serverOn, serverErr := updateProbeServer()
+	daemonOn, daemonErr := updateProbeDaemon()
+	if serverErr != nil {
+		if _, err := fmt.Fprintf(out, "警告：探测 hbots server 失败（未视为未运行）：%v\n", serverErr); err != nil {
+			return err
+		}
+	}
+	if daemonErr != nil {
+		if _, err := fmt.Fprintf(out, "警告：探测 hbots client daemon 失败（未视为未运行）：%v\n", daemonErr); err != nil {
+			return err
+		}
+	}
+	serverHint := serverOn || serverErr != nil
+	daemonHint := daemonOn || daemonErr != nil
+	if !serverHint && !daemonHint {
+		return nil
+	}
+	if restart {
+		if serverErr != nil {
+			if _, err := fmt.Fprintln(out, "已跳过 hbots server 自动重启：状态探测失败，请在确认进程后手动重启。"); err != nil {
+				return err
+			}
+		} else if serverOn {
+			if err := applyRestart(out, "hbots server", updateRestartServer(ctx)); err != nil {
+				return err
+			}
+		}
+		if daemonErr != nil {
+			if _, err := fmt.Fprintln(out, "已跳过 hbots client daemon 自动重启：状态探测失败，请在确认进程后手动重启。"); err != nil {
+				return err
+			}
+		} else if daemonOn {
+			if err := applyRestart(out, "hbots client daemon", updateRestartDaemon(ctx)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if _, err := fmt.Fprintln(out, "后台仍在运行旧进程，请执行："); err != nil {
+		return err
+	}
+	if serverHint {
+		if _, err := fmt.Fprintln(out, "  "+serverRestartHint()); err != nil {
+			return err
+		}
+	}
+	if daemonHint {
+		if _, err := fmt.Fprintln(out, "  "+daemonRestartHint()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyRestart(out io.Writer, name string, err error) error {
+	if err == nil {
+		_, printErr := fmt.Fprintf(out, "已重启 %s\n", name)
+		return printErr
+	}
+	if errors.Is(err, errRestartSkipped) {
+		_, printErr := fmt.Fprintf(out, "已跳过 %s 自动重启：%v\n", name, err)
+		return printErr
+	}
+	return fmt.Errorf("重启 %s 失败：%w", name, err)
+}
+
+func resolveUpdateProbePaths() (home, sock, state string, err error) {
+	home, err = host.ResolveHome(updateServerHome)
+	if err != nil {
+		return "", "", "", err
+	}
+	sock = strings.TrimSpace(updateDaemonSocket)
+	if sock == "" {
+		sock, err = daemon.DefaultSocketPath()
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	state = strings.TrimSpace(updateDaemonState)
+	if state == "" {
+		state, err = daemon.DefaultStatePath()
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	return home, sock, state, nil
+}
+
+func probeLocalServer() (bool, error) {
+	home, _, _, err := resolveUpdateProbePaths()
+	if err != nil {
+		return false, err
+	}
+	st, err := host.Probe(context.Background(), home)
+	if err != nil {
+		return false, err
+	}
+	return st.State == "running" || st.State == "starting", nil
+}
+
+func probeLocalDaemon() (bool, error) {
+	_, sock, state, err := resolveUpdateProbePaths()
+	if err != nil {
+		return false, err
+	}
+	st, err := daemon.Probe(context.Background(), sock, state, "")
+	if err != nil {
+		return false, err
+	}
+	return st.State == "running", nil
+}
+
+func serverRestartHint() string {
+	home, _, _, err := resolveUpdateProbePaths()
+	if err == nil {
+		if st, serr := updateServerServiceState(home); serr == nil && st == "running" {
+			return "hbots server service stop && hbots server service start"
+		}
+	}
+	cmd := "hbots server stop && hbots server start"
+	if home != "" && strings.TrimSpace(updateServerHome) != "" {
+		cmd = "hbots server stop --home " + home + " && hbots server start --home " + home
+	}
+	return cmd
+}
+
+func daemonRestartHint() string {
+	if updateDaemonSupervised() {
+		switch runtime.GOOS {
+		case "linux":
+			return "systemctl --user restart " + daemon.SystemdUnitName
+		case "darwin":
+			return "launchctl kickstart -k gui/$(id -u)/" + daemon.LaunchAgentLabel
+		}
+	}
+	_, sock, state, err := resolveUpdateProbePaths()
+	cmd := "hbots client daemon stop && hbots client daemon start"
+	if err == nil && (strings.TrimSpace(updateDaemonSocket) != "" || strings.TrimSpace(updateDaemonState) != "") {
+		cmd = fmt.Sprintf("hbots client daemon stop --socket %s && hbots client daemon start --socket %s --state-file %s", sock, sock, state)
+	}
+	return cmd
+}
+
+func restartLocalServer(ctx context.Context) error {
+	home, _, _, err := resolveUpdateProbePaths()
+	if err != nil {
+		return err
+	}
+	st, err := host.Probe(ctx, home)
+	if err != nil {
+		return err
+	}
+	if svc, serr := updateServerServiceState(home); serr == nil && svc == "running" {
+		if _, err := updateServerServiceCmd(home, "", "stop"); err != nil {
+			return err
+		}
+		_, err = updateServerServiceCmd(home, "", "start")
+		return err
+	}
+	args, err := updateReadProcessArgs(st.PID)
+	if err != nil {
+		return fmt.Errorf("%w: 无法读取运行中 server 的启动参数，已避免用默认配置盲目拉起。请手动执行：%s。原因：%v", errRestartSkipped, serverRestartHint(), err)
+	}
+	if st.Home != "" {
+		home = st.Home
+	}
+	if v := processFlag(args, "--home"); v != "" {
+		home = v
+	}
+	configPath := processFlag(args, "--config")
+	if configPath == "" {
+		configPath = processFlag(args, "-c")
+	}
+	if err := host.Halt(ctx, home); err != nil {
+		return err
+	}
+	host.SetVersion(version)
+	return host.Spawn(ctx, home, configPath)
+}
+
+func restartLocalDaemon(ctx context.Context) error {
+	_, sock, state, err := resolveUpdateProbePaths()
+	if err != nil {
+		return err
+	}
+	if updateDaemonSupervised() {
+		return updateRestartSupervisor(ctx)
+	}
+	st, err := daemon.Probe(ctx, sock, state, "")
+	if err != nil {
+		return err
+	}
+	args, err := updateReadProcessArgs(st.PID)
+	if err != nil {
+		return fmt.Errorf("%w: 无法读取运行中 daemon 的启动参数，已避免用默认参数覆盖重启。请按原参数手动执行：%s。原因：%v", errRestartSkipped, daemonRestartHint(), err)
+	}
+	if processFlag(args, "--token") != "" || hasProcessFlag(args, "--token") {
+		return fmt.Errorf("%w: 原 daemon 通过 --token 启动，无法在不回显凭据的前提下无损还原。请按原参数手动重启", errRestartSkipped)
+	}
+	opts := daemon.SpawnOptions{SocketPath: sock, StatePath: state, ConfigPath: processFlag(args, "--config")}
+	if opts.ConfigPath == "" {
+		opts.ConfigPath = processFlag(args, "-c")
+	}
+	if v := processFlag(args, "--socket"); v != "" {
+		opts.SocketPath = v
+	}
+	if v := processFlag(args, "--state-file"); v != "" {
+		opts.StatePath = v
+	}
+	if v := processFlag(args, "--url"); v != "" {
+		opts.ServerURL = v
+	}
+	if v := processFlag(args, "--pipeline"); v != "" {
+		opts.Pipeline = v
+	}
+	if v := processFlag(args, "--to"); v != "" {
+		opts.To = v
+	}
+	if v := processFlag(args, "--interval"); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil {
+			return fmt.Errorf("%w: 无法解析原 daemon --interval %q", errRestartSkipped, v)
+		}
+		opts.Interval = d
+	} else if st.Interval != "" {
+		if d, perr := time.ParseDuration(st.Interval); perr == nil {
+			opts.Interval = d
+		}
+	}
+	if v := processFlag(args, "--timeout"); v != "" {
+		d, perr := time.ParseDuration(v)
+		if perr != nil {
+			return fmt.Errorf("%w: 无法解析原 daemon --timeout %q", errRestartSkipped, v)
+		}
+		opts.Timeout = d
+	}
+	if err := daemon.Stop(ctx, opts.SocketPath); err != nil {
+		return err
+	}
+	_, err = daemon.Spawn(ctx, opts)
+	return err
+}
+
+func localServerServiceState(home string) (string, error) {
+	return host.ControlService(home, "", "status")
+}
+
+func localDaemonSupervised() bool {
+	switch runtime.GOOS {
+	case "linux":
+		return exec.Command("systemctl", "--user", "is-active", "--quiet", daemon.SystemdUnitName).Run() == nil
+	case "darwin":
+		return exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/"+daemon.LaunchAgentLabel).Run() == nil
+	default:
+		return false
+	}
+}
+
+func restartSupervisedDaemon(ctx context.Context) error {
+	switch runtime.GOOS {
+	case "linux":
+		return exec.CommandContext(ctx, "systemctl", "--user", "restart", daemon.SystemdUnitName).Run()
+	case "darwin":
+		return exec.CommandContext(ctx, "launchctl", "kickstart", "-k", "gui/"+strconv.Itoa(os.Getuid())+"/"+daemon.LaunchAgentLabel).Run()
+	default:
+		return fmt.Errorf("%w: 当前平台的 daemon 监管进程无法自动重启，请按原监管方式手动重启", errRestartSkipped)
+	}
+}
+
+func processFlag(args []string, name string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(args[i], name+"=") {
+			return strings.TrimPrefix(args[i], name+"=")
+		}
+	}
+	return ""
+}
+
+func hasProcessFlag(args []string, name string) bool {
+	for _, arg := range args {
+		if arg == name || strings.HasPrefix(arg, name+"=") {
+			return true
+		}
+	}
+	return false
+}
