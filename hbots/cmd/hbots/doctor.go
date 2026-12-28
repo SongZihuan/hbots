@@ -109,16 +109,21 @@ func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 	if state == "" {
 		state, _ = daemon.DefaultStatePath()
 	}
+	prevHome, prevSock, prevState := updateServerHome, updateDaemonSocket, updateDaemonState
+	updateServerHome, updateDaemonSocket, updateDaemonState = opts.home, opts.socket, opts.state
+	defer func() {
+		updateServerHome, updateDaemonSocket, updateDaemonState = prevHome, prevSock, prevState
+	}()
 	serverSt, serverErr := doctorProbeServer(ctx, home)
 	daemonSt, daemonErr := doctorProbeDaemon(ctx, sock, state, "")
 	checks := []doctorCheck{
-		checkDoctorVersion("version.server", "hbots server", serverSt.State, serverSt.Version, serverErr, doctorServerRestartHint(home, opts.home)),
-		checkDoctorVersion("version.daemon", "hbots client daemon", daemonSt.State, daemonSt.Version, daemonErr, doctorDaemonRestartHint(sock, state, opts)),
+		checkDoctorVersion("version.server", "hbots server", serverSt.State, serverSt.Version, serverErr, serverRestartHint()),
+		checkDoctorVersion("version.daemon", "hbots client daemon", daemonSt.State, daemonSt.Version, daemonErr, daemonRestartHint()),
 		checkDoctorService("service.server", "hbots server", serverSt.State, serverErr),
 		checkDoctorService("service.daemon", "hbots client daemon", daemonSt.State, daemonErr),
 	}
 	checks = append(checks, checkDoctorPerms(cfgPath, home, sock, state)...)
-	checks = append(checks, checkDoctorLocalHealth(ctx, serverSt, serverErr), checkDoctorRemoteHealth(ctx, cfgPath), checkDoctorPATH())
+	checks = append(checks, checkDoctorClientConfig(cfgPath), checkDoctorLocalHealth(ctx, serverSt, serverErr), checkDoctorRemoteHealth(ctx, cfgPath), checkDoctorPATH())
 	if doctorGOOS == "darwin" && serverErr == nil && (serverSt.State == "running" || serverSt.State == "starting") && !doctorLoopbackAddr(serverSt.Addr) {
 		checks = append(checks, doctorCheck{ID: "hint.macos_firewall", Status: "warn", Summary: "macOS 应用防火墙可能拦截非本机访问", Hint: "若其他机器访问超时，请在系统设置中允许 hbots 传入连接"})
 	}
@@ -169,13 +174,15 @@ func checkDoctorPerms(cfgPath, home, sock, state string) []doctorCheck {
 	if doctorGOOS == "windows" {
 		return []doctorCheck{{ID: "perm.posix", Status: "skip", Summary: "Windows 跳过 POSIX 权限位检查"}}
 	}
-	out := []doctorCheck{
-		checkDoctorMode("perm.client_dir", filepath.Dir(cfgPath), true),
-		checkDoctorMode("perm.client_config", cfgPath, false),
+	out := []doctorCheck{checkDoctorMode("perm.client_config", cfgPath, false)}
+	if dir := filepath.Dir(cfgPath); filepath.Base(dir) == ".hbots" {
+		out = append([]doctorCheck{checkDoctorMode("perm.client_dir", dir, true)}, out...)
+	}
+	out = append(out,
 		checkDoctorMode("perm.server_home", home, true),
 		checkDoctorMode("perm.server_config", host.ConfigPath(home, ""), false),
 		checkDoctorMode("perm.server_keys", filepath.Join(home, "keys"), true),
-	}
+	)
 	if entries, err := os.ReadDir(filepath.Join(home, "keys")); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() {
@@ -223,47 +230,99 @@ func checkDoctorLocalHealth(ctx context.Context, st host.Status, probeErr error)
 	return probeDoctorHealth(ctx, "health.local", "http://"+control.DialAddr(st.Addr))
 }
 
+func checkDoctorClientConfig(cfgPath string) doctorCheck {
+	_, err := loadDoctorClientConfig(cfgPath)
+	if err == nil {
+		return doctorCheck{ID: "config.client", Status: "pass", Summary: "客户端配置可读取：" + cfgPath}
+	}
+	if os.IsNotExist(err) {
+		return doctorCheck{ID: "config.client", Status: "warn", Summary: "客户端配置不存在：" + cfgPath}
+	}
+	return doctorCheck{ID: "config.client", Status: "fail", Summary: "客户端配置无法读取或解析：" + cfgPath, Detail: err.Error()}
+}
+
+func loadDoctorClientConfig(cfgPath string) (config.Config, error) {
+	if doctorGOOS != "windows" {
+		return config.Load(cfgPath)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return config.Config{}, err
+	}
+	var cfg config.Config
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return config.Config{}, err
+	}
+	return cfg, nil
+}
+
 func checkDoctorRemoteHealth(ctx context.Context, cfgPath string) doctorCheck {
-	urls := doctorConfiguredURLs(cfgPath)
-	if len(urls) == 0 {
+	gatewayURL, opsURL := doctorResolvedRemoteURLs(cfgPath)
+	if gatewayURL == "" && opsURL == "" {
 		return doctorCheck{ID: "health.remote", Status: "skip", Summary: "未配置远端 server，跳过 /healthz"}
 	}
-	var fails []string
-	for _, raw := range urls {
-		c := probeDoctorHealth(ctx, "health.remote", raw)
+	var fails, oks []string
+	if gatewayURL != "" {
+		c := probeDoctorHealth(ctx, "health.remote", gatewayURL)
 		if c.Status == "fail" {
 			fails = append(fails, c.Summary)
+		} else {
+			oks = append(oks, gatewayURL+" /healthz")
+		}
+	}
+	if opsURL != "" && opsURL != gatewayURL {
+		c := probeDoctorOps(ctx, opsURL)
+		if c.Status == "fail" {
+			fails = append(fails, c.Summary)
+		} else {
+			oks = append(oks, opsURL+" ops")
 		}
 	}
 	if len(fails) > 0 {
 		return doctorCheck{ID: "health.remote", Status: "fail", Summary: strings.Join(fails, "；")}
 	}
-	return doctorCheck{ID: "health.remote", Status: "pass", Summary: "已配置远端 /healthz 可达（" + strings.Join(urls, ", ") + "）"}
+	if len(oks) == 0 {
+		return doctorCheck{ID: "health.remote", Status: "skip", Summary: "未配置远端 server，跳过 /healthz"}
+	}
+	return doctorCheck{ID: "health.remote", Status: "pass", Summary: "已配置远端可达（" + strings.Join(oks, ", ") + "）"}
 }
 
-func doctorConfiguredURLs(cfgPath string) []string {
-	raw, err := os.ReadFile(cfgPath)
+func doctorResolvedRemoteURLs(cfgPath string) (gatewayURL, opsURL string) {
+	cfg, err := loadDoctorClientConfig(cfgPath)
 	if err != nil {
-		return nil
+		cfg = config.Config{}
 	}
-	var cfg struct {
-		GatewayURL string `yaml:"gateway_url"`
-		OpsURL     string `yaml:"ops_url"`
+	gatewayURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL"), cfg.GatewayURL), "/")
+	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL), "/")
+	if doctorLoopbackURL(gatewayURL) {
+		gatewayURL = ""
 	}
-	if yaml.Unmarshal(raw, &cfg) != nil {
-		return nil
+	if doctorLoopbackURL(opsURL) {
+		opsURL = ""
 	}
-	seen := map[string]bool{}
-	var out []string
-	for _, v := range []string{cfg.GatewayURL, cfg.OpsURL} {
-		u := strings.TrimRight(strings.TrimSpace(v), "/")
-		if u == "" || seen[u] || doctorLoopbackURL(u) {
-			continue
+	return gatewayURL, opsURL
+}
+
+func firstNonEmptyDoctor(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
 		}
-		seen[u] = true
-		out = append(out, u)
 	}
-	return out
+	return ""
+}
+
+func probeDoctorOps(ctx context.Context, base string) doctorCheck {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/v1/ops/status", nil)
+	if err != nil {
+		return doctorCheck{ID: "health.remote", Status: "fail", Summary: "无法构造 ops 探测请求：" + base, Detail: err.Error()}
+	}
+	resp, err := doctorHTTPClient.Do(req)
+	if err != nil {
+		return doctorCheck{ID: "health.remote", Status: "fail", Summary: base + " ops 不可达", Detail: err.Error()}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	return doctorCheck{ID: "health.remote", Status: "pass", Summary: base + " ops 可达"}
 }
 
 func probeDoctorHealth(ctx context.Context, id, base string) doctorCheck {
@@ -321,20 +380,6 @@ func doctorLoopbackURL(raw string) bool {
 		return false
 	}
 	return doctorLoopbackAddr(u.Host)
-}
-
-func doctorServerRestartHint(home, explicit string) string {
-	if strings.TrimSpace(explicit) != "" {
-		return "hbots server stop --home " + home + " && hbots server start --home " + home
-	}
-	return "hbots server stop && hbots server start"
-}
-
-func doctorDaemonRestartHint(sock, state string, opts doctorOpts) string {
-	if strings.TrimSpace(opts.socket) != "" || strings.TrimSpace(opts.state) != "" {
-		return fmt.Sprintf("hbots client daemon stop --socket %s && hbots client daemon start --socket %s --state-file %s", sock, sock, state)
-	}
-	return "hbots client daemon stop && hbots client daemon start"
 }
 
 func printDoctor(out io.Writer, report doctorReport) error {

@@ -304,7 +304,8 @@ func TestDoctorRemoteHealthzSuccessFailureAndUnconfigured(t *testing.T) {
 		t.Fatalf("remote healthz ok: %v\n%s", err, out)
 	}
 
-	if err := os.WriteFile(env.config, []byte("ops_url: http://203.0.113.1:9\n"), 0o600); err != nil {
+	doctorHTTPClient = origClient
+	if err := os.WriteFile(env.config, []byte("gateway_url: http://203.0.113.1:9\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err = execute(t, env.args()...)
@@ -349,5 +350,108 @@ func TestDoctorJSONOutput(t *testing.T) {
 	}
 	if !foundFail {
 		t.Fatalf("json report missing fail check: %+v", report)
+	}
+}
+
+func TestDoctorCustomConfigParentPermNotRequired(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	if err := os.Chmod(filepath.Dir(env.config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := execute(t, env.args()...)
+	if err != nil {
+		t.Fatalf("custom --config parent 0755 should pass: %v\n%s", err, out)
+	}
+}
+
+func TestDoctorInvalidConfigFails(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	if err := os.WriteFile(env.config, []byte("gateway_url: [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := execute(t, env.args()...)
+	if err == nil {
+		t.Fatalf("invalid config should fail:\n%s", out)
+	}
+	mustExitCode(t, err, ExitError)
+	if !strings.Contains(out, "无法读取或解析") {
+		t.Fatalf("invalid config output:\n%s", out)
+	}
+}
+
+func TestDoctorEnvURLOverride(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	t.Setenv("HBOTS_URL", "http://hbots.example.test")
+	origClient := doctorHTTPClient
+	doctorHTTPClient = &http.Client{Transport: doctorRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "hbots.example.test" && r.URL.Path == "/healthz" {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`)), Header: make(http.Header), Request: r}, nil
+		}
+		return nil, fmt.Errorf("unexpected %s", r.URL)
+	})}
+	t.Cleanup(func() { doctorHTTPClient = origClient })
+	out, err := execute(t, env.args()...)
+	if err != nil {
+		t.Fatalf("env remote healthz: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "hbots.example.test") {
+		t.Fatalf("expected env URL to be checked:\n%s", out)
+	}
+}
+
+func TestDoctorIsolatedOpsURLDoesNotRequireHealthz(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	if err := os.WriteFile(env.config, []byte("gateway_url: http://gw.example.test\nops_url: http://ops.example.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origClient := doctorHTTPClient
+	doctorHTTPClient = &http.Client{Transport: doctorRoundTrip(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "gw.example.test" && r.URL.Path == "/healthz":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`)), Header: make(http.Header), Request: r}, nil
+		case r.URL.Host == "ops.example.test" && r.URL.Path == "/v1/ops/status":
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(`{"error":"unauthorized"}`)), Header: make(http.Header), Request: r}, nil
+		case r.URL.Host == "ops.example.test" && r.URL.Path == "/healthz":
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("missing")), Header: make(http.Header), Request: r}, nil
+		default:
+			return nil, fmt.Errorf("unexpected %s", r.URL)
+		}
+	})}
+	t.Cleanup(func() { doctorHTTPClient = origClient })
+	out, err := execute(t, env.args()...)
+	if err != nil {
+		t.Fatalf("isolated ops should not require /healthz: %v\n%s", err, out)
+	}
+}
+
+func TestDoctorRestartHintUsesSupervisedService(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	stubDoctorPATH(t)
+	stubDoctorProbes(t,
+		host.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
+		nil,
+		daemon.ServiceStatus{State: "stopped"},
+		nil,
+	)
+	orig := updateServerServiceState
+	updateServerServiceState = func(string) (string, error) { return "running", nil }
+	t.Cleanup(func() { updateServerServiceState = orig })
+	out, err := execute(t, "doctor", "--config", env.config, "--socket", env.socket, "--state-file", env.state)
+	if err == nil {
+		t.Fatalf("expected version mismatch:\n%s", out)
+	}
+	if !strings.Contains(out, "hbots server service stop") {
+		t.Fatalf("supervised server should hint service restart:\n%s", out)
 	}
 }
