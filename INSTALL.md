@@ -93,9 +93,10 @@ Windows 上同样执行 `make build`（需要可用的 `make`，如 Git Bash 或
 
 ```bash
 hbots version
+hbots doctor
 ```
 
-能输出版本号即安装成功。若提示找不到命令，见文末「六、常见问题与环境变量」。
+能输出版本号即安装成功。`hbots doctor` 只读检查版本、权限、本机服务与连通性，不会改配置或重启进程。若提示找不到命令，见文末「六、常见问题与环境变量」。
 
 ## 三、基础冷启动（无外部依赖）
 
@@ -330,12 +331,21 @@ hbots server service stop && hbots server service start
 # 2. 重启客户端通知守护进程
 hbots client daemon stop && hbots client daemon start
 
-# 3. 核对当前版本
+# 3. 核对当前版本与后台进程是否已切到新二进制
 hbots version
+hbots doctor
 ```
 
 > [!NOTE]
 > macOS 替换未签名二进制后，若开启了应用防火墙，跨机访问时可能需要再次允许传入连接（排查见文末「六、常见问题与环境变量」）。
+
+升级或日常排查时，可运行只读命令 `hbots doctor`：核对当前 CLI 与后台 `server` / `daemon` 版本、`~/.hbots/` 权限、本机服务与已配置远端 `/healthz`，以及 PATH 中的 `hbots` 是否指向当前二进制。它不会修改配置或自动重启进程。全部通过或仅有提示项时退出码为 0；存在失败项时退出码非 0。`--json` 输出结构化结果。
+
+```bash
+hbots doctor
+hbots doctor --json
+hbots doctor --home /path --config /path/config.yaml --socket /path/daemon.sock --state-file /path/daemon-state.json
+```
 
 ### 2. 系统服务与开机自启
 
@@ -415,7 +425,8 @@ hbots ops notify webhook delete <webhook_id>
 | 现象 | 排查 |
 | --- | --- |
 | `hbots: command not found` / 无法识别 | 安装目录不在 PATH。macOS / Linux 默认为 `$HOME/.local/bin`，可执行 `export PATH="$HOME/.local/bin:$PATH"` 并写入 shell 配置；Windows 默认为 `%LOCALAPPDATA%\hbots\bin`，加入用户 PATH 后重开终端 |
-| 配置文件权限报错 | 共享配置目录 `~/.hbots/` 必须为 `0700`，`config.yaml` 必须为 `0600`：`chmod 700 ~/.hbots && chmod 600 ~/.hbots/config.yaml`。Windows 已跳过 POSIX 权限位校验 |
+| 配置文件权限报错 | 共享配置目录 `~/.hbots/` 必须为 `0700`，`config.yaml` 必须为 `0600`：`chmod 700 ~/.hbots && chmod 600 ~/.hbots/config.yaml`。Windows 已跳过 POSIX 权限位校验。也可用 `hbots doctor` 一次性核对 |
+| 升级后行为仍像旧版本 | 磁盘二进制已替换，但 `hbots server` / `hbots client daemon` 仍是旧进程。运行 `hbots doctor`，按提示重启后再核对 |
 | 启动失败，端口被占用 | 默认监听 `127.0.0.1:8080`。修改服务端 `config.yaml` 的 `server.http.addr`，并用 `--url` / `--ops-url` 或 `HBOTS_URL` / `HBOTS_OPS_URL` 指向新地址 |
 | 配对码无效或已过期 | 配对码一次性且 10 分钟过期，重新执行 `hbots server pair`。提示已存在活跃管理员时，改用 `--recover` |
 | `缺少管理员 Token` | 先完成 `hbots ops pair`，或通过 `--ops-token` / `HBOTS_OPS_TOKEN` 指定 |

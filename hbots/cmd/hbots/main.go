@@ -53,6 +53,7 @@ func newRootCmd() *cobra.Command {
 		newClientCmd(),
 		newVersionCmd(),
 		newUpdateCmd(),
+		newDoctorCmd(),
 	)
 
 	return root

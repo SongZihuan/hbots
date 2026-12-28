@@ -117,6 +117,16 @@ type ServiceStatus struct {
 	StatePath  string    `json:"state_path,omitempty"`
 	ServerURL  string    `json:"server_url,omitempty"`
 	Interval   string    `json:"interval,omitempty"`
+	Version    string    `json:"version,omitempty"`
+}
+
+var daemonVersion = "0.0.0-dev"
+
+// SetVersion sets the build version reported by the daemon control /status payload.
+func SetVersion(v string) {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		daemonVersion = trimmed
+	}
 }
 
 type TestRequest struct {
@@ -369,6 +379,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 				LastPollAt: lastPollAt, Cursor: cursor, LastError: lastErr,
 				SocketPath: opts.SocketPath, StatePath: opts.StatePath,
 				ServerURL: currentServerURL, Interval: opts.Interval.String(),
+				Version: daemonVersion,
 			}
 		},
 		OnShutdown: func(shutdownCtx context.Context) error {

@@ -32,6 +32,7 @@ type Status struct {
 	Home      string    `json:"home"`
 	Addr      string    `json:"addr,omitempty"`
 	OpsAddr   string    `json:"ops_addr,omitempty"`
+	Version   string    `json:"version,omitempty"`
 }
 
 // ConfigView is the non-sensitive resolved server configuration.
@@ -206,7 +207,7 @@ func Run(ctx context.Context, home, configPath string) error {
 	ipc, err := localipc.Listen(localipc.Options{SocketPath: SocketPath(home), Handler: controlMux, StatusFunc: func() any {
 		mu.Lock()
 		defer mu.Unlock()
-		return Status{OK: state == "running", State: state, PID: os.Getpid(), StartedAt: startedAt, Home: home, Addr: addr, OpsAddr: opsAddr}
+		return Status{OK: state == "running", State: state, PID: os.Getpid(), StartedAt: startedAt, Home: home, Addr: addr, OpsAddr: opsAddr, Version: gateway.Version}
 	}, OnShutdown: func(context.Context) error {
 		cancel()
 		<-appDone

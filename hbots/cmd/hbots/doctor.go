@@ -1,0 +1,358 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
+	"github.com/SongZihuan/hbots/hbots/internal/server/control"
+	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+)
+
+const doctorHealthTimeout = 3 * time.Second
+
+var (
+	doctorGOOS        = runtime.GOOS
+	doctorProbeServer = host.Probe
+	doctorProbeDaemon = daemon.Probe
+	doctorHTTPClient  = &http.Client{Timeout: doctorHealthTimeout}
+	doctorLookPath    = exec.LookPath
+	doctorExecutable  = os.Executable
+)
+
+type doctorCheck struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Summary string `json:"summary"`
+	Detail  string `json:"detail,omitempty"`
+	Hint    string `json:"hint,omitempty"`
+}
+
+type doctorReport struct {
+	OK         bool          `json:"ok"`
+	CLIVersion string        `json:"cli_version"`
+	Checks     []doctorCheck `json:"checks"`
+	Pass       int           `json:"pass"`
+	Warn       int           `json:"warn"`
+	Fail       int           `json:"fail"`
+	Skip       int           `json:"skip"`
+}
+
+type doctorOpts struct {
+	jsonOut                     bool
+	home, config, socket, state string
+}
+
+func newDoctorCmd() *cobra.Command {
+	opts := doctorOpts{}
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "只读诊断本机 hbots 环境与进程",
+		Long:  "只读检查版本一致性、配置与权限、本机服务与 /healthz 连通性，以及 PATH 中的 hbots。不会修改配置，也不会重启进程。\n\n结果分为 pass / warn / fail / skip。全部通过或仅有提示项（warn/skip）时退出码为 0；存在失败项（权限过宽、版本不一致、探测报错、已配置远端不可达等）时退出码非 0。\n\n可用 --home / --config / --socket / --state-file 覆盖探测路径，--json 输出结构化结果。",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runDoctor(cmd.Context(), cmd.OutOrStdout(), opts)
+		},
+	}
+	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "以 JSON 输出结构化诊断结果")
+	cmd.Flags().StringVar(&opts.home, "home", "", "server 数据目录（默认 ~/.hbots/server）")
+	cmd.Flags().StringVar(&opts.config, "config", "", "共享客户端配置路径（默认 ~/.hbots/config.yaml）")
+	cmd.Flags().StringVar(&opts.socket, "socket", "", "daemon 控制 Socket 路径（默认 ~/.hbots/daemon.sock）")
+	cmd.Flags().StringVar(&opts.state, "state-file", "", "daemon 游标状态文件路径（默认 ~/.hbots/daemon-state.json）")
+	return cmd
+}
+
+func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	report := collectDoctor(ctx, opts)
+	if opts.jsonOut {
+		raw, err := json.Marshal(report)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(out, string(raw)); err != nil {
+			return err
+		}
+	} else if err := printDoctor(out, report); err != nil {
+		return err
+	}
+	if report.Fail > 0 {
+		return &cliError{code: ExitError, errCode: "doctor_failed", msg: fmt.Sprintf("诊断发现 %d 项失败", report.Fail), silent: true}
+	}
+	return nil
+}
+
+func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
+	home, _ := host.ResolveHome(opts.home)
+	cfgPath, _ := config.ResolvePath(opts.config)
+	sock, state := strings.TrimSpace(opts.socket), strings.TrimSpace(opts.state)
+	if sock == "" {
+		sock, _ = daemon.DefaultSocketPath()
+	}
+	if state == "" {
+		state, _ = daemon.DefaultStatePath()
+	}
+	serverSt, serverErr := doctorProbeServer(ctx, home)
+	daemonSt, daemonErr := doctorProbeDaemon(ctx, sock, state, "")
+	checks := []doctorCheck{
+		checkDoctorVersion("version.server", "hbots server", serverSt.State, serverSt.Version, serverErr, doctorServerRestartHint(home, opts.home)),
+		checkDoctorVersion("version.daemon", "hbots client daemon", daemonSt.State, daemonSt.Version, daemonErr, doctorDaemonRestartHint(sock, state, opts)),
+		checkDoctorService("service.server", "hbots server", serverSt.State, serverErr),
+		checkDoctorService("service.daemon", "hbots client daemon", daemonSt.State, daemonErr),
+	}
+	checks = append(checks, checkDoctorPerms(cfgPath, home, sock, state)...)
+	checks = append(checks, checkDoctorLocalHealth(ctx, serverSt, serverErr), checkDoctorRemoteHealth(ctx, cfgPath), checkDoctorPATH())
+	if doctorGOOS == "darwin" && serverErr == nil && (serverSt.State == "running" || serverSt.State == "starting") && !doctorLoopbackAddr(serverSt.Addr) {
+		checks = append(checks, doctorCheck{ID: "hint.macos_firewall", Status: "warn", Summary: "macOS 应用防火墙可能拦截非本机访问", Hint: "若其他机器访问超时，请在系统设置中允许 hbots 传入连接"})
+	}
+	rep := doctorReport{CLIVersion: version, Checks: checks, OK: true}
+	for _, c := range checks {
+		switch c.Status {
+		case "pass":
+			rep.Pass++
+		case "warn":
+			rep.Warn++
+		case "fail":
+			rep.Fail++
+			rep.OK = false
+		default:
+			rep.Skip++
+		}
+	}
+	return rep
+}
+
+func checkDoctorVersion(id, name, state, running string, probeErr error, hint string) doctorCheck {
+	if probeErr != nil {
+		return doctorCheck{ID: id, Status: "fail", Summary: name + " 版本探测失败（未视为未运行）", Detail: probeErr.Error()}
+	}
+	if state != "running" && state != "starting" {
+		return doctorCheck{ID: id, Status: "warn", Summary: name + " 未运行，跳过版本对比"}
+	}
+	if strings.TrimSpace(running) == "" {
+		return doctorCheck{ID: id, Status: "fail", Summary: name + " 正在运行但未报告版本，可能仍是旧进程", Hint: hint}
+	}
+	if updateVersionsEqual(running, version) {
+		return doctorCheck{ID: id, Status: "pass", Summary: name + " 版本一致（" + version + "）"}
+	}
+	return doctorCheck{ID: id, Status: "fail", Summary: fmt.Sprintf("%s 运行版本 %s 与当前 CLI %s 不一致（磁盘已升级但后台仍是旧进程）", name, running, version), Hint: hint}
+}
+
+func checkDoctorService(id, name, state string, probeErr error) doctorCheck {
+	if probeErr != nil {
+		return doctorCheck{ID: id, Status: "fail", Summary: name + " 状态探测失败（未视为未运行）", Detail: probeErr.Error()}
+	}
+	if state == "running" || state == "starting" {
+		return doctorCheck{ID: id, Status: "pass", Summary: name + " 状态 " + state}
+	}
+	return doctorCheck{ID: id, Status: "warn", Summary: name + " 未运行"}
+}
+
+func checkDoctorPerms(cfgPath, home, sock, state string) []doctorCheck {
+	if doctorGOOS == "windows" {
+		return []doctorCheck{{ID: "perm.posix", Status: "skip", Summary: "Windows 跳过 POSIX 权限位检查"}}
+	}
+	out := []doctorCheck{
+		checkDoctorMode("perm.client_dir", filepath.Dir(cfgPath), true),
+		checkDoctorMode("perm.client_config", cfgPath, false),
+		checkDoctorMode("perm.server_home", home, true),
+		checkDoctorMode("perm.server_config", host.ConfigPath(home, ""), false),
+		checkDoctorMode("perm.server_keys", filepath.Join(home, "keys"), true),
+	}
+	if entries, err := os.ReadDir(filepath.Join(home, "keys")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				out = append(out, checkDoctorMode("perm.server_key."+e.Name(), filepath.Join(home, "keys", e.Name()), false))
+			}
+		}
+	}
+	if _, err := os.Stat(state); err == nil {
+		out = append(out, checkDoctorMode("perm.daemon_state", state, false))
+	}
+	if _, err := os.Stat(sock); err == nil {
+		out = append(out, checkDoctorMode("perm.daemon_socket", sock, false))
+	}
+	return out
+}
+
+func checkDoctorMode(id, path string, dir bool) doctorCheck {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return doctorCheck{ID: id, Status: "warn", Summary: "路径不存在：" + path}
+		}
+		return doctorCheck{ID: id, Status: "fail", Summary: "无法读取权限：" + path, Detail: err.Error()}
+	}
+	want := "0600"
+	if dir {
+		want = "0700"
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return doctorCheck{ID: id, Status: "fail", Summary: fmt.Sprintf("%s 权限过宽（当前 %04o，要求 %s，不得开放 group/other）", path, info.Mode().Perm(), want), Hint: "chmod " + want + " " + path}
+	}
+	return doctorCheck{ID: id, Status: "pass", Summary: path + " 权限合规"}
+}
+
+func checkDoctorLocalHealth(ctx context.Context, st host.Status, probeErr error) doctorCheck {
+	if probeErr != nil {
+		return doctorCheck{ID: "health.local", Status: "fail", Summary: "本地 /healthz 跳过：server 探测失败（未视为未运行）", Detail: probeErr.Error()}
+	}
+	if st.State != "running" && st.State != "starting" {
+		return doctorCheck{ID: "health.local", Status: "skip", Summary: "本地 server 未运行，跳过 /healthz"}
+	}
+	if strings.TrimSpace(st.Addr) == "" {
+		return doctorCheck{ID: "health.local", Status: "fail", Summary: "本地 server 在运行但未报告监听地址"}
+	}
+	return probeDoctorHealth(ctx, "health.local", "http://"+control.DialAddr(st.Addr))
+}
+
+func checkDoctorRemoteHealth(ctx context.Context, cfgPath string) doctorCheck {
+	urls := doctorConfiguredURLs(cfgPath)
+	if len(urls) == 0 {
+		return doctorCheck{ID: "health.remote", Status: "skip", Summary: "未配置远端 server，跳过 /healthz"}
+	}
+	var fails []string
+	for _, raw := range urls {
+		c := probeDoctorHealth(ctx, "health.remote", raw)
+		if c.Status == "fail" {
+			fails = append(fails, c.Summary)
+		}
+	}
+	if len(fails) > 0 {
+		return doctorCheck{ID: "health.remote", Status: "fail", Summary: strings.Join(fails, "；")}
+	}
+	return doctorCheck{ID: "health.remote", Status: "pass", Summary: "已配置远端 /healthz 可达（" + strings.Join(urls, ", ") + "）"}
+}
+
+func doctorConfiguredURLs(cfgPath string) []string {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		GatewayURL string `yaml:"gateway_url"`
+		OpsURL     string `yaml:"ops_url"`
+	}
+	if yaml.Unmarshal(raw, &cfg) != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range []string{cfg.GatewayURL, cfg.OpsURL} {
+		u := strings.TrimRight(strings.TrimSpace(v), "/")
+		if u == "" || seen[u] || doctorLoopbackURL(u) {
+			continue
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	return out
+}
+
+func probeDoctorHealth(ctx context.Context, id, base string) doctorCheck {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/healthz", nil)
+	if err != nil {
+		return doctorCheck{ID: id, Status: "fail", Summary: "无法构造 /healthz 请求：" + base, Detail: err.Error()}
+	}
+	resp, err := doctorHTTPClient.Do(req)
+	if err != nil {
+		return doctorCheck{ID: id, Status: "fail", Summary: base + " /healthz 不可达", Detail: err.Error()}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return doctorCheck{ID: id, Status: "fail", Summary: fmt.Sprintf("%s /healthz 返回 HTTP %d", base, resp.StatusCode)}
+	}
+	return doctorCheck{ID: id, Status: "pass", Summary: base + " /healthz 可达"}
+}
+
+func checkDoctorPATH() doctorCheck {
+	self, err := doctorExecutable()
+	if err != nil {
+		return doctorCheck{ID: "path.hbots", Status: "warn", Summary: "无法定位当前 hbots 二进制", Detail: err.Error()}
+	}
+	if resolved, e := filepath.EvalSymlinks(self); e == nil {
+		self = resolved
+	}
+	found, err := doctorLookPath("hbots")
+	if err != nil {
+		return doctorCheck{ID: "path.hbots", Status: "warn", Summary: "PATH 中未找到 hbots", Hint: "将安装目录加入 PATH 后重开终端；macOS/Linux 默认 ~/.local/bin"}
+	}
+	if resolved, e := filepath.EvalSymlinks(found); e == nil {
+		found = resolved
+	}
+	if filepath.Clean(found) != filepath.Clean(self) {
+		return doctorCheck{ID: "path.hbots", Status: "warn", Summary: "PATH 中的 hbots 与当前二进制不一致", Detail: "PATH=" + found + " current=" + self, Hint: "确认 which hbots 指向当前安装；避免混用旧副本"}
+	}
+	return doctorCheck{ID: "path.hbots", Status: "pass", Summary: "PATH 中的 hbots 与当前二进制一致"}
+}
+
+func doctorLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+func doctorLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return doctorLoopbackAddr(u.Host)
+}
+
+func doctorServerRestartHint(home, explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return "hbots server stop --home " + home + " && hbots server start --home " + home
+	}
+	return "hbots server stop && hbots server start"
+}
+
+func doctorDaemonRestartHint(sock, state string, opts doctorOpts) string {
+	if strings.TrimSpace(opts.socket) != "" || strings.TrimSpace(opts.state) != "" {
+		return fmt.Sprintf("hbots client daemon stop --socket %s && hbots client daemon start --socket %s --state-file %s", sock, sock, state)
+	}
+	return "hbots client daemon stop && hbots client daemon start"
+}
+
+func printDoctor(out io.Writer, report doctorReport) error {
+	for _, c := range report.Checks {
+		if _, err := fmt.Fprintf(out, "[%s] %s\n", strings.ToUpper(c.Status), c.Summary); err != nil {
+			return err
+		}
+		if c.Detail != "" {
+			if _, err := fmt.Fprintf(out, "  %s\n", c.Detail); err != nil {
+				return err
+			}
+		}
+		if c.Hint != "" {
+			if _, err := fmt.Fprintf(out, "  建议：%s\n", c.Hint); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := fmt.Fprintf(out, "汇总：pass=%d warn=%d fail=%d skip=%d\n", report.Pass, report.Warn, report.Fail, report.Skip)
+	return err
+}
