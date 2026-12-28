@@ -57,6 +57,7 @@ func TestHelp(t *testing.T) {
 		"ops", "远程运维与管理服务端",
 		"client", "普通用户执行面客户端命令行",
 		"version", "查看 hbots 版本",
+		"update", "从 GitHub Releases 检查并升级 hbots 二进制",
 		"help",
 	} {
 		if !strings.Contains(out, want) {
@@ -71,6 +72,7 @@ func TestHelp(t *testing.T) {
 		"help":       true,
 		"ops":        true,
 		"server":     true,
+		"update":     true,
 		"version":    true,
 	}
 	gotSet := make(map[string]bool, len(gotCmds))

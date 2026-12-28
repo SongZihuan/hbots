@@ -2,12 +2,13 @@
 
 **面向人与 AI 协同的命令行与审批工作台。**
 
-HBots 是仓库对外唯一二进制（`hbots`），作为装配层把平级业务子系统接入嵌入式库 [BotGate](../botgate/README.md)，对外提供 4 个顶层命令：
+HBots 是仓库对外唯一二进制（`hbots`），作为装配层把平级业务子系统接入嵌入式库 [BotGate](../botgate/README.md)，对外提供 5 个顶层命令：
 
 - `hbots server`：管理装配层服务端生命周期、配置校验、一次性配对码与系统服务托管
 - `hbots ops`：通过 Ops HTTP 接口远程配对管理员并管理用户、密钥与流水线
 - `hbots client`：普通用户执行面客户端命令行（登录、健康检查、查询/命令调用与后台通知守护进程）
 - `hbots version`：查看 `hbots` 版本
+- `hbots update`：从 GitHub Releases 检查并升级当前二进制（`--check` / `--version` / `--rc` / `--restart`）
 
 ## 共享客户端配置（`~/.hbots/`）
 
