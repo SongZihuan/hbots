@@ -32,9 +32,8 @@ func (s *Service) Run(ctx context.Context) error {
 				if strings.HasPrefix(messageTarget(item.To), "role:") {
 					deliverItem.UserID = ""
 				}
-				body, _ := json.Marshal(deliverItem)
 				for _, hook := range s.hooks {
-					if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), item); err != nil {
+					if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), deliverItem); err != nil {
 						s.fail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
 					}
 				}
