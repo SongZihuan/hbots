@@ -23,6 +23,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
 	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
 	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
@@ -2496,6 +2497,9 @@ func waitAdminInboxMessage(t *testing.T, wb *tui.HTTPWorkbenchClient, wantKind s
 		if err == nil {
 			for _, item := range items {
 				if item.Kind == wantKind && intOf(item.Payload["pr_number"]) == wantPR {
+					if wantKind == "pr.triage.approval_required" {
+						assertApprovalActions(t, item)
+					}
 					return
 				}
 			}
@@ -2503,6 +2507,31 @@ func waitAdminInboxMessage(t *testing.T, wb *tui.HTTPWorkbenchClient, wantKind s
 		time.Sleep(40 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for admin inbox kind=%q pr=%d", wantKind, wantPR)
+}
+
+func assertApprovalActions(t *testing.T, item daemon.InboxItem) {
+	t.Helper()
+	ticketID, _ := item.Payload["ticket_id"].(string)
+	if ticketID == "" {
+		t.Fatalf("approval_required payload missing ticket_id: %#v", item.Payload)
+	}
+	if len(item.Actions) != 2 {
+		t.Fatalf("approval_required actions = %#v, want 通过/拒绝", item.Actions)
+	}
+	want := []daemon.InboxAction{
+		{Label: "通过", Pipeline: "ticket.approve", Params: map[string]any{"id": ticketID}},
+		{Label: "拒绝", Pipeline: "ticket.reject", Params: map[string]any{"id": ticketID}},
+	}
+	for i, action := range want {
+		got := item.Actions[i]
+		if got.Label != action.Label || got.Pipeline != action.Pipeline {
+			t.Fatalf("approval_required actions[%d] = %#v, want %#v", i, got, action)
+		}
+		id, _ := got.Params["id"].(string)
+		if id != ticketID {
+			t.Fatalf("approval_required actions[%d] ticket id = %q, want %q", i, id, ticketID)
+		}
+	}
 }
 
 func runTeaCmds(t *testing.T, model tui.WorkbenchModel, cmd tea.Cmd) tui.WorkbenchModel {

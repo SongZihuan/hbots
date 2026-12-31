@@ -83,6 +83,23 @@ func TestFilesMatchDiskAndExcludeConfig(t *testing.T) {
 	}
 }
 
+func TestApprovalRequiredCarriesTicketActions(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("github-pr-triage", "pipelines", "github.pr.approval_merge.star"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	for _, want := range []string{
+		`kind = "pr.triage.approval_required"`,
+		`{"label": "通过", "pipeline": "ticket.approve", "params": {"id": ticket_id}}`,
+		`{"label": "拒绝", "pipeline": "ticket.reject", "params": {"id": ticket_id}}`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("approval_merge.star missing %s", want)
+		}
+	}
+}
+
 func TestExportFailClosedAndForce(t *testing.T) {
 	tpl, err := Get("github-pr-triage")
 	if err != nil {

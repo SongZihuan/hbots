@@ -16,6 +16,9 @@ type Service = service.Service
 // ListQuery filters inbox list queries.
 type ListQuery = service.ListQuery
 
+// Action is a generic executable button stored with a notification message.
+type Action = service.Action
+
 // Config configures the notification and inbox service.
 type Config = service.Config
 
@@ -54,6 +57,10 @@ type providerAdapter struct{ svc *service.Service }
 
 func (a providerAdapter) Notify(ctx context.Context, to, kind string, payload map[string]any) error {
 	return a.svc.Notify(ctx, to, kind, payload)
+}
+
+func (a providerAdapter) Send(ctx context.Context, to, kind string, payload map[string]any, actions any) error {
+	return a.svc.Send(ctx, service.Message{To: to, Kind: kind, Payload: payload, Actions: actions})
 }
 
 func (a providerAdapter) Run(ctx context.Context) error {

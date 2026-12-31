@@ -27,7 +27,7 @@ templates/github-pr-triage/
 
 1. **Checks 失败或存在未解决审查讨论**：通过 GitHub GraphQL `reviewThreads` 与分页 Reviews/Check-Runs 收集全部失败项与未解决讨论（含 `CHANGES_REQUESTED` 审查意见），向提交方投递 `pr.triage.returned` 回执成功后再注销轮询任务。
 2. **全绿 + 低风险小改动**（总变更行数 `<= max_auto_merge_lines` 且未命中 `sensitive_paths`）：携带 `head_sha` 乐观锁直接调用 GitHub Merge API，投递 `pr.triage.merged`（`auto_merged: true`）回执后再注销轮询任务。
-3. **全绿 + 高风险大改动或触及敏感路径**：进入异步持久化流水线 `github.pr.approval_merge`（触发成功后再注销轮询任务），创建带结构化快照的 `ticket` 并通知 `role:admin`；人类管理员在 TUI/客户端审批后触发 `ticket.decided`：
+3. **全绿 + 高风险大改动或触及敏感路径**：进入异步持久化流水线 `github.pr.approval_merge`（触发成功后再注销轮询任务），创建带结构化快照的 `ticket` 并通知 `role:admin`。审批消息 `pr.triage.approval_required` 携带通用 `actions`：「通过」调用 `ticket.approve`，「拒绝」调用 `ticket.reject`，参数均为对应工单号。人类管理员在 TUI/客户端审批后触发 `ticket.decided`：
    - 若驳回（`decision: "rejected"`）：立即唤醒流水线，向提交方投递 `pr.triage.approval_rejected` 并正常结束（不等待超时）；
    - 若批准（`decision: "approved"`）且 `head_sha` 未变化：执行 Merge 并向提交方投递 `pr.triage.merged`（`auto_merged: false`）；
    - 若批准后 `head_sha` 已变化：拒绝合并并向提交方及审批角色投递 `pr.triage.merge_rejected`（`reason: "head_sha_changed"`）；

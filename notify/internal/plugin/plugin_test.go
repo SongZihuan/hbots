@@ -37,6 +37,15 @@ func TestNewPluginSendPullAndNotifier(t *testing.T) {
 	if len(mock.sent) != 1 || mock.sent[0].to != "user:alice" || mock.sent[0].kind != "ping" {
 		t.Fatalf("sent = %#v", mock.sent)
 	}
+	if _, err := reg.steps["notify.send"].Execute(ctx, contract.StepSpec{Config: map[string]any{
+		"to": "user:alice", "kind": "approve", "payload": map[string]any{"n": 2},
+		"actions": []any{map[string]any{"label": "通过", "pipeline": "ticket.approve", "params": map[string]any{"id": "t-1"}}},
+	}}, nil); err != nil {
+		t.Fatalf("send actions: %v", err)
+	}
+	if len(mock.sent) != 2 || mock.sent[1].actions == nil {
+		t.Fatalf("sent actions = %#v", mock.sent)
+	}
 	if _, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{}, nil); err == nil {
 		t.Fatal("expected pull without authenticated actor to fail")
 	}
@@ -114,6 +123,7 @@ func TestNewPluginRejectsNilProvider(t *testing.T) {
 type sentMsg struct {
 	to, kind string
 	payload  map[string]any
+	actions  any
 }
 
 type mockProvider struct {
@@ -125,7 +135,11 @@ type mockProvider struct {
 }
 
 func (m *mockProvider) Notify(_ context.Context, to, kind string, payload map[string]any) error {
-	m.sent = append(m.sent, sentMsg{to: to, kind: kind, payload: payload})
+	return m.Send(context.Background(), to, kind, payload, nil)
+}
+
+func (m *mockProvider) Send(_ context.Context, to, kind string, payload map[string]any, actions any) error {
+	m.sent = append(m.sent, sentMsg{to: to, kind: kind, payload: payload, actions: actions})
 	return nil
 }
 

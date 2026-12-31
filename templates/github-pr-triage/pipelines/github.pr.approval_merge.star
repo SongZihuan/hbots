@@ -100,6 +100,10 @@ def run(ctx, inputs, env):
             "touched_sensitive": touched_sensitive,
             "reasons": reasons,
         },
+        actions = [
+            {"label": "通过", "pipeline": "ticket.approve", "params": {"id": ticket_id}},
+            {"label": "拒绝", "pipeline": "ticket.reject", "params": {"id": ticket_id}},
+        ],
     )
 
     # 2. 发起 wait 前先通过 ticket.get 复核工单状态，防止决策事件早于 wait 到达而丢失
