@@ -1,4 +1,4 @@
-// Package hook provides the entry facade for inbound webhook callbacks
+// Package hook provides the entry facade for webhook callbacks
 // and its decoupled BotGate plugin adapter.
 package hook
 
@@ -10,10 +10,10 @@ import (
 	"github.com/SongZihuan/hbots/hook/internal/service"
 )
 
-// Service is the inbound webhook service.
+// Service is the hook callback service.
 type Service = service.Service
 
-// Config configures inbound webhook endpoints and storage.
+// Config configures hook callback endpoints and storage.
 type Config = service.Config
 
 // Endpoint binds one callback name to a secret, dedup path, and pipeline.
@@ -28,7 +28,7 @@ type SecretLookup = service.SecretLookup
 // DefaultConfig returns hook storage defaults. Paths stay relative until the caller resolves them.
 func DefaultConfig() Config { return service.DefaultConfig() }
 
-// NewService opens the inbound webhook service.
+// NewService opens the hook callback service.
 func NewService(cfg Config) (*Service, error) {
 	return service.New(cfg)
 }

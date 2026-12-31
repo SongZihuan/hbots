@@ -13,7 +13,7 @@ hbots/ （唯一装配层与宿主二进制：CLI / TUI / REST / MCP）
   │     ├── notify/      按主体/角色路由的通知与内置 Inbox
   │     ├── ticket/      通用工单状态机与状态变更事件
   │     ├── cron/        进程内定时轮询调度
-  │     └── hook/        入站 Webhook 回调（与 cron 对称：cron 按时间触发流水线，hook 按外部回调触发流水线）
+  │     └── hook/        Webhook 回调（与 cron 对称：cron 按时间触发流水线，hook 按外部回调触发流水线）
   ├── 嵌入 botgate/（纯 Go 编排微内核库，仅暴露根包）
   └── 仅通过消费端 Gate 接口调用 *botgate.Instance 的 Command / Query
         │
@@ -26,7 +26,7 @@ contract/ （零业务依赖的统一插件与步骤契约）
 - **契约层（`contract/`，`github.com/SongZihuan/hbots/contract`）**：定义 `Plugin`、`Registrar`、`Host`、`BackgroundHost`、`StepExecutor`、`StepCapabilities`、`ValueProvider`、`ValueResolver`、`SecretRef`、`SecretTemplate` 与 `ResolveSecrets` 等跨模块接口，不依赖 `botgate`、`hbots` 或任何业务子系统。
 - **编排微内核（`botgate/`，`github.com/SongZihuan/hbots/botgate`）**：纯 Go 嵌入式确定性编排内核库，整个模块对外**只暴露根包**。不提供 HTTP 服务、不读取配置文件或环境变量，不包含具体业务插件或用户/鉴权概念。
 - **平级业务子系统（`auth/`、`secret/`、`httpclient/`、`notify/`、`ticket/`、`cron/`、`hook/`）**：7 个互相独立的 Go 模块。它们只接受调用方填好的纯 Go `Config`（带 `Validate()`），不读配置文件或环境变量，不引入配置/CLI 框架，禁止互相 import，也禁止反向依赖 `botgate` 或 `hbots`。对外暴露 `NewService(...)` 与 `NewPlugin(...)`（实现 `contract.Plugin`）。`hook/` 与 `cron/` 对称：`cron` 在进程内按计划触发流水线，`hook` 在收到外部回调后校验请求头、落库去重并异步触发流水线；二者都不自行调用内核，由 `hbots` 注入 Runner。
-- **唯一装配层与宿主二进制（`hbots/`）**：仓库对外唯一二进制。负责读取配置文件、环境变量与工作区模板，实例化 6 个子系统并通过 `botgate.WithPlugin` 挂载到 `botgate.New(...)`，同时通过 `hbots/internal/server/gateway` 与 `hbots/internal/server/mcp` 暴露 REST（`/v1/command`、`/v1/query`、`/healthz`）、`hook` 模块的入站回调（`/v1/hooks/{name}`）与 MCP（`/mcp`）协议，以及人类端 CLI / TUI。
+- **唯一装配层与宿主二进制（`hbots/`）**：仓库对外唯一二进制。负责读取配置文件、环境变量与工作区模板，实例化 6 个子系统并通过 `botgate.WithPlugin` 挂载到 `botgate.New(...)`，同时通过 `hbots/internal/server/gateway` 与 `hbots/internal/server/mcp` 暴露 REST（`/v1/command`、`/v1/query`、`/healthz`）、`hook` 模块的回调（`/v1/hooks/{name}`）与 MCP（`/mcp`）协议，以及人类端 CLI / TUI。
 
 ## 2. 核心设计原则
 
@@ -62,7 +62,7 @@ contract/ （零业务依赖的统一插件与步骤契约）
 ├── notify/                 # 按主体/角色路由的通知与内置 Inbox
 ├── ticket/                 # 通用工单状态机与状态变更事件
 ├── cron/                   # 进程内定时轮询调度
-├── hook/                   # 入站 Webhook：与 cron 对称的回调触发子系统
+├── hook/                   # Webhook 回调：与 cron 对称的回调触发子系统
 └── hbots/                  # 唯一装配层与宿主二进制
     ├── cmd/hbots/          # CLI 入口（server/ops/client/version）
     └── internal/

@@ -11,10 +11,10 @@ import (
 
 func TestPersistFailureDoesNotReturnOK(t *testing.T) {
 	svc, err := New(Config{
-		DBPath: filepath.Join(t.TempDir(), "inbound.db"),
+		DBPath: filepath.Join(t.TempDir(), "hook.db"),
 		Endpoints: []Endpoint{{
 			Name: "telegram", SecretHeader: "X-Telegram-Bot-Api-Secret-Token",
-			SecretName: "telegram_webhook_secret", DedupPath: "update_id", Pipeline: "inbound.telegram",
+			SecretName: "telegram_webhook_secret", DedupPath: "update_id", Pipeline: "hook.telegram",
 		}},
 		Secrets: secretMap{"telegram_webhook_secret": "secret"},
 		Runner:  func(context.Context, string, map[string]any) error { return nil },

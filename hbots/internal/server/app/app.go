@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -90,8 +91,8 @@ func New(cfg Config) (*App, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if len(cfg.Inbound.Endpoints) > 0 {
-		hookCfg := cfg.Inbound
+	if len(cfg.Hook.Endpoints) > 0 {
+		hookCfg := cfg.Hook
 		hookCfg.Secrets = a.secrets.Resolver()
 		hookCfg.Runner = func(ctx context.Context, pipeline string, inputs map[string]any) error {
 			return a.runHook(ctx, pipeline, inputs)
@@ -173,7 +174,7 @@ func (a *App) Stop(context.Context) error {
 		<-runDone
 	}
 
-	// Drain inbound hook workers while Gate() is still available.
+	// Drain hook workers while Gate() is still available.
 	a.mu.Lock()
 	hookSvc := a.hook
 	a.mu.Unlock()
@@ -277,6 +278,23 @@ func (a *App) Tickets() *ticket.Service {
 }
 func (a *App) Cron() *cron.Service { return lockGet(a, func() *cron.Service { return a.cron }) }
 func (a *App) Hook() *hook.Service { return lockGet(a, func() *hook.Service { return a.hook }) }
+
+// HookHandler returns the HTTP handler assembled from the hook module.
+func (a *App) HookHandler() http.Handler {
+	svc := a.Hook()
+	if svc == nil {
+		return nil
+	}
+	return hook.Handler(svc)
+}
+
+// ReplayHooks reprocesses hook events that were persisted but not finished.
+func (a *App) ReplayHooks() {
+	if svc := a.Hook(); svc != nil {
+		svc.Replay()
+	}
+}
+
 func (a *App) Kernel() *botgate.Instance {
 	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }

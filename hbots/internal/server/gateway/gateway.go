@@ -1,4 +1,4 @@
-// Package gateway serves the public BotGate HTTP API (/v1/command, /v1/query, /healthz), /mcp, inbound hooks (/v1/hooks/*), and Ops HTTP endpoints (/v1/ops/*).
+// Package gateway serves the public BotGate HTTP API (/v1/command, /v1/query, /healthz), /mcp, hook callbacks (/v1/hooks/*), and Ops HTTP endpoints (/v1/ops/*).
 package gateway
 
 import (
@@ -13,7 +13,6 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
-	"github.com/SongZihuan/hbots/hook"
 )
 
 var startApp = func(a *app.App, ctx context.Context) error {
@@ -46,11 +45,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	hookSvc := hosted.Hook()
-	var hookHandler http.Handler
-	if hookSvc != nil {
-		hookHandler = hook.Handler(hookSvc)
-	}
+	hookHandler := hosted.HookHandler()
 	errCh := make(chan error, 4)
 	go func() { errCh <- startApp(hosted, runCtx) }()
 	if err := waitAppReady(runCtx, hosted, errCh); err != nil {
@@ -83,8 +78,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 		mux.Handle("/v1/ops/", ops)
 	}
-	inboundAddr := strings.TrimSpace(cfg.Server.HTTP.InboundAddr)
-	if hookHandler != nil && inboundAddr == "" {
+	hookAddr := strings.TrimSpace(cfg.Server.HTTP.HookAddr)
+	if hookHandler != nil && hookAddr == "" {
 		mux.Handle("/v1/hooks/", hookHandler)
 	}
 	httpSrv := &http.Server{Addr: cfg.Server.HTTP.Addr, Handler: mux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout}
@@ -109,10 +104,10 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		servers = append(servers, &http.Server{Addr: opsAddr, Handler: opsMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout})
 		listeners = append(listeners, opsLn)
 	}
-	if hookHandler != nil && inboundAddr != "" {
+	if hookHandler != nil && hookAddr != "" {
 		hookMux := http.NewServeMux()
 		hookMux.Handle("/v1/hooks/", hookHandler)
-		hookLn, hookErr := net.Listen("tcp", inboundAddr)
+		hookLn, hookErr := net.Listen("tcp", hookAddr)
 		if hookErr != nil {
 			for _, l := range listeners {
 				_ = l.Close()
@@ -121,12 +116,10 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 			_ = hosted.Stop(context.Background())
 			return hookErr
 		}
-		servers = append(servers, &http.Server{Addr: inboundAddr, Handler: hookMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.Server.HTTP.ReadHeaderTimeout + cfg.Server.HTTP.ShutdownTimeout})
+		servers = append(servers, &http.Server{Addr: hookAddr, Handler: hookMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.Server.HTTP.ReadHeaderTimeout + cfg.Server.HTTP.ShutdownTimeout})
 		listeners = append(listeners, hookLn)
 	}
-	if hookSvc != nil {
-		hookSvc.Replay()
-	}
+	hosted.ReplayHooks()
 	for i := range servers {
 		go func(s *http.Server, l net.Listener) {
 			if serveErr := s.Serve(l); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {

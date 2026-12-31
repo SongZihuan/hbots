@@ -19,7 +19,7 @@ import (
 	"github.com/SongZihuan/hbots/hook"
 )
 
-const testSecret = "inbound-test-secret-value"
+const testSecret = "hook-test-secret-value"
 
 type fakeSecrets map[string]string
 
@@ -76,7 +76,7 @@ func testEndpoint() hook.Endpoint {
 		SecretHeader: "X-Telegram-Bot-Api-Secret-Token",
 		SecretName:   "telegram_webhook_secret",
 		DedupPath:    "update_id",
-		Pipeline:     "inbound.telegram",
+		Pipeline:     "hook.telegram",
 	}
 }
 
@@ -86,7 +86,7 @@ func startService(t *testing.T, maxBody int64, runner *fakeRunner) *hook.Service
 		maxBody = 1 << 20
 	}
 	svc, err := hook.NewService(hook.Config{
-		DBPath:       filepath.Join(t.TempDir(), "inbound.db"),
+		DBPath:       filepath.Join(t.TempDir(), "hook.db"),
 		MaxBodyBytes: maxBody,
 		Endpoints:    []hook.Endpoint{testEndpoint()},
 		Secrets:      fakeSecrets{"telegram_webhook_secret": testSecret},
@@ -176,7 +176,7 @@ func TestAcceptsValidSecretPersistsThenReturnsOK(t *testing.T) {
 	close(runner.block)
 	waitCalls(t, runner, 1)
 	got := runner.snapshot()[0]
-	if got.pipeline != "inbound.telegram" || got.inputs["raw"] != body || got.inputs["dedup_key"] != "42" {
+	if got.pipeline != "hook.telegram" || got.inputs["raw"] != body || got.inputs["dedup_key"] != "42" {
 		t.Fatalf("call = %#v", got)
 	}
 }
@@ -269,7 +269,7 @@ func TestRejectsMissingDedupKey(t *testing.T) {
 
 func TestReplayPendingAfterRestart(t *testing.T) {
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "inbound.db")
+	dbPath := filepath.Join(dir, "hook.db")
 	svc, err := hook.NewService(hook.Config{
 		DBPath: dbPath, Endpoints: []hook.Endpoint{testEndpoint()},
 		Secrets: fakeSecrets{"telegram_webhook_secret": testSecret},
@@ -347,7 +347,7 @@ func TestNestedDedupPath(t *testing.T) {
 	ep := testEndpoint()
 	ep.DedupPath = "event.id"
 	svc, err := hook.NewService(hook.Config{
-		DBPath: filepath.Join(t.TempDir(), "inbound.db"), Endpoints: []hook.Endpoint{ep},
+		DBPath: filepath.Join(t.TempDir(), "hook.db"), Endpoints: []hook.Endpoint{ep},
 		Secrets: fakeSecrets{"telegram_webhook_secret": testSecret}, Runner: runner.run,
 	})
 	if err != nil {
