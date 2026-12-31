@@ -43,9 +43,10 @@ type HostBridge interface {
 // ParseStarlark evaluates the top-level declarations of a *.star file to extract
 // static pipeline metadata (via `pipeline(...)`) and ordered stages from top-level functions.
 // Top-level def functions MUST strictly follow:
-//   guard* -> run* -> [guard* -> run* ...] -> [helper_* ...]
-//   - query pipelines must have exactly one guard* -> run* pair (both read-only sync).
-//   - command pipelines may have one or more guard* -> run* pairs.
+//
+//	guard* -> run* -> [guard* -> run* ...] -> [helper_* ...]
+//	- query pipelines must have exactly one guard* -> run* pair (both read-only sync).
+//	- command pipelines may have one or more guard* -> run* pairs.
 func ParseStarlark(fileName string, source string) (*core.Pipeline, error) {
 	stages, err := extractStagesFromAST(fileName, source)
 	if err != nil {
@@ -440,11 +441,13 @@ type starSecretTemplate struct {
 	tpl contract.SecretTemplate
 }
 
-func (s *starSecretTemplate) String() string        { return s.tpl.Redacted() }
-func (s *starSecretTemplate) Type() string          { return "secret_template" }
-func (s *starSecretTemplate) Freeze()               {}
-func (s *starSecretTemplate) Truth() starlark.Bool  { return starlark.True }
-func (s *starSecretTemplate) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable type: secret_template") }
+func (s *starSecretTemplate) String() string       { return s.tpl.Redacted() }
+func (s *starSecretTemplate) Type() string         { return "secret_template" }
+func (s *starSecretTemplate) Freeze()              {}
+func (s *starSecretTemplate) Truth() starlark.Bool { return starlark.True }
+func (s *starSecretTemplate) Hash() (uint32, error) {
+	return 0, fmt.Errorf("unhashable type: secret_template")
+}
 
 // --- Starlark ctx Object ---
 
@@ -662,7 +665,7 @@ func (c *starCtx) fnQuery(_ *starlark.Thread, _ *starlark.Builtin, args starlark
 	if err != nil {
 		return nil, err
 	}
-	var secrets map[string]string
+	secrets := map[string]string{}
 	if filterSecrets {
 		secrets = c.bridge.FilterRunnerSecrets(secretKeys)
 	}
@@ -681,7 +684,7 @@ func (c *starCtx) fnCommand(_ *starlark.Thread, _ *starlark.Builtin, args starla
 	if err != nil {
 		return nil, err
 	}
-	var secrets map[string]string
+	secrets := map[string]string{}
 	if filterSecrets {
 		secrets = c.bridge.FilterRunnerSecrets(secretKeys)
 	}
@@ -1165,9 +1168,8 @@ func allASCIIDigits(s string) bool {
 
 // SyncScriptRunner executes sync Starlark pipelines (kind="query" or mode="sync") inline.
 type SyncScriptRunner struct {
-	Registry           *Registry
-	Gate               core.Gate
-	SubPipelineSecrets core.SubPipelineSecretsFunc
+	Registry *Registry
+	Gate     core.Gate
 }
 
 // SetGate wires the Gate used by ctx.query and ctx.command inside sync pipelines.
@@ -1209,7 +1211,7 @@ func (r *SyncScriptRunner) newBridge(ctx context.Context, p *core.Pipeline, stat
 	scopedState.Secrets = runSecrets
 	scopedState.SetRunVar = runVars.Set
 	scopedState.SetRunSecret = runSecrets.Set
-	return &syncBridge{ctx: ctx, pipeline: p, state: &scopedState, runVars: runVars, runSecrets: runSecrets, registry: r.Registry, gate: r.Gate, subSecrets: r.SubPipelineSecrets}
+	return &syncBridge{ctx: ctx, pipeline: p, state: &scopedState, runVars: runVars, runSecrets: runSecrets, registry: r.Registry, gate: r.Gate}
 }
 
 type syncBridge struct {
@@ -1220,7 +1222,6 @@ type syncBridge struct {
 	runSecrets *RunScopedResolver
 	registry   *Registry
 	gate       core.Gate
-	subSecrets core.SubPipelineSecretsFunc
 	stage      string
 }
 
@@ -1236,8 +1237,8 @@ func runIDOf(state *contract.StepState) string {
 func (b *syncBridge) RunID() string {
 	return runIDOf(b.state)
 }
-func (b *syncBridge) PipelineName() string             { return b.pipeline.Name }
-func (b *syncBridge) StageName() string                { return b.stage }
+func (b *syncBridge) PipelineName() string            { return b.pipeline.Name }
+func (b *syncBridge) StageName() string               { return b.stage }
 func (b *syncBridge) PipelineKind() core.PipelineKind { return b.pipeline.Kind }
 func (b *syncBridge) ExecutionMode() core.ExecutionMode {
 	return core.ModeSync
@@ -1282,25 +1283,12 @@ func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind core
 	return exec.Execute(childCtx, step, core.ScopeStepState(b.state, exec, step, sys))
 }
 
-func (b *syncBridge) prepareSubSecrets(childPipeline string, childInputs map[string]any, secrets map[string]string) (map[string]string, error) {
-	if secrets == nil {
-		secrets = b.runSecrets.Snapshot()
-	}
-	if b.subSecrets != nil && len(secrets) > 0 {
-		return b.subSecrets(b.PipelineName(), b.state.Inputs, childPipeline, childInputs, secrets)
-	}
-	return secrets, nil
-}
-
 func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
 	if b.gate == nil {
 		return nil, fmt.Errorf("ctx.query: gate not configured")
 	}
 	childCtx, err := core.DeriveCall(b.ctx)
 	if err != nil {
-		return nil, err
-	}
-	if secrets, err = b.prepareSubSecrets(pipelineName, inputs, secrets); err != nil {
 		return nil, err
 	}
 	res, err := b.gate.Query(childCtx, core.ExecuteRequest{
@@ -1326,9 +1314,6 @@ func (b *syncBridge) Command(pipelineName string, inputs map[string]any, secrets
 	}
 	childCtx, err := core.DeriveCall(b.ctx)
 	if err != nil {
-		return nil, err
-	}
-	if secrets, err = b.prepareSubSecrets(pipelineName, inputs, secrets); err != nil {
 		return nil, err
 	}
 	res, err := b.gate.Command(childCtx, core.ExecuteRequest{

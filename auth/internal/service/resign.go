@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -46,7 +45,9 @@ type SignedContext struct {
 }
 
 // IsSignedContext reports whether token carries the internal hbsc1: prefix.
-func IsSignedContext(token string) bool { return strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix) }
+func IsSignedContext(token string) bool {
+	return strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix)
+}
 
 // EncodeSignedContext serializes a SignedContext as hbsc1:<base64url>.
 func EncodeSignedContext(signed SignedContext) (string, error) {
@@ -298,24 +299,6 @@ func (s *Service) VerifyPipelineContext(token, pipeline string, inputs map[strin
 		return nil, ErrUnauthorized
 	}
 	return &User{ID: signed.UserID, Name: signed.Name, Status: signed.Status, Roles: append([]string{}, signed.Roles...)}, nil
-}
-
-// ResignSubPipelineSecrets verifies parent hbsc1: and issues a fresh child hbsc1:.
-func (s *Service) ResignSubPipelineSecrets(parentPipeline string, parentInputs map[string]any, childPipeline string, childInputs map[string]any, secrets map[string]string) (map[string]string, error) {
-	if !IsSignedContext(secrets["token"]) {
-		return secrets, nil
-	}
-	user, err := s.VerifyPipelineContext(secrets["token"], parentPipeline, parentInputs)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := s.SignPipelineContext(*user, childPipeline, childInputs)
-	if err != nil {
-		return nil, err
-	}
-	out := maps.Clone(secrets)
-	out["token"] = encoded
-	return out, nil
 }
 
 // Verify checks the ticket signature, recomputes the request fingerprint, and

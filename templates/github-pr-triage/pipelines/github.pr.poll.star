@@ -583,7 +583,11 @@ def run(ctx, inputs, env):
                 "message": merge_data.get("message", "merge failed"),
             }
 
-    # 转入持久化审批合并流水线，成功触发后再注销轮询
+    # 转入持久化审批合并流水线，成功触发后再注销轮询。
+    # 子流水线 secret 必须显式传入；cron 路径转发 cron_token，手动路径转发身份令牌。
+    child_secrets = ["cron_token"]
+    if inputs.get("manual", False):
+        child_secrets = ["token"]
     sub = ctx.command("github.pr.approval_merge", {
         "repo": repo,
         "pr_number": pr_number,
@@ -602,7 +606,7 @@ def run(ctx, inputs, env):
         "touched_sensitive": touched_sensitive,
         "reasons": reasons,
         "manual": inputs.get("manual", False),
-    })
+    }, secrets = child_secrets)
     helper_unregister_job(env, job_name)
     return {
         "action": "approval_requested",

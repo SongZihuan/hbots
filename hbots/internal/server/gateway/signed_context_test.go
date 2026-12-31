@@ -71,6 +71,13 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return env.auth.me(token = ctx.secret("runner", "token"))
 `,
+		"child.probe.star": `pipeline(name = "child.probe", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    ctx.secret("runner", "token")
+    return {"has_token": True, "n": inputs.get("n", 0)}
+`,
 		"parent.sync.star": `pipeline(name = "parent.sync", kind = "command", mode = "sync")
 def guard(ctx, inputs, env):
     env.auth.verify(token = ctx.secret("runner", "token"))
@@ -84,6 +91,34 @@ def guard(ctx, inputs, env):
     return True
 def run(ctx, inputs, env):
     return ctx.command("child.action", {"from": "parent.async", "n": inputs.get("n", 0) + 1}, secrets = ["token"])
+`,
+		"parent.omit.star": `pipeline(name = "parent.omit", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return ctx.command("child.action", {"from": "parent.omit"})
+`,
+		"parent.forward.star": `pipeline(name = "parent.forward", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return ctx.command("child.probe", {"from": "parent.forward", "n": inputs.get("n", 0) + 1}, secrets = ["token"])
+`,
+		"parent.forward.async.star": `pipeline(name = "parent.forward.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return ctx.command("child.probe", {"from": "parent.forward.async", "n": inputs.get("n", 0) + 1}, secrets = ["token"])
+`,
+		"parent.omit.async.star": `pipeline(name = "parent.omit.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"))
+    return True
+def run(ctx, inputs, env):
+    return ctx.command("child.action", {"from": "parent.omit.async"})
 `,
 	}
 	for name, body := range pipelines {
@@ -174,7 +209,9 @@ def run(ctx, inputs, env):
 	// Obtain a real OAuth access token for adminUser via full DCR + grant + authorize + token flow.
 	oauthToken := issueOAuthAccessToken(t, base, staticToken, adminUser.ID, publicURL, redirectURI, challenge, verifier)
 
-	// 1. Static and OAuth tokens both work across /mcp, /v1/query, /v1/command (sync & async nested secrets=["token"]).
+	// 1. Static and OAuth tokens both work across /mcp, /v1/query, /v1/command.
+	// Nested ctx.command without secrets cannot pass the child auth gate; explicit secrets
+	// forward the parent token unchanged, so the child still fails fingerprint checks.
 	for _, tc := range []struct {
 		name  string
 		token string
@@ -198,24 +235,40 @@ def run(ctx, inputs, env):
 			if qResp.status != http.StatusOK || !strings.Contains(qResp.body, adminUser.ID) {
 				t.Fatalf("/v1/query auth.me = %d %s", qResp.status, qResp.body)
 			}
-			syncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.sync", "inputs": map[string]any{"n": 10}})
-			if syncResp.status != http.StatusOK || !strings.Contains(syncResp.body, `"completed"`) {
-				t.Fatalf("/v1/command parent.sync = %d %s", syncResp.status, syncResp.body)
+			omitResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.omit"})
+			if omitResp.status == http.StatusOK && strings.Contains(omitResp.body, `"completed"`) {
+				t.Fatalf("/v1/command parent.omit succeeded without child token: %d %s", omitResp.status, omitResp.body)
 			}
-			asyncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.async", "inputs": map[string]any{"n": 20}})
+			syncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.sync", "inputs": map[string]any{"n": 10}})
+			if syncResp.status == http.StatusOK && strings.Contains(syncResp.body, `"completed"`) {
+				t.Fatalf("/v1/command parent.sync unexpectedly completed after forwarding parent token: %d %s", syncResp.status, syncResp.body)
+			}
+			forwardResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.forward", "inputs": map[string]any{"n": 10}})
+			if forwardResp.status != http.StatusOK || !strings.Contains(forwardResp.body, `"completed"`) || !strings.Contains(forwardResp.body, `"has_token":true`) {
+				t.Fatalf("/v1/command parent.forward = %d %s", forwardResp.status, forwardResp.body)
+			}
+			asyncResp := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.forward.async", "inputs": map[string]any{"n": 20}})
 			if asyncResp.status != http.StatusAccepted {
-				t.Fatalf("/v1/command parent.async = %d %s", asyncResp.status, asyncResp.body)
+				t.Fatalf("/v1/command parent.forward.async = %d %s", asyncResp.status, asyncResp.body)
+			}
+			asyncOmit := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.omit.async"})
+			if asyncOmit.status != http.StatusAccepted {
+				t.Fatalf("/v1/command parent.omit.async = %d %s", asyncOmit.status, asyncOmit.body)
+			}
+			asyncAuth := postREST(t, base+"/v1/command", tc.token, map[string]any{"pipeline": "parent.async", "inputs": map[string]any{"n": 20}})
+			if asyncAuth.status != http.StatusAccepted {
+				t.Fatalf("/v1/command parent.async = %d %s", asyncAuth.status, asyncAuth.body)
 			}
 		})
 	}
 
-	// 1b. Large integers (>2^53) stay exact across /mcp, /v1/command sync, and /v1/command async sub-pipeline re-signing.
+	// 1b. Large integers (>2^53) stay exact on gateway-signed parent requests and forwarded child inputs.
 	t.Run("large_int_end_to_end", func(t *testing.T) {
 		init := postMCP(t, base, staticToken, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": "2025-11-25"}})
 		if init.status != http.StatusOK || init.session == "" {
 			t.Fatalf("/mcp init = %d %s", init.status, init.body)
 		}
-		req, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmd","arguments":{"pipeline":"parent.sync","inputs":{"n":9007199254740993}}}}`))
+		req, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmd","arguments":{"pipeline":"parent.forward","inputs":{"n":9007199254740993}}}}`))
 		req.Header.Set("Authorization", "Bearer "+staticToken)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("MCP-Session-Id", init.session)
@@ -225,20 +278,21 @@ def run(ctx, inputs, env):
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"completed\"`) {
-			t.Fatalf("/mcp parent.sync large int = %d %s", resp.StatusCode, body)
+		if resp.StatusCode != http.StatusOK || strings.Contains(string(body), `"isError":true`) || !strings.Contains(string(body), `\"completed\"`) || !strings.Contains(string(body), `9007199254740994`) {
+			t.Fatalf("/mcp parent.forward large int = %d %s", resp.StatusCode, body)
 		}
-		syncBig := postRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.sync","inputs":{"n":9007199254740993}}`)
-		if syncBig.status != http.StatusOK || !strings.Contains(syncBig.body, `"completed"`) {
-			t.Fatalf("/v1/command parent.sync large int = %d %s", syncBig.status, syncBig.body)
+		syncBig := postRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.forward","inputs":{"n":9007199254740993}}`)
+		if syncBig.status != http.StatusOK || !strings.Contains(syncBig.body, `"completed"`) || !strings.Contains(syncBig.body, `9007199254740994`) {
+			t.Fatalf("/v1/command parent.forward large int = %d %s", syncBig.status, syncBig.body)
 		}
-		asyncBig := postRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.async","inputs":{"n":9007199254740993}}`)
+		asyncBig := postRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.forward.async","inputs":{"n":9007199254740993}}`)
 		if asyncBig.status != http.StatusAccepted {
-			t.Fatalf("/v1/command parent.async large int = %d %s", asyncBig.status, asyncBig.body)
+			t.Fatalf("/v1/command parent.forward.async large int = %d %s", asyncBig.status, asyncBig.body)
 		}
 	})
 
-	// 2. Wait for all async parent.async and child.action runs to finish with actor_id populated.
+	// 2. Async nested calls: omitted secrets fail closed; explicit secrets forward the original token
+	// so child.probe can observe it, while child.action still cannot pass auth with the parent token.
 	db, err := sql.Open("sqlite", cfg.Kernel.DBPath)
 	if err != nil {
 		t.Fatal(err)
@@ -246,15 +300,18 @@ def run(ctx, inputs, env):
 	t.Cleanup(func() { _ = db.Close() })
 	waitDeadline := time.Now().Add(10 * time.Second)
 	for {
-		var asyncCompleted, childCompleted, bigIntChildCompleted int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.async' AND status = 'completed' AND actor_id = ?`, adminUser.ID).Scan(&asyncCompleted)
-		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.action' AND status = 'completed'`).Scan(&childCompleted)
-		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.action' AND status = 'completed' AND inputs LIKE '%9007199254740994%'`).Scan(&bigIntChildCompleted)
-		if asyncCompleted >= 3 && childCompleted >= 7 && bigIntChildCompleted >= 3 {
+		var forwardCompleted, omitFailed, authFailed, childProbeCompleted, childActionCompleted, bigIntChildCompleted int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.forward.async' AND status = 'completed' AND actor_id = ?`, adminUser.ID).Scan(&forwardCompleted)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.omit.async' AND status = 'failed'`).Scan(&omitFailed)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.async' AND status = 'failed'`).Scan(&authFailed)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.probe' AND status = 'completed'`).Scan(&childProbeCompleted)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.action' AND status = 'completed'`).Scan(&childActionCompleted)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.probe' AND status = 'completed' AND inputs LIKE '%9007199254740994%'`).Scan(&bigIntChildCompleted)
+		if forwardCompleted >= 3 && omitFailed >= 2 && authFailed >= 2 && childProbeCompleted >= 5 && childActionCompleted == 0 && bigIntChildCompleted >= 1 {
 			break
 		}
 		if time.Now().After(waitDeadline) {
-			t.Fatalf("timed out waiting for runs: parent.async=%d child.action=%d bigIntChild=%d", asyncCompleted, childCompleted, bigIntChildCompleted)
+			t.Fatalf("timed out waiting for runs: forward.async=%d omit.async_failed=%d parent.async_failed=%d child.probe=%d child.action_completed=%d bigIntChild=%d", forwardCompleted, omitFailed, authFailed, childProbeCompleted, childActionCompleted, bigIntChildCompleted)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
