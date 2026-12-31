@@ -46,5 +46,7 @@ linters:
               desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
             - pkg: "github.com/SongZihuan/hbots/cron"
               desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+            - pkg: "github.com/SongZihuan/hbots/hook"
+              desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
   exclusions:
     generated: disable

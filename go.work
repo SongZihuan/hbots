@@ -8,6 +8,8 @@ use ./contract
 
 use ./cron
 
+use ./hook
+
 use ./hbots
 
 use ./httpclient

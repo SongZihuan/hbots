@@ -396,7 +396,7 @@ hbots ops notify webhook delete <webhook_id>
 
 ### 5. 入站 Webhook 回调（可选）
 
-外部服务（例如 Telegram）会主动推送原始 JSON，且不能附加 hbots 的 Bearer Token。可在服务端 `config.yaml` 中配置通用入站路由 `POST /v1/hooks/{name}`：不校验 Bearer，只校验配置指定的请求头校验串。校验串通过 `hbots ops secret set <secret_name>` 写入 secret 库（加密存储），配置文件只保存密钥名，日志不会输出校验串。
+外部服务（例如 Telegram）会主动推送原始 JSON，且不能附加 hbots 的 Bearer Token。可在服务端 `config.yaml` 中配置通用入站路由 `POST /v1/hooks/{name}`：不校验 Bearer，只校验配置指定的请求头校验串。该能力由顶层 `hook` 模块实现，与 `cron` 对称：`cron` 按时间触发流水线，`hook` 按外部回调触发流水线；`hbots` 只负责装配并把路由挂到网关。校验串通过 `hbots ops secret set <secret_name>` 写入 secret 库（加密存储），配置文件只保存密钥名，日志不会输出校验串。
 
 ```yaml
 inbound:

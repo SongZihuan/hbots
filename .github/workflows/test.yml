@@ -42,6 +42,7 @@ jobs:
             notify/go.mod
             ticket/go.mod
             cron/go.mod
+            hook/go.mod
       - name: 检查 Go 工作区同步
         run: |
           if [ ! -f go.work.sum ]; then
@@ -140,9 +141,14 @@ jobs:
         with:
           version: v2.16.0
           working-directory: cron
+      - name: 运行 hook 代码检查
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: hook
       - name: 运行平级子系统测试与构建
         run: |
-          for module in auth secret httpclient notify ticket cron; do
+          for module in auth secret httpclient notify ticket cron hook; do
             (cd "$module" && go test ./... && go build ./...)
           done
       - name: 复查 Go 工作区同步

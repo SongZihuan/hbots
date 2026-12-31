@@ -1,0 +1,68 @@
+version: "2"
+
+linters:
+  enable:
+    - depguard
+    - forbidigo
+  settings:
+    depguard:
+      rules:
+        no_cross_module_imports:
+          files:
+            - "**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/auth"
+              desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/secret"
+              desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/httpclient"
+              desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/notify"
+              desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/ticket"
+              desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/cron"
+              desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/botgate"
+              desc: "平级子系统禁止导入 botgate"
+            - pkg: "github.com/SongZihuan/hbots/hbots"
+              desc: "平级子系统禁止导入 hbots"
+            - pkg: "github.com/knadh/koanf"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+            - pkg: "github.com/spf13/viper"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+            - pkg: "github.com/spf13/cobra"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+            - pkg: "github.com/spf13/pflag"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+        no_contract_or_plugin_in_service:
+          files:
+            - "**/internal/service/*.go"
+            - "**/internal/service/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/contract"
+              desc: "service 核心实现禁止依赖 contract 契约"
+            - pkg: "github.com/SongZihuan/hbots/hook/internal/plugin"
+              desc: "service 核心实现禁止依赖 internal/plugin/"
+        no_service_in_plugin:
+          files:
+            - "**/internal/plugin/*.go"
+            - "**/internal/plugin/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/hook/internal/service"
+              desc: "plugin 适配层禁止直接依赖 internal/service/，请通过 Provider 接口解耦"
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^os\.Getenv$
+          msg: "平级子系统禁止通过 os.Getenv 读取环境变量"
+        - pattern: ^os\.LookupEnv$
+          msg: "平级子系统禁止通过 os.LookupEnv 读取环境变量"
+        - pattern: ^os\.Environ$
+          msg: "平级子系统禁止通过 os.Environ 读取环境变量"
+  exclusions:
+    generated: disable
+    rules:
+      - path: _test\.go
+        linters:
+          - forbidigo

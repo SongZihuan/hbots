@@ -11,6 +11,7 @@ import (
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron"
+	"github.com/SongZihuan/hbots/hook"
 	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
 	"github.com/SongZihuan/hbots/secret"
@@ -24,6 +25,7 @@ type App struct {
 	notify    *notify.Service
 	ticket    *ticket.Service
 	cron      *cron.Service
+	hook      *hook.Service
 	kernel    *botgate.Instance
 	ns        string
 	mu        sync.Mutex
@@ -85,7 +87,17 @@ func New(cfg Config) (*App, error) {
 	}); err != nil {
 		return nil, err
 	}
-	kernel, err := botgate.New(botgate.Config{DBPath: cfg.Kernel.DBPath, WorkflowsDBPath: cfg.Kernel.WorkflowsDBPath, PipelinesDir: cfg.Kernel.PipelinesDir},
+	if len(cfg.Inbound.Endpoints) > 0 {
+		hookCfg := cfg.Inbound
+		hookCfg.Secrets = a.secrets.Resolver()
+		hookCfg.Runner = func(ctx context.Context, pipeline string, inputs map[string]any) error {
+			return a.runHook(ctx, pipeline, inputs)
+		}
+		if a.hook, err = hook.NewService(hookCfg); err != nil {
+			return nil, err
+		}
+	}
+	kernelOpts := []botgate.Option{
 		botgate.WithPlugin(auth.NewPlugin(a.auth, auth.WithOAuth(cfg.Server.HTTP.PublicURL))),
 		botgate.WithSubPipelineSecrets(a.auth.ResignSubPipelineSecrets),
 		botgate.WithPlugin(secret.NewPlugin(a.secrets, a.ns)),
@@ -93,7 +105,11 @@ func New(cfg Config) (*App, error) {
 		botgate.WithPlugin(cron.NewPlugin(a.cron)),
 		botgate.WithPlugin(notify.NewPlugin(a.notify)),
 		botgate.WithPlugin(httpclient.NewPlugin(httpSvc)),
-	)
+	}
+	if a.hook != nil {
+		kernelOpts = append(kernelOpts, botgate.WithPlugin(hook.NewPlugin(a.hook)))
+	}
+	kernel, err := botgate.New(botgate.Config{DBPath: cfg.Kernel.DBPath, WorkflowsDBPath: cfg.Kernel.WorkflowsDBPath, PipelinesDir: cfg.Kernel.PipelinesDir}, kernelOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -158,19 +174,26 @@ func (a *App) Stop(context.Context) error {
 	a.mu.Lock()
 	a.stopped = true
 	kernel := a.kernel
-	cronSvc, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
-	a.kernel, a.cron, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil
+	cronSvc, hookSvc, tickets, inbox, store, users := a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth
+	a.kernel, a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
 
 	var err error
+	if hookSvc != nil {
+		err = hookSvc.Close()
+	}
 	if kernel != nil {
-		err = kernel.Close()
+		err = errors.Join(err, kernel.Close())
 	}
 	return errors.Join(err, closeOpened(cronSvc, tickets, inbox, store, users))
 }
 
 func (a *App) closeStores() error {
-	return closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth)
+	var err error
+	if a.hook != nil {
+		err = a.hook.Close()
+	}
+	return errors.Join(err, closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth))
 }
 
 func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {
@@ -246,6 +269,7 @@ func (a *App) Tickets() *ticket.Service {
 	return lockGet(a, func() *ticket.Service { return a.ticket })
 }
 func (a *App) Cron() *cron.Service { return lockGet(a, func() *cron.Service { return a.cron }) }
+func (a *App) Hook() *hook.Service { return lockGet(a, func() *hook.Service { return a.hook }) }
 func (a *App) Kernel() *botgate.Instance {
 	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }
@@ -261,6 +285,19 @@ func lockGet[T any](a *App, get func() T) T {
 		return zero
 	}
 	return get()
+}
+
+func (a *App) runHook(ctx context.Context, pipeline string, inputs map[string]any) error {
+	gateAPI := a.Gate()
+	if gateAPI == nil {
+		return fmt.Errorf("kernel is closed")
+	}
+	req := botgate.ExecuteRequest{PipelineName: pipeline, Inputs: inputs}
+	_, err := gateAPI.Command(ctx, req)
+	if errors.Is(err, botgate.ErrInvalidKind) {
+		_, err = gateAPI.Query(ctx, req)
+	}
+	return err
 }
 
 func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {

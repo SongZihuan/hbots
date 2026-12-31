@@ -22,6 +22,8 @@ linters:
               desc: "平级子系统禁止互相导入"
             - pkg: "github.com/SongZihuan/hbots/ticket"
               desc: "平级子系统禁止互相导入"
+            - pkg: "github.com/SongZihuan/hbots/hook"
+              desc: "平级子系统禁止互相导入"
             - pkg: "github.com/SongZihuan/hbots/botgate"
               desc: "平级子系统禁止导入 botgate"
             - pkg: "github.com/SongZihuan/hbots/hbots"

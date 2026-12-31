@@ -38,6 +38,7 @@ jobs:
             notify/go.mod
             ticket/go.mod
             cron/go.mod
+            hook/go.mod
       - name: 运行 GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:

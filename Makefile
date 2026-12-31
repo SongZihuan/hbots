@@ -1,6 +1,6 @@
 BIN_DIR := $(CURDIR)/.bin
 HBOTS_BIN := $(BIN_DIR)/hbots
-SUBSYSTEMS := auth secret httpclient notify ticket cron
+SUBSYSTEMS := auth secret httpclient notify ticket cron hook
 
 .PHONY: all build build-hbots build-contract build-templates build-subsystems \
 	test test-botgate test-hbots test-contract test-templates test-subsystems \

@@ -37,6 +37,8 @@ linters:
               desc: "botgate 禁止导入平级子系统，仅允许 hbots 装配模块"
             - pkg: "github.com/SongZihuan/hbots/cron"
               desc: "botgate 禁止导入平级子系统，仅允许 hbots 装配模块"
+            - pkg: "github.com/SongZihuan/hbots/hook"
+              desc: "botgate 禁止导入平级子系统，仅允许 hbots 装配模块"
             - pkg: "github.com/SongZihuan/hbots/hbots"
               desc: "botgate 禁止导入 hbots"
             - pkg: "github.com/knadh/koanf"
