@@ -584,11 +584,10 @@ def run(ctx, inputs, env):
             }
 
     # 转入持久化审批合并流水线，成功触发后再注销轮询。
-    # 子流水线 secret 必须显式传入；cron 路径转发 cron_token，手动路径转发身份令牌。
-    child_secrets = ["cron_token"]
-    if inputs.get("manual", False):
-        child_secrets = ["token"]
-    sub = ctx.command("github.pr.approval_merge", {
+    # 父流水线的 hbsc1: 令牌绑定 poll 自身，不能拿去通过 approval_merge 的用户门禁。
+    # cron 路径显式转发 cron_token；手动路径已在本流水线验过 admin，再经 cron 拉起子流水线，
+    # 由 cron runner 注入 cron_token。直接调用 approval_merge 且 manual=true 时仍校验 admin 令牌。
+    approval_inputs = {
         "repo": repo,
         "pr_number": pr_number,
         "head_sha": head_sha,
@@ -605,12 +604,25 @@ def run(ctx, inputs, env):
         "changed_files": changed_files,
         "touched_sensitive": touched_sensitive,
         "reasons": reasons,
-        "manual": inputs.get("manual", False),
-    }, secrets = child_secrets)
+    }
+    approval_run_id = ""
+    if inputs.get("manual", False):
+        approval_job = "github-pr-approval:" + repo + "#" + str(pr_number) + ":" + head_sha
+        approval_inputs["pipeline"] = "github.pr.approval_merge"
+        approval_inputs["job_name"] = approval_job
+        env.cron.register(
+            name = approval_job,
+            interval = "24h",
+            immediate = True,
+            payload = approval_inputs,
+        )
+    else:
+        sub = ctx.command("github.pr.approval_merge", approval_inputs, secrets = ["cron_token"])
+        approval_run_id = sub.get("run_id", "")
     helper_unregister_job(env, job_name)
     return {
         "action": "approval_requested",
-        "approval_run_id": sub.get("run_id", ""),
+        "approval_run_id": approval_run_id,
         "repo": repo,
         "pr_number": pr_number,
         "head_sha": head_sha,

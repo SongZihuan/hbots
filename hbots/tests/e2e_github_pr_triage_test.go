@@ -1271,9 +1271,8 @@ server:
 		waitBotInboxMessage(t, botMCP, "pr.triage.approval_rejected", 120, testGitHubToken)
 
 		// github.pr.poll only considers the latest ticket (tk120Mid, rejected), so it MUST
-		// try to open a fresh approval round instead of being blocked by historical pending tk120Old.
-		// Manual poll forwards the parent-bound identity token as-is; the child auth gate rejects it.
-		if _, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
+		// open a fresh approval round instead of being blocked by historical pending tk120Old.
+		resp120, err := adminAPI.Command(context.Background(), "github.pr.poll", map[string]any{
 			"repo":                 testRepo,
 			"pr_number":            120,
 			"head_sha":             "sha-old-pending-new-rejected-120",
@@ -1284,21 +1283,18 @@ server:
 			"notify_to":            "user:" + botUser.ID,
 			"submitted_by":         botUser.ID,
 			"manual":               true,
-		}); err == nil {
-			t.Fatalf("manual github.pr.poll(PR #120) must fail when child approval_merge cannot verify the parent token")
+		})
+		if err != nil {
+			t.Fatalf("manual github.pr.poll(PR #120): %v", err)
 		}
-		if _, err := adminAPI.Command(context.Background(), "github.pr.approval_merge", map[string]any{
-			"repo":                 testRepo,
-			"pr_number":            120,
-			"head_sha":             "sha-old-pending-new-rejected-120",
-			"api_base_url":         gh.server.URL,
-			"max_auto_merge_lines": 200,
-			"approval_timeout":     "24h",
-			"notify_to":            "user:" + botUser.ID,
-			"submitted_by":         botUser.ID,
-			"manual":               true,
-		}); err != nil {
-			t.Fatalf("start third approval_merge(PR #120): %v", err)
+		var poll120 struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := resp120.Decode(&poll120); err != nil {
+			t.Fatalf("decode poll output(PR #120): %v", err)
+		}
+		if poll120.Output["action"] != "approval_requested" || poll120.Output["already_requested"] == true {
+			t.Fatalf("poll MUST open a new approval round when latest ticket is rejected, got: %#v", poll120.Output)
 		}
 		tk120Latest := waitPendingTicketForPRExcluding(t, workbenchAPI, 120, tk120Old.ID)
 		if tk120Latest.ID == tk120Old.ID || tk120Latest.ID == tk120Mid.ID {
@@ -1373,21 +1369,8 @@ server:
 			"notify_to":            "user:" + botUser.ID,
 			"submitted_by":         botUser.ID,
 			"manual":               true,
-		}); err == nil {
-			t.Fatalf("manual github.pr.poll(PR #118 new round) must fail when child approval_merge cannot verify the parent token")
-		}
-		if _, err := adminAPI.Command(context.Background(), "github.pr.approval_merge", map[string]any{
-			"repo":                 testRepo,
-			"pr_number":            118,
-			"head_sha":             "sha-superseded-reject-118",
-			"api_base_url":         gh.server.URL,
-			"max_auto_merge_lines": 200,
-			"approval_timeout":     "24h",
-			"notify_to":            "user:" + botUser.ID,
-			"submitted_by":         botUser.ID,
-			"manual":               true,
 		}); err != nil {
-			t.Fatalf("start newer approval_merge(PR #118): %v", err)
+			t.Fatalf("manual github.pr.poll(PR #118 new round): %v", err)
 		}
 		tk118New := waitPendingTicketForPRExcluding(t, workbenchAPI, 118, tk118Old.ID)
 		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk118New.ID)

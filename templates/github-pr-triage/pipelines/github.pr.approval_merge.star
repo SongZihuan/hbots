@@ -20,6 +20,7 @@ pipeline(
         "changed_files": "变更文件列表",
         "touched_sensitive": "命中的敏感路径文件列表",
         "reasons": "触发人工审批的原因列表",
+        "job_name": "可选，由手动 poll 经 cron 拉起时传入，启动后注销该一次性任务",
         "manual": "可选，管理员手动触发时设为 true",
     },
 )
@@ -43,6 +44,9 @@ def guard(ctx, inputs, env):
     return True
 
 def run(ctx, inputs, env):
+    job_name = inputs.get("job_name", "")
+    if type(job_name) == "string" and job_name.strip() != "":
+        env.cron.unregister(name = job_name.strip())
     repo = inputs["repo"].strip()
     pr_number = helper_parse_int(inputs["pr_number"], 0)
     pr_str = str(pr_number)
