@@ -230,6 +230,48 @@ func TestRoleFanOutDeliversMemberUserWebhooksOnce(t *testing.T) {
 	}
 }
 
+func TestRoleFanOutMemberWebhookKeepsTelegramFormat(t *testing.T) {
+	var mu sync.Mutex
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { _ = r.Body.Close() }()
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		got = body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey:   testKey,
+		RoleResolver: func(context.Context, string) ([]string, error) { return []string{"u1"}, nil },
+	})
+	if _, err := svc.UpsertWebhook(context.Background(), notify.WebhookInput{
+		ID: "u1tg", Target: "user:u1", URL: srv.URL, Format: "telegram", TelegramChatID: "42", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "role:admin", "approval", map[string]any{"text": "please review"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return got != nil
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if got["chat_id"] != "42" || got["text"] != "please review" {
+		t.Fatalf("member telegram body = %#v", got)
+	}
+	if _, ok := got["kind"]; ok {
+		t.Fatalf("member telegram webhook used default JSON body: %#v", got)
+	}
+}
+
 func TestRoleFanOutUserWebhookWithoutRoleWebhook(t *testing.T) {
 	rec := newRecorder(t, 200)
 	svc, _ := openNotify(t, notify.Config{
