@@ -128,7 +128,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 ### 出站 Webhook 推送（可选）
 
-除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端。`--secret-stdin` / `--secret-file` 在默认 JSON 格式下用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64。URL 可写 `{secret}` 占位符，发送前才替换为加密保存的密钥，此时不再计算签名头，密钥可为任意非空值。若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用 `--header K=V` 传入：
+除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端。发给 `role:<name>` 的消息会按发送时的活跃角色成员展开到各成员自己的收件箱，并投递到这些成员的 `user:<id>` Webhook；原有 `role:<name>` 与 `*` 订阅仍对每条原始消息只投递一次。`--secret-stdin` / `--secret-file` 在默认 JSON 格式下用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64。URL 可写 `{secret}` 占位符，发送前才替换为加密保存的密钥，此时不再计算签名头，密钥可为任意非空值。若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用 `--header K=V` 传入：
 
 ```bash
 # Standard Webhooks 签名（whsec_... 或标准 base64）

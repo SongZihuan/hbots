@@ -27,12 +27,14 @@ func (s *Service) Run(ctx context.Context) error {
 			item := s.queue[0]
 			s.queue = s.queue[1:]
 			s.mu.Unlock()
-			for _, hook := range s.hooks {
-				if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), item); err != nil {
-					s.fail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
+			if item.lead {
+				for _, hook := range s.hooks {
+					if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), item); err != nil {
+						s.fail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
+					}
 				}
 			}
-			if item.lead && ctx.Err() == nil {
+			if ctx.Err() == nil {
 				s.deliverDynamic(ctx, item)
 			}
 		}

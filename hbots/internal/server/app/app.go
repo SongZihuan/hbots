@@ -61,7 +61,7 @@ func New(cfg Config) (*App, error) {
 	if a.secrets, err = secret.NewService(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey}); err != nil {
 		return nil, err
 	}
-	if a.notify, err = notify.NewService(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks), WebhookKey: cfg.Secret.MasterKey}); err != nil {
+	if a.notify, err = notify.NewService(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks), WebhookKey: cfg.Secret.MasterKey, RoleResolver: a.roleMembers}); err != nil {
 		return nil, err
 	}
 	if a.ticket, err = ticket.NewService(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
@@ -303,6 +303,26 @@ func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (stri
 		return "", fmt.Errorf("secret namespace %q is not available", namespace)
 	}
 	return s.inner.Get(ctx, key)
+}
+
+func (a *App) roleMembers(_ context.Context, role string) ([]string, error) {
+	users, err := a.auth.ListUsers()
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0)
+	for _, user := range users {
+		if user.Status != "active" {
+			continue
+		}
+		for _, have := range user.Roles {
+			if have == role {
+				ids = append(ids, user.ID)
+				break
+			}
+		}
+	}
+	return ids, nil
 }
 
 func notifyHooks(in []NotifyWebhook) []notify.WebhookConfig {

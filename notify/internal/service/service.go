@@ -91,8 +91,17 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 		return err
 	}
 	stored, err := s.insert(ctx, to, kind, role, roleInbox, users, payload, actions)
-	if err != nil || len(stored) == 0 || (len(s.hooks) == 0 && !s.hasDynamic(ctx, to)) {
+	if err != nil {
 		return err
+	}
+	if len(stored) == 0 {
+		if role == "" || s.resolve == nil {
+			return nil
+		}
+		stored = []Item{{To: to, Role: role, Kind: kind, Payload: payload, Actions: actions}}
+	}
+	if len(s.hooks) == 0 && !s.hasDynamic(ctx, to, stored) {
+		return nil
 	}
 	stored[0].lead = true
 	s.mu.Lock()
@@ -123,5 +132,25 @@ func (s *Service) route(ctx context.Context, to string) ([]string, string, bool,
 		return nil, role, true, nil
 	}
 	ids, err := s.resolve(ctx, role)
-	return ids, role, false, err
+	return uniqueIDs(ids), role, false, err
+}
+
+func uniqueIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }

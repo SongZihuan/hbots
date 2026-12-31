@@ -201,6 +201,76 @@ func TestWebhookExactRoutingAndDedup(t *testing.T) {
 	}
 }
 
+func TestRoleFanOutDeliversMemberUserWebhooksOnce(t *testing.T) {
+	rec := newRecorder(t, 200)
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey: testKey,
+		RoleResolver: func(context.Context, string) ([]string, error) {
+			return []string{"u1", "u2", "u1"}, nil
+		},
+	})
+	upsert(t, svc, "u1a", "user:u1", rec.srv.URL+"/u1a", true)
+	upsert(t, svc, "u1b", "user:u1", rec.srv.URL+"/u1b", true)
+	upsert(t, svc, "u2", "user:u2", rec.srv.URL+"/u2", true)
+	upsert(t, svc, "u3", "user:u3", rec.srv.URL+"/u3", true)
+	upsert(t, svc, "rb", "role:bot", rec.srv.URL+"/rb", true)
+	upsert(t, svc, "all", "*", rec.srv.URL+"/all", true)
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "role:bot", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		return rec.count("/u1a") == 1 && rec.count("/u1b") == 1 && rec.count("/u2") == 1 && rec.count("/rb") == 1 && rec.count("/all") == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	for path, want := range map[string]int{"/u1a": 1, "/u1b": 1, "/u2": 1, "/u3": 0, "/rb": 1, "/all": 1} {
+		if got := rec.count(path); got != want {
+			t.Errorf("%s hits = %d, want %d", path, got, want)
+		}
+	}
+}
+
+func TestRoleFanOutUserWebhookWithoutRoleWebhook(t *testing.T) {
+	rec := newRecorder(t, 200)
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey:   testKey,
+		RoleResolver: func(context.Context, string) ([]string, error) { return []string{"u1"}, nil },
+	})
+	upsert(t, svc, "u1", "user:u1", rec.srv.URL+"/u1", true)
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "role:admin", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return rec.count("/u1") == 1 })
+}
+
+func TestEmptyRoleMembersStillDeliversRoleWebhook(t *testing.T) {
+	rec := newRecorder(t, 200)
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey:   testKey,
+		RoleResolver: func(context.Context, string) ([]string, error) { return nil, nil },
+	})
+	upsert(t, svc, "ra", "role:admin", rec.srv.URL+"/ra", true)
+	upsert(t, svc, "all", "*", rec.srv.URL+"/all", true)
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "role:admin", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return rec.count("/ra") == 1 && rec.count("/all") == 1 })
+}
+
+func TestDirectUserMessageKeepsMultipleWebhooks(t *testing.T) {
+	rec := newRecorder(t, 200)
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	upsert(t, svc, "a", "user:alice", rec.srv.URL+"/a", true)
+	upsert(t, svc, "b", "user:alice", rec.srv.URL+"/b", true)
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "user:alice", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return rec.count("/a") == 1 && rec.count("/b") == 1 })
+}
+
 func TestStaticWebhooksCoexistWithDynamic(t *testing.T) {
 	rec := newRecorder(t, 200)
 	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey, Webhooks: []notify.WebhookConfig{{URL: rec.srv.URL + "/static"}}})

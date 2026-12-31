@@ -200,6 +200,56 @@ func TestPullDefaultMergesUserAndRoleInboxes(t *testing.T) {
 	}
 }
 
+func TestPullKeepsHistoricalSharedRoleInboxAfterResolver(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "notify.db")
+	shared, err := notify.NewService(notify.Config{DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("NewService shared: %v", err)
+	}
+	ctx := context.Background()
+	if err := shared.Notify(ctx, "role:ops", "shared-ops", nil); err != nil {
+		t.Fatalf("Notify shared: %v", err)
+	}
+	if err := shared.Close(); err != nil {
+		t.Fatalf("Close shared: %v", err)
+	}
+
+	svc, err := notify.NewService(notify.Config{
+		DBPath: dbPath,
+		RoleResolver: func(_ context.Context, role string) ([]string, error) {
+			if role == "ops" {
+				return []string{"alice", "carol"}, nil
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService resolved: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	if err := svc.Notify(ctx, "role:ops", "fanout-ops", nil); err != nil {
+		t.Fatalf("Notify fanout: %v", err)
+	}
+
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := notify.NewPlugin(svc).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	pull := reg.steps["notify.pull"]
+	out, err := pull.Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "role:ops"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops"]`},
+	})
+	if err != nil {
+		t.Fatalf("explicit role pull: %v", err)
+	}
+	msgs, _ := out["messages"].([]notifysvc.Item)
+	if len(msgs) != 2 || msgs[0].Kind != "shared-ops" || msgs[1].Kind != "fanout-ops" || msgs[1].UserID != "alice" {
+		t.Fatalf("historical+fanout role pull = %#v", msgs)
+	}
+}
+
 func TestPullDefaultWithRoleResolverDoesNotLeakOtherUsers(t *testing.T) {
 	t.Parallel()
 
@@ -260,6 +310,17 @@ func TestPullDefaultWithRoleResolverDoesNotLeakOtherUsers(t *testing.T) {
 		if i > 0 && msgs[i].Seq <= msgs[i-1].Seq {
 			t.Fatalf("messages not strictly ordered by seq: %#v", msgs)
 		}
+	}
+
+	out, err = pull.Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "role:ops"}}, &contract.StepState{
+		Vars: actorVars{id: "alice", roles: `["ops", "admin"]`},
+	})
+	if err != nil {
+		t.Fatalf("alice explicit role pull: %v", err)
+	}
+	roleMsgs, _ := out["messages"].([]notifysvc.Item)
+	if len(roleMsgs) != 1 || roleMsgs[0].Kind != "ops-fanout" || roleMsgs[0].UserID != "alice" {
+		t.Fatalf("explicit role pull leaked or missed fan-out: %#v", roleMsgs)
 	}
 }
 

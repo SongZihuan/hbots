@@ -371,7 +371,7 @@ hbots ops pipeline push ./github-pr-triage/*.star
 
 ### 4. 出站 Webhook 推送（可选）
 
-除了让 Bot 主动调用 `notify.pull` 拉取回执外，也可以配置出站 Webhook，将指定目标（`user:<id>`、`role:<role>` 或 `*`）的通知推送到外部 HTTPS 接口。`--secret-stdin` 与 `--secret-file` 仅用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64，不会出现在命令行参数或回显输出中；若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用可重复的 `--header K=V` 传入：
+除了让 Bot 主动调用 `notify.pull` 拉取回执外，也可以配置出站 Webhook，将指定目标（`user:<id>`、`role:<role>` 或 `*`）的通知推送到外部 HTTPS 接口。服务端会按发送时的活跃角色成员展开 `role:<name>` 消息：每个成员的个人收件箱各写入一条，该成员下全部 `user:<id>` Webhook 各投递一次；既有 `role:<name>` 与 `*` Webhook 仍按原始消息各投递一次。直接发给 `user:<id>` 的消息行为不变。之后加入或离开角色不会追溯改写已投递消息。升级前留在共享角色收件箱中的历史消息仍可读取，已读规则不变。角色在发送时没有活跃成员时，不写入个人收件箱，但仍向匹配的 `role:<name>` 与 `*` Webhook 投递一次；角色解析失败则整次发送失败。未注入角色解析时，notify 库仍使用共享角色收件箱。`--secret-stdin` 与 `--secret-file` 仅用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64，不会出现在命令行参数或回显输出中；若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用可重复的 `--header K=V` 传入：
 
 ```bash
 # Standard Webhooks 签名：密钥须为 whsec_... 或标准 base64

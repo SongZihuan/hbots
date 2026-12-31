@@ -440,33 +440,81 @@ func messageTarget(to string) string {
 	return "user:" + strings.TrimSpace(to)
 }
 
-// hasDynamic reports whether an enabled persistent webhook may match to. A
-// failed lookup counts as a match so the background stage retries and reports it.
-func (s *Service) hasDynamic(ctx context.Context, to string) bool {
-	rows, err := s.queryWebhooks(context.WithoutCancel(ctx), `WHERE enabled = 1 AND target IN (?, '*')`, messageTarget(to))
+// hasDynamic reports whether an enabled persistent webhook may match to or a
+// fan-out member. A failed lookup counts as a match so the background stage
+// retries and reports it.
+func (s *Service) hasDynamic(ctx context.Context, to string, stored []Item) bool {
+	where, args := webhookTargetQuery(webhookMatchTargets(to, stored, true))
+	rows, err := s.queryWebhooks(context.WithoutCancel(ctx), where, args...)
 	return err != nil || len(rows) > 0
 }
 
-// deliverDynamic posts item once to every enabled webhook whose target equals item.To or "*".
+// deliverDynamic posts item to matching persistent webhooks. Role and wildcard
+// subscribers receive the original message once; each expanded member also
+// delivers to that member's user:<id> webhooks.
 func (s *Service) deliverDynamic(ctx context.Context, item Item) {
-	rows, err := s.queryWebhooks(ctx, `WHERE enabled = 1 AND target IN (?, '*')`, messageTarget(item.To))
+	targets := webhookMatchTargets(item.To, []Item{item}, item.lead)
+	if len(targets) == 0 {
+		return
+	}
+	where, args := webhookTargetQuery(targets)
+	rows, err := s.queryWebhooks(ctx, where, args...)
 	if err != nil {
 		s.fail(WebhookFailure{To: item.To, Kind: item.Kind, Error: err.Error()})
 		return
 	}
-	if strings.HasPrefix(messageTarget(item.To), "role:") {
-		item.UserID = ""
-	}
 	msgID := strconv.FormatInt(item.Seq, 10)
 	for _, r := range rows {
+		deliverItem := item
+		if r.info.Target == "*" || strings.HasPrefix(r.info.Target, "role:") {
+			deliverItem.UserID = ""
+		}
 		cfg, err := s.config(r)
 		if err == nil {
-			err = s.post(ctx, cfg, msgID, item)
+			err = s.post(ctx, cfg, msgID, deliverItem)
 		}
 		if err != nil {
 			s.fail(WebhookFailure{URL: r.info.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
 		}
 	}
+}
+
+func webhookMatchTargets(to string, stored []Item, includeOriginal bool) []string {
+	seen := map[string]struct{}{}
+	var targets []string
+	add := func(target string) {
+		if target == "" {
+			return
+		}
+		if _, ok := seen[target]; ok {
+			return
+		}
+		seen[target] = struct{}{}
+		targets = append(targets, target)
+	}
+	if includeOriginal {
+		add(messageTarget(to))
+		add("*")
+	}
+	if strings.HasPrefix(messageTarget(to), "role:") {
+		for _, item := range stored {
+			if item.UserID != "" {
+				add("user:" + item.UserID)
+			}
+		}
+	}
+	return targets
+}
+
+func webhookTargetQuery(targets []string) (string, []any) {
+	if len(targets) == 0 {
+		return `WHERE 0`, nil
+	}
+	args := make([]any, len(targets))
+	for i, target := range targets {
+		args[i] = target
+	}
+	return `WHERE enabled = 1 AND target IN (` + strings.TrimSuffix(strings.Repeat("?,", len(targets)), ",") + `)`, args
 }
 
 func (s *Service) fail(f WebhookFailure) {

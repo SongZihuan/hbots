@@ -76,7 +76,7 @@ func TestNewPluginSendPullAndNotifier(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("pull role inbox: %v", err)
 	}
-	if mock.lastUser != "" || mock.lastRole != "ops" {
+	if mock.lastUser != "alice" || mock.lastRole != "ops" {
 		t.Fatalf("role list query = user:%q role:%q", mock.lastUser, mock.lastRole)
 	}
 

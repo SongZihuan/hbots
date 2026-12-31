@@ -83,7 +83,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 		if !contains(roles, r) {
 			return nil, fmt.Errorf("actor %q cannot pull role inbox %q", actor, r)
 		}
-		userID, role = "", r
+		userID, role = actor, r
 	} else if id := strings.TrimPrefix(to, "user:"); id != actor {
 		return nil, fmt.Errorf("actor %q cannot pull inbox %q", actor, to)
 	}

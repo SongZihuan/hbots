@@ -361,6 +361,56 @@ func TestPayloadCloneIsIndependent(t *testing.T) {
 	}
 }
 
+func TestRoleResolverDedupsMembersAndHandlesEmptyOrError(t *testing.T) {
+	ctx := context.Background()
+	dup, _ := openNotify(t, notify.Config{
+		RoleResolver: func(context.Context, string) ([]string, error) {
+			return []string{"alice", " alice ", "", "carol", "alice"}, nil
+		},
+	})
+	if err := dup.Notify(ctx, "role:ops", "alert", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify dedup: %v", err)
+	}
+	alice, err := dup.List(ctx, notify.ListQuery{UserID: "alice"})
+	if err != nil || len(alice) != 1 {
+		t.Fatalf("alice copies = %#v err=%v", alice, err)
+	}
+	carol, err := dup.List(ctx, notify.ListQuery{UserID: "carol"})
+	if err != nil || len(carol) != 1 {
+		t.Fatalf("carol copies = %#v err=%v", carol, err)
+	}
+	bob, err := dup.List(ctx, notify.ListQuery{UserID: "bob"})
+	if err != nil || len(bob) != 0 {
+		t.Fatalf("non-member bob = %#v err=%v", bob, err)
+	}
+
+	empty, _ := openNotify(t, notify.Config{
+		RoleResolver: func(context.Context, string) ([]string, error) { return nil, nil },
+	})
+	if err := empty.Notify(ctx, "role:ops", "alert", nil); err != nil {
+		t.Fatalf("empty role members should succeed: %v", err)
+	}
+	if items, err := empty.List(ctx, notify.ListQuery{Role: "ops"}); err != nil || len(items) != 0 {
+		t.Fatalf("empty role stored %#v err=%v", items, err)
+	}
+
+	failing, _ := openNotify(t, notify.Config{
+		RoleResolver: func(context.Context, string) ([]string, error) {
+			return nil, errString("role lookup failed")
+		},
+	})
+	if err := failing.Notify(ctx, "role:ops", "alert", nil); err == nil {
+		t.Fatal("expected resolver failure to fail Send")
+	}
+	if items, err := failing.List(ctx, notify.ListQuery{UserID: "alice"}); err != nil || len(items) != 0 {
+		t.Fatalf("resolver failure stored %#v err=%v", items, err)
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
 func TestRejectEmptyPrefixedRecipients(t *testing.T) {
 	svc, _ := openNotify(t, notify.Config{})
 	ctx := context.Background()
