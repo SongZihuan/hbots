@@ -335,18 +335,28 @@ func (s *Service) VerifyPipelineContextExpect(token, pipeline string, inputs map
 }
 
 // matchTicketExpect 核对票据上的签名身份与可选签发方。capacity 为空时默认 requester。
+// 升级前签发、且 issuer/capacity 皆空的旧票，按网关请求人票处理。
 func matchTicketExpect(signed SignedContext, issuer, capacity string) error {
+	gotIssuer, gotCapacity := signed.Issuer, signed.Capacity
+	if isLegacyTicket(signed) {
+		gotIssuer, gotCapacity = IssuerGateway, CapacityRequester
+	}
 	wantCapacity := strings.TrimSpace(capacity)
 	if wantCapacity == "" {
 		wantCapacity = CapacityRequester
 	}
-	if signed.Capacity != wantCapacity {
+	if gotCapacity != wantCapacity {
 		return fmt.Errorf("capacity mismatch")
 	}
-	if wantIssuer := strings.TrimSpace(issuer); wantIssuer != "" && signed.Issuer != wantIssuer {
+	if wantIssuer := strings.TrimSpace(issuer); wantIssuer != "" && gotIssuer != wantIssuer {
 		return fmt.Errorf("issuer mismatch")
 	}
 	return nil
+}
+
+// isLegacyTicket 识别本变更前签发、尚未写入 issuer/capacity 的 hbsc1: 票据。
+func isLegacyTicket(signed SignedContext) bool {
+	return strings.TrimSpace(signed.Issuer) == "" && strings.TrimSpace(signed.Capacity) == ""
 }
 
 // Verify checks the ticket signature, recomputes the request fingerprint, and
@@ -359,15 +369,19 @@ func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles
 	if err != nil || len(got) != sha256.Size {
 		return fmt.Errorf("invalid signature")
 	}
-	want, err := hex.DecodeString(s.sign(signed))
+	legacy := isLegacyTicket(signed)
+	wantHex := s.sign(signed)
+	if legacy {
+		wantHex = s.signLegacy(signed)
+	} else if strings.TrimSpace(signed.Issuer) == "" || strings.TrimSpace(signed.Capacity) == "" {
+		return fmt.Errorf("issuer and capacity are required")
+	}
+	want, err := hex.DecodeString(wantHex)
 	if err != nil || !hmac.Equal(got, want) {
 		return fmt.Errorf("invalid signature")
 	}
 	if strings.TrimSpace(signed.UserID) == "" || signed.Status != StatusActive {
 		return fmt.Errorf("inactive user")
-	}
-	if strings.TrimSpace(signed.Issuer) == "" || strings.TrimSpace(signed.Capacity) == "" {
-		return fmt.Errorf("issuer and capacity are required")
 	}
 	fp, err := Fingerprint(req)
 	if err != nil {
@@ -400,6 +414,13 @@ func (s *Service) signingReady() error {
 func (s *Service) sign(signed SignedContext) string {
 	mac := hmac.New(sha256.New, s.signKey)
 	_, _ = mac.Write(canonicalTicket(signed))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// signLegacy 按升级前的字段集合计算 HMAC，仅用于校验旧票。
+func (s *Service) signLegacy(signed SignedContext) string {
+	mac := hmac.New(sha256.New, s.signKey)
+	_, _ = mac.Write(canonicalTicketLegacy(signed))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -446,6 +467,22 @@ func canonicalTicket(signed SignedContext) []byte {
 	_ = binary.Write(&buf, binary.BigEndian, signed.IssuedAt.UTC().UnixNano())
 	writeString(&buf, signed.Issuer)
 	writeString(&buf, signed.Capacity)
+	return buf.Bytes()
+}
+
+func canonicalTicketLegacy(signed SignedContext) []byte {
+	var buf bytes.Buffer
+	writeString(&buf, signed.UserID)
+	writeString(&buf, signed.Name)
+	writeString(&buf, signed.Status)
+	roles := append([]string{}, signed.Roles...)
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(roles)))
+	for _, role := range roles {
+		writeString(&buf, role)
+	}
+	_ = binary.Write(&buf, binary.BigEndian, signed.RequestedAt.UTC().UnixNano())
+	writeString(&buf, signed.Fingerprint)
+	_ = binary.Write(&buf, binary.BigEndian, signed.IssuedAt.UTC().UnixNano())
 	return buf.Bytes()
 }
 

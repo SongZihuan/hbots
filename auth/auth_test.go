@@ -201,6 +201,16 @@ func TestNewPluginWithOAuth(t *testing.T) {
 	if err != nil || adminVerified["id"] != admin.ID {
 		t.Fatalf("admin oauth auth.verify(admin) = %#v, err=%v", adminVerified, err)
 	}
+	if _, err := oauthReg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "requester", "issuer": "gateway",
+	}}, adminOAuthState); err != nil {
+		t.Fatalf("oauth admin token must match gateway/requester: %v", err)
+	}
+	if _, err := oauthReg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "approver",
+	}}, adminOAuthState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("declared approver capacity must reject raw oauth admin token, err=%v", err)
+	}
 
 	// Unknown token returns unauthorized.
 	if _, err := oauthReg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Secrets: tokenSecrets{token: "unknown"}}); err == nil || err.Error() != "unauthorized" {
@@ -274,6 +284,30 @@ func TestNewPluginSignedContext(t *testing.T) {
 		"issuer": "ticket",
 	}}, cmdState); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("gateway ticket must fail issuer=ticket, err=%v", err)
+	}
+
+	plain, _, err := svc.IssueToken(admin.ID)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	plainState := &contract.StepState{Secrets: tokenSecrets{token: plain}}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, plainState); err != nil {
+		t.Fatalf("undeclared capacity must keep accepting static tokens: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "requester", "issuer": "gateway",
+	}}, plainState); err != nil {
+		t.Fatalf("raw admin token must match gateway/requester: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "approver",
+	}}, plainState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("declared approver capacity must reject raw admin token, err=%v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "issuer": "ticket",
+	}}, plainState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("declared issuer=ticket must reject raw admin token, err=%v", err)
 	}
 
 	// Pipeline mismatch, input mutation, missing pipeline name, and tampering all fail.

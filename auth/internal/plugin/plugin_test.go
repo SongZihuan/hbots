@@ -66,6 +66,16 @@ func TestNewPluginVerifyAndMe(t *testing.T) {
 	}}, state); err == nil {
 		t.Fatal("expected malformed allowed to fail closed")
 	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "requester", "issuer": "gateway",
+	}}, state); err != nil {
+		t.Fatalf("raw token must match gateway/requester: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "approver",
+	}}, state); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("raw admin token must fail capacity=approver, err=%v", err)
+	}
 	// Resolve token via explicit SecretRef marker.
 	out, err = reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
 		"token": contract.SecretRef{Namespace: "runner", Key: "token"}.ToMarker(),
