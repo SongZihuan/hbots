@@ -16,6 +16,7 @@ type Provider interface {
 	Status() any
 	Register(name, schedule string, interval time.Duration, immediate bool, payload map[string]any) error
 	Unregister(name string) error
+	Invoke(ctx context.Context, pipeline string, inputs map[string]any) error
 	VerifyTriggerToken(token string) bool
 }
 
@@ -31,7 +32,7 @@ func (p *plugin) Register(r contract.Registrar) error {
 		return fmt.Errorf("cron provider is required")
 	}
 	r.AddBackground("cron", contract.AdaptBackground(p.provider.Run))
-	for _, typ := range []string{"cron.status", "cron.verify", "cron.register", "cron.unregister"} {
+	for _, typ := range []string{"cron.status", "cron.verify", "cron.register", "cron.unregister", "cron.run"} {
 		r.RegisterStep(step{provider: p.provider, typ: typ})
 	}
 	return nil
@@ -94,6 +95,13 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 			return nil, err
 		}
 		return map[string]any{"ok": true, "name": strings.TrimSpace(name)}, nil
+	case "cron.run":
+		pipeline, _ := spec.Config["pipeline"].(string)
+		inputs, _ := spec.Config["inputs"].(map[string]any)
+		if err := s.provider.Invoke(ctx, pipeline, inputs); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "pipeline": strings.TrimSpace(pipeline)}, nil
 	default:
 		return nil, fmt.Errorf("unknown cron step %q", s.typ)
 	}

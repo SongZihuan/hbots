@@ -15,6 +15,7 @@ func TestNewPluginRegistersBackgroundAndSteps(t *testing.T) {
 	ran := false
 	var regName string
 	var unregName string
+	var invoked string
 	mock := &mockProvider{
 		run:    func(context.Context) error { ran = true; return nil },
 		status: []map[string]any{{"name": "tick"}},
@@ -24,6 +25,10 @@ func TestNewPluginRegistersBackgroundAndSteps(t *testing.T) {
 		},
 		unregister: func(name string) error {
 			unregName = name
+			return nil
+		},
+		invoke: func(_ context.Context, pipeline string, _ map[string]any) error {
+			invoked = pipeline
 			return nil
 		},
 		verify: func(tok string) bool { return tok == "good-token" },
@@ -37,7 +42,7 @@ func TestNewPluginRegistersBackgroundAndSteps(t *testing.T) {
 	if err := p.Register(reg); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if reg.bg == nil || reg.steps["cron.status"] == nil || reg.steps["cron.verify"] == nil || reg.steps["cron.register"] == nil || reg.steps["cron.unregister"] == nil {
+	if reg.bg == nil || reg.steps["cron.status"] == nil || reg.steps["cron.verify"] == nil || reg.steps["cron.register"] == nil || reg.steps["cron.unregister"] == nil || reg.steps["cron.run"] == nil {
 		t.Fatalf("registered bg=%v steps=%#v", reg.bg != nil, reg.steps)
 	}
 	if err := reg.bg(context.Background(), nil); err != nil || !ran {
@@ -75,6 +80,12 @@ func TestNewPluginRegistersBackgroundAndSteps(t *testing.T) {
 	}, nil); err == nil {
 		t.Fatal("expected verify bad token to fail")
 	}
+	if _, err := reg.steps["cron.run"].Execute(context.Background(), contract.StepSpec{
+		Type:   "cron.run",
+		Config: map[string]any{"pipeline": "github.pr.approval_merge", "inputs": map[string]any{"pr_number": 1}},
+	}, nil); err != nil || invoked != "github.pr.approval_merge" {
+		t.Fatalf("run: invoked=%q err=%v", invoked, err)
+	}
 }
 
 func TestNewPluginRejectsNilProvider(t *testing.T) {
@@ -89,6 +100,7 @@ type mockProvider struct {
 	status     any
 	register   func(name, schedule string, interval time.Duration, immediate bool, payload map[string]any) error
 	unregister func(name string) error
+	invoke     func(ctx context.Context, pipeline string, inputs map[string]any) error
 	verify     func(token string) bool
 }
 
@@ -103,6 +115,12 @@ func (m *mockProvider) Register(name, schedule string, interval time.Duration, i
 func (m *mockProvider) Unregister(name string) error {
 	if m.unregister != nil {
 		return m.unregister(name)
+	}
+	return nil
+}
+func (m *mockProvider) Invoke(ctx context.Context, pipeline string, inputs map[string]any) error {
+	if m.invoke != nil {
+		return m.invoke(ctx, pipeline, inputs)
 	}
 	return nil
 }
