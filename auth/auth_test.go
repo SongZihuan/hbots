@@ -260,6 +260,21 @@ func TestNewPluginSignedContext(t *testing.T) {
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, cmdState); err != nil {
 		t.Fatalf("auth.verify(hbsc1 cmd numeric): %v", err)
 	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "requester", "issuer": "gateway",
+	}}, cmdState); err != nil {
+		t.Fatalf("auth.verify(hbsc1 matching capacity/issuer): %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "approver",
+	}}, cmdState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("admin requester ticket must fail capacity=approver, err=%v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"issuer": "ticket",
+	}}, cmdState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("gateway ticket must fail issuer=ticket, err=%v", err)
+	}
 
 	// Pipeline mismatch, input mutation, missing pipeline name, and tampering all fail.
 	for name, st := range map[string]*contract.StepState{

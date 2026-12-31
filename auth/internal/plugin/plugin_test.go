@@ -141,6 +141,11 @@ func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "owner"}}, queryState); err == nil {
 		t.Fatal("expected missing role to fail")
 	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"capacity": "approver",
+	}}, queryState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("legacy verifier must reject declared capacity, err=%v", err)
+	}
 	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, &contract.StepState{Vars: sysPipelineVar{name: "demo.query"}, Secrets: tokenSecrets{token: tamperedTok}}); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("tampered hbsc1 err = %v, want unauthorized", err)
 	}
@@ -179,6 +184,94 @@ func (m *signedMockProvider) VerifyToken(plain string) (*plugin.Identity, error)
 
 func (m *signedMockProvider) VerifySignedContext(token, pipelineName string, _ map[string]any) (*plugin.Identity, error) {
 	if m.wantPipeline != "" && pipelineName != m.wantPipeline {
+		return nil, errString("unauthorized")
+	}
+	if id, ok := m.signed[token]; ok {
+		return id, nil
+	}
+	return nil, errString("unauthorized")
+}
+
+func TestPluginSignedContextExpectCapacityAndIssuer(t *testing.T) {
+	t.Parallel()
+
+	signedTok := plugin.SignedContextPrefix + "valid"
+	p := &expectMockProvider{
+		signed:       map[string]*plugin.Identity{signedTok: {ID: "u1", Name: "root", Status: "active", Roles: []string{"admin"}}},
+		wantPipeline: "demo.query",
+		issuer:       "gateway",
+		capacity:     "requester",
+	}
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := plugin.New(p).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	state := &contract.StepState{
+		Vars:    sysPipelineVar{name: "demo.query"},
+		Secrets: tokenSecrets{token: signedTok},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "admin"}}, state); err != nil {
+		t.Fatalf("default requester verify: %v", err)
+	}
+	if p.lastCapacity != "" || p.lastIssuer != "" {
+		t.Fatalf("undeclared expect = issuer %q capacity %q, want empty defaults", p.lastIssuer, p.lastCapacity)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "requester", "issuer": "gateway",
+	}}, state); err != nil {
+		t.Fatalf("matching expect: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"role": "admin", "capacity": "approver",
+	}}, state); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("admin role must not replace capacity check, err=%v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"capacity": 1,
+	}}, state); err == nil {
+		t.Fatal("expected non-string capacity to fail closed")
+	}
+
+	ancestorCtx := contract.ContextWithCallChain(context.Background(), []contract.CallFrame{{Pipeline: "demo.query"}})
+	childState := &contract.StepState{Vars: sysPipelineVar{name: "child.pipe"}, Secrets: tokenSecrets{token: signedTok}}
+	if _, err := reg.steps["auth.verify"].Execute(ancestorCtx, contract.StepSpec{}, childState); err != nil {
+		t.Fatalf("call chain default verify: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(ancestorCtx, contract.StepSpec{Config: map[string]any{"capacity": "approver"}}, childState); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("call chain must still enforce capacity, err=%v", err)
+	}
+}
+
+type expectMockProvider struct {
+	signed       map[string]*plugin.Identity
+	wantPipeline string
+	issuer       string
+	capacity     string
+	lastIssuer   string
+	lastCapacity string
+}
+
+func (m *expectMockProvider) VerifyToken(string) (*plugin.Identity, error) {
+	return nil, errString("unauthorized")
+}
+
+func (m *expectMockProvider) VerifySignedContext(token, pipelineName string, inputs map[string]any) (*plugin.Identity, error) {
+	return m.VerifySignedContextExpect(token, pipelineName, inputs, "", "")
+}
+
+func (m *expectMockProvider) VerifySignedContextExpect(token, pipelineName string, _ map[string]any, issuer, capacity string) (*plugin.Identity, error) {
+	m.lastIssuer, m.lastCapacity = issuer, capacity
+	if m.wantPipeline != "" && pipelineName != m.wantPipeline {
+		return nil, errString("unauthorized")
+	}
+	wantCapacity := capacity
+	if wantCapacity == "" {
+		wantCapacity = "requester"
+	}
+	if m.capacity != wantCapacity {
+		return nil, errString("unauthorized")
+	}
+	if issuer != "" && m.issuer != issuer {
 		return nil, errString("unauthorized")
 	}
 	if id, ok := m.signed[token]; ok {

@@ -20,6 +20,13 @@ import (
 // SignedContextPrefix marks internal HMAC-signed request contexts (no expiry/TTL).
 const SignedContextPrefix = "hbsc1:"
 
+const (
+	// IssuerGateway 表示令牌由网关在校验外部凭据后签发。
+	IssuerGateway = "gateway"
+	// CapacityRequester 表示令牌以请求人身份签发。签名身份与用户角色相互独立。
+	CapacityRequester = "requester"
+)
+
 // ErrUnauthorized indicates an invalid or unaccepted credential.
 var ErrUnauthorized = errors.New("unauthorized")
 
@@ -31,13 +38,15 @@ type RequestContext struct {
 	RequestedAt time.Time
 }
 
-// SignedContext is the gateway ticket issued after stripping the raw token.
-// It never contains the original token.
+// SignedContext 是去掉原始令牌后签发的内部票据，不含原始 token。
+// Issuer 记录签发方，Capacity 记录签名身份；二者都参与 HMAC，且与 Roles 无关。
 type SignedContext struct {
 	UserID      string    `json:"user_id"`
 	Name        string    `json:"name"`
 	Status      string    `json:"status"`
 	Roles       []string  `json:"roles"`
+	Issuer      string    `json:"issuer"`
+	Capacity    string    `json:"capacity"`
 	RequestedAt time.Time `json:"requested_at"`
 	Fingerprint string    `json:"fingerprint"`
 	IssuedAt    time.Time `json:"issued_at"`
@@ -51,7 +60,8 @@ func IsSignedContext(token string) bool {
 
 // EncodeSignedContext serializes a SignedContext as hbsc1:<base64url>.
 func EncodeSignedContext(signed SignedContext) (string, error) {
-	if strings.TrimSpace(signed.UserID) == "" || strings.TrimSpace(signed.Signature) == "" {
+	if strings.TrimSpace(signed.UserID) == "" || strings.TrimSpace(signed.Signature) == "" ||
+		strings.TrimSpace(signed.Issuer) == "" || strings.TrimSpace(signed.Capacity) == "" {
 		return "", fmt.Errorf("signed context is incomplete")
 	}
 	raw, err := json.Marshal(signed)
@@ -237,13 +247,23 @@ func (s *Service) AuthenticateExternalToken(plain, oauthPublicURL string) (*User
 	return nil, ErrUnauthorized
 }
 
-// SignContext issues a signed ticket bound to the request fingerprint for a verified user.
+// SignContext 为已验证用户签发绑定请求指纹的票据。
+// 网关路径固定写入 issuer=gateway、capacity=requester。
 func (s *Service) SignContext(user User, req RequestContext) (SignedContext, error) {
+	return s.issueSignedContext(user, req, IssuerGateway, CapacityRequester)
+}
+
+// issueSignedContext 按指定签发方与签名身份签发票据。空 issuer 或 capacity 会被拒绝。
+func (s *Service) issueSignedContext(user User, req RequestContext, issuer, capacity string) (SignedContext, error) {
 	if err := s.signingReady(); err != nil {
 		return SignedContext{}, err
 	}
 	if strings.TrimSpace(user.ID) == "" || user.Status != StatusActive {
 		return SignedContext{}, fmt.Errorf("active user is required")
+	}
+	issuer, capacity = strings.TrimSpace(issuer), strings.TrimSpace(capacity)
+	if issuer == "" || capacity == "" {
+		return SignedContext{}, fmt.Errorf("issuer and capacity are required")
 	}
 	fp, err := Fingerprint(req)
 	if err != nil {
@@ -254,6 +274,8 @@ func (s *Service) SignContext(user User, req RequestContext) (SignedContext, err
 		Name:        user.Name,
 		Status:      user.Status,
 		Roles:       append([]string{}, user.Roles...),
+		Issuer:      issuer,
+		Capacity:    capacity,
 		RequestedAt: req.RequestedAt.UTC(),
 		Fingerprint: fp,
 		IssuedAt:    time.Now().UTC(),
@@ -278,7 +300,8 @@ func (s *Service) Exchange(rawToken string, req RequestContext) (SignedContext, 
 	return s.SignContext(*user, req)
 }
 
-// SignPipelineContext signs and encodes an hbsc1: token bound to pipeline and inputs.
+// SignPipelineContext 签发绑定流水线与入参的 hbsc1: 令牌。
+// 网关现有签发路径写入 issuer=gateway、capacity=requester。
 func (s *Service) SignPipelineContext(user User, pipeline string, inputs map[string]any) (string, error) {
 	params, err := CanonicalInputParams(inputs)
 	if err != nil {
@@ -291,14 +314,39 @@ func (s *Service) SignPipelineContext(user User, pipeline string, inputs map[str
 	return EncodeSignedContext(signed)
 }
 
-// VerifyPipelineContext decodes and verifies an hbsc1: token against pipeline and inputs.
+// VerifyPipelineContext 按流水线与入参校验 hbsc1: 令牌。
+// 未声明期望时默认要求 capacity=requester，不限制 issuer。
 func (s *Service) VerifyPipelineContext(token, pipeline string, inputs map[string]any) (*User, error) {
+	return s.VerifyPipelineContextExpect(token, pipeline, inputs, "", "")
+}
+
+// VerifyPipelineContextExpect 校验 hbsc1: 令牌，并核对期望的签名身份与可选签发方。
+// capacity 为空时默认 requester；issuer 为空时不限制签发方。角色检查不能代替本检查。
+func (s *Service) VerifyPipelineContextExpect(token, pipeline string, inputs map[string]any, issuer, capacity string) (*User, error) {
 	signed, err := DecodeSignedContext(token)
 	params, pErr := CanonicalInputParams(inputs)
 	if err != nil || pErr != nil || s.Verify(signed, RequestContext{Action: pipeline, Params: params, RequestedAt: signed.RequestedAt}) != nil {
 		return nil, ErrUnauthorized
 	}
+	if matchTicketExpect(signed, issuer, capacity) != nil {
+		return nil, ErrUnauthorized
+	}
 	return &User{ID: signed.UserID, Name: signed.Name, Status: signed.Status, Roles: append([]string{}, signed.Roles...)}, nil
+}
+
+// matchTicketExpect 核对票据上的签名身份与可选签发方。capacity 为空时默认 requester。
+func matchTicketExpect(signed SignedContext, issuer, capacity string) error {
+	wantCapacity := strings.TrimSpace(capacity)
+	if wantCapacity == "" {
+		wantCapacity = CapacityRequester
+	}
+	if signed.Capacity != wantCapacity {
+		return fmt.Errorf("capacity mismatch")
+	}
+	if wantIssuer := strings.TrimSpace(issuer); wantIssuer != "" && signed.Issuer != wantIssuer {
+		return fmt.Errorf("issuer mismatch")
+	}
+	return nil
 }
 
 // Verify checks the ticket signature, recomputes the request fingerprint, and
@@ -317,6 +365,9 @@ func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles
 	}
 	if strings.TrimSpace(signed.UserID) == "" || signed.Status != StatusActive {
 		return fmt.Errorf("inactive user")
+	}
+	if strings.TrimSpace(signed.Issuer) == "" || strings.TrimSpace(signed.Capacity) == "" {
+		return fmt.Errorf("issuer and capacity are required")
 	}
 	fp, err := Fingerprint(req)
 	if err != nil {
@@ -393,6 +444,8 @@ func canonicalTicket(signed SignedContext) []byte {
 	_ = binary.Write(&buf, binary.BigEndian, signed.RequestedAt.UTC().UnixNano())
 	writeString(&buf, signed.Fingerprint)
 	_ = binary.Write(&buf, binary.BigEndian, signed.IssuedAt.UTC().UnixNano())
+	writeString(&buf, signed.Issuer)
+	writeString(&buf, signed.Capacity)
 	return buf.Bytes()
 }
 
