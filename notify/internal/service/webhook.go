@@ -113,7 +113,7 @@ func checkTelegramOK(r io.Reader) error {
 		OK bool `json:"ok"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&body); err != nil {
-		return fmt.Errorf("telegram response is invalid")
+		return fmt.Errorf("telegram response is invalid: %w", err)
 	}
 	if !body.OK {
 		return fmt.Errorf("telegram send failed")

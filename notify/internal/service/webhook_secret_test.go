@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	notify "github.com/SongZihuan/hbots/notify/internal/service"
 )
@@ -293,6 +294,65 @@ type encodedLeakTransport struct{}
 
 func (encodedLeakTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("Post %q: dial tcp: connection refused", req.URL.String())
+}
+
+type timeoutBody struct{}
+
+func (timeoutBody) Read([]byte) (int, error) { return 0, timeoutError{} }
+func (timeoutBody) Close() error             { return nil }
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+type telegramTimeoutTransport struct{ hits int }
+
+func (t *telegramTimeoutTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	t.hits++
+	return &http.Response{StatusCode: http.StatusOK, Body: timeoutBody{}, Header: make(http.Header)}, nil
+}
+
+func TestWebhookTelegramBodyReadTimeoutIsRetried(t *testing.T) {
+	tr := &telegramTimeoutTransport{}
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey: testKey, WebhookMaxRetries: 2, WebhookRetryInitialInterval: time.Millisecond,
+		HTTPClient: &http.Client{Transport: tr},
+	})
+	if _, err := svc.UpsertWebhook(context.Background(), notify.WebhookInput{
+		ID: "tg", Target: "*", URL: "https://example.com/send", Format: "telegram", TelegramChatID: "1", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.TestWebhook(context.Background(), "tg"); err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if tr.hits != 3 {
+		t.Fatalf("hits = %d, want 3 (1 + 2 retries)", tr.hits)
+	}
+}
+
+func TestWebhookUnrelatedUpdateDoesNotDecryptSecret(t *testing.T) {
+	svc, path := openNotify(t, notify.Config{WebhookKey: testKey})
+	ctx := context.Background()
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "keep", Target: "*", URL: "https://example.com/hook", Secret: testSecret, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`UPDATE webhooks SET secret_ct = ?, secret_nonce = ? WHERE id = 'keep'`, []byte("bad-ct"), []byte("bad-nonce-12")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := svc.UpsertWebhook(ctx, notify.WebhookInput{ID: "keep", Enabled: false})
+	if err != nil || info.Enabled || !info.HasSecret {
+		t.Fatalf("disable with unreadable secret = %+v err=%v", info, err)
+	}
 }
 
 func TestWebhookSecretPlaceholderRedactsEncodedURL(t *testing.T) {

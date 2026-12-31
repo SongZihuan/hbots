@@ -302,7 +302,8 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 	}
 	if !webhookUsesSecretPlaceholder(storedURL) {
 		secret := in.Secret
-		if secret == "" && hasSecret && len(ct) > 0 && len(s.key) > 0 {
+		lostPlaceholder := existed && webhookUsesSecretPlaceholder(existingURL)
+		if secret == "" && lostPlaceholder && hasSecret && len(ct) > 0 && len(s.key) > 0 {
 			plain, openErr := openWithKey(s.key, "hbots/notify/webhook:"+id, nonce, ct)
 			if openErr != nil {
 				return WebhookInfo{}, false, openErr
