@@ -17,15 +17,16 @@ import (
 
 // Config is the hbots-owned assembly configuration.
 type Config struct {
-	Workspace string       `koanf:"workspace"`
-	Kernel    KernelConfig `koanf:"kernel"`
-	Auth      AuthConfig   `koanf:"auth"`
-	Secret    SecretConfig `koanf:"secret"`
-	Ticket    TicketConfig `koanf:"ticket"`
-	Notify    NotifyConfig `koanf:"notify"`
-	Cron      CronConfig   `koanf:"cron"`
-	HTTP      HTTPConfig   `koanf:"httpclient"`
-	Server    ServerConfig `koanf:"server"`
+	Workspace string        `koanf:"workspace"`
+	Kernel    KernelConfig  `koanf:"kernel"`
+	Auth      AuthConfig    `koanf:"auth"`
+	Secret    SecretConfig  `koanf:"secret"`
+	Ticket    TicketConfig  `koanf:"ticket"`
+	Notify    NotifyConfig  `koanf:"notify"`
+	Cron      CronConfig    `koanf:"cron"`
+	HTTP      HTTPConfig    `koanf:"httpclient"`
+	Server    ServerConfig  `koanf:"server"`
+	Inbound   InboundConfig `koanf:"inbound"`
 }
 
 type ServerConfig struct {
@@ -35,9 +36,24 @@ type ServerConfig struct {
 type ListenConfig struct {
 	Addr              string        `koanf:"addr"`
 	OpsAddr           string        `koanf:"ops_addr"`
+	InboundAddr       string        `koanf:"inbound_addr"`
 	PublicURL         string        `koanf:"public_url"`
 	ReadHeaderTimeout time.Duration `koanf:"read_header_timeout"`
 	ShutdownTimeout   time.Duration `koanf:"shutdown_timeout"`
+}
+
+type InboundConfig struct {
+	DBPath       string            `koanf:"db_path"`
+	MaxBodyBytes int64             `koanf:"max_body_bytes"`
+	Endpoints    []InboundEndpoint `koanf:"endpoints"`
+}
+
+type InboundEndpoint struct {
+	Name         string `koanf:"name"`
+	SecretHeader string `koanf:"secret_header"`
+	SecretName   string `koanf:"secret_name"`
+	DedupPath    string `koanf:"dedup_path"`
+	Pipeline     string `koanf:"pipeline"`
 }
 
 type KernelConfig struct {
@@ -99,13 +115,14 @@ type HTTPConfig struct {
 // DefaultConfig returns assembly defaults. Paths stay relative until Load or New resolves them.
 func DefaultConfig() Config {
 	return Config{
-		Kernel: KernelConfig{DBPath: "./data/botgate.db", WorkflowsDBPath: "./data/workflows.db", PipelinesDir: "./pipelines"},
-		Auth:   AuthConfig{DBPath: "./data/auth.db", SignKeyFile: "./keys/auth.sign"},
-		Secret: SecretConfig{DBPath: "./data/secret.db", Namespace: "secret", MasterKeyFile: "./keys/secret.master", PrivateKeyFile: "./keys/secret.private"},
-		Ticket: TicketConfig{DBPath: "./data/ticket.db"},
-		Notify: NotifyConfig{DBPath: "./data/notify.db"},
-		Cron:   CronConfig{DBPath: "./data/cron.db"},
-		Server: ServerConfig{HTTP: ListenConfig{Addr: ":8080", ReadHeaderTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second}},
+		Kernel:  KernelConfig{DBPath: "./data/botgate.db", WorkflowsDBPath: "./data/workflows.db", PipelinesDir: "./pipelines"},
+		Auth:    AuthConfig{DBPath: "./data/auth.db", SignKeyFile: "./keys/auth.sign"},
+		Secret:  SecretConfig{DBPath: "./data/secret.db", Namespace: "secret", MasterKeyFile: "./keys/secret.master", PrivateKeyFile: "./keys/secret.private"},
+		Ticket:  TicketConfig{DBPath: "./data/ticket.db"},
+		Notify:  NotifyConfig{DBPath: "./data/notify.db"},
+		Cron:    CronConfig{DBPath: "./data/cron.db"},
+		Inbound: InboundConfig{DBPath: "./data/inbound.db", MaxBodyBytes: 1 << 20},
+		Server:  ServerConfig{HTTP: ListenConfig{Addr: ":8080", ReadHeaderTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second}},
 	}
 }
 
@@ -146,6 +163,13 @@ func (c *Config) resolve(base string) error {
 	c.Ticket.DBPath = absPath(root, c.Ticket.DBPath)
 	c.Notify.DBPath = absPath(root, c.Notify.DBPath)
 	c.Cron.DBPath = absPath(root, c.Cron.DBPath)
+	c.Inbound.DBPath = absPath(root, c.Inbound.DBPath)
+	if strings.TrimSpace(c.Inbound.DBPath) == "" {
+		c.Inbound.DBPath = absPath(root, "./data/inbound.db")
+	}
+	if c.Inbound.MaxBodyBytes <= 0 {
+		c.Inbound.MaxBodyBytes = 1 << 20
+	}
 	if strings.TrimSpace(c.Secret.Namespace) == "" {
 		c.Secret.Namespace = "secret"
 	}
@@ -153,6 +177,7 @@ func (c *Config) resolve(base string) error {
 		c.Server.HTTP.Addr = ":8080"
 	}
 	c.Server.HTTP.OpsAddr = strings.TrimSpace(c.Server.HTTP.OpsAddr)
+	c.Server.HTTP.InboundAddr = strings.TrimSpace(c.Server.HTTP.InboundAddr)
 	c.Server.HTTP.PublicURL = strings.TrimSpace(c.Server.HTTP.PublicURL)
 	if norm, err := normalizePublicURL(c.Server.HTTP.PublicURL); err == nil {
 		c.Server.HTTP.PublicURL = norm
@@ -202,6 +227,20 @@ func (c Config) Validate() error {
 	}
 	if _, err := normalizePublicURL(c.Server.HTTP.PublicURL); err != nil {
 		return err
+	}
+	if strings.TrimSpace(c.Server.HTTP.InboundAddr) != "" && len(c.Inbound.Endpoints) == 0 {
+		return fmt.Errorf("server.http.inbound_addr requires inbound.endpoints")
+	}
+	seen := map[string]struct{}{}
+	for _, ep := range c.Inbound.Endpoints {
+		name := strings.TrimSpace(ep.Name)
+		if name == "" || strings.TrimSpace(ep.SecretHeader) == "" || strings.TrimSpace(ep.SecretName) == "" || strings.TrimSpace(ep.DedupPath) == "" || strings.TrimSpace(ep.Pipeline) == "" {
+			return fmt.Errorf("inbound endpoint requires name, secret_header, secret_name, dedup_path, and pipeline")
+		}
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("duplicate inbound endpoint %q", name)
+		}
+		seen[name] = struct{}{}
 	}
 	return nil
 }
