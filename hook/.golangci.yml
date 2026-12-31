@@ -35,6 +35,12 @@ linters:
               desc: "平级子系统禁止导入配置加载或 CLI 解析库"
             - pkg: "github.com/spf13/pflag"
               desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+            - pkg: "github.com/joho/godotenv"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+            - pkg: "github.com/kelseyhightower/envconfig"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
+            - pkg: "github.com/ilyakaznacheev/cleanenv"
+              desc: "平级子系统禁止导入配置加载或 CLI 解析库"
         no_contract_or_plugin_in_service:
           files:
             - "**/internal/service/*.go"

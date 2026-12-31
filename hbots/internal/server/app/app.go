@@ -171,17 +171,22 @@ func (a *App) Stop(context.Context) error {
 		<-runDone
 	}
 
+	// Drain inbound hook workers while Gate() is still available.
 	a.mu.Lock()
-	a.stopped = true
-	kernel := a.kernel
-	cronSvc, hookSvc, tickets, inbox, store, users := a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth
-	a.kernel, a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil, nil
+	hookSvc := a.hook
 	a.mu.Unlock()
-
 	var err error
 	if hookSvc != nil {
 		err = hookSvc.Close()
 	}
+
+	a.mu.Lock()
+	a.stopped = true
+	kernel := a.kernel
+	cronSvc, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
+	a.kernel, a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil, nil
+	a.mu.Unlock()
+
 	if kernel != nil {
 		err = errors.Join(err, kernel.Close())
 	}
