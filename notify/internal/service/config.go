@@ -29,7 +29,7 @@ type WebhookConfig struct {
 	Headers          map[string]string
 	Format           string
 	TelegramChatID   string
-	TelegramKeyboard [][]map[string]string
+	TelegramKeyboard [][]map[string]any
 }
 
 func (c Config) Validate() error {

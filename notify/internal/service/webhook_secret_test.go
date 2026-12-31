@@ -137,7 +137,8 @@ func TestWebhookTelegramFormatSendsChatTextAndKeyboard(t *testing.T) {
 		bodies = append(bodies, body)
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -245,5 +246,72 @@ func TestWebhookTelegramValidation(t *testing.T) {
 	}
 	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{ID: "tg", Target: "*", URL: "https://example.com/send", Format: "sms", TelegramChatID: "1"}); err == nil || !strings.Contains(err.Error(), "format must") {
 		t.Fatalf("bad format err = %v", err)
+	}
+}
+
+func TestWebhookTelegramRejectsOKFalse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":false,"description":"chat not found"}`))
+	}))
+	t.Cleanup(srv.Close)
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey, WebhookMaxRetries: 0})
+	if _, err := svc.UpsertWebhook(context.Background(), notify.WebhookInput{
+		ID: "tg", Target: "*", URL: srv.URL, Format: "telegram", TelegramChatID: "1", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.TestWebhook(context.Background(), "tg"); err == nil || !strings.Contains(err.Error(), "telegram send failed") {
+		t.Fatalf("ok=false err = %v", err)
+	}
+}
+
+func TestWebhookTelegramKeyboardAcceptsNonStringFields(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	kb := json.RawMessage(`[[{"text":"Pay","pay":true},{"text":"App","web_app":{"url":"https://example.com"}}]]`)
+	if _, err := svc.UpsertWebhook(context.Background(), notify.WebhookInput{
+		ID: "tg", Target: "*", URL: "https://example.com/send", Format: "telegram", TelegramChatID: "1", TelegramKeyboard: kb,
+	}); err != nil {
+		t.Fatalf("non-string keyboard fields rejected: %v", err)
+	}
+}
+
+func TestWebhookPlaceholderRemovalRejectsNonSigningSecret(t *testing.T) {
+	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+	ctx := context.Background()
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{
+		ID: "ph", Target: "*", URL: "https://example.com/bot{secret}/send", Secret: placeholderToken,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpsertWebhook(ctx, notify.WebhookInput{ID: "ph", URL: "https://example.com/hook"}); err == nil || !strings.Contains(err.Error(), "secret:") {
+		t.Fatalf("retained placeholder secret accepted for signing url: %v", err)
+	}
+}
+
+type encodedLeakTransport struct{}
+
+func (encodedLeakTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("Post %q: dial tcp: connection refused", req.URL.String())
+}
+
+func TestWebhookSecretPlaceholderRedactsEncodedURL(t *testing.T) {
+	secret := "tok/en value"
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey: testKey, WebhookMaxRetries: 0, HTTPClient: &http.Client{Transport: encodedLeakTransport{}},
+	})
+	rawURL := "https://example.com/bot{secret}/send"
+	if _, err := svc.UpsertWebhook(context.Background(), notify.WebhookInput{ID: "ph", Target: "*", URL: rawURL, Secret: secret, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	err := svc.TestWebhook(context.Background(), "ph")
+	if err == nil {
+		t.Fatal("expected network error")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "tok/en") || strings.Contains(err.Error(), "tok%2Fen") {
+		t.Fatalf("encoded secret leaked: %v", err)
+	}
+	if !strings.Contains(err.Error(), "{secret}") {
+		t.Fatalf("redacted error missing placeholder: %v", err)
 	}
 }

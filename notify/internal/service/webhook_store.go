@@ -58,7 +58,7 @@ type webhookRow struct {
 	info      WebhookInfo
 	ct, nonce []byte
 	headers   map[string]string
-	keyboard  [][]map[string]string
+	keyboard  [][]map[string]any
 }
 
 // ValidateTarget checks that target is "*", "user:<id>" or "role:<name>" and returns its normalized form.
@@ -300,9 +300,19 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 	if webhookUsesSecretPlaceholder(storedURL) && len(s.key) == 0 {
 		return WebhookInfo{}, false, ErrWebhookKeyRequired
 	}
-	if in.Secret != "" && !webhookUsesSecretPlaceholder(storedURL) {
-		if _, err := standardwebhooks.NewWebhook(in.Secret); err != nil {
-			return WebhookInfo{}, false, fmt.Errorf("secret: %w", err)
+	if !webhookUsesSecretPlaceholder(storedURL) {
+		secret := in.Secret
+		if secret == "" && hasSecret && len(ct) > 0 && len(s.key) > 0 {
+			plain, openErr := openWithKey(s.key, "hbots/notify/webhook:"+id, nonce, ct)
+			if openErr != nil {
+				return WebhookInfo{}, false, openErr
+			}
+			secret = string(plain)
+		}
+		if secret != "" {
+			if _, err := standardwebhooks.NewWebhook(secret); err != nil {
+				return WebhookInfo{}, false, fmt.Errorf("secret: %w", err)
+			}
 		}
 	}
 	enabled := in.Enabled

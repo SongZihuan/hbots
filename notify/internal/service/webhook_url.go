@@ -47,10 +47,16 @@ func redactWebhookError(err error, hook WebhookConfig) error {
 	msg := err.Error()
 	if resolved, resErr := resolveWebhookURL(hook); resErr == nil && resolved != hook.URL {
 		msg = strings.ReplaceAll(msg, resolved, hook.URL)
+		if u, err := url.Parse(resolved); err == nil {
+			msg = strings.ReplaceAll(msg, u.String(), hook.URL)
+			msg = strings.ReplaceAll(msg, u.Redacted(), hook.URL)
+		}
 	}
 	if hook.Secret != "" {
-		for _, v := range []string{hook.Secret, url.PathEscape(hook.Secret), url.QueryEscape(hook.Secret)} {
-			msg = strings.ReplaceAll(msg, v, secretPlaceholder)
+		for _, v := range []string{hook.Secret, url.PathEscape(hook.Secret), url.QueryEscape(hook.Secret), url.PathEscape(url.PathEscape(hook.Secret))} {
+			if v != "" {
+				msg = strings.ReplaceAll(msg, v, secretPlaceholder)
+			}
 		}
 	}
 	if msg == err.Error() {
