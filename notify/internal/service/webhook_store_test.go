@@ -356,6 +356,80 @@ func TestStaticRoleWebhookOmitsMemberUserID(t *testing.T) {
 	}
 }
 
+func TestDirectUserWildcardWebhookKeepsUserID(t *testing.T) {
+	for _, to := range []string{"user:alice", "alice"} {
+		t.Run(to, func(t *testing.T) {
+			var mu sync.Mutex
+			var got notify.Item
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() { _ = r.Body.Close() }()
+				var item notify.Item
+				_ = json.NewDecoder(r.Body).Decode(&item)
+				mu.Lock()
+				got = item
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(srv.Close)
+			svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
+			upsert(t, svc, "all", "*", srv.URL, true)
+			runSvc(t, svc)
+			if err := svc.Notify(context.Background(), to, "k", nil); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return got.Kind == "k"
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if got.To != to || got.UserID != "alice" {
+				t.Fatalf("direct wildcard webhook body = %#v", got)
+			}
+		})
+	}
+}
+
+func TestRoleFanOutRoleAndWildcardWebhooksOmitMemberUserID(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]notify.Item{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { _ = r.Body.Close() }()
+		var item notify.Item
+		_ = json.NewDecoder(r.Body).Decode(&item)
+		mu.Lock()
+		got[r.URL.Path] = item
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey:   testKey,
+		RoleResolver: func(context.Context, string) ([]string, error) { return []string{"u1", "u2"}, nil },
+	})
+	upsert(t, svc, "ra", "role:admin", srv.URL+"/role", true)
+	upsert(t, svc, "all", "*", srv.URL+"/all", true)
+	upsert(t, svc, "u1", "user:u1", srv.URL+"/u1", true)
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "role:admin", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return got["/role"].Kind == "k" && got["/all"].Kind == "k" && got["/u1"].Kind == "k"
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if got["/role"].To != "role:admin" || got["/role"].UserID != "" || got["/all"].To != "role:admin" || got["/all"].UserID != "" {
+		t.Fatalf("role/wildcard bodies = %#v", got)
+	}
+	if got["/u1"].To != "role:admin" || got["/u1"].UserID != "u1" {
+		t.Fatalf("member webhook body = %#v", got["/u1"])
+	}
+}
+
 func TestDirectUserMessageKeepsMultipleWebhooks(t *testing.T) {
 	rec := newRecorder(t, 200)
 	svc, _ := openNotify(t, notify.Config{WebhookKey: testKey})
