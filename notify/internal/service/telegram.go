@@ -17,11 +17,11 @@ func normalizeWebhookFormat(format string) (string, error) {
 	}
 }
 
-func parseTelegramKeyboard(raw json.RawMessage) ([][]map[string]string, error) {
+func parseTelegramKeyboard(raw json.RawMessage) ([][]map[string]any, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
-	var rows [][]map[string]string
+	var rows [][]map[string]any
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, fmt.Errorf("telegram_keyboard must be a JSON array of button rows")
 	}
@@ -30,7 +30,8 @@ func parseTelegramKeyboard(raw json.RawMessage) ([][]map[string]string, error) {
 			return nil, fmt.Errorf("telegram_keyboard must be a JSON array of button rows")
 		}
 		for _, btn := range row {
-			if strings.TrimSpace(btn["text"]) == "" {
+			text, _ := btn["text"].(string)
+			if strings.TrimSpace(text) == "" {
 				return nil, fmt.Errorf("telegram_keyboard buttons require text")
 			}
 		}

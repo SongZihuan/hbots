@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -96,9 +98,25 @@ func (s *Service) deliver(ctx context.Context, hook WebhookConfig, msgID string,
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		return statusError(resp.StatusCode)
+	}
+	if hook.Format == "telegram" {
+		return checkTelegramOK(resp.Body)
+	}
+	return nil
+}
+
+func checkTelegramOK(r io.Reader) error {
+	var body struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(&body); err != nil {
+		return fmt.Errorf("telegram response is invalid")
+	}
+	if !body.OK {
+		return fmt.Errorf("telegram send failed")
 	}
 	return nil
 }
