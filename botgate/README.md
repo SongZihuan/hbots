@@ -6,7 +6,7 @@ BotGate 是一个纯 Go 嵌入式编排内核库，对外只暴露单一根包 `
 
 - **统一插件契约**：通过 `github.com/SongZihuan/hbots/contract` 的 `contract.Plugin` 接入外部能力（`botgate.WithPlugin`）。
 - **极简入方向原语**：`*botgate.Instance` 直接暴露 `Command` 与 `Query` 两个方法，调用方按需在消费端定义接口。
-- **Starlark 确定性编排**：基于 `go.starlark.net`，`ctx`（Core 原语）与 `env`（挂载插件）物理隔离，严格 `guard* -> run*` Fail-Closed 门禁。
+- **Starlark 确定性编排**：基于 `go.starlark.net`，`ctx`（Core 原语）与 `env`（挂载插件）物理隔离，严格 `guard* -> run*` Fail-Closed 门禁。`ctx.command` / `ctx.query` 默认不向子流水线透传 secret；仅在显式传入 `secrets` 名称列表时原样转发对应 runner secret。
 - **持久化异步运行时**：异步命令基于 `go-workflows` + SQLite（`workflows.db`），支持 `ctx.sleep` 与 `ctx.wait_event` 跨重启无损恢复。
 - **协议与宿主分离**：REST API（`/v1/command`、`/v1/query`、`/healthz`）、MCP（`/mcp`）、CLI、TUI 与 6 个平级业务子系统（`auth`/`secret`/`httpclient`/`notify`/`ticket`/`cron`）均由 [`hbots`](../hbots/README.md) 装配托管。
 

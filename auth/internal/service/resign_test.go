@@ -471,7 +471,7 @@ func TestCanonicalInputParamsLargeIntegerPrecision(t *testing.T) {
 	}
 }
 
-func TestAuthenticateExternalAndResignSubPipeline(t *testing.T) {
+func TestAuthenticateExternalAndPipelineContext(t *testing.T) {
 	const publicURL = "https://hbots.example.com"
 	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	sum := sha256.Sum256([]byte(verifier))
@@ -523,27 +523,11 @@ func TestAuthenticateExternalAndResignSubPipeline(t *testing.T) {
 	if _, err := svc.AuthenticateExternalToken("bad-token", publicURL); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("expected invalid token rejected, got %v", err)
 	}
-
-	// Resign sub-pipeline secrets mints a fresh child token bound to child pipeline + inputs.
-	resigned, err := svc.ResignSubPipelineSecrets("github.pr.poll", parentIn, "github.pr.approval_merge", childIn, map[string]string{"token": parentSC, "other": "keep"})
-	if err != nil {
-		t.Fatalf("ResignSubPipelineSecrets: %v", err)
+	if _, err := svc.VerifyPipelineContext(parentSC, "github.pr.poll", parentIn); err != nil {
+		t.Fatalf("parent token verify failed: %v", err)
 	}
-	if resigned["other"] != "keep" || resigned["token"] == parentSC {
-		t.Fatalf("unexpected resigned secrets: %+v", resigned)
-	}
-	if _, err := svc.VerifyPipelineContext(resigned["token"], "github.pr.approval_merge", childIn); err != nil {
-		t.Fatalf("child token verify failed: %v", err)
-	}
-	if _, err := svc.VerifyPipelineContext(resigned["token"], "github.pr.poll", parentIn); !errors.Is(err, auth.ErrUnauthorized) {
-		t.Fatalf("child token must not verify against parent: %v", err)
-	}
-	if _, err := svc.ResignSubPipelineSecrets("github.pr.poll", map[string]any{"pr_number": 8}, "github.pr.approval_merge", childIn, map[string]string{"token": parentSC}); !errors.Is(err, auth.ErrUnauthorized) {
-		t.Fatalf("mismatched parent inputs must fail resign: %v", err)
-	}
-	plainSecrets := map[string]string{"cron_token": "abc"}
-	if got, err := svc.ResignSubPipelineSecrets("p", nil, "c", nil, plainSecrets); err != nil || got["cron_token"] != "abc" {
-		t.Fatalf("non-hbsc1 secrets altered: %+v, err=%v", got, err)
+	if _, err := svc.VerifyPipelineContext(parentSC, "github.pr.approval_merge", childIn); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("parent token must not verify against a child pipeline: %v", err)
 	}
 
 	// Empty signing key fails closed.

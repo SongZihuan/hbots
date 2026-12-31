@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
 	"github.com/SongZihuan/hbots/botgate/internal/core"
+	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -20,7 +20,7 @@ type stubStep struct {
 	caps     contract.StepCapabilities
 }
 
-func (s *stubStep) Type() string                           { return s.stepType }
+func (s *stubStep) Type() string                            { return s.stepType }
 func (s *stubStep) Capabilities() contract.StepCapabilities { return s.caps }
 func (s *stubStep) Execute(_ context.Context, _ core.StepSpec, _ *contract.StepState) (map[string]any, error) {
 	return map[string]any{"called": s.stepType}, nil
@@ -239,12 +239,12 @@ type mockAsyncBridge struct {
 	reg *pipeline.Registry
 }
 
-func (m *mockAsyncBridge) RunID() string                        { return "run-1" }
-func (m *mockAsyncBridge) PipelineName() string                 { return "c-async" }
-func (m *mockAsyncBridge) StageName() string                    { return "" }
+func (m *mockAsyncBridge) RunID() string                     { return "run-1" }
+func (m *mockAsyncBridge) PipelineName() string              { return "c-async" }
+func (m *mockAsyncBridge) StageName() string                 { return "" }
 func (m *mockAsyncBridge) PipelineKind() core.PipelineKind   { return core.KindCommand }
 func (m *mockAsyncBridge) ExecutionMode() core.ExecutionMode { return core.ModeAsync }
-func (m *mockAsyncBridge) Log(string) error                     { return nil }
+func (m *mockAsyncBridge) Log(string) error                  { return nil }
 func (m *mockAsyncBridge) GetVar(string, string) (string, error) {
 	return "", nil
 }
@@ -359,8 +359,28 @@ def run(ctx, inputs):
 	if got, _ := gate.lastQueryInputs["tok"].(string); got != "<secret:API_KEY>" {
 		t.Fatalf("expected redacted secret in ctx.query inputs, got %q", got)
 	}
-	if gate.lastQuerySecrets["token"] != "tok-123" {
-		t.Fatalf("expected runner secrets forwarded to child query, got %#v", gate.lastQuerySecrets)
+	if len(gate.lastQuerySecrets) != 0 {
+		t.Fatalf("expected no runner secrets forwarded when secrets is omitted, got %#v", gate.lastQuerySecrets)
+	}
+
+	// Explicit secrets=["token"] forwards ONLY the allowlisted runner secret unchanged.
+	qAllowPipe, err := pipeline.ParseStarlark("qa.star", `pipeline(name = "qa", kind = "query")
+def guard(ctx, inputs):
+    return True
+def run(ctx, inputs):
+    return ctx.query("child-q", {}, secrets = ["token"])
+`)
+	if err != nil {
+		t.Fatalf("parse qa: %v", err)
+	}
+	if _, err := runner.RunSync(context.Background(), qAllowPipe, &contract.StepState{}, map[string]string{
+		"token":        "tok-123",
+		"approval_jwt": "jwt-456",
+	}); err != nil {
+		t.Fatalf("run qa: %v", err)
+	}
+	if len(gate.lastQuerySecrets) != 1 || gate.lastQuerySecrets["token"] != "tok-123" {
+		t.Fatalf("expected original token forwarded unchanged, got %#v", gate.lastQuerySecrets)
 	}
 
 	// Explicit secrets=["approval_jwt"] forwards ONLY the allowlisted runner secret (stripping "token").
