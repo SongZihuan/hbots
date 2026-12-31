@@ -13,20 +13,21 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/config"
+	"github.com/SongZihuan/hbots/hook"
 )
 
 // Config is the hbots-owned assembly configuration.
 type Config struct {
-	Workspace string        `koanf:"workspace"`
-	Kernel    KernelConfig  `koanf:"kernel"`
-	Auth      AuthConfig    `koanf:"auth"`
-	Secret    SecretConfig  `koanf:"secret"`
-	Ticket    TicketConfig  `koanf:"ticket"`
-	Notify    NotifyConfig  `koanf:"notify"`
-	Cron      CronConfig    `koanf:"cron"`
-	HTTP      HTTPConfig    `koanf:"httpclient"`
-	Server    ServerConfig  `koanf:"server"`
-	Inbound   InboundConfig `koanf:"inbound"`
+	Workspace string       `koanf:"workspace"`
+	Kernel    KernelConfig `koanf:"kernel"`
+	Auth      AuthConfig   `koanf:"auth"`
+	Secret    SecretConfig `koanf:"secret"`
+	Ticket    TicketConfig `koanf:"ticket"`
+	Notify    NotifyConfig `koanf:"notify"`
+	Cron      CronConfig   `koanf:"cron"`
+	HTTP      HTTPConfig   `koanf:"httpclient"`
+	Server    ServerConfig `koanf:"server"`
+	Inbound   hook.Config  `koanf:"inbound"`
 }
 
 type ServerConfig struct {
@@ -40,20 +41,6 @@ type ListenConfig struct {
 	PublicURL         string        `koanf:"public_url"`
 	ReadHeaderTimeout time.Duration `koanf:"read_header_timeout"`
 	ShutdownTimeout   time.Duration `koanf:"shutdown_timeout"`
-}
-
-type InboundConfig struct {
-	DBPath       string            `koanf:"db_path"`
-	MaxBodyBytes int64             `koanf:"max_body_bytes"`
-	Endpoints    []InboundEndpoint `koanf:"endpoints"`
-}
-
-type InboundEndpoint struct {
-	Name         string `koanf:"name"`
-	SecretHeader string `koanf:"secret_header"`
-	SecretName   string `koanf:"secret_name"`
-	DedupPath    string `koanf:"dedup_path"`
-	Pipeline     string `koanf:"pipeline"`
 }
 
 type KernelConfig struct {
@@ -121,7 +108,7 @@ func DefaultConfig() Config {
 		Ticket:  TicketConfig{DBPath: "./data/ticket.db"},
 		Notify:  NotifyConfig{DBPath: "./data/notify.db"},
 		Cron:    CronConfig{DBPath: "./data/cron.db"},
-		Inbound: InboundConfig{DBPath: "./data/inbound.db", MaxBodyBytes: 1 << 20},
+		Inbound: hook.DefaultConfig(),
 		Server:  ServerConfig{HTTP: ListenConfig{Addr: ":8080", ReadHeaderTimeout: 10 * time.Second, ShutdownTimeout: 5 * time.Second}},
 	}
 }
@@ -166,9 +153,6 @@ func (c *Config) resolve(base string) error {
 	c.Inbound.DBPath = absPath(root, c.Inbound.DBPath)
 	if strings.TrimSpace(c.Inbound.DBPath) == "" {
 		c.Inbound.DBPath = absPath(root, "./data/inbound.db")
-	}
-	if c.Inbound.MaxBodyBytes <= 0 {
-		c.Inbound.MaxBodyBytes = 1 << 20
 	}
 	if strings.TrimSpace(c.Secret.Namespace) == "" {
 		c.Secret.Namespace = "secret"
@@ -231,18 +215,7 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Server.HTTP.InboundAddr) != "" && len(c.Inbound.Endpoints) == 0 {
 		return fmt.Errorf("server.http.inbound_addr requires inbound.endpoints")
 	}
-	seen := map[string]struct{}{}
-	for _, ep := range c.Inbound.Endpoints {
-		name := strings.TrimSpace(ep.Name)
-		if name == "" || strings.TrimSpace(ep.SecretHeader) == "" || strings.TrimSpace(ep.SecretName) == "" || strings.TrimSpace(ep.DedupPath) == "" || strings.TrimSpace(ep.Pipeline) == "" {
-			return fmt.Errorf("inbound endpoint requires name, secret_header, secret_name, dedup_path, and pipeline")
-		}
-		if _, ok := seen[name]; ok {
-			return fmt.Errorf("duplicate inbound endpoint %q", name)
-		}
-		seen[name] = struct{}{}
-	}
-	return nil
+	return c.Inbound.Validate()
 }
 
 func normalizePublicURL(raw string) (string, error) {

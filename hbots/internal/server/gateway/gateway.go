@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/hbots/internal/server/inbound"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
+	"github.com/SongZihuan/hbots/hook"
 )
 
 var startApp = func(a *app.App, ctx context.Context) error {
@@ -46,12 +46,11 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	hook, hookStore, err := openInbound(cfg, hosted)
-	if err != nil {
-		_ = hosted.Stop(context.Background())
-		return err
+	hookSvc := hosted.Hook()
+	var hookHandler http.Handler
+	if hookSvc != nil {
+		hookHandler = hook.Handler(hookSvc)
 	}
-	defer func() { closeInbound(hook, hookStore) }()
 	errCh := make(chan error, 4)
 	go func() { errCh <- startApp(hosted, runCtx) }()
 	if err := waitAppReady(runCtx, hosted, errCh); err != nil {
@@ -85,8 +84,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		mux.Handle("/v1/ops/", ops)
 	}
 	inboundAddr := strings.TrimSpace(cfg.Server.HTTP.InboundAddr)
-	if hook != nil && inboundAddr == "" {
-		mux.Handle("/v1/hooks/", hook)
+	if hookHandler != nil && inboundAddr == "" {
+		mux.Handle("/v1/hooks/", hookHandler)
 	}
 	httpSrv := &http.Server{Addr: cfg.Server.HTTP.Addr, Handler: mux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout}
 	ln, err := net.Listen("tcp", cfg.Server.HTTP.Addr)
@@ -110,9 +109,9 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		servers = append(servers, &http.Server{Addr: opsAddr, Handler: opsMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout})
 		listeners = append(listeners, opsLn)
 	}
-	if hook != nil && inboundAddr != "" {
+	if hookHandler != nil && inboundAddr != "" {
 		hookMux := http.NewServeMux()
-		hookMux.Handle("/v1/hooks/", hook)
+		hookMux.Handle("/v1/hooks/", hookHandler)
 		hookLn, hookErr := net.Listen("tcp", inboundAddr)
 		if hookErr != nil {
 			for _, l := range listeners {
@@ -125,8 +124,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		servers = append(servers, &http.Server{Addr: inboundAddr, Handler: hookMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.Server.HTTP.ReadHeaderTimeout + cfg.Server.HTTP.ShutdownTimeout})
 		listeners = append(listeners, hookLn)
 	}
-	if hook != nil {
-		hook.Replay()
+	if hookSvc != nil {
+		hookSvc.Replay()
 	}
 	for i := range servers {
 		go func(s *http.Server, l net.Listener) {
@@ -144,7 +143,6 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 			_ = srv.Close()
 		}
 		cancel()
-		closeInbound(hook, hookStore)
 		runErr, stopErr := <-errCh, hosted.Stop(context.Background())
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			return errors.Join(runErr, stopErr)
@@ -158,34 +156,8 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 			_ = srv.Close()
 		}
 		cancel()
-		closeInbound(hook, hookStore)
 		_ = hosted.Stop(context.Background())
 		return err
-	}
-}
-
-func openInbound(cfg app.Config, hosted *app.App) (*inbound.Handler, *inbound.Store, error) {
-	if len(cfg.Inbound.Endpoints) == 0 {
-		return nil, nil, nil
-	}
-	store, err := inbound.Open(cfg.Inbound.DBPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	eps := make([]inbound.Endpoint, len(cfg.Inbound.Endpoints))
-	for i, ep := range cfg.Inbound.Endpoints {
-		eps[i] = inbound.Endpoint{Name: strings.TrimSpace(ep.Name), SecretHeader: strings.TrimSpace(ep.SecretHeader), SecretName: strings.TrimSpace(ep.SecretName), DedupPath: strings.TrimSpace(ep.DedupPath), Pipeline: strings.TrimSpace(ep.Pipeline)}
-	}
-	h := inbound.NewHandler(store, eps, hosted.Secrets().Resolver(), hosted.Gate(), cfg.Inbound.MaxBodyBytes)
-	return h, store, nil
-}
-
-func closeInbound(h *inbound.Handler, store *inbound.Store) {
-	if h != nil {
-		h.Close()
-	}
-	if store != nil {
-		_ = store.Close()
 	}
 }
 
