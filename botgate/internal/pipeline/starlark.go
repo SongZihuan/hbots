@@ -1291,6 +1291,7 @@ func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets m
 	if err != nil {
 		return nil, err
 	}
+	childCtx = contract.ContextWithCallChain(childCtx, contract.AppendCallFrame(contract.CallChainFromContext(b.ctx), b.PipelineName(), b.state.Inputs))
 	res, err := b.gate.Query(childCtx, core.ExecuteRequest{
 		PipelineName: pipelineName,
 		Inputs:       inputs,
@@ -1316,6 +1317,7 @@ func (b *syncBridge) Command(pipelineName string, inputs map[string]any, secrets
 	if err != nil {
 		return nil, err
 	}
+	childCtx = contract.ContextWithCallChain(childCtx, contract.AppendCallFrame(contract.CallChainFromContext(b.ctx), b.PipelineName(), b.state.Inputs))
 	res, err := b.gate.Command(childCtx, core.ExecuteRequest{
 		PipelineName: pipelineName,
 		Inputs:       inputs,

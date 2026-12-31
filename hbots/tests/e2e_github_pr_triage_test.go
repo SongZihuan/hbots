@@ -1296,6 +1296,20 @@ server:
 		if poll120.Output["action"] != "approval_requested" || poll120.Output["already_requested"] == true {
 			t.Fatalf("poll MUST open a new approval round when latest ticket is rejected, got: %#v", poll120.Output)
 		}
+		adminMe, err := adminAPI.Query(context.Background(), "auth.me", nil)
+		if err != nil {
+			t.Fatalf("admin auth.me: %v", err)
+		}
+		var adminIdentity struct {
+			Output map[string]any `json:"output"`
+		}
+		if err := adminMe.Decode(&adminIdentity); err != nil {
+			t.Fatalf("decode admin auth.me: %v", err)
+		}
+		adminID, _ := adminIdentity.Output["id"].(string)
+		if adminID == "" {
+			t.Fatalf("admin auth.me missing id: %#v", adminIdentity.Output)
+		}
 		tk120Latest := waitPendingTicketForPRExcluding(t, workbenchAPI, 120, tk120Old.ID)
 		if tk120Latest.ID == tk120Old.ID || tk120Latest.ID == tk120Mid.ID {
 			t.Fatalf("expected fresh 3rd ticket for PR #120, got %s", tk120Latest.ID)
@@ -1304,6 +1318,7 @@ server:
 			t.Fatalf("ticket count for PR #120 = %d, want 3", got)
 		}
 		waitForEventWatch(t, cfg.Kernel.WorkflowsDBPath, cfg.Kernel.DBPath, "ticket.decided", tk120Latest.ID)
+		assertApprovalMergeActor(t, cfg.Kernel.DBPath, "sha-old-pending-new-rejected-120", adminID)
 
 		if _, err := workbenchAPI.ApproveTicket(context.Background(), tk120Latest.ID, "approved third round"); err != nil {
 			t.Fatalf("ApproveTicket(PR #120 latest): %v", err)
@@ -2441,6 +2456,22 @@ func waitForEventWatchCleared(t *testing.T, wfDBPath, eventName, matchKey string
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for event_watches (%s, %s) to clear", eventName, matchKey)
+}
+
+func assertApprovalMergeActor(t *testing.T, runsDBPath, headSHA, wantActor string) {
+	t.Helper()
+	runsDB, err := sql.Open("sqlite", runsDBPath)
+	if err != nil {
+		t.Fatalf("open runs db: %v", err)
+	}
+	defer func() { _ = runsDB.Close() }()
+	var actor string
+	if err := runsDB.QueryRow(`SELECT actor_id FROM runs WHERE pipeline_name = 'github.pr.approval_merge' AND inputs LIKE ? ORDER BY created_at DESC LIMIT 1`, "%"+headSHA+"%").Scan(&actor); err != nil {
+		t.Fatalf("approval_merge actor for %s: %v", headSHA, err)
+	}
+	if actor != wantActor {
+		t.Fatalf("approval_merge actor for %s = %q, want admin %q", headSHA, actor, wantActor)
+	}
 }
 
 func waitForApprovalMergeCompleted(t *testing.T, runsDBPath, headSHA string) {

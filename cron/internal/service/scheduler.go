@@ -113,26 +113,6 @@ func (s *Service) VerifyTriggerToken(token string) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(s.triggerToken)) == 1
 }
 
-// Invoke runs one pipeline through the cron runner and waits until that trigger returns.
-// The runner injects the process-local cron_token; this does not persist a job.
-func (s *Service) Invoke(ctx context.Context, pipeline string, inputs map[string]any) error {
-	if s == nil || s.run == nil {
-		return fmt.Errorf("runner is required")
-	}
-	pipeline = strings.TrimSpace(pipeline)
-	if pipeline == "" {
-		return fmt.Errorf("pipeline is required")
-	}
-	payload := make(map[string]any, len(inputs)+1)
-	for key, value := range inputs {
-		if key != "pipeline" {
-			payload[key] = value
-		}
-	}
-	payload["pipeline"] = pipeline
-	return s.run(ctx, JobSpec{Name: pipeline, Payload: payload})
-}
-
 // Register adds or updates a cron job at runtime and persists it in SQLite.
 func (s *Service) Register(spec JobSpec) error {
 	spec = cloneJob(spec)
@@ -364,3 +344,5 @@ func cloneJob(job JobSpec) JobSpec {
 	job.Payload = payload
 	return job
 }
+
+

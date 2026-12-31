@@ -123,6 +123,11 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 		if id, err := verifier.VerifySignedContext(token, pipeName, inputs); err == nil && id != nil {
 			return id, nil
 		}
+		for _, frame := range contract.CallChainFromContext(ctx) {
+			if id, err := verifier.VerifySignedContext(token, frame.Pipeline, frame.Inputs); err == nil && id != nil {
+				return id, nil
+			}
+		}
 		return nil, fmt.Errorf("unauthorized")
 	}
 	return s.provider.VerifyToken(token)
