@@ -466,7 +466,7 @@ func (s *Service) deliverDynamic(ctx context.Context, item Item) {
 	msgID := strconv.FormatInt(item.Seq, 10)
 	for _, r := range rows {
 		deliverItem := item
-		if r.info.Target == "*" || strings.HasPrefix(r.info.Target, "role:") {
+		if strings.HasPrefix(messageTarget(item.To), "role:") && (r.info.Target == "*" || strings.HasPrefix(r.info.Target, "role:")) {
 			deliverItem.UserID = ""
 		}
 		cfg, err := s.config(r)
