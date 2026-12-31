@@ -1,4 +1,4 @@
-// Package hook is the inbound counterpart of the cron subsystem.
+// Package hook is the callback counterpart of the cron subsystem.
 //
 // cron triggers pipelines on a schedule. hook triggers pipelines when an
 // external service posts a callback to POST /v1/hooks/{name}. Both are

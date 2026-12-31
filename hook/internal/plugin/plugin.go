@@ -8,7 +8,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// Provider reports configured inbound endpoints.
+// Provider reports configured hook endpoints.
 type Provider interface {
 	Status() any
 }

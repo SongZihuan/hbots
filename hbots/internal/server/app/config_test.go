@@ -91,3 +91,50 @@ func loadWithPublicURL(t *testing.T, raw string) app.Config {
 	}
 	return cfg
 }
+
+func TestLoadHookConfig(t *testing.T) {
+	dir := t.TempDir()
+	writeKeys(t, dir)
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlBody := `workspace: .
+hook:
+  max_body_bytes: 2048
+  endpoints:
+    - name: telegram
+      secret_header: X-Telegram-Bot-Api-Secret-Token
+      secret_name: telegram_webhook_secret
+      dedup_path: update_id
+      pipeline: hook.telegram
+server:
+  http:
+    hook_addr: " 127.0.0.1:8081 "
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := app.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Hook.DBPath != filepath.Join(dir, "data", "hook.db") {
+		t.Fatalf("hook db_path = %q", cfg.Hook.DBPath)
+	}
+	if cfg.Hook.MaxBodyBytes != 2048 {
+		t.Fatalf("max_body_bytes = %d", cfg.Hook.MaxBodyBytes)
+	}
+	if cfg.Server.HTTP.HookAddr != "127.0.0.1:8081" {
+		t.Fatalf("hook_addr = %q", cfg.Server.HTTP.HookAddr)
+	}
+	if len(cfg.Hook.Endpoints) != 1 || cfg.Hook.Endpoints[0].SecretName != "telegram_webhook_secret" {
+		t.Fatalf("endpoints = %#v", cfg.Hook.Endpoints)
+	}
+}
+
+func TestHookAddrRequiresEndpoints(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Server.HTTP.Addr = ":8080"
+	cfg.Server.HTTP.HookAddr = "127.0.0.1:8081"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "hook") {
+		t.Fatalf("Validate = %v, want hook error", err)
+	}
+}

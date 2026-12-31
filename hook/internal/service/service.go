@@ -20,7 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Service verifies inbound callbacks, persists them, and dispatches pipelines.
+// Service verifies hook callbacks, persists them, and dispatches pipelines.
 type Service struct {
 	cfg      Config
 	db       *sql.DB
@@ -35,7 +35,7 @@ type Service struct {
 	closed   bool
 }
 
-// New opens the inbound event store and prepares the HTTP handler.
+// New opens the hook event store and prepares the HTTP handler.
 func New(cfg Config) (*Service, error) {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
@@ -67,7 +67,7 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS inbound_events (endpoint TEXT NOT NULL, dedup_key TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (endpoint, dedup_key))`); err != nil {
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS hook_events (endpoint TEXT NOT NULL, dedup_key TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (endpoint, dedup_key))`); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func New(cfg Config) (*Service, error) {
 	return s, nil
 }
 
-// Handler returns the inbound HTTP handler.
+// Handler returns the hook HTTP handler.
 func (s *Service) Handler() http.Handler { return s }
 
 // Status returns configured endpoint names.
@@ -217,7 +217,7 @@ func (s *Service) insert(endpoint, key, payload string) (bool, error) {
 		return false, fmt.Errorf("hook store closed")
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.Exec(`INSERT INTO inbound_events(endpoint, dedup_key, payload, status, created_at, updated_at) VALUES(?,?,?,'pending',?,?) ON CONFLICT(endpoint, dedup_key) DO NOTHING`, endpoint, key, payload, now, now)
+	res, err := s.db.Exec(`INSERT INTO hook_events(endpoint, dedup_key, payload, status, created_at, updated_at) VALUES(?,?,?,'pending',?,?) ON CONFLICT(endpoint, dedup_key) DO NOTHING`, endpoint, key, payload, now, now)
 	if err != nil {
 		return false, err
 	}
@@ -231,7 +231,7 @@ func (s *Service) setStatus(endpoint, key, status string) error {
 	if s.db == nil {
 		return fmt.Errorf("hook store closed")
 	}
-	_, err := s.db.Exec(`UPDATE inbound_events SET status=?, updated_at=? WHERE endpoint=? AND dedup_key=?`, status, time.Now().UTC().Format(time.RFC3339Nano), endpoint, key)
+	_, err := s.db.Exec(`UPDATE hook_events SET status=?, updated_at=? WHERE endpoint=? AND dedup_key=?`, status, time.Now().UTC().Format(time.RFC3339Nano), endpoint, key)
 	return err
 }
 
@@ -241,7 +241,7 @@ func (s *Service) listUnfinished() ([][3]string, error) {
 	if s.db == nil {
 		return nil, fmt.Errorf("hook store closed")
 	}
-	rows, err := s.db.Query(`SELECT endpoint, dedup_key, payload FROM inbound_events WHERE status IN ('pending','processing','failed')`)
+	rows, err := s.db.Query(`SELECT endpoint, dedup_key, payload FROM hook_events WHERE status IN ('pending','processing','failed')`)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +265,7 @@ func (s *Service) Count() int {
 		return 0
 	}
 	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM inbound_events`).Scan(&n)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM hook_events`).Scan(&n)
 	return n
 }
 
@@ -277,7 +277,7 @@ func (s *Service) EventStatus(endpoint, key string) (string, error) {
 		return "", fmt.Errorf("hook store closed")
 	}
 	var status string
-	err := s.db.QueryRow(`SELECT status FROM inbound_events WHERE endpoint=? AND dedup_key=?`, endpoint, key).Scan(&status)
+	err := s.db.QueryRow(`SELECT status FROM hook_events WHERE endpoint=? AND dedup_key=?`, endpoint, key).Scan(&status)
 	return status, err
 }
 

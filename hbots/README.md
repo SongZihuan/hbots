@@ -34,7 +34,7 @@ hbots server stop
 hbots server service install
 ```
 
-入站 Webhook（`POST /v1/hooks/{name}`）由顶层 `hook` 模块处理，与 `cron` 对称；服务端 `config.yaml` 的 `inbound` 段只做透传，校验串存 secret 库。可选 `server.http.inbound_addr` 单独监听且只暴露回调路径。部署时通过反向隧道仅转发该回调路径，说明见 [INSTALL.md](../INSTALL.md)。
+Webhook 回调（`POST /v1/hooks/{name}`）由顶层 `hook` 模块处理，与 `cron` 对称；服务端 `config.yaml` 的 `hook` 段只做透传，校验串存 secret 库。可选 `server.http.hook_addr` 单独监听且只暴露回调路径。部署时通过反向隧道仅转发该回调路径，说明见 [INSTALL.md](../INSTALL.md)。
 
 - `hbots server validate` 离线校验配置、密钥、工作区与 Starlark 流水线语法/加载，不启动监听端口。
 - `hbots server pair` 向运行中的服务端申请一次性管理员配对码（支持 `--recover` 与 `--revoke-old`）。

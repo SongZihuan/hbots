@@ -1,4 +1,4 @@
-// Package service implements inbound webhook verification, persistence, and
+// Package service implements hook callback verification, persistence, and
 // pipeline dispatch without contract, plugin, botgate, hbots, or sibling dependencies.
 package service
 
@@ -17,7 +17,7 @@ type Endpoint struct {
 	Pipeline     string `koanf:"pipeline"`
 }
 
-// Runner executes one pipeline with the inbound payload. It must not attach a user identity.
+// Runner executes one pipeline with the hook payload. It must not attach a user identity.
 type Runner func(ctx context.Context, pipeline string, inputs map[string]any) error
 
 // SecretLookup reads a stored validation secret by name.
@@ -25,7 +25,7 @@ type SecretLookup interface {
 	Get(ctx context.Context, key string) (string, error)
 }
 
-// Config configures the inbound webhook service.
+// Config configures the hook callback service.
 type Config struct {
 	DBPath       string       `koanf:"db_path"`
 	MaxBodyBytes int64        `koanf:"max_body_bytes"`
@@ -36,7 +36,7 @@ type Config struct {
 
 // DefaultConfig returns storage defaults. Paths stay relative until the caller resolves them.
 func DefaultConfig() Config {
-	return Config{DBPath: "./data/inbound.db", MaxBodyBytes: 1 << 20}
+	return Config{DBPath: "./data/hook.db", MaxBodyBytes: 1 << 20}
 }
 
 // Validate checks hook configuration invariants.
