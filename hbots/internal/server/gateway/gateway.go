@@ -151,8 +151,10 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		return stopErr
 	case err := <-errCh:
 		cancel()
+		shutdownCtx, stop := context.WithTimeout(context.Background(), cfg.Server.HTTP.ShutdownTimeout)
+		defer stop()
 		for _, srv := range servers {
-			_ = srv.Close()
+			_ = srv.Shutdown(shutdownCtx)
 		}
 		closeInbound(hook, hookStore)
 		_ = hosted.Stop(context.Background())
