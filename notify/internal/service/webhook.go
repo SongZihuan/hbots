@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -26,9 +25,8 @@ func (s *Service) Run(ctx context.Context) error {
 			item := s.queue[0]
 			s.queue = s.queue[1:]
 			s.mu.Unlock()
-			body, _ := json.Marshal(item)
 			for _, hook := range s.hooks {
-				if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), body); err != nil {
+				if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), item); err != nil {
 					s.fail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})
 				}
 			}
@@ -44,11 +42,11 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Service) post(ctx context.Context, hook WebhookConfig, msgID string, body []byte) error {
+func (s *Service) post(ctx context.Context, hook WebhookConfig, msgID string, item Item) error {
 	bo := backoff.NewExponentialBackOff()
 	bo.InitialInterval = s.retryInitial
 	_, err := backoff.Retry(ctx, func() (struct{}, error) {
-		err := s.deliver(ctx, hook, msgID, body)
+		err := s.deliver(ctx, hook, msgID, item)
 		if err == nil {
 			return struct{}{}, nil
 		}
@@ -57,13 +55,22 @@ func (s *Service) post(ctx context.Context, hook WebhookConfig, msgID string, bo
 		}
 		return struct{}{}, err
 	}, backoff.WithBackOff(bo), backoff.WithMaxTries(s.maxRetries+1), backoff.WithMaxElapsedTime(0))
-	return err
+	return redactWebhookError(err, hook)
 }
 
-func (s *Service) deliver(ctx context.Context, hook WebhookConfig, msgID string, body []byte) error {
+func (s *Service) deliver(ctx context.Context, hook WebhookConfig, msgID string, item Item) (err error) {
+	defer func() { err = redactWebhookError(err, hook) }()
+	body, err := webhookBody(hook, item)
+	if err != nil {
+		return err
+	}
+	target, err := resolveWebhookURL(hook)
+	if err != nil {
+		return err
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, hook.URL, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -71,7 +78,7 @@ func (s *Service) deliver(ctx context.Context, hook WebhookConfig, msgID string,
 		req.Header.Set(key, value)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if hook.Secret != "" {
+	if hook.Secret != "" && !webhookUsesSecretPlaceholder(hook.URL) {
 		wh, err := standardwebhooks.NewWebhook(hook.Secret)
 		if err != nil {
 			return err

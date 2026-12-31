@@ -192,7 +192,7 @@ func TestOpsWebhookCLIRejectsPlaintextSecretFlagAndInvalidInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("webhook set help err=%v out=%s", err, setHelpOut)
 	}
-	for _, want := range []string{"Standard Webhooks", "whsec_", "base64", "--header", "加密保存", "仅显示请求头名称"} {
+	for _, want := range []string{"Standard Webhooks", "whsec_", "base64", "--header", "加密保存", "仅显示请求头名称", "{secret}", "--format", "--telegram-chat-id"} {
 		if !strings.Contains(setHelpOut, want) {
 			t.Errorf("webhook set help missing %q:\n%s", want, setHelpOut)
 		}

@@ -39,4 +39,10 @@ func TestConfigValidate(t *testing.T) {
 	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "https://example.test", Secret: "not-a-secret"}}}).Validate(); err == nil {
 		t.Fatal("expected invalid webhook secret to fail Validate")
 	}
+	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "https://example.test/bot{secret}/send"}}}).Validate(); err == nil {
+		t.Fatal("expected placeholder url without secret to fail Validate")
+	}
+	if err := (notify.Config{DBPath: "./data/notify.db", Webhooks: []notify.WebhookConfig{{URL: "https://example.test/bot{secret}/send", Secret: "bot-token"}}}).Validate(); err != nil {
+		t.Fatalf("placeholder webhook secret should skip Standard Webhooks format: %v", err)
+	}
 }

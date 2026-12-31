@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,34 +28,37 @@ var (
 	ErrWebhookKeyRequired = errors.New("webhook encryption key is not configured; cannot store a signing secret or headers")
 )
 
-const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at, updated_at`
+const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at, updated_at, format, telegram_chat_id, telegram_keyboard`
 
 // WebhookInput creates or updates a persistent webhook. On update, empty
-// Target/URL/Secret or nil Headers keep stored values; ClearSecret removes the
-// secret and a non-nil empty Headers clears headers. KeepEnabled preserves the
-// stored Enabled state on update and defaults to true on create. UpdateOnly
-// returns ErrWebhookNotFound when the webhook does not exist.
+// Target/URL/Secret/Format/TelegramChatID or nil Headers/TelegramKeyboard keep
+// stored values; ClearSecret removes the secret. KeepEnabled preserves Enabled
+// on update and defaults to true on create. UpdateOnly returns ErrWebhookNotFound
+// when the webhook does not exist.
 type WebhookInput struct {
-	ID, Target, URL         string
-	Secret                  string
-	ClearSecret             bool
-	Headers                 map[string]string
-	Enabled                 bool
-	KeepEnabled, UpdateOnly bool
+	ID, Target, URL, Format, TelegramChatID string
+	Secret                                  string
+	ClearSecret                             bool
+	Headers                                 map[string]string
+	TelegramKeyboard                        json.RawMessage
+	Enabled                                 bool
+	KeepEnabled, UpdateOnly                 bool
 }
 
 // WebhookInfo is the redacted view of a webhook; it never carries secret material.
 type WebhookInfo struct {
-	ID, Target, URL      string
-	HasSecret, Enabled   bool
-	HeaderNames          []string
-	CreatedAt, UpdatedAt time.Time
+	ID, Target, URL, Format, TelegramChatID string
+	HasSecret, Enabled                      bool
+	HeaderNames                             []string
+	TelegramKeyboard                        json.RawMessage
+	CreatedAt, UpdatedAt                    time.Time
 }
 
 type webhookRow struct {
 	info      WebhookInfo
 	ct, nonce []byte
 	headers   map[string]string
+	keyboard  [][]map[string]string
 }
 
 // ValidateTarget checks that target is "*", "user:<id>" or "role:<name>" and returns its normalized form.
@@ -155,7 +157,7 @@ func (s *Service) decodeHeaders(id, rawJSON string, nonce, ct []byte) (map[strin
 }
 
 func (s *Service) config(r webhookRow) (WebhookConfig, error) {
-	cfg := WebhookConfig{URL: r.info.URL, Headers: r.headers}
+	cfg := WebhookConfig{URL: r.info.URL, Headers: r.headers, Format: r.info.Format, TelegramChatID: r.info.TelegramChatID, TelegramKeyboard: r.keyboard}
 	if len(r.ct) == 0 {
 		return cfg, nil
 	}
@@ -166,10 +168,10 @@ func (s *Service) config(r webhookRow) (WebhookConfig, error) {
 
 func (s *Service) scanWebhook(sc interface{ Scan(...any) error }) (webhookRow, error) {
 	var r webhookRow
-	var raw string
+	var raw, keyboardJSON string
 	var headersCT, headersNonce []byte
 	var created, updated int64
-	if err := sc.Scan(&r.info.ID, &r.info.Target, &r.info.URL, &r.ct, &r.nonce, &raw, &headersCT, &headersNonce, &r.info.Enabled, &created, &updated); err != nil {
+	if err := sc.Scan(&r.info.ID, &r.info.Target, &r.info.URL, &r.ct, &r.nonce, &raw, &headersCT, &headersNonce, &r.info.Enabled, &created, &updated, &r.info.Format, &r.info.TelegramChatID, &keyboardJSON); err != nil {
 		return r, err
 	}
 	hdrs, err := s.decodeHeaders(r.info.ID, raw, headersNonce, headersCT)
@@ -177,6 +179,12 @@ func (s *Service) scanWebhook(sc interface{ Scan(...any) error }) (webhookRow, e
 		return r, err
 	}
 	r.headers = hdrs
+	if strings.TrimSpace(keyboardJSON) != "" {
+		if r.keyboard, err = parseTelegramKeyboard(json.RawMessage(keyboardJSON)); err != nil {
+			return r, err
+		}
+		r.info.TelegramKeyboard = json.RawMessage(keyboardJSON)
+	}
 	r.info.HasSecret = len(r.ct) > 0
 	r.info.HeaderNames = slices.Sorted(maps.Keys(r.headers))
 	r.info.CreatedAt, r.info.UpdatedAt = time.Unix(created, 0).UTC(), time.Unix(updated, 0).UTC()
@@ -224,9 +232,6 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 		if len(s.key) == 0 {
 			return WebhookInfo{}, false, ErrWebhookKeyRequired
 		}
-		if _, err := standardwebhooks.NewWebhook(in.Secret); err != nil {
-			return WebhookInfo{}, false, fmt.Errorf("secret: %w", err)
-		}
 	}
 	if len(in.Headers) > 0 && len(s.headersKey) == 0 {
 		return WebhookInfo{}, false, ErrWebhookKeyRequired
@@ -242,11 +247,11 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 	}
 	defer func() { _ = tx.Rollback() }()
 	var ct, nonce, existingHeadersCT, existingHeadersNonce []byte
-	var existingTarget, existingURL, existingHeaders string
+	var existingTarget, existingURL, existingHeaders, existingFormat, existingChatID, existingKeyboard string
 	var existingEnabled bool
 	now, created := time.Now().Unix(), time.Now().Unix()
-	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at FROM webhooks WHERE id = ?`, id).
-		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeaders, &existingHeadersCT, &existingHeadersNonce, &existingEnabled, &created)
+	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at, format, telegram_chat_id, telegram_keyboard FROM webhooks WHERE id = ?`, id).
+		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeaders, &existingHeadersCT, &existingHeadersNonce, &existingEnabled, &created, &existingFormat, &existingChatID, &existingKeyboard)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return WebhookInfo{}, false, err
 	}
@@ -255,16 +260,50 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 		return WebhookInfo{}, false, ErrWebhookNotFound
 	}
 	rawTarget, rawURL := strings.TrimSpace(in.Target), strings.TrimSpace(in.URL)
+	format, chatID, keyboardJSON := strings.TrimSpace(in.Format), strings.TrimSpace(in.TelegramChatID), strings.TrimSpace(string(in.TelegramKeyboard))
 	if existed {
 		rawTarget, rawURL = cmp.Or(rawTarget, existingTarget), cmp.Or(rawURL, existingURL)
+		format, chatID = cmp.Or(format, existingFormat), cmp.Or(chatID, existingChatID)
+		if in.TelegramKeyboard == nil {
+			keyboardJSON = existingKeyboard
+		}
 	}
 	target, err := ValidateTarget(rawTarget)
 	if err != nil {
 		return WebhookInfo{}, false, err
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return WebhookInfo{}, false, fmt.Errorf("url must be a valid http:// or https:// URL with a host")
+	storedURL, err := storeWebhookURL(rawURL)
+	if err != nil {
+		return WebhookInfo{}, false, err
+	}
+	if format, err = normalizeWebhookFormat(format); err != nil {
+		return WebhookInfo{}, false, err
+	}
+	if format == "telegram" && chatID == "" {
+		return WebhookInfo{}, false, fmt.Errorf("telegram_chat_id is required when format is telegram")
+	}
+	keyboard, err := parseTelegramKeyboard(json.RawMessage(keyboardJSON))
+	if err != nil {
+		return WebhookInfo{}, false, err
+	}
+	if len(keyboard) == 0 {
+		keyboardJSON = ""
+	} else if raw, mErr := json.Marshal(keyboard); mErr != nil {
+		return WebhookInfo{}, false, mErr
+	} else {
+		keyboardJSON = string(raw)
+	}
+	hasSecret := (len(ct) > 0 && !in.ClearSecret) || in.Secret != ""
+	if webhookUsesSecretPlaceholder(storedURL) && !hasSecret {
+		return WebhookInfo{}, false, fmt.Errorf("url contains {secret} but no secret is configured")
+	}
+	if webhookUsesSecretPlaceholder(storedURL) && len(s.key) == 0 {
+		return WebhookInfo{}, false, ErrWebhookKeyRequired
+	}
+	if in.Secret != "" && !webhookUsesSecretPlaceholder(storedURL) {
+		if _, err := standardwebhooks.NewWebhook(in.Secret); err != nil {
+			return WebhookInfo{}, false, fmt.Errorf("secret: %w", err)
+		}
 	}
 	enabled := in.Enabled
 	if in.KeepEnabled {
@@ -303,16 +342,20 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 			return WebhookInfo{}, false, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_json=excluded.headers_json, headers_ct=excluded.headers_ct, headers_nonce=excluded.headers_nonce, enabled=excluded.enabled, updated_at=excluded.updated_at`,
-		id, target, u.String(), ct, nonce, headersJSON, headersCT, headersNonce, enabled, created, now); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_json=excluded.headers_json, headers_ct=excluded.headers_ct, headers_nonce=excluded.headers_nonce, enabled=excluded.enabled, format=excluded.format, telegram_chat_id=excluded.telegram_chat_id, telegram_keyboard=excluded.telegram_keyboard, updated_at=excluded.updated_at`,
+		id, target, storedURL, ct, nonce, headersJSON, headersCT, headersNonce, enabled, created, now, format, chatID, keyboardJSON); err != nil {
 		return WebhookInfo{}, false, err
 	}
 	if err = tx.Commit(); err != nil {
 		return WebhookInfo{}, false, err
 	}
-	return scanInfo(webhookRow{info: WebhookInfo{ID: id, Target: target, URL: u.String(), Enabled: enabled,
-		CreatedAt: time.Unix(created, 0).UTC(), UpdatedAt: time.Unix(now, 0).UTC()}, ct: ct, headers: hdrs}), !existed, nil
+	info := WebhookInfo{ID: id, Target: target, URL: storedURL, Format: format, TelegramChatID: chatID, Enabled: enabled,
+		CreatedAt: time.Unix(created, 0).UTC(), UpdatedAt: time.Unix(now, 0).UTC()}
+	if keyboardJSON != "" {
+		info.TelegramKeyboard = json.RawMessage(keyboardJSON)
+	}
+	return scanInfo(webhookRow{info: info, ct: ct, headers: hdrs, keyboard: keyboard}), !existed, nil
 }
 
 func scanInfo(r webhookRow) WebhookInfo {
@@ -375,8 +418,7 @@ func (s *Service) TestWebhook(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	body, _ := json.Marshal(Item{To: r.info.Target, Kind: "webhook.test", Payload: map[string]any{"webhook_id": r.info.ID}})
-	return s.post(ctx, cfg, "test-"+strconv.FormatInt(time.Now().UnixNano(), 10), body)
+	return s.post(ctx, cfg, "test-"+strconv.FormatInt(time.Now().UnixNano(), 10), Item{To: r.info.Target, Kind: "webhook.test", Payload: map[string]any{"webhook_id": r.info.ID}})
 }
 
 // messageTarget maps a message recipient to the canonical webhook target form.
@@ -404,12 +446,11 @@ func (s *Service) deliverDynamic(ctx context.Context, item Item) {
 	if strings.HasPrefix(messageTarget(item.To), "role:") {
 		item.UserID = ""
 	}
-	body, _ := json.Marshal(item)
 	msgID := strconv.FormatInt(item.Seq, 10)
 	for _, r := range rows {
 		cfg, err := s.config(r)
 		if err == nil {
-			err = s.post(ctx, cfg, msgID, body)
+			err = s.post(ctx, cfg, msgID, item)
 		}
 		if err != nil {
 			s.fail(WebhookFailure{URL: r.info.URL, To: item.To, Kind: item.Kind, Error: err.Error()})

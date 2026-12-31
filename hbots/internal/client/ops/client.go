@@ -84,24 +84,30 @@ type Pipeline struct {
 }
 
 type Webhook struct {
-	ID          string    `json:"id"`
-	Target      string    `json:"target"`
-	URL         string    `json:"url"`
-	HasSecret   bool      `json:"has_secret"`
-	Enabled     bool      `json:"enabled"`
-	HeaderNames []string  `json:"header_names,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID               string          `json:"id"`
+	Target           string          `json:"target"`
+	URL              string          `json:"url"`
+	HasSecret        bool            `json:"has_secret"`
+	Enabled          bool            `json:"enabled"`
+	HeaderNames      []string        `json:"header_names,omitempty"`
+	Format           string          `json:"format,omitempty"`
+	TelegramChatID   string          `json:"telegram_chat_id,omitempty"`
+	TelegramKeyboard json.RawMessage `json:"telegram_keyboard,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
 type WebhookUpsert struct {
-	ID          string            `json:"id,omitempty"`
-	Target      string            `json:"target,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	Secret      string            `json:"secret,omitempty"`
-	ClearSecret bool              `json:"clear_secret,omitempty"`
-	Headers     map[string]string `json:"headers"`
-	Enabled     *bool             `json:"enabled,omitempty"`
+	ID               string            `json:"id,omitempty"`
+	Target           string            `json:"target,omitempty"`
+	URL              string            `json:"url,omitempty"`
+	Secret           string            `json:"secret,omitempty"`
+	ClearSecret      bool              `json:"clear_secret,omitempty"`
+	Headers          map[string]string `json:"headers"`
+	Format           string            `json:"format,omitempty"`
+	TelegramChatID   string            `json:"telegram_chat_id,omitempty"`
+	TelegramKeyboard json.RawMessage   `json:"telegram_keyboard,omitempty"`
+	Enabled          *bool             `json:"enabled,omitempty"`
 }
 
 type Client struct {

@@ -163,7 +163,7 @@ func openDB(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0, actions TEXT NOT NULL DEFAULT '[]'); CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', headers_ct BLOB, headers_nonce BLOB, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`); err == nil {
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0, actions TEXT NOT NULL DEFAULT '[]'); CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', headers_ct BLOB, headers_nonce BLOB, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, format TEXT NOT NULL DEFAULT '', telegram_chat_id TEXT NOT NULL DEFAULT '', telegram_keyboard TEXT NOT NULL DEFAULT '')`); err == nil {
 		err = ensureInboxActionsColumn(db)
 	}
 	if err == nil {
@@ -234,6 +234,14 @@ func ensureWebhookHeaderColumns(db *sql.DB) error {
 			continue
 		}
 		if _, err := db.Exec(`ALTER TABLE webhooks ADD COLUMN ` + col + ` BLOB`); err != nil {
+			return err
+		}
+	}
+	for _, col := range []string{"format", "telegram_chat_id", "telegram_keyboard"} {
+		if cols[col] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE webhooks ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
