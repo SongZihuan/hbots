@@ -24,13 +24,17 @@ type (
 	SignedContext  = service.SignedContext
 )
 
-const SignedContextPrefix = service.SignedContextPrefix
+const (
+	SignedContextPrefix = service.SignedContextPrefix
+	IssuerGateway       = service.IssuerGateway
+	CapacityRequester   = service.CapacityRequester
+)
 
 var ErrUnauthorized = service.ErrUnauthorized
 
-func IsSignedContext(token string) bool                           { return service.IsSignedContext(token) }
-func EncodeSignedContext(s SignedContext) (string, error)         { return service.EncodeSignedContext(s) }
-func DecodeSignedContext(tok string) (SignedContext, error)       { return service.DecodeSignedContext(tok) }
+func IsSignedContext(token string) bool                     { return service.IsSignedContext(token) }
+func EncodeSignedContext(s SignedContext) (string, error)   { return service.EncodeSignedContext(s) }
+func DecodeSignedContext(tok string) (SignedContext, error) { return service.DecodeSignedContext(tok) }
 func CanonicalInputParams(in map[string]any) (map[string]string, error) {
 	return service.CanonicalInputParams(in)
 }
@@ -149,7 +153,12 @@ func (a providerAdapter) VerifyToken(plain string) (*plugin.Identity, error) {
 }
 
 func (a providerAdapter) VerifySignedContext(token, pipelineName string, inputs map[string]any) (*plugin.Identity, error) {
-	user, err := a.svc.VerifyPipelineContext(token, pipelineName, inputs)
+	return a.VerifySignedContextExpect(token, pipelineName, inputs, "", "")
+}
+
+// VerifySignedContextExpect 校验 hbsc1: 令牌，并核对期望的签名身份与可选签发方。
+func (a providerAdapter) VerifySignedContextExpect(token, pipelineName string, inputs map[string]any, issuer, capacity string) (*plugin.Identity, error) {
+	user, err := a.svc.VerifyPipelineContextExpect(token, pipelineName, inputs, issuer, capacity)
 	if err != nil {
 		return nil, ErrUnauthorized
 	}

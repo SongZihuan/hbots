@@ -241,6 +241,9 @@ func TestSignedContextEncodeDecodeAndNameStatusBound(t *testing.T) {
 	if signed.Name != admin.Name || signed.Status != admin.Status {
 		t.Fatalf("missing Name/Status: %+v", signed)
 	}
+	if signed.Issuer != auth.IssuerGateway || signed.Capacity != auth.CapacityRequester {
+		t.Fatalf("gateway ticket issuer/capacity = %q/%q, want %s/%s", signed.Issuer, signed.Capacity, auth.IssuerGateway, auth.CapacityRequester)
+	}
 	tok, err := auth.EncodeSignedContext(signed)
 	if err != nil || !auth.IsSignedContext(tok) || !strings.HasPrefix(tok, auth.SignedContextPrefix) {
 		t.Fatalf("EncodeSignedContext = %q, err=%v", tok, err)
@@ -263,6 +266,16 @@ func TestSignedContextEncodeDecodeAndNameStatusBound(t *testing.T) {
 	tamperedStatus.Status = auth.StatusFrozen
 	if err := svc.Verify(tamperedStatus, req); err == nil {
 		t.Fatal("expected tampered Status to fail")
+	}
+	tamperedIssuer := decoded
+	tamperedIssuer.Issuer = "other"
+	if err := svc.Verify(tamperedIssuer, req); err == nil {
+		t.Fatal("expected tampered Issuer to fail")
+	}
+	tamperedCapacity := decoded
+	tamperedCapacity.Capacity = "approver"
+	if err := svc.Verify(tamperedCapacity, req); err == nil {
+		t.Fatal("expected tampered Capacity to fail")
 	}
 
 	// Inactive user cannot be signed.
@@ -537,5 +550,39 @@ func TestAuthenticateExternalAndPipelineContext(t *testing.T) {
 	}
 	if _, err := unsigned.SignPipelineContext(*admin, "p", nil); err == nil {
 		t.Fatal("expected unsigned service SignPipelineContext to fail")
+	}
+}
+
+func TestPipelineTicketIssuerCapacityDefaultsAndExpect(t *testing.T) {
+	svc := openSignedService(t, []byte("gateway-signing-key"))
+	admin, err := svc.InitFirstAdmin("root")
+	if err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	tok, err := svc.SignPipelineContext(*admin, "auth.me", nil)
+	if err != nil {
+		t.Fatalf("SignPipelineContext: %v", err)
+	}
+	decoded, err := auth.DecodeSignedContext(tok)
+	if err != nil {
+		t.Fatalf("DecodeSignedContext: %v", err)
+	}
+	if decoded.Issuer != auth.IssuerGateway || decoded.Capacity != auth.CapacityRequester {
+		t.Fatalf("issued ticket = issuer %q capacity %q", decoded.Issuer, decoded.Capacity)
+	}
+	if _, err := svc.VerifyPipelineContext(tok, "auth.me", nil); err != nil {
+		t.Fatalf("default verify: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContextExpect(tok, "auth.me", nil, "", auth.CapacityRequester); err != nil {
+		t.Fatalf("explicit requester: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContextExpect(tok, "auth.me", nil, auth.IssuerGateway, ""); err != nil {
+		t.Fatalf("matching issuer: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContextExpect(tok, "auth.me", nil, "ticket", ""); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("issuer mismatch err=%v, want ErrUnauthorized", err)
+	}
+	if _, err := svc.VerifyPipelineContextExpect(tok, "auth.me", nil, "", "approver"); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("capacity mismatch err=%v, want ErrUnauthorized", err)
 	}
 }

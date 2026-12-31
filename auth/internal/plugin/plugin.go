@@ -32,6 +32,12 @@ type SignedContextVerifier interface {
 	VerifySignedContext(token, pipelineName string, inputs map[string]any) (*Identity, error)
 }
 
+// SignedContextExpectVerifier 在流水线绑定校验之外，核对期望的签名身份与可选签发方。
+// capacity 为空时由实现按 requester 处理；issuer 为空时不限制签发方。
+type SignedContextExpectVerifier interface {
+	VerifySignedContextExpect(token, pipelineName string, inputs map[string]any, issuer, capacity string) (*Identity, error)
+}
+
 type plugin struct{ provider Provider }
 
 // New adapts Provider as a contract.Plugin that verifies tokens and exposes identity.
@@ -115,22 +121,72 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 		return nil, fmt.Errorf("token is required")
 	}
 	if strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix) {
-		verifier, ok := s.provider.(SignedContextVerifier)
 		pipeName, inputs := stepRequest(ctx, state)
-		if !ok || pipeName == "" {
+		if pipeName == "" {
 			return nil, fmt.Errorf("unauthorized")
 		}
-		if id, err := verifier.VerifySignedContext(token, pipeName, inputs); err == nil && id != nil {
+		issuer, capacity, err := ticketExpect(spec)
+		if err != nil {
+			return nil, err
+		}
+		verify := signedContextVerify(s.provider, issuer, capacity)
+		if verify == nil {
+			return nil, fmt.Errorf("unauthorized")
+		}
+		if id, err := verify(token, pipeName, inputs); err == nil && id != nil {
 			return id, nil
 		}
+		// 调用链回退保持 #169 行为：当前流水线不匹配时，再按引擎写入的祖先帧验签。
 		for _, frame := range contract.CallChainFromContext(ctx) {
-			if id, err := verifier.VerifySignedContext(token, frame.Pipeline, frame.Inputs); err == nil && id != nil {
+			if id, err := verify(token, frame.Pipeline, frame.Inputs); err == nil && id != nil {
 				return id, nil
 			}
 		}
 		return nil, fmt.Errorf("unauthorized")
 	}
 	return s.provider.VerifyToken(token)
+}
+
+// ticketExpect 读取 auth.verify 声明的期望签名身份与可选签发方。
+// 未声明时返回空串，由验签实现默认要求 requester。
+func ticketExpect(spec contract.StepSpec) (issuer, capacity string, err error) {
+	if spec.Config == nil {
+		return "", "", nil
+	}
+	if raw, present := spec.Config["capacity"]; present && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", "", fmt.Errorf("capacity must be a string")
+		}
+		capacity = strings.TrimSpace(s)
+	}
+	if raw, present := spec.Config["issuer"]; present && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", "", fmt.Errorf("issuer must be a string")
+		}
+		issuer = strings.TrimSpace(s)
+	}
+	return issuer, capacity, nil
+}
+
+// signedContextVerify 优先走带期望字段的验签。
+// 若步骤声明了 capacity 或 issuer，而 Provider 无法核对，则拒绝，避免旧实现绕过签名身份检查。
+func signedContextVerify(provider Provider, issuer, capacity string) func(token, pipeline string, inputs map[string]any) (*Identity, error) {
+	if verifier, ok := provider.(SignedContextExpectVerifier); ok {
+		return func(token, pipeline string, inputs map[string]any) (*Identity, error) {
+			return verifier.VerifySignedContextExpect(token, pipeline, inputs, issuer, capacity)
+		}
+	}
+	if issuer != "" || capacity != "" {
+		return nil
+	}
+	if verifier, ok := provider.(SignedContextVerifier); ok {
+		return func(token, pipeline string, inputs map[string]any) (*Identity, error) {
+			return verifier.VerifySignedContext(token, pipeline, inputs)
+		}
+	}
+	return nil
 }
 
 func stepRequest(ctx context.Context, state *contract.StepState) (string, map[string]any) {
