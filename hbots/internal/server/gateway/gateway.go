@@ -122,7 +122,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 			_ = hosted.Stop(context.Background())
 			return hookErr
 		}
-		servers = append(servers, &http.Server{Addr: inboundAddr, Handler: hookMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout})
+		servers = append(servers, &http.Server{Addr: inboundAddr, Handler: hookMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.Server.HTTP.ReadHeaderTimeout + cfg.Server.HTTP.ShutdownTimeout})
 		listeners = append(listeners, hookLn)
 	}
 	if hook != nil {
@@ -141,6 +141,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		defer stop()
 		for _, srv := range servers {
 			_ = srv.Shutdown(shutdownCtx)
+			_ = srv.Close()
 		}
 		cancel()
 		closeInbound(hook, hookStore)
@@ -150,12 +151,13 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		}
 		return stopErr
 	case err := <-errCh:
-		cancel()
 		shutdownCtx, stop := context.WithTimeout(context.Background(), cfg.Server.HTTP.ShutdownTimeout)
 		defer stop()
 		for _, srv := range servers {
 			_ = srv.Shutdown(shutdownCtx)
+			_ = srv.Close()
 		}
+		cancel()
 		closeInbound(hook, hookStore)
 		_ = hosted.Stop(context.Background())
 		return err
