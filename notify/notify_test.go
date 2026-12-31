@@ -39,10 +39,27 @@ func TestNewServiceAndNewPluginShareInbox(t *testing.T) {
 	}}, nil); err != nil {
 		t.Fatalf("send: %v", err)
 	}
+	if _, err := reg.steps["notify.send"].Execute(ctx, contract.StepSpec{Config: map[string]any{
+		"to": "user:alice", "kind": "pr.triage.approval_required", "payload": map[string]any{"ticket_id": "t-9"},
+		"actions": []any{
+			map[string]any{"label": "通过", "pipeline": "ticket.approve", "params": map[string]any{"id": "t-9"}},
+			map[string]any{"label": "拒绝", "pipeline": "ticket.reject", "params": map[string]any{"id": "t-9"}},
+		},
+	}}, nil); err != nil {
+		t.Fatalf("send actions: %v", err)
+	}
+	if _, err := reg.steps["notify.send"].Execute(ctx, contract.StepSpec{Config: map[string]any{
+		"to": "user:alice", "kind": "bad", "actions": []any{map[string]any{"label": "通过"}},
+	}}, nil); err == nil {
+		t.Fatal("expected invalid actions to fail notify.send")
+	}
 
 	items, err := svc.List(ctx, notifysvc.ListQuery{UserID: "alice"})
-	if err != nil || len(items) != 1 || items[0].Kind != "ping" {
+	if err != nil || len(items) != 2 || items[0].Kind != "ping" || items[0].Actions != nil {
 		t.Fatalf("service List = %#v, %v", items, err)
+	}
+	if len(items[1].Actions) != 2 || items[1].Actions[0].Pipeline != "ticket.approve" || items[1].Actions[1].Params["id"] != "t-9" {
+		t.Fatalf("stored actions = %#v", items[1].Actions)
 	}
 
 	out, err := reg.steps["notify.pull"].Execute(ctx, contract.StepSpec{Config: map[string]any{"to": "user:alice"}}, &contract.StepState{
@@ -52,8 +69,11 @@ func TestNewServiceAndNewPluginShareInbox(t *testing.T) {
 		t.Fatalf("pull: %v", err)
 	}
 	msgs, _ := out["messages"].([]notifysvc.Item)
-	if len(msgs) != 1 || msgs[0].Kind != "ping" {
+	if len(msgs) != 2 || msgs[0].Kind != "ping" || msgs[0].Actions != nil {
 		t.Fatalf("pull messages = %#v", out["messages"])
+	}
+	if len(msgs[1].Actions) != 2 || msgs[1].Actions[0].Label != "通过" || msgs[1].Actions[1].Label != "拒绝" {
+		t.Fatalf("pull actions = %#v", msgs[1].Actions)
 	}
 }
 

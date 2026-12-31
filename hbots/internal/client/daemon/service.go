@@ -57,7 +57,15 @@ type InboxItem struct {
 	Role    string         `json:"role,omitempty"`
 	Kind    string         `json:"kind,omitempty"`
 	Payload map[string]any `json:"payload,omitempty"`
+	Actions []InboxAction  `json:"actions,omitempty"`
 	Read    bool           `json:"read"`
+}
+
+// InboxAction mirrors one generic notify action returned by notify.pull.
+type InboxAction struct {
+	Label    string         `json:"label"`
+	Pipeline string         `json:"pipeline"`
+	Params   map[string]any `json:"params,omitempty"`
 }
 
 // InboxClient pulls unread inbox items from the BotGate server.

@@ -28,13 +28,18 @@ func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 	out := make([]Item, 0)
 	for rows.Next() {
 		var item Item
-		var raw string
-		if err := rows.Scan(&item.Seq, &item.To, &item.UserID, &item.Role, &item.Kind, &raw, &item.Read); err != nil {
+		var raw, rawActions string
+		if err := rows.Scan(&item.Seq, &item.To, &item.UserID, &item.Role, &item.Kind, &raw, &item.Read, &rawActions); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(raw), &item.Payload); err != nil {
 			return nil, err
 		}
+		actions, err := decodeActions(rawActions)
+		if err != nil {
+			return nil, err
+		}
+		item.Actions = actions
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -43,7 +48,7 @@ func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 func buildListQuery(q ListQuery) (string, []any) {
 	roles := cleanRoles(q.Roles)
 	if len(roles) == 0 {
-		return `SELECT seq, recipient, user_id, role, kind, payload, read FROM inbox WHERE seq > ? AND (? = '' OR user_id = ?) AND (? = '' OR role = ?) ORDER BY seq`,
+		return `SELECT seq, recipient, user_id, role, kind, payload, read, actions FROM inbox WHERE seq > ? AND (? = '' OR user_id = ?) AND (? = '' OR role = ?) ORDER BY seq`,
 			[]any{q.SinceSeq, q.UserID, q.UserID, q.Role, q.Role}
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(roles)), ",")
@@ -63,7 +68,7 @@ func buildListQuery(q ListQuery) (string, []any) {
 		where += ` AND role = ?`
 		args = append(args, q.Role)
 	}
-	return `SELECT seq, recipient, user_id, role, kind, payload, read FROM inbox WHERE seq > ?` + where + ` ORDER BY seq`, args
+	return `SELECT seq, recipient, user_id, role, kind, payload, read, actions FROM inbox WHERE seq > ?` + where + ` ORDER BY seq`, args
 }
 
 func cleanRoles(roles []string) []string {
@@ -112,12 +117,13 @@ func (s *Service) MarkRead(ctx context.Context, to string, seqs ...int64) error 
 	return err
 }
 
-func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox bool, users []string, payload map[string]any) ([]Item, error) {
+func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox bool, users []string, payload map[string]any, actions []Action) ([]Item, error) {
 	raw, err := json.Marshal(payload)
+	rawActions, actionErr := encodeActions(actions)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err != nil || s.db == nil {
-		return nil, cmp.Or(err, fmt.Errorf("notify closed"))
+	if err != nil || actionErr != nil || s.db == nil {
+		return nil, cmp.Or(err, actionErr, fmt.Errorf("notify closed"))
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -126,12 +132,12 @@ func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox b
 	defer func() { _ = tx.Rollback() }()
 	var stored []Item
 	add := func(userID string) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO inbox(recipient, user_id, role, kind, payload) VALUES(?, ?, ?, ?, ?)`, to, userID, role, kind, string(raw))
+		res, err := tx.ExecContext(ctx, `INSERT INTO inbox(recipient, user_id, role, kind, payload, actions) VALUES(?, ?, ?, ?, ?, ?)`, to, userID, role, kind, string(raw), rawActions)
 		if err != nil {
 			return err
 		}
 		seq, err := res.LastInsertId()
-		stored = append(stored, Item{Seq: seq, To: to, UserID: userID, Role: role, Kind: kind, Payload: payload})
+		stored = append(stored, Item{Seq: seq, To: to, UserID: userID, Role: role, Kind: kind, Payload: payload, Actions: actions})
 		return err
 	}
 	if roleInbox {
@@ -157,7 +163,10 @@ func openDB(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', headers_ct BLOB, headers_nonce BLOB, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`); err == nil {
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0, actions TEXT NOT NULL DEFAULT '[]'); CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', headers_ct BLOB, headers_nonce BLOB, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`); err == nil {
+		err = ensureInboxActionsColumn(db)
+	}
+	if err == nil {
 		err = ensureWebhookHeaderColumns(db)
 	}
 	if err == nil {
@@ -167,6 +176,32 @@ func openDB(path string) (*sql.DB, error) {
 		_ = db.Close()
 	}
 	return db, err
+}
+
+func ensureInboxActionsColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(inbox)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, colType    string
+			dfltValue        sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if name == "actions" {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE inbox ADD COLUMN actions TEXT NOT NULL DEFAULT '[]'`)
+	return err
 }
 
 func ensureWebhookHeaderColumns(db *sql.DB) error {

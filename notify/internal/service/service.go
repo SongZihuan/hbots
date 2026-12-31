@@ -86,10 +86,11 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 	if cloneErr == nil {
 		cloneErr = json.Unmarshal(raw, &payload)
 	}
-	if err = cmp.Or(err, cloneErr); err != nil {
+	actions, actionErr := normalizeActions(msg.Actions)
+	if err = cmp.Or(err, cloneErr, actionErr); err != nil {
 		return err
 	}
-	stored, err := s.insert(ctx, to, kind, role, roleInbox, users, payload)
+	stored, err := s.insert(ctx, to, kind, role, roleInbox, users, payload, actions)
 	if err != nil || len(stored) == 0 || (len(s.hooks) == 0 && !s.hasDynamic(ctx, to)) {
 		return err
 	}

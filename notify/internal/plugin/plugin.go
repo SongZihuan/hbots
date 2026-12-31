@@ -13,6 +13,7 @@ import (
 // Provider delivers notifications, runs background webhook dispatch, and reads inbox items.
 type Provider interface {
 	contract.Notifier
+	Send(ctx context.Context, to, kind string, payload map[string]any, actions any) error
 	Run(ctx context.Context) error
 	List(ctx context.Context, userID, role string) (any, error)
 	ListInboxes(ctx context.Context, userID string, roles []string) (any, error)
@@ -61,7 +62,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 			kind = "notice"
 		}
 		payload, _ := first(spec, state, "payload").(map[string]any)
-		if err := s.provider.Notify(ctx, to, kind, payload); err != nil {
+		if err := s.provider.Send(ctx, to, kind, payload, first(spec, state, "actions")); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "to": to, "kind": kind}, nil
