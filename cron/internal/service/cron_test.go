@@ -590,6 +590,34 @@ func jobStatus(sched *cron.Service, name string) cron.JobStatus {
 	return cron.JobStatus{}
 }
 
+func TestInvokeRunsWithoutPersistingJob(t *testing.T) {
+	var got cron.JobSpec
+	sched, err := cron.New(cron.Config{
+		DBPath: filepath.Join(t.TempDir(), "cron.db"),
+		Runner: func(_ context.Context, job cron.JobSpec) error {
+			got = job
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = sched.Close() })
+
+	if err := sched.Invoke(context.Background(), "github.pr.approval_merge", map[string]any{"pr_number": 7, "pipeline": "ignored"}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if got.Payload["pipeline"] != "github.pr.approval_merge" || got.Payload["pr_number"] != 7 {
+		t.Fatalf("invoke payload = %#v", got.Payload)
+	}
+	if len(sched.Status()) != 0 {
+		t.Fatalf("Invoke must not persist a job, status=%#v", sched.Status())
+	}
+	if err := sched.Invoke(context.Background(), " ", nil); err == nil {
+		t.Fatal("expected empty pipeline to fail")
+	}
+}
+
 func TestDynamicRegisterSelfUnregisterAndTriggerToken(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cron.db")
 	var hits atomic.Int32

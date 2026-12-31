@@ -43,5 +43,10 @@ func (a providerAdapter) Status() any                   { return a.svc.Status() 
 func (a providerAdapter) Register(name, schedule string, interval time.Duration, immediate bool, payload map[string]any) error {
 	return a.svc.Register(service.JobSpec{Name: name, Schedule: schedule, Interval: interval, Immediate: immediate, Payload: payload})
 }
-func (a providerAdapter) Unregister(name string) error          { return a.svc.Unregister(name) }
-func (a providerAdapter) VerifyTriggerToken(token string) bool  { return a.svc.VerifyTriggerToken(token) }
+func (a providerAdapter) Unregister(name string) error { return a.svc.Unregister(name) }
+func (a providerAdapter) Invoke(ctx context.Context, pipeline string, inputs map[string]any) error {
+	return a.svc.Invoke(ctx, pipeline, inputs)
+}
+func (a providerAdapter) VerifyTriggerToken(token string) bool {
+	return a.svc.VerifyTriggerToken(token)
+}
