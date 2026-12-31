@@ -120,14 +120,14 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("token is required")
 	}
+	issuer, capacity, err := ticketExpect(spec)
+	if err != nil {
+		return nil, err
+	}
 	if strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix) {
 		pipeName, inputs := stepRequest(ctx, state)
 		if pipeName == "" {
 			return nil, fmt.Errorf("unauthorized")
-		}
-		issuer, capacity, err := ticketExpect(spec)
-		if err != nil {
-			return nil, err
 		}
 		verify := signedContextVerify(s.provider, issuer, capacity)
 		if verify == nil {
@@ -144,7 +144,31 @@ func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contra
 		}
 		return nil, fmt.Errorf("unauthorized")
 	}
-	return s.provider.VerifyToken(token)
+	id, err := s.provider.VerifyToken(token)
+	if err != nil {
+		return nil, err
+	}
+	// 原始静态/OAuth 令牌视为网关以请求人身份出示，再与步骤声明做同样比对。
+	if !rawTicketMatches(issuer, capacity) {
+		return nil, fmt.Errorf("unauthorized")
+	}
+	return id, nil
+}
+
+// rawTicketMatches 把原始令牌固定看成 issuer=gateway、capacity=requester。
+// 未声明时期望 requester，因此现有静态/OAuth 路径保持通过。
+func rawTicketMatches(issuer, capacity string) bool {
+	wantCapacity := strings.TrimSpace(capacity)
+	if wantCapacity == "" {
+		wantCapacity = "requester"
+	}
+	if wantCapacity != "requester" {
+		return false
+	}
+	if wantIssuer := strings.TrimSpace(issuer); wantIssuer != "" && wantIssuer != "gateway" {
+		return false
+	}
+	return true
 }
 
 // ticketExpect 读取 auth.verify 声明的期望签名身份与可选签发方。

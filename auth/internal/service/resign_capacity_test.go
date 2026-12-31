@@ -1,6 +1,8 @@
 package service
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -71,4 +73,38 @@ func TestVerifyRejectsCapacityMismatchEvenWhenUserIsAdmin(t *testing.T) {
 	if _, err := svc.VerifyPipelineContextExpect(otherTok, "ticket.approve", nil, IssuerGateway, CapacityRequester); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("issuer mismatch err=%v, want ErrUnauthorized", err)
 	}
+
+	legacy := requester
+	legacy.Issuer, legacy.Capacity = "", ""
+	legacy.Signature = svc.signLegacy(legacy)
+	legacyTok := encodeLegacyTicket(t, legacy)
+	if _, err := svc.VerifyPipelineContext(legacyTok, "ticket.approve", nil); err != nil {
+		t.Fatalf("legacy ticket default verify: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContextExpect(legacyTok, "ticket.approve", nil, IssuerGateway, CapacityRequester); err != nil {
+		t.Fatalf("legacy ticket as requester: %v", err)
+	}
+	if _, err := svc.VerifyPipelineContextExpect(legacyTok, "ticket.approve", nil, "", "approver"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("legacy ticket must not satisfy approver capacity, err=%v", err)
+	}
+
+	stripped := requester
+	stripped.Issuer, stripped.Capacity = "", ""
+	strippedTok := encodeLegacyTicket(t, stripped)
+	if _, err := svc.VerifyPipelineContext(strippedTok, "ticket.approve", nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("new ticket with issuer/capacity stripped must fail legacy verify, err=%v", err)
+	}
+}
+
+func encodeLegacyTicket(t *testing.T, signed SignedContext) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"user_id": signed.UserID, "name": signed.Name, "status": signed.Status, "roles": signed.Roles,
+		"requested_at": signed.RequestedAt, "fingerprint": signed.Fingerprint, "issued_at": signed.IssuedAt,
+		"signature": signed.Signature,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy: %v", err)
+	}
+	return SignedContextPrefix + base64.RawURLEncoding.EncodeToString(raw)
 }
