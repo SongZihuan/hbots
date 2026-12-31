@@ -394,11 +394,38 @@ hbots ops notify webhook delete <webhook_id>
 
 服务端会加密保存请求头（包括自定义认证头）。更新已有 Webhook 时传入 `--id <webhook_id>`；未传 `--header` 会保留原请求头，未传 `--disabled` 会保留原启用状态，传入 `--clear-secret` 可清除已保存的签名密钥。`list` 与 `set` 输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
 
-### 5. 远程 HTTPS 访问（可选）
+### 5. 入站 Webhook 回调（可选）
+
+外部服务（例如 Telegram）会主动推送原始 JSON，且不能附加 hbots 的 Bearer Token。可在服务端 `config.yaml` 中配置通用入站路由 `POST /v1/hooks/{name}`：不校验 Bearer，只校验配置指定的请求头校验串。校验串通过 `hbots ops secret set <secret_name>` 写入 secret 库（加密存储），配置文件只保存密钥名，日志不会输出校验串。
+
+```yaml
+inbound:
+  db_path: ./data/inbound.db          # 已接收事件与处理状态，默认 ./data/inbound.db
+  max_body_bytes: 1048576             # 请求体上限，默认 1 MiB
+  endpoints:
+    - name: telegram                  # 对应 POST /v1/hooks/telegram
+      secret_header: X-Telegram-Bot-Api-Secret-Token
+      secret_name: telegram_webhook_secret
+      dedup_path: update_id           # JSON 路径，支持 event.id 这类嵌套字段
+      pipeline: inbound.telegram      # 收到原始内容后异步执行的流水线
+server:
+  http:
+    inbound_addr: "127.0.0.1:8081"    # 可选：单独监听，只暴露 /v1/hooks/*
+```
+
+处理顺序：校验请求头（常量时间比较）→ 按去重键把原始内容写入 `inbound.db` → 返回 200 → 异步调用指定流水线。校验失败、无法提取去重键或 JSON 不合法时拒绝且不落库；落库失败返回非 2xx，便于调用方重试。相同去重键的重复投递（含并发）只处理一次，重复请求仍返回成功。流水线入参为 `raw`（原始正文）、`body`（解析后的 JSON）、`dedup_key` 与 `endpoint`，不会自动获得任何用户身份。
+
+事件状态为 `pending` / `processing` / `done` / `failed`。服务在落库成功并返回 200 之后、流水线完成之前重启时，启动阶段会重新投递尚未完成的事件，避免已确认回调丢失。流水线应按去重键自行保持幂等。
+
+未配置 `inbound_addr` 时，回调路由挂在 `server.http.addr` 上。配置了 `inbound_addr` 后，该监听只提供 `/v1/hooks/*`，不会连带暴露 `/v1/ops`、`/v1/command`、`/v1/query`、`/mcp` 或 `/healthz`。
+
+对外发布时，用反向隧道（例如 Cloudflare Tunnel）只把回调路径转到 `inbound_addr`（或仅转发 `/v1/hooks/`），不要把 `/v1/ops`、`/v1/command` 等其他入口暴露到公网。可在隧道或边缘侧再配置来源 IP 允许名单。本仓库不执行实际公网部署。
+
+### 6. 远程 HTTPS 访问（可选）
 
 若远程 MCP 客户端要求 HTTPS（例如仅在私有内网 / Tailnet 内访问），可在服务端机器上用 `tailscale serve --bg --https=<port> http://127.0.0.1:8080` 提供 TLS 反代，Bot 连接 `https://<host>:<port>/mcp` 即可，无需暴露到公网。若通过 `*.ts.net` 等私有内网域名在浏览器打开 `/oauth/authorize` 等页面时报 `DNS_PROBE_FINISHED_NXDOMAIN`，通常是浏览器安全 DNS（DoH）绕过了系统 DNS，见文末「六、常见问题与环境变量」。
 
-### 6. MCP OAuth 2.1 多账户接入（可选）
+### 7. MCP OAuth 2.1 多账户接入（可选）
 
 对于支持 OAuth 2.1（PKCE S256、DCR / CIMD）的 MCP 客户端，可为指定用户签发独立的 OAuth 令牌，无需手动复制静态 Bearer Token：
 

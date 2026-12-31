@@ -25,7 +25,7 @@ contract/ （零业务依赖的统一插件与步骤契约）
 - **契约层（`contract/`，`github.com/SongZihuan/hbots/contract`）**：定义 `Plugin`、`Registrar`、`Host`、`BackgroundHost`、`StepExecutor`、`StepCapabilities`、`ValueProvider`、`ValueResolver`、`SecretRef`、`SecretTemplate` 与 `ResolveSecrets` 等跨模块接口，不依赖 `botgate`、`hbots` 或任何业务子系统。
 - **编排微内核（`botgate/`，`github.com/SongZihuan/hbots/botgate`）**：纯 Go 嵌入式确定性编排内核库，整个模块对外**只暴露根包**。不提供 HTTP 服务、不读取配置文件或环境变量，不包含具体业务插件或用户/鉴权概念。
 - **平级业务子系统（`auth/`、`secret/`、`httpclient/`、`notify/`、`ticket/`、`cron/`）**：6 个互相独立的 Go 模块。它们只接受调用方填好的纯 Go `Config`（带 `Validate()`），不读配置文件或环境变量，不引入配置/CLI 框架，禁止互相 import，也禁止反向依赖 `botgate` 或 `hbots`。对外暴露 `NewService(...)` 与 `NewPlugin(...)`（实现 `contract.Plugin`）。
-- **唯一装配层与宿主二进制（`hbots/`）**：仓库对外唯一二进制。负责读取配置文件、环境变量与工作区模板，实例化 6 个子系统并通过 `botgate.WithPlugin` 挂载到 `botgate.New(...)`，同时通过 `hbots/internal/server/gateway` 与 `hbots/internal/server/mcp` 暴露 REST（`/v1/command`、`/v1/query`、`/healthz`）与 MCP（`/mcp`）协议，以及人类端 CLI / TUI。
+- **唯一装配层与宿主二进制（`hbots/`）**：仓库对外唯一二进制。负责读取配置文件、环境变量与工作区模板，实例化 6 个子系统并通过 `botgate.WithPlugin` 挂载到 `botgate.New(...)`，同时通过 `hbots/internal/server/gateway` 与 `hbots/internal/server/mcp` 暴露 REST（`/v1/command`、`/v1/query`、`/healthz`）、入站回调（`/v1/hooks/{name}`）与 MCP（`/mcp`）协议，以及人类端 CLI / TUI。
 
 ## 2. 核心设计原则
 
@@ -68,7 +68,8 @@ contract/ （零业务依赖的统一插件与步骤契约）
         │   ├── app/        # 装配 6 个子系统并挂载到 botgate.Instance
         │   ├── config/     # 服务端配置与环境变量加载
         │   ├── control/    # 离线控制面服务：用户/Token/密钥管理、工作区发现与服务状态检查
-        │   ├── gateway/    # REST 网关（/v1/command, /v1/query, /healthz）
+        │   ├── gateway/    # REST 网关（/v1/command, /v1/query, /healthz）与入站回调（/v1/hooks/*）
+        │   ├── inbound/    # 入站 Webhook：校验请求头、落库去重、异步触发流水线
         │   └── mcp/        # MCP 协议入口（/mcp）
         └── client/
             ├── config/     # 人类客户端配置（~/.hbots/config.yaml）

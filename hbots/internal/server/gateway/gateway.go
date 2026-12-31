@@ -1,4 +1,4 @@
-// Package gateway serves the public BotGate HTTP API (/v1/command, /v1/query, /healthz), /mcp, and Ops HTTP endpoints (/v1/ops/*).
+// Package gateway serves the public BotGate HTTP API (/v1/command, /v1/query, /healthz), /mcp, inbound hooks (/v1/hooks/*), and Ops HTTP endpoints (/v1/ops/*).
 package gateway
 
 import (
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/inbound"
 	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
@@ -45,7 +46,13 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errCh := make(chan error, 3)
+	hook, hookStore, err := openInbound(cfg, hosted)
+	if err != nil {
+		_ = hosted.Stop(context.Background())
+		return err
+	}
+	defer func() { closeInbound(hook, hookStore) }()
+	errCh := make(chan error, 4)
 	go func() { errCh <- startApp(hosted, runCtx) }()
 	if err := waitAppReady(runCtx, hosted, errCh); err != nil {
 		cancel()
@@ -77,6 +84,10 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		mux.HandleFunc("POST /v1/ops/pair", pm.HandleOpsRedeem)
 		mux.Handle("/v1/ops/", ops)
 	}
+	inboundAddr := strings.TrimSpace(cfg.Server.HTTP.InboundAddr)
+	if hook != nil && inboundAddr == "" {
+		mux.Handle("/v1/hooks/", hook)
+	}
 	httpSrv := &http.Server{Addr: cfg.Server.HTTP.Addr, Handler: mux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout}
 	ln, err := net.Listen("tcp", cfg.Server.HTTP.Addr)
 	if err != nil {
@@ -99,6 +110,24 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		servers = append(servers, &http.Server{Addr: opsAddr, Handler: opsMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout})
 		listeners = append(listeners, opsLn)
 	}
+	if hook != nil && inboundAddr != "" {
+		hookMux := http.NewServeMux()
+		hookMux.Handle("/v1/hooks/", hook)
+		hookLn, hookErr := net.Listen("tcp", inboundAddr)
+		if hookErr != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			cancel()
+			_ = hosted.Stop(context.Background())
+			return hookErr
+		}
+		servers = append(servers, &http.Server{Addr: inboundAddr, Handler: hookMux, ReadHeaderTimeout: cfg.Server.HTTP.ReadHeaderTimeout})
+		listeners = append(listeners, hookLn)
+	}
+	if hook != nil {
+		hook.Replay()
+	}
 	for i := range servers {
 		go func(s *http.Server, l net.Listener) {
 			if serveErr := s.Serve(l); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -114,6 +143,7 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 			_ = srv.Shutdown(shutdownCtx)
 		}
 		cancel()
+		closeInbound(hook, hookStore)
 		runErr, stopErr := <-errCh, hosted.Stop(context.Background())
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			return errors.Join(runErr, stopErr)
@@ -124,8 +154,34 @@ func ServeAppWithOptions(ctx context.Context, cfg app.Config, opts ServeOptions)
 		for _, srv := range servers {
 			_ = srv.Close()
 		}
+		closeInbound(hook, hookStore)
 		_ = hosted.Stop(context.Background())
 		return err
+	}
+}
+
+func openInbound(cfg app.Config, hosted *app.App) (*inbound.Handler, *inbound.Store, error) {
+	if len(cfg.Inbound.Endpoints) == 0 {
+		return nil, nil, nil
+	}
+	store, err := inbound.Open(cfg.Inbound.DBPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	eps := make([]inbound.Endpoint, len(cfg.Inbound.Endpoints))
+	for i, ep := range cfg.Inbound.Endpoints {
+		eps[i] = inbound.Endpoint{Name: strings.TrimSpace(ep.Name), SecretHeader: strings.TrimSpace(ep.SecretHeader), SecretName: strings.TrimSpace(ep.SecretName), DedupPath: strings.TrimSpace(ep.DedupPath), Pipeline: strings.TrimSpace(ep.Pipeline)}
+	}
+	h := inbound.NewHandler(store, eps, hosted.Secrets().Resolver(), hosted.Gate(), cfg.Inbound.MaxBodyBytes)
+	return h, store, nil
+}
+
+func closeInbound(h *inbound.Handler, store *inbound.Store) {
+	if h != nil {
+		h.Close()
+	}
+	if store != nil {
+		_ = store.Close()
 	}
 }
 
