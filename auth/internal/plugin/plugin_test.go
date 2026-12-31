@@ -133,6 +133,11 @@ func TestPluginSignedContextDoesNotFallbackToVerifyToken(t *testing.T) {
 	if _, err := reg.steps["auth.me"].Execute(context.Background(), contract.StepSpec{}, wrongPipeState); err == nil || err.Error() != "unauthorized" {
 		t.Fatalf("wrong pipeline name err = %v, want unauthorized", err)
 	}
+	// Ancestor match in the engine call chain is accepted; the same token without a chain is not.
+	ancestorCtx := contract.ContextWithCallChain(context.Background(), []contract.CallFrame{{Pipeline: "demo.query", Inputs: map[string]any{"x": 1}}})
+	if _, err := reg.steps["auth.me"].Execute(ancestorCtx, contract.StepSpec{}, wrongPipeState); err != nil {
+		t.Fatalf("ancestor call chain auth.me: %v", err)
+	}
 	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"role": "owner"}}, queryState); err == nil {
 		t.Fatal("expected missing role to fail")
 	}

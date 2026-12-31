@@ -177,6 +177,7 @@ func (r *Runner) StartRun(ctx context.Context, req core.StartRunRequest) error {
 		RunVars:      req.RunVars,
 		RunSecrets:   req.RunSecrets,
 		Budget:       req.Budget,
+		CallChain:    req.CallChain,
 	})
 	return err
 }
@@ -273,6 +274,7 @@ type workflowInput struct {
 	RunVars      map[string]string        `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string        `json:"run_secrets,omitempty"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	CallChain    []contract.CallFrame     `json:"call_chain,omitempty"`
 }
 
 var singleAttemptOpts = workflow.ActivityOptions{
@@ -415,6 +417,7 @@ func (b *workflowBridge) CallBinding(stepType string, args map[string]any, kind 
 		Mode:         mode,
 		Inputs:       b.in.Inputs,
 		Budget:       childBudget,
+		CallChain:    b.in.CallChain,
 		RunVars:      copyStringMap(b.runVars),
 		RunSecrets:   copyStringMap(b.runSecrets),
 		Stage:        b.stage,
@@ -446,6 +449,7 @@ func (b *workflowBridge) Query(pipelineName string, inputs map[string]any, secre
 		Inputs:       exactJSONMap(inputs),
 		Secrets:      secrets,
 		Budget:       childBudget,
+		CallChain:    contract.AppendCallFrame(b.in.CallChain, b.in.PipelineName, map[string]any(b.in.Inputs)),
 	}).Get(b.wfCtx)
 }
 
@@ -462,6 +466,7 @@ func (b *workflowBridge) Command(pipelineName string, inputs map[string]any, sec
 		Inputs:       exactJSONMap(inputs),
 		Secrets:      secrets,
 		Budget:       childBudget,
+		CallChain:    contract.AppendCallFrame(b.in.CallChain, b.in.PipelineName, map[string]any(b.in.Inputs)),
 	}).Get(b.wfCtx)
 }
 
@@ -593,6 +598,7 @@ type execStepIn struct {
 	Mode         core.ExecutionMode       `json:"mode"`
 	Inputs       exactJSONMap             `json:"inputs"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	CallChain    []contract.CallFrame     `json:"call_chain,omitempty"`
 	RunVars      map[string]string        `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string        `json:"run_secrets,omitempty"`
 	Stage        string                   `json:"stage,omitempty"`
@@ -609,6 +615,7 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
 	}
+	ctx = contract.ContextWithCallChain(ctx, in.CallChain)
 	kind := in.Kind
 	if kind == "" {
 		kind = core.KindCommand
@@ -676,6 +683,7 @@ type subPipelineIn struct {
 	Inputs       exactJSONMap             `json:"inputs"`
 	Secrets      map[string]string        `json:"secrets,omitempty"`
 	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	CallChain    []contract.CallFrame     `json:"call_chain,omitempty"`
 }
 
 func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[string]any, error) {
@@ -685,6 +693,7 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
 	}
+	ctx = contract.ContextWithCallChain(ctx, in.CallChain)
 	res, err := r.gate.Query(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,
 		Inputs:       map[string]any(in.Inputs),
@@ -706,6 +715,7 @@ func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[
 	if in.Budget != nil {
 		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
 	}
+	ctx = contract.ContextWithCallChain(ctx, in.CallChain)
 	res, err := r.gate.Command(ctx, core.ExecuteRequest{
 		PipelineName: in.PipelineName,
 		Inputs:       map[string]any(in.Inputs),

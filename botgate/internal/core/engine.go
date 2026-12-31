@@ -144,6 +144,7 @@ func (e *Engine) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 		RunVars:    runVars,
 		RunSecrets: runSecrets,
 		Budget:     CallBudgetFromContext(ctx).Snapshot(),
+		CallChain:  contract.CallChainFromContext(ctx),
 		StartStage: startStage,
 	}); err != nil {
 		_ = e.store.UpdateRunStatus(ctx, run.ID, RunFailed, err.Error())

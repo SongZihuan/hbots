@@ -36,6 +36,7 @@ type StartRunRequest struct {
 	RunVars    map[string]string
 	RunSecrets map[string]string
 	Budget     *CallBudgetSnapshot
+	CallChain  []contract.CallFrame
 	StartStage int
 }
 
