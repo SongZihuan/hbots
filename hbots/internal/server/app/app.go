@@ -61,7 +61,10 @@ func New(cfg Config) (*App, error) {
 	if a.secrets, err = secret.NewService(secret.Config{DBPath: cfg.Secret.DBPath, MasterKey: cfg.Secret.MasterKey, PrivateKey: cfg.Secret.PrivateKey}); err != nil {
 		return nil, err
 	}
-	if a.notify, err = notify.NewService(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks), WebhookKey: cfg.Secret.MasterKey, RoleResolver: a.roleMembers}); err != nil {
+	authSvc := a.auth
+	if a.notify, err = notify.NewService(notify.Config{DBPath: cfg.Notify.DBPath, Webhooks: notifyHooks(cfg.Notify.Webhooks), WebhookKey: cfg.Secret.MasterKey, RoleResolver: func(ctx context.Context, role string) ([]string, error) {
+		return roleMembers(authSvc, role)
+	}}); err != nil {
 		return nil, err
 	}
 	if a.ticket, err = ticket.NewService(ticket.Config{DBPath: cfg.Ticket.DBPath}, nil); err != nil {
@@ -305,8 +308,11 @@ func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (stri
 	return s.inner.Get(ctx, key)
 }
 
-func (a *App) roleMembers(_ context.Context, role string) ([]string, error) {
-	users, err := a.auth.ListUsers()
+func roleMembers(authSvc *auth.Service, role string) ([]string, error) {
+	if authSvc == nil {
+		return nil, fmt.Errorf("auth service unavailable")
+	}
+	users, err := authSvc.ListUsers()
 	if err != nil {
 		return nil, err
 	}
