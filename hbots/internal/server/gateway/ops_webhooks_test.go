@@ -222,6 +222,28 @@ func TestOpsWebhooksLifecycleAndSecurity(t *testing.T) {
 	}
 }
 
+func TestOpsWebhooksPlaceholderAndTelegramRedacted(t *testing.T) {
+	handler, token := setupOpsWebhookHarness(t, true)
+	secret := "tg-bot-token-OPS-SECRET"
+	create := doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/webhooks", token,
+		`{"id":"tg1","target":"*","url":"https://example.com/bot{secret}/sendMessage","secret":"`+secret+`","format":"telegram","telegram_chat_id":"42","telegram_keyboard":[[{"text":"OK","callback_data":"1"}]]}`)
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", create.Code, create.Body.String())
+	}
+	if strings.Contains(create.Body.String(), secret) || !strings.Contains(create.Body.String(), "{secret}") || !strings.Contains(create.Body.String(), `"format":"telegram"`) {
+		t.Fatalf("create leaked or missing fields: %s", create.Body.String())
+	}
+	list := doOpsHandlerReq(t, handler, http.MethodGet, "/v1/ops/webhooks", token, "")
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), secret) || !strings.Contains(list.Body.String(), "{secret}") {
+		t.Fatalf("list = %d %s", list.Code, list.Body.String())
+	}
+	missing := doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/webhooks", token,
+		`{"target":"*","url":"https://example.com/bot{secret}/send"}`)
+	if missing.Code != http.StatusBadRequest || strings.Contains(missing.Body.String(), secret) {
+		t.Fatalf("missing secret = %d %s", missing.Code, missing.Body.String())
+	}
+}
+
 func TestOpsWebhooksValidationAndKeyRequired(t *testing.T) {
 	handler, token := setupOpsWebhookHarness(t, true)
 	badSecret := "not-a-valid-whsec-value-xyz"

@@ -128,7 +128,7 @@ hbots 不接管 Bot 的推理。Bot 只通过两个通用 MCP 工具（`query` �
 
 ### 出站 Webhook 推送（可选）
 
-除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端。`--secret-stdin` / `--secret-file` 仅用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64；若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用 `--header K=V` 传入：
+除了由 Bot 轮询 `notify.pull`，人类管理员还可以通过 Ops CLI 配置按目标（`user:<id>`、`role:<role>` 或 `*`）匹配的出站 Webhook，将通知主动推送到接收端。`--secret-stdin` / `--secret-file` 在默认 JSON 格式下用于 Standard Webhooks 签名，密钥须为 `whsec_...` 或标准 base64。URL 可写 `{secret}` 占位符，发送前才替换为加密保存的密钥，此时不再计算签名头，密钥可为任意非空值。若接收端使用静态 `Authorization: Bearer ...` 或 `X-Webhook-Secret` 等认证头，请改用 `--header K=V` 传入：
 
 ```bash
 # Standard Webhooks 签名（whsec_... 或标准 base64）
@@ -136,6 +136,21 @@ printf '%s' "$WEBHOOK_SECRET" | hbots ops notify webhook set \
   --to user:<bot_user_id> \
   --url https://example.com/webhook \
   --secret-stdin
+
+# URL 密钥占位符（存储、列表与错误信息只保留 {secret}）
+printf '%s' "$BOT_TOKEN" | hbots ops notify webhook set \
+  --to user:<bot_user_id> \
+  --url 'https://api.example.com/bot{secret}/send' \
+  --secret-stdin
+
+# Telegram sendMessage（chat_id、文本；可选 inline keyboard）
+printf '%s' "$BOT_TOKEN" | hbots ops notify webhook set \
+  --to user:<bot_user_id> \
+  --url 'https://api.example.com/bot{secret}/sendMessage' \
+  --secret-stdin \
+  --format telegram \
+  --telegram-chat-id 123456789 \
+  --telegram-keyboard '[[{"text":"Open","url":"https://example.com"}]]'
 
 # 静态认证头（如 Authorization: Bearer ... 或 X-Webhook-Secret）
 hbots ops notify webhook set \
@@ -148,7 +163,7 @@ hbots ops notify webhook test <webhook_id>
 hbots ops notify webhook delete <webhook_id>
 ```
 
-支持 `--secret-file <path>`、`--clear-secret`、可重复的 `--header K=V` 与 `--disabled`。服务端会加密保存请求头，所有响应与输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
+支持 `--secret-file <path>`、`--clear-secret`、可重复的 `--header K=V`、`--disabled`、`--format telegram`、`--telegram-chat-id` 与 `--telegram-keyboard`。Telegram 格式优先使用消息 payload 的 `text` 与 `inline_keyboard`，否则回退到 kind/payload 文本和 Webhook 上保存的键盘；没有按钮时发送纯文本。服务端会加密保存密钥与请求头，所有响应与输出均为脱敏视图（仅显示 `has_secret` 与请求头名称，不回显密钥或请求头值）。
 
 ## 六、推荐的 Bot 工作流
 

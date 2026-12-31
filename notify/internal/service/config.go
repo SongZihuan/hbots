@@ -24,9 +24,12 @@ type Config struct {
 }
 
 type WebhookConfig struct {
-	URL     string
-	Secret  string
-	Headers map[string]string
+	URL              string
+	Secret           string
+	Headers          map[string]string
+	Format           string
+	TelegramChatID   string
+	TelegramKeyboard [][]map[string]string
 }
 
 func (c Config) Validate() error {
@@ -50,7 +53,10 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(hook.URL) == "" {
 			return fmt.Errorf("webhooks[%d].url is required", i)
 		}
-		if hook.Secret != "" {
+		if webhookUsesSecretPlaceholder(hook.URL) && hook.Secret == "" {
+			return fmt.Errorf("webhooks[%d].url contains {secret} but no secret is configured", i)
+		}
+		if hook.Secret != "" && !webhookUsesSecretPlaceholder(hook.URL) {
 			if _, err := standardwebhooks.NewWebhook(hook.Secret); err != nil {
 				return fmt.Errorf("webhooks[%d].secret: %w", i, err)
 			}

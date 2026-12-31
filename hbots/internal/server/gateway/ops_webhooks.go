@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -13,21 +14,24 @@ import (
 )
 
 type opsWebhookDTO struct {
-	ID          string    `json:"id"`
-	Target      string    `json:"target"`
-	URL         string    `json:"url"`
-	HasSecret   bool      `json:"has_secret"`
-	Enabled     bool      `json:"enabled"`
-	HeaderNames []string  `json:"header_names"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID               string          `json:"id"`
+	Target           string          `json:"target"`
+	URL              string          `json:"url"`
+	HasSecret        bool            `json:"has_secret"`
+	Enabled          bool            `json:"enabled"`
+	HeaderNames      []string        `json:"header_names"`
+	Format           string          `json:"format,omitempty"`
+	TelegramChatID   string          `json:"telegram_chat_id,omitempty"`
+	TelegramKeyboard json.RawMessage `json:"telegram_keyboard,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
 func toWebhookDTO(info notify.WebhookInfo) opsWebhookDTO {
 	if info.HeaderNames == nil {
 		info.HeaderNames = []string{}
 	}
-	return opsWebhookDTO{info.ID, info.Target, info.URL, info.HasSecret, info.Enabled, info.HeaderNames, info.CreatedAt, info.UpdatedAt}
+	return opsWebhookDTO{info.ID, info.Target, info.URL, info.HasSecret, info.Enabled, info.HeaderNames, info.Format, info.TelegramChatID, info.TelegramKeyboard, info.CreatedAt, info.UpdatedAt}
 }
 
 func (h *opsHandler) withNotify(next http.HandlerFunc) http.HandlerFunc {
@@ -55,10 +59,12 @@ func (h *opsHandler) handleListWebhooks(w http.ResponseWriter, r *http.Request) 
 
 func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID, Target, URL, Secret string
-		ClearSecret             bool              `json:"clear_secret"`
-		Headers                 map[string]string `json:"headers"`
-		Enabled                 *bool             `json:"enabled"`
+		ID, Target, URL, Secret, Format string
+		TelegramChatID                  string            `json:"telegram_chat_id"`
+		ClearSecret                     bool              `json:"clear_secret"`
+		Headers                         map[string]string `json:"headers"`
+		TelegramKeyboard                json.RawMessage   `json:"telegram_keyboard"`
+		Enabled                         *bool             `json:"enabled"`
 	}
 	if !decodeOpsJSON(w, r, &req) {
 		return
@@ -89,7 +95,8 @@ func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request)
 	}
 	in := notify.WebhookInput{
 		ID: id, Target: req.Target, URL: req.URL, Secret: req.Secret, ClearSecret: req.ClearSecret,
-		Headers: hdrs, Enabled: req.Enabled != nil && *req.Enabled, KeepEnabled: req.Enabled == nil, UpdateOnly: updateOnly,
+		Headers: hdrs, Format: req.Format, TelegramChatID: req.TelegramChatID, TelegramKeyboard: req.TelegramKeyboard,
+		Enabled: req.Enabled != nil && *req.Enabled, KeepEnabled: req.Enabled == nil, UpdateOnly: updateOnly,
 	}
 	info, created, err := h.notify.SaveWebhook(r.Context(), in)
 	if err != nil {
@@ -122,7 +129,7 @@ func writeWebhookErr(w http.ResponseWriter, err error, op string) {
 		writeOpsErr(w, http.StatusBadRequest, msg)
 	case op == "save" && strings.HasPrefix(msg, "secret:"):
 		writeOpsErr(w, http.StatusBadRequest, "签名密钥格式无效：仅支持 Standard Webhooks 格式（whsec_... 或标准 base64）；若接收端使用静态认证头（如 Authorization: Bearer ... 或 X-Webhook-Secret），请改用 --header 传入")
-	case op == "save" && (strings.Contains(msg, "target must be") || strings.Contains(msg, "url must be") || strings.Contains(msg, "mutually exclusive") || strings.Contains(msg, "webhook id is required")):
+	case op == "save" && (strings.Contains(msg, "target must be") || strings.Contains(msg, "url must be") || strings.Contains(msg, "mutually exclusive") || strings.Contains(msg, "webhook id is required") || strings.Contains(msg, "{secret}") || strings.Contains(msg, "telegram") || strings.Contains(msg, "format must")):
 		writeOpsErr(w, http.StatusBadRequest, msg)
 	case op == "test" && strings.HasPrefix(msg, "webhook status "):
 		writeOpsErr(w, http.StatusBadGateway, "webhook test delivery failed: "+msg)
