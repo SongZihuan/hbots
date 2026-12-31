@@ -28,6 +28,11 @@ func (s *Service) Run(ctx context.Context) error {
 			s.queue = s.queue[1:]
 			s.mu.Unlock()
 			if item.lead {
+				deliverItem := item
+				if strings.HasPrefix(messageTarget(item.To), "role:") {
+					deliverItem.UserID = ""
+				}
+				body, _ := json.Marshal(deliverItem)
 				for _, hook := range s.hooks {
 					if err := s.post(ctx, hook, strconv.FormatInt(item.Seq, 10), item); err != nil {
 						s.fail(WebhookFailure{URL: hook.URL, To: item.To, Kind: item.Kind, Error: err.Error()})

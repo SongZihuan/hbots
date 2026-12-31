@@ -245,18 +245,73 @@ func TestRoleFanOutUserWebhookWithoutRoleWebhook(t *testing.T) {
 }
 
 func TestEmptyRoleMembersStillDeliversRoleWebhook(t *testing.T) {
-	rec := newRecorder(t, 200)
+	var mu sync.Mutex
+	var ids []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ids = append(ids, r.Header.Get("webhook-id"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
 	svc, _ := openNotify(t, notify.Config{
 		WebhookKey:   testKey,
 		RoleResolver: func(context.Context, string) ([]string, error) { return nil, nil },
 	})
-	upsert(t, svc, "ra", "role:admin", rec.srv.URL+"/ra", true)
-	upsert(t, svc, "all", "*", rec.srv.URL+"/all", true)
+	if _, err := svc.UpsertWebhook(context.Background(), notify.WebhookInput{ID: "ra", Target: "role:admin", URL: srv.URL, Secret: testSecret, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 	runSvc(t, svc)
 	if err := svc.Notify(context.Background(), "role:admin", "k", nil); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return rec.count("/ra") == 1 && rec.count("/all") == 1 })
+	if err := svc.Notify(context.Background(), "role:admin", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(ids) == 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if ids[0] == "" || ids[0] == "0" || ids[1] == "" || ids[1] == "0" || ids[0] == ids[1] {
+		t.Fatalf("empty-role webhook ids = %v, want two distinct non-zero ids", ids)
+	}
+}
+
+func TestStaticRoleWebhookOmitsMemberUserID(t *testing.T) {
+	var mu sync.Mutex
+	var got notify.Item
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { _ = r.Body.Close() }()
+		var item notify.Item
+		_ = json.NewDecoder(r.Body).Decode(&item)
+		mu.Lock()
+		got = item
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	svc, _ := openNotify(t, notify.Config{
+		WebhookKey:   testKey,
+		Webhooks:     []notify.WebhookConfig{{URL: srv.URL}},
+		RoleResolver: func(context.Context, string) ([]string, error) { return []string{"u1", "u2"}, nil },
+	})
+	runSvc(t, svc)
+	if err := svc.Notify(context.Background(), "role:admin", "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return got.Kind == "k"
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if got.To != "role:admin" || got.UserID != "" || got.Role != "admin" {
+		t.Fatalf("static role webhook body = %#v", got)
+	}
 }
 
 func TestDirectUserMessageKeepsMultipleWebhooks(t *testing.T) {

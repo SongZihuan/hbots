@@ -98,7 +98,7 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 		if role == "" || s.resolve == nil {
 			return nil
 		}
-		stored = []Item{{To: to, Role: role, Kind: kind, Payload: payload, Actions: actions}}
+		stored = []Item{{Seq: time.Now().UnixNano(), To: to, Role: role, Kind: kind, Payload: payload, Actions: actions}}
 	}
 	if len(s.hooks) == 0 && !s.hasDynamic(ctx, to, stored) {
 		return nil
