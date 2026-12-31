@@ -3,6 +3,7 @@ package inbound_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -181,6 +182,35 @@ func TestAcceptsValidSecretPersistsThenReturnsOK(t *testing.T) {
 	}
 	if calls[0].Inputs["dedup_key"] != "42" {
 		t.Fatalf("dedup_key = %#v", calls[0].Inputs["dedup_key"])
+	}
+}
+
+func TestPipelineBodyKeepsJSONNumber(t *testing.T) {
+	gate := &fakeGate{}
+	h, _ := startHandler(t, 0, gate)
+	body := `{"update_id":9007199254740993}`
+	rec := postHook(t, h, testSecret, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	waitCalls(t, gate, 1)
+	got, _ := gate.snapshot()[0].Inputs["body"].(map[string]any)["update_id"]
+	n, ok := got.(json.Number)
+	if !ok || n.String() != "9007199254740993" {
+		t.Fatalf("body.update_id = %#v, want json.Number 9007199254740993", got)
+	}
+}
+
+func TestCloseRejectsNewRequests(t *testing.T) {
+	gate := &fakeGate{}
+	h, store := startHandler(t, 0, gate)
+	h.Close()
+	rec := postHook(t, h, testSecret, `{"update_id":1}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("closed handler status = %d, want 503", rec.Code)
+	}
+	if store.Count() != 0 || gate.n.Load() != 0 {
+		t.Fatal("closed handler must not persist or dispatch")
 	}
 }
 

@@ -53,7 +53,10 @@ type Handler struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	reqs     sync.WaitGroup
 	inflight sync.Map
+	mu       sync.Mutex
+	closed   bool
 }
 
 // Open creates or opens the inbound event database.
@@ -173,7 +176,18 @@ func NewHandler(store *Store, endpoints []Endpoint, secrets SecretLookup, gate G
 	return h
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	h.reqs.Add(1)
+	h.mu.Unlock()
+	defer h.reqs.Done()
+	h.mux.ServeHTTP(w, r)
+}
 
 func (h *Handler) handle(w http.ResponseWriter, r *http.Request) {
 	ep, ok := h.byName[r.PathValue("name")]
@@ -196,10 +210,8 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, msg, code)
 		return
 	}
-	var body any
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.UseNumber()
-	if err := dec.Decode(&body); err != nil {
+	body, err := decodeJSON(string(raw))
+	if err != nil {
 		http.Error(w, "invalid json body", http.StatusBadRequest)
 		return
 	}
@@ -236,16 +248,22 @@ func (h *Handler) Replay() {
 
 func (h *Handler) dispatch(ep Endpoint, key, payload string) {
 	id := ep.Name + "\x00" + key
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
 	if _, loaded := h.inflight.LoadOrStore(id, struct{}{}); loaded {
+		h.mu.Unlock()
 		return
 	}
 	h.wg.Add(1)
+	h.mu.Unlock()
 	go func() {
 		defer h.wg.Done()
 		defer h.inflight.Delete(id)
 		_ = h.store.setStatus(ep.Name, key, "processing")
-		var body any
-		_ = json.Unmarshal([]byte(payload), &body)
+		body, _ := decodeJSON(payload)
 		req := botgate.ExecuteRequest{PipelineName: ep.Pipeline, Inputs: map[string]any{"raw": payload, "body": body, "dedup_key": key, "endpoint": ep.Name}}
 		_, err := h.gate.Command(h.ctx, req)
 		if errors.Is(err, botgate.ErrInvalidKind) {
@@ -262,7 +280,24 @@ func (h *Handler) dispatch(ep Endpoint, key, payload string) {
 
 // Close stops background processing.
 
-func (h *Handler) Close() { h.cancel(); h.wg.Wait() }
+func (h *Handler) Close() {
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+	h.cancel()
+	h.reqs.Wait()
+	h.wg.Wait()
+}
+
+func decodeJSON(raw string) (any, error) {
+	var body any
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
 
 func lookupPath(v any, path string) (string, bool) {
 	cur := v
