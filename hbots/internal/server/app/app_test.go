@@ -81,6 +81,56 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 	}
 }
 
+func TestNotifyRoleFanOutUsesAuthMembers(t *testing.T) {
+	cfg := testConfig(t)
+	writePipelines(t, cfg.Kernel.PipelinesDir)
+	hosted, err := app.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	admin, err := hosted.Auth().InitFirstAdmin("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAdmin, err := hosted.Auth().CreateUser("backup", []string{"admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := hosted.Auth().CreateUser("bot", []string{"bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := hosted.Auth().CreateUser("frozen-admin", []string{"admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hosted.Auth().FreezeUser(frozen.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := hosted.Notify().Notify(context.Background(), "role:admin", "approval", map[string]any{"n": 1}); err != nil {
+		t.Fatalf("Notify role:admin: %v", err)
+	}
+	for _, id := range []string{admin.ID, otherAdmin.ID} {
+		got, err := hosted.Notify().List(context.Background(), notify.ListQuery{UserID: id})
+		if err != nil || len(got) != 1 || got[0].Kind != "approval" || got[0].UserID != id {
+			t.Fatalf("admin %s inbox = %#v err=%v", id, got, err)
+		}
+	}
+	got, err := hosted.Notify().List(context.Background(), notify.ListQuery{UserID: bot.ID})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("bot inbox = %#v err=%v", got, err)
+	}
+	got, err = hosted.Notify().List(context.Background(), notify.ListQuery{UserID: frozen.ID})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("frozen admin inbox = %#v err=%v", got, err)
+	}
+	shared, err := hosted.Notify().List(context.Background(), notify.ListQuery{Role: "admin"})
+	if err != nil || len(shared) != 2 {
+		t.Fatalf("role list = %#v err=%v", shared, err)
+	}
+}
+
 func TestTicketDecisionDoesNotNotifyTicketID(t *testing.T) {
 	cfg := testConfig(t)
 	writePipelines(t, cfg.Kernel.PipelinesDir)
