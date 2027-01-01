@@ -48,6 +48,9 @@ func (s *Service) GetChannelBinding(channel, externalID string) (*ChannelBinding
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
 	return s.getChannelBindingLocked(channel, externalID)
 }
 
@@ -59,6 +62,9 @@ func (s *Service) DeleteChannelBinding(channel, externalID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
 	res, err := s.db.Exec(`DELETE FROM channel_bindings WHERE channel = ? AND external_id = ?`, channel, externalID)
 	if err != nil {
 		return err

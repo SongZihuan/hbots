@@ -89,3 +89,29 @@ func TestChannelBindingCRUDIssueAndPersist(t *testing.T) {
 		t.Fatalf("rebind admin: %v", err)
 	}
 }
+
+func TestChannelBindingClosedStore(t *testing.T) {
+	svc, err := auth.New(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db"), SignKey: []byte("gateway-signing-key")})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := svc.InitFirstAdmin("root"); err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	user, err := svc.CreateUser("alice", []string{"bot"})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := svc.PutChannelBinding("telegram", "10001", user.ID); err != nil {
+		t.Fatalf("PutChannelBinding: %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := svc.GetChannelBinding("telegram", "10001"); err == nil {
+		t.Fatal("expected closed store get to fail")
+	}
+	if err := svc.DeleteChannelBinding("telegram", "10001"); err == nil {
+		t.Fatal("expected closed store delete to fail")
+	}
+}

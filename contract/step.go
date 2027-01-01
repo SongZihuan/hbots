@@ -1,6 +1,10 @@
 package contract
 
-import "context"
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+)
 
 // PipelineKind distinguishes Commands from Queries.
 type PipelineKind string
@@ -74,6 +78,29 @@ type StepSpec struct {
 	ID     string         `json:"id"`
 	Type   string         `json:"type"`
 	Config map[string]any `json:"config,omitempty"`
+}
+
+// UnmarshalJSON preserves integer precision in step config.
+// Async activities decode this payload with encoding/json; without UseNumber,
+// integers above 2^53 become float64 and no longer match the signed inputs.
+func (s *StepSpec) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID     string          `json:"id"`
+		Type   string          `json:"type"`
+		Config json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	s.ID = raw.ID
+	s.Type = raw.Type
+	if len(raw.Config) == 0 || string(raw.Config) == "null" {
+		s.Config = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw.Config))
+	dec.UseNumber()
+	return dec.Decode(&s.Config)
 }
 
 // RunMeta is the read-only run metadata exposed to a StepExecutor.
