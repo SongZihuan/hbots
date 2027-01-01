@@ -68,15 +68,6 @@ func openDB(path string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
-	for _, alter := range []string{
-		`ALTER TABLE jobs ADD COLUMN schedule TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE jobs ADD COLUMN dynamic INTEGER NOT NULL DEFAULT 0`,
-	} {
-		if _, err := db.Exec(alter); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			_ = db.Close()
-			return nil, err
-		}
-	}
 	if err := chmodStore(path); err != nil {
 		_ = db.Close()
 		return nil, err

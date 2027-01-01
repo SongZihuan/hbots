@@ -28,7 +28,7 @@ var (
 	ErrWebhookKeyRequired = errors.New("webhook encryption key is not configured; cannot store a signing secret or headers")
 )
 
-const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at, updated_at, format, telegram_chat_id, telegram_keyboard`
+const webhookCols = `id, target, url, secret_ct, secret_nonce, headers_ct, headers_nonce, enabled, created_at, updated_at, format, telegram_chat_id, telegram_keyboard`
 
 // WebhookInput creates or updates a persistent webhook. On update, empty
 // Target/URL/Secret/Format/TelegramChatID or nil Headers/TelegramKeyboard keep
@@ -134,17 +134,13 @@ func (s *Service) sealHeaders(id string, raw []byte) (nonce, ct []byte, err erro
 	return sealWithKey(s.headersKey, "hbots/notify/webhook-headers:"+id, raw)
 }
 
-func (s *Service) decodeHeaders(id, rawJSON string, nonce, ct []byte) (map[string]string, error) {
-	var payload []byte
-	if len(ct) > 0 {
-		var err error
-		if payload, err = openWithKey(s.headersKey, "hbots/notify/webhook-headers:"+id, nonce, ct); err != nil {
-			return nil, err
-		}
-	} else if strings.TrimSpace(rawJSON) == "" {
+func (s *Service) decodeHeaders(id string, nonce, ct []byte) (map[string]string, error) {
+	if len(ct) == 0 {
 		return map[string]string{}, nil
-	} else {
-		payload = []byte(rawJSON)
+	}
+	payload, err := openWithKey(s.headersKey, "hbots/notify/webhook-headers:"+id, nonce, ct)
+	if err != nil {
+		return nil, err
 	}
 	var hdrs map[string]string
 	if err := json.Unmarshal(payload, &hdrs); err != nil {
@@ -168,13 +164,13 @@ func (s *Service) config(r webhookRow) (WebhookConfig, error) {
 
 func (s *Service) scanWebhook(sc interface{ Scan(...any) error }) (webhookRow, error) {
 	var r webhookRow
-	var raw, keyboardJSON string
+	var keyboardJSON string
 	var headersCT, headersNonce []byte
 	var created, updated int64
-	if err := sc.Scan(&r.info.ID, &r.info.Target, &r.info.URL, &r.ct, &r.nonce, &raw, &headersCT, &headersNonce, &r.info.Enabled, &created, &updated, &r.info.Format, &r.info.TelegramChatID, &keyboardJSON); err != nil {
+	if err := sc.Scan(&r.info.ID, &r.info.Target, &r.info.URL, &r.ct, &r.nonce, &headersCT, &headersNonce, &r.info.Enabled, &created, &updated, &r.info.Format, &r.info.TelegramChatID, &keyboardJSON); err != nil {
 		return r, err
 	}
-	hdrs, err := s.decodeHeaders(r.info.ID, raw, headersNonce, headersCT)
+	hdrs, err := s.decodeHeaders(r.info.ID, headersNonce, headersCT)
 	if err != nil {
 		return r, err
 	}
@@ -247,11 +243,11 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 	}
 	defer func() { _ = tx.Rollback() }()
 	var ct, nonce, existingHeadersCT, existingHeadersNonce []byte
-	var existingTarget, existingURL, existingHeaders, existingFormat, existingChatID, existingKeyboard string
+	var existingTarget, existingURL, existingFormat, existingChatID, existingKeyboard string
 	var existingEnabled bool
 	now, created := time.Now().Unix(), time.Now().Unix()
-	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_json, headers_ct, headers_nonce, enabled, created_at, format, telegram_chat_id, telegram_keyboard FROM webhooks WHERE id = ?`, id).
-		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeaders, &existingHeadersCT, &existingHeadersNonce, &existingEnabled, &created, &existingFormat, &existingChatID, &existingKeyboard)
+	err = tx.QueryRowContext(ctx, `SELECT target, url, secret_ct, secret_nonce, headers_ct, headers_nonce, enabled, created_at, format, telegram_chat_id, telegram_keyboard FROM webhooks WHERE id = ?`, id).
+		Scan(&existingTarget, &existingURL, &ct, &nonce, &existingHeadersCT, &existingHeadersNonce, &existingEnabled, &created, &existingFormat, &existingChatID, &existingKeyboard)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return WebhookInfo{}, false, err
 	}
@@ -321,23 +317,14 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 		enabled = !existed || existingEnabled
 	}
 	hdrs := in.Headers
-	headersJSON := "{}"
 	var headersCT, headersNonce []byte
-	preservePlaintextHeaders := false
 	if hdrs == nil && existed {
-		hdrs, err = s.decodeHeaders(id, existingHeaders, existingHeadersNonce, existingHeadersCT)
+		hdrs, err = s.decodeHeaders(id, existingHeadersNonce, existingHeadersCT)
 		if err != nil {
 			return WebhookInfo{}, false, err
 		}
-		if len(s.headersKey) == 0 {
-			headersJSON, headersCT, headersNonce = existingHeaders, existingHeadersCT, existingHeadersNonce
-			preservePlaintextHeaders = true
-		}
-	}
-	if hdrs == nil {
-		hdrs = map[string]string{}
-	}
-	if len(hdrs) > 0 && !preservePlaintextHeaders {
+		headersCT, headersNonce = existingHeadersCT, existingHeadersNonce
+	} else if len(hdrs) > 0 {
 		rawHeaders, err := json.Marshal(hdrs)
 		if err != nil {
 			return WebhookInfo{}, false, err
@@ -346,6 +333,9 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 			return WebhookInfo{}, false, err
 		}
 	}
+	if hdrs == nil {
+		hdrs = map[string]string{}
+	}
 	if in.ClearSecret {
 		ct, nonce = nil, nil
 	} else if in.Secret != "" {
@@ -353,9 +343,9 @@ func (s *Service) SaveWebhook(ctx context.Context, in WebhookInput) (WebhookInfo
 			return WebhookInfo{}, false, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_json=excluded.headers_json, headers_ct=excluded.headers_ct, headers_nonce=excluded.headers_nonce, enabled=excluded.enabled, format=excluded.format, telegram_chat_id=excluded.telegram_chat_id, telegram_keyboard=excluded.telegram_keyboard, updated_at=excluded.updated_at`,
-		id, target, storedURL, ct, nonce, headersJSON, headersCT, headersNonce, enabled, created, now, format, chatID, keyboardJSON); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO webhooks(`+webhookCols+`) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET target=excluded.target, url=excluded.url, secret_ct=excluded.secret_ct, secret_nonce=excluded.secret_nonce, headers_ct=excluded.headers_ct, headers_nonce=excluded.headers_nonce, enabled=excluded.enabled, format=excluded.format, telegram_chat_id=excluded.telegram_chat_id, telegram_keyboard=excluded.telegram_keyboard, updated_at=excluded.updated_at`,
+		id, target, storedURL, ct, nonce, headersCT, headersNonce, enabled, created, now, format, chatID, keyboardJSON); err != nil {
 		return WebhookInfo{}, false, err
 	}
 	if err = tx.Commit(); err != nil {

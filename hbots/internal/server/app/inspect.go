@@ -11,8 +11,6 @@ import (
 	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
-
-	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 // PipelineInfo is a loaded workspace pipeline definition.
@@ -83,21 +81,6 @@ func pipelineDecl(path, src string) (string, string, error) {
 		return "", "", fmt.Errorf("流水线类型必须是 query 或 command")
 	}
 	return name, kind, nil
-}
-
-// LooksLikeAssembly reports whether a config file uses the hbots assembly schema.
-func LooksLikeAssembly(configPath string) bool {
-	cfgPath := configPath
-	if info, err := os.Stat(configPath); err == nil && info.IsDir() {
-		cfgPath = filepath.Join(configPath, "config.yaml")
-	}
-	raw, err := config.Load(map[string]any{}, config.WithFile(cfgPath), config.WithEnvPrefix(""))
-	if err != nil {
-		return false
-	}
-	_, hasEngine := raw["engine"]
-	_, hasPlugins := raw["plugins"]
-	return !hasEngine && !hasPlugins
 }
 
 // Check validates assembly config, key files, workspace paths, and Starlark pipelines

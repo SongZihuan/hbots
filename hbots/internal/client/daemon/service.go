@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -27,7 +26,6 @@ import (
 
 const (
 	DefaultPipeline    = "notify.pull"
-	clientCursorsKey   = "client_cursors"
 	defaultTestTitle   = "HBots 测试通知"
 	defaultTestBody    = "hbots client daemon 桌面通知工作正常"
 	cursorFlushTimeout = 2 * time.Second
@@ -191,56 +189,49 @@ func normalizeScopeKey(scopeKey string) string {
 	return CursorScopeKey("", "")
 }
 
-func readCursorState(path string) (map[string]json.RawMessage, map[string]int64, error) {
+type cursorState struct {
+	ClientCursors map[string]int64 `json:"client_cursors"`
+}
+
+func readCursorState(path string) (map[string]int64, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]json.RawMessage{}, map[string]int64{}, nil
+			return map[string]int64{}, nil
 		}
-		return nil, nil, err
+		return nil, err
 	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, nil, fmt.Errorf("解析游标状态文件失败: %w", err)
+	var state cursorState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return nil, fmt.Errorf("解析游标状态文件失败: %w", err)
 	}
-	if root == nil {
-		return nil, nil, fmt.Errorf("解析游标状态文件失败: 状态文件必须为 JSON 对象")
-	}
-	cursors := map[string]int64{}
-	if rawCursors, ok := root[clientCursorsKey]; ok {
-		trimmed := bytes.TrimSpace(rawCursors)
-		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			if err := json.Unmarshal(trimmed, &cursors); err != nil {
-				return nil, nil, fmt.Errorf("解析游标状态文件失败: %w", err)
-			}
-			for _, v := range cursors {
-				if v < 0 {
-					return nil, nil, fmt.Errorf("无效的游标位置: %d", v)
-				}
-			}
+	for _, v := range state.ClientCursors {
+		if v < 0 {
+			return nil, fmt.Errorf("无效的游标位置: %d", v)
 		}
 	}
-	return root, cursors, nil
+	if state.ClientCursors == nil {
+		return map[string]int64{}, nil
+	}
+	return state.ClientCursors, nil
 }
 
-// LoadCursor reads the saved cursor for scopeKey from daemon-state.json while
-// tolerating legacy top-level keys written by `hbots daemon`.
+// LoadCursor reads the saved cursor for scopeKey from daemon-state.json.
 func LoadCursor(path, scopeKey string) (int64, error) {
-	_, cursors, err := readCursorState(path)
+	cursors, err := readCursorState(path)
 	if err != nil {
 		return 0, err
 	}
 	return cursors[normalizeScopeKey(scopeKey)], nil
 }
 
-// SaveCursor atomically updates client_cursors[scopeKey] in daemon-state.json (0600)
-// while preserving all other top-level fields (including legacy daemon dedup keys).
+// SaveCursor atomically updates client_cursors[scopeKey] in daemon-state.json (0600).
 func SaveCursor(path, scopeKey string, cursor int64) error {
 	return SaveCursorContext(context.Background(), path, scopeKey, cursor)
 }
 
-// SaveCursorContext atomically updates client_cursors[scopeKey] in daemon-state.json (0600)
-// while preserving all other top-level fields, honoring ctx while waiting for the state lock.
+// SaveCursorContext atomically updates client_cursors[scopeKey] in daemon-state.json (0600),
+// honoring ctx while waiting for the state lock.
 func SaveCursorContext(ctx context.Context, path, scopeKey string, cursor int64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -255,17 +246,12 @@ func SaveCursorContext(ctx context.Context, path, scopeKey string, cursor int64)
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	root, cursors, err := readCursorState(path)
+	cursors, err := readCursorState(path)
 	if err != nil {
 		return err
 	}
 	cursors[scopeKey] = cursor
-	cursorsRaw, err := json.Marshal(cursors)
-	if err != nil {
-		return err
-	}
-	root[clientCursorsKey] = cursorsRaw
-	raw, err := json.MarshalIndent(root, "", "  ")
+	raw, err := json.MarshalIndent(cursorState{ClientCursors: cursors}, "", "  ")
 	if err != nil {
 		return err
 	}

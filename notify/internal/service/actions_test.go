@@ -2,18 +2,15 @@ package service_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	notify "github.com/SongZihuan/hbots/notify/internal/service"
-	_ "modernc.org/sqlite"
 )
 
 func sampleActions() []notify.Action {
@@ -116,42 +113,6 @@ func TestMessagesWithoutActionsStayCompatible(t *testing.T) {
 	if err != nil || len(items) != 2 || items[0].Actions != nil || items[1].Actions != nil {
 		t.Fatalf("messages without actions: %#v err=%v", items, err)
 	}
-	if err := svc.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	legacy := filepath.Join(t.TempDir(), "legacy.db")
-	db, err := sql.Open("sqlite", legacy)
-	if err != nil {
-		t.Fatalf("open legacy db: %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0)`); err != nil {
-		t.Fatalf("create legacy inbox: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO inbox(recipient, user_id, role, kind, payload, read) VALUES('alice', 'alice', '', 'legacy', '{"n":3}', 0)`); err != nil {
-		t.Fatalf("insert legacy row: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close legacy db: %v", err)
-	}
-
-	reloaded, err := notify.Open(notify.Config{DBPath: legacy})
-	if err != nil {
-		t.Fatalf("Open legacy: %v", err)
-	}
-	t.Cleanup(func() { _ = reloaded.Close() })
-	got, err := reloaded.List(ctx, notify.ListQuery{UserID: "alice"})
-	if err != nil || len(got) != 1 || got[0].Kind != "legacy" || got[0].Payload["n"] != float64(3) || got[0].Actions != nil {
-		t.Fatalf("legacy inbox: %#v err=%v", got, err)
-	}
-	if err := reloaded.Send(ctx, notify.Message{To: "alice", Kind: "approve", Actions: sampleActions()}); err != nil {
-		t.Fatalf("Send after migrate: %v", err)
-	}
-	got, err = reloaded.List(ctx, notify.ListQuery{UserID: "alice"})
-	if err != nil || len(got) != 2 {
-		t.Fatalf("migrated list: %#v err=%v", got, err)
-	}
-	assertActions(t, got[1].Actions, "t-1")
 }
 
 func TestLegacyWebhookDeliversMessagesWithoutActions(t *testing.T) {

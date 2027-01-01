@@ -78,8 +78,6 @@ CREATE TABLE IF NOT EXISTS runs (
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Idempotent column migration for databases created with legacy runs schema.
-	_, _ = s.db.Exec(`ALTER TABLE runs ADD COLUMN actor_id TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 

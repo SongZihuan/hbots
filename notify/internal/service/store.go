@@ -163,89 +163,13 @@ func openDB(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0, actions TEXT NOT NULL DEFAULT '[]'); CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_json TEXT NOT NULL DEFAULT '{}', headers_ct BLOB, headers_nonce BLOB, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, format TEXT NOT NULL DEFAULT '', telegram_chat_id TEXT NOT NULL DEFAULT '', telegram_keyboard TEXT NOT NULL DEFAULT '')`); err == nil {
-		err = ensureInboxActionsColumn(db)
-	}
-	if err == nil {
-		err = ensureWebhookHeaderColumns(db)
-	}
-	if err == nil {
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT 'null', read INTEGER NOT NULL DEFAULT 0, actions TEXT NOT NULL DEFAULT '[]'); CREATE TABLE IF NOT EXISTS webhooks (id TEXT PRIMARY KEY, target TEXT NOT NULL, url TEXT NOT NULL, secret_ct BLOB, secret_nonce BLOB, headers_ct BLOB, headers_nonce BLOB, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, format TEXT NOT NULL DEFAULT '', telegram_chat_id TEXT NOT NULL DEFAULT '', telegram_keyboard TEXT NOT NULL DEFAULT '')`); err == nil {
 		err = chmodStore(path)
 	}
 	if err != nil {
 		_ = db.Close()
 	}
 	return db, err
-}
-
-func ensureInboxActionsColumn(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(inbox)`)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var (
-			cid, notNull, pk int
-			name, colType    string
-			dfltValue        sql.NullString
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			return err
-		}
-		if name == "actions" {
-			return rows.Err()
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	_, err = db.Exec(`ALTER TABLE inbox ADD COLUMN actions TEXT NOT NULL DEFAULT '[]'`)
-	return err
-}
-
-func ensureWebhookHeaderColumns(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(webhooks)`)
-	if err != nil {
-		return err
-	}
-	cols := map[string]bool{}
-	for rows.Next() {
-		var (
-			cid, notNull, pk int
-			name, colType    string
-			dfltValue        sql.NullString
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for _, col := range []string{"headers_ct", "headers_nonce"} {
-		if cols[col] {
-			continue
-		}
-		if _, err := db.Exec(`ALTER TABLE webhooks ADD COLUMN ` + col + ` BLOB`); err != nil {
-			return err
-		}
-	}
-	for _, col := range []string{"format", "telegram_chat_id", "telegram_keyboard"} {
-		if cols[col] {
-			continue
-		}
-		if _, err := db.Exec(`ALTER TABLE webhooks ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func chmodStore(path string) error {
