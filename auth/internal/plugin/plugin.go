@@ -54,7 +54,6 @@ func (p *plugin) Register(r contract.Registrar) error {
 	return nil
 }
 
-// BoundTokenIssuer 按渠道绑定为外部用户签发目标流水线令牌。
 type BoundTokenIssuer interface {
 	IssueBoundPipelineToken(channel, externalID, pipeline string, inputs map[string]any) (string, error)
 }
@@ -66,7 +65,6 @@ func (signStep) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}
 }
 
-// Execute 查找绑定用户并签发令牌，只写入运行 secret，不把明文令牌放进返回值。
 func (s signStep) Execute(_ context.Context, spec contract.StepSpec, state *contract.StepState) (map[string]any, error) {
 	issuer, ok := s.provider.(BoundTokenIssuer)
 	if !ok {

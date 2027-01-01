@@ -80,9 +80,7 @@ type StepSpec struct {
 	Config map[string]any `json:"config,omitempty"`
 }
 
-// UnmarshalJSON preserves integer precision in step config.
-// Async activities decode this payload with encoding/json; without UseNumber,
-// integers above 2^53 become float64 and no longer match the signed inputs.
+// UnmarshalJSON keeps integer precision in step config.
 func (s *StepSpec) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		ID     string          `json:"id"`
