@@ -3,6 +3,7 @@ package tests_test
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"io"
 	"net"
 	"net/http"
@@ -72,6 +73,14 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     env.auth.sign(channel = "telegram", external_id = "missing", pipeline = "child.bound", inputs = {"n": 1})
     return {"signed": True}
+`,
+		"parent.bound.async.star": `pipeline(name = "parent.bound.async", kind = "command", mode = "async")
+def guard(ctx, inputs, env):
+    env.auth.verify(token = ctx.secret("runner", "token"), role = "admin")
+    return True
+def run(ctx, inputs, env):
+    env.auth.sign(channel = "telegram", external_id = inputs["external_id"], pipeline = "child.bound", inputs = {"n": inputs["n"]})
+    return ctx.command("child.bound", {"n": inputs["n"]}, secrets = ["token"])
 `,
 	}
 	for name, body := range pipelines {
@@ -167,4 +176,47 @@ def run(ctx, inputs, env):
 	if unbound.status == http.StatusOK && strings.Contains(unbound.body, `"completed"`) {
 		t.Fatalf("unbound sign succeeded: %d %s", unbound.status, unbound.body)
 	}
+
+	asyncResp := postCapacityRaw(t, base+"/v1/command", staticToken, `{"pipeline":"parent.bound.async","inputs":{"external_id":"10001","n":9007199254740993}}`)
+	if asyncResp.status != http.StatusAccepted {
+		t.Fatalf("async bound sign = %d %s", asyncResp.status, asyncResp.body)
+	}
+	db, err := sql.Open("sqlite", cfg.Kernel.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var parentDone, childDone int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'parent.bound.async' AND status = 'completed'`).Scan(&parentDone)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM runs WHERE pipeline_name = 'child.bound' AND status = 'completed' AND inputs LIKE '%9007199254740993%'`).Scan(&childDone)
+		if parentDone >= 1 && childDone >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			var parentStatus, childStatus string
+			_ = db.QueryRow(`SELECT status FROM runs WHERE pipeline_name = 'parent.bound.async' ORDER BY created_at DESC LIMIT 1`).Scan(&parentStatus)
+			_ = db.QueryRow(`SELECT status FROM runs WHERE pipeline_name = 'child.bound' AND inputs LIKE '%9007199254740993%' ORDER BY created_at DESC LIMIT 1`).Scan(&childStatus)
+			t.Fatalf("timed out waiting for async bound sign: parent=%s child=%s", parentStatus, childStatus)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func postCapacityRaw(t *testing.T, url, token, payload string) capacityHTTPResult {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return capacityHTTPResult{status: resp.StatusCode, body: string(body)}
 }

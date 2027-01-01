@@ -414,6 +414,24 @@ func TestNewPluginSignBoundUser(t *testing.T) {
 	}}, state); err == nil {
 		t.Fatal("expected explicit user_id to be rejected")
 	}
+
+	big := json.Number("9007199254740993")
+	secrets = map[string]string{}
+	state.SetRunSecret = func(k, v string) { secrets[k] = v }
+	if _, err := reg.steps["auth.sign"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"channel": "telegram", "external_id": json.Number("10001"), "pipeline": "child.bound",
+		"inputs": map[string]any{"n": big},
+	}}, state); err != nil {
+		t.Fatalf("auth.sign large inputs: %v", err)
+	}
+	childBig := &contract.StepState{
+		Run:     &contract.RunMeta{PipelineName: "child.bound", Inputs: map[string]any{"n": big}},
+		Inputs:  map[string]any{"n": big},
+		Secrets: tokenSecrets{token: secrets["token"]},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{}, childBig); err != nil {
+		t.Fatalf("child auth.verify large inputs: %v", err)
+	}
 }
 
 type sysVars struct{ pipeline string }

@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 )
 
@@ -30,6 +31,30 @@ func TestStepCapabilitiesAllows(t *testing.T) {
 	}
 	if readBoth.Allows(KindCommand, ExecutionMode("other")) {
 		t.Fatal("unknown mode must be rejected")
+	}
+}
+
+func TestStepSpecUnmarshalPreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	var spec StepSpec
+	if err := json.Unmarshal([]byte(`{"id":"auth.sign","type":"auth.sign","config":{"external_id":9007199254740993,"inputs":{"n":9007199254740993}}}`), &spec); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if spec.Config["external_id"] != json.Number("9007199254740993") {
+		t.Fatalf("external_id = %#v", spec.Config["external_id"])
+	}
+	inputs, ok := spec.Config["inputs"].(map[string]any)
+	if !ok || inputs["n"] != json.Number("9007199254740993") {
+		t.Fatalf("inputs = %#v", spec.Config["inputs"])
+	}
+
+	var empty StepSpec
+	if err := json.Unmarshal([]byte(`{"id":"auth.me","type":"auth.me"}`), &empty); err != nil {
+		t.Fatalf("empty config: %v", err)
+	}
+	if empty.Config != nil {
+		t.Fatalf("missing config = %#v", empty.Config)
 	}
 }
 
