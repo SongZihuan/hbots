@@ -50,7 +50,105 @@ func (p *plugin) Register(r contract.Registrar) error {
 	}
 	r.RegisterStep(step{provider: p.provider, typ: "auth.verify"})
 	r.RegisterStep(step{provider: p.provider, typ: "auth.me"})
+	r.RegisterStep(signStep{provider: p.provider})
 	return nil
+}
+
+// BoundTokenIssuer 按渠道绑定为外部用户签发目标流水线令牌。
+type BoundTokenIssuer interface {
+	IssueBoundPipelineToken(channel, externalID, pipeline string, inputs map[string]any) (string, error)
+}
+
+type signStep struct{ provider Provider }
+
+func (signStep) Type() string { return "auth.sign" }
+func (signStep) Capabilities() contract.StepCapabilities {
+	return contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}
+}
+
+// Execute 查找绑定用户并签发令牌，只写入运行 secret，不把明文令牌放进返回值。
+func (s signStep) Execute(_ context.Context, spec contract.StepSpec, state *contract.StepState) (map[string]any, error) {
+	issuer, ok := s.provider.(BoundTokenIssuer)
+	if !ok {
+		return nil, fmt.Errorf("unauthorized")
+	}
+	if spec.Config != nil {
+		if _, present := spec.Config["user_id"]; present {
+			return nil, fmt.Errorf("user_id is not accepted")
+		}
+		if _, present := spec.Config["user"]; present {
+			return nil, fmt.Errorf("user is not accepted")
+		}
+	}
+	channel, err := configString(spec, "channel")
+	if err != nil {
+		return nil, err
+	}
+	externalID, err := configString(spec, "external_id")
+	if err != nil {
+		return nil, err
+	}
+	pipeline, err := configString(spec, "pipeline")
+	if err != nil {
+		return nil, err
+	}
+	secretKey := "token"
+	if spec.Config != nil {
+		if raw, present := spec.Config["secret"]; present && raw != nil {
+			secretKey, err = configString(spec, "secret")
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	var inputs map[string]any
+	if spec.Config != nil {
+		if raw, present := spec.Config["inputs"]; present && raw != nil {
+			var ok bool
+			inputs, ok = raw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("inputs must be an object")
+			}
+		}
+	}
+	token, err := issuer.IssueBoundPipelineToken(channel, externalID, pipeline, inputs)
+	if err != nil {
+		return nil, err
+	}
+	if state == nil || state.SetRunSecret == nil {
+		return nil, fmt.Errorf("run secret writer is required")
+	}
+	state.SetRunSecret(secretKey, token)
+	return map[string]any{"ok": true, "secret": secretKey}, nil
+}
+
+func configString(spec contract.StepSpec, key string) (string, error) {
+	if spec.Config == nil {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	raw, present := spec.Config[key]
+	if !present || raw == nil {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	switch v := raw.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return "", fmt.Errorf("%s is required", key)
+		}
+		return strings.TrimSpace(v), nil
+	case fmt.Stringer:
+		s := strings.TrimSpace(v.String())
+		if s == "" {
+			return "", fmt.Errorf("%s is required", key)
+		}
+		return s, nil
+	default:
+		s := strings.TrimSpace(fmt.Sprint(v))
+		if s == "" || s == "<nil>" {
+			return "", fmt.Errorf("%s is required", key)
+		}
+		return s, nil
+	}
 }
 
 type step struct {
