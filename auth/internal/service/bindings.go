@@ -7,7 +7,6 @@ import (
 	"time"
 )
 
-// ChannelBinding 是外部渠道用户与 hbots 用户的绑定记录。
 type ChannelBinding struct {
 	Channel    string    `json:"channel"`
 	ExternalID string    `json:"external_id"`
@@ -15,12 +14,10 @@ type ChannelBinding struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// ChannelIssuer 返回渠道签发方标识，例如 channel:telegram。
 func ChannelIssuer(channel string) string {
 	return "channel:" + strings.TrimSpace(channel)
 }
 
-// PutChannelBinding 写入或覆盖一条渠道绑定。用户必须已存在。
 func (s *Service) PutChannelBinding(channel, externalID, userID string) error {
 	channel, externalID, userID, err := normalizeBinding(channel, externalID, userID)
 	if err != nil {
@@ -40,7 +37,6 @@ func (s *Service) PutChannelBinding(channel, externalID, userID string) error {
 	return err
 }
 
-// GetChannelBinding 按渠道与外部用户标识查询绑定。
 func (s *Service) GetChannelBinding(channel, externalID string) (*ChannelBinding, error) {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
@@ -54,7 +50,6 @@ func (s *Service) GetChannelBinding(channel, externalID string) (*ChannelBinding
 	return s.getChannelBindingLocked(channel, externalID)
 }
 
-// DeleteChannelBinding 删除一条渠道绑定。不存在时返回错误。
 func (s *Service) DeleteChannelBinding(channel, externalID string) error {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
@@ -79,8 +74,6 @@ func (s *Service) DeleteChannelBinding(channel, externalID string) error {
 	return nil
 }
 
-// IssueBoundPipelineToken 按渠道绑定查找用户，并为目标流水线签发请求人令牌。
-// 未绑定、用户不存在或用户非活跃时失败。返回值是 hbsc1: 令牌，调用方不得把它写入日志。
 func (s *Service) IssueBoundPipelineToken(channel, externalID, pipeline string, inputs map[string]any) (string, error) {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
