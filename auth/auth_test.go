@@ -351,6 +351,71 @@ func TestNewPluginSignedContext(t *testing.T) {
 	}
 }
 
+func TestNewPluginSignBoundUser(t *testing.T) {
+	t.Parallel()
+
+	svc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db"), SignKey: []byte("0123456789abcdef0123456789abcdef")})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, err := svc.InitFirstAdmin("root"); err != nil {
+		t.Fatalf("InitFirstAdmin: %v", err)
+	}
+	user, err := svc.CreateUser("alice", []string{"bot"})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := svc.PutChannelBinding("telegram", "10001", user.ID); err != nil {
+		t.Fatalf("PutChannelBinding: %v", err)
+	}
+
+	reg := &captureRegistrar{steps: map[string]contract.StepExecutor{}}
+	if err := auth.NewPlugin(svc).Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	secrets := map[string]string{}
+	state := &contract.StepState{
+		Run:          &contract.RunMeta{PipelineName: "parent.bound"},
+		SetRunSecret: func(k, v string) { secrets[k] = v },
+	}
+	out, err := reg.steps["auth.sign"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"channel": "telegram", "external_id": "10001", "pipeline": "child.bound", "inputs": map[string]any{"n": 1},
+	}}, state)
+	if err != nil || out["ok"] != true || out["secret"] != "token" {
+		t.Fatalf("auth.sign = %#v, err=%v", out, err)
+	}
+	if _, leaked := out["token"]; leaked {
+		t.Fatal("auth.sign must not return the token")
+	}
+	tok := secrets["token"]
+	decoded, err := auth.DecodeSignedContext(tok)
+	if err != nil || decoded.Issuer != "channel:telegram" || decoded.Capacity != auth.CapacityRequester || decoded.UserID != user.ID {
+		t.Fatalf("signed secret = %+v, err=%v", decoded, err)
+	}
+	child := &contract.StepState{
+		Run:     &contract.RunMeta{PipelineName: "child.bound", Inputs: map[string]any{"n": 1}},
+		Inputs:  map[string]any{"n": 1},
+		Secrets: tokenSecrets{token: tok},
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{}, child); err != nil {
+		t.Fatalf("child auth.verify: %v", err)
+	}
+	if _, err := reg.steps["auth.verify"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{"capacity": "approver"}}, child); err == nil || err.Error() != "unauthorized" {
+		t.Fatalf("bound ticket must fail capacity=approver, err=%v", err)
+	}
+	if _, err := reg.steps["auth.sign"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"channel": "telegram", "external_id": "missing", "pipeline": "child.bound",
+	}}, state); err == nil {
+		t.Fatal("expected unbound sign to fail")
+	}
+	if _, err := reg.steps["auth.sign"].Execute(context.Background(), contract.StepSpec{Config: map[string]any{
+		"channel": "telegram", "external_id": "10001", "pipeline": "child.bound", "user_id": user.ID,
+	}}, state); err == nil {
+		t.Fatal("expected explicit user_id to be rejected")
+	}
+}
+
 type sysVars struct{ pipeline string }
 
 func (s sysVars) Get(_ context.Context, ns, key string) (string, error) {

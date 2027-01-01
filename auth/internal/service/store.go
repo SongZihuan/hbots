@@ -35,6 +35,7 @@ func openStore(path string) (*sql.DB, error) {
 	}
 	for _, schema := range []string{
 		storeSchema,
+		channelBindingsSchema,
 		oauthClientsSchema,
 		oauthAuthCodesSchema,
 		oauthAccessTokensSchema,
@@ -79,6 +80,18 @@ CREATE TABLE IF NOT EXISTS tokens (
 	revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_user_id ON tokens(user_id);
+`
+
+// channelBindingsSchema 保存外部渠道用户与 hbots 用户的对应关系。
+// 不设外键：saveState 会整表重写 users，级联删除会误清绑定。
+const channelBindingsSchema = `
+CREATE TABLE IF NOT EXISTS channel_bindings (
+	channel TEXT NOT NULL,
+	external_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (channel, external_id)
+);
 `
 
 const (

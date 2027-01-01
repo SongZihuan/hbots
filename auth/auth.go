@@ -164,3 +164,8 @@ func (a providerAdapter) VerifySignedContextExpect(token, pipelineName string, i
 	}
 	return &plugin.Identity{ID: user.ID, Name: user.Name, Status: user.Status, Roles: user.Roles}, nil
 }
+
+// IssueBoundPipelineToken 按渠道绑定签发目标流水线的请求人令牌。
+func (a providerAdapter) IssueBoundPipelineToken(channel, externalID, pipeline string, inputs map[string]any) (string, error) {
+	return a.svc.IssueBoundPipelineToken(channel, externalID, pipeline, inputs)
+}
