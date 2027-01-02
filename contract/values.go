@@ -2,22 +2,22 @@ package contract
 
 import "context"
 
-// ValueProvider resolves a key from a specific backend.
+// ValueProvider 从特定后端按键解析值。
 type ValueProvider interface {
 	Get(ctx context.Context, key string) (string, error)
 }
 
-// ValueResolver resolves namespaced keys.
+// ValueResolver 按命名空间与键名解析值。
 type ValueResolver interface {
 	Get(ctx context.Context, namespace, key string) (string, error)
 }
 
-// SecretLookup resolves a secret key from one backend.
+// SecretLookup 从单个后端按键解析密钥。
 type SecretLookup interface {
 	Get(ctx context.Context, key string) (string, error)
 }
 
-// NamespacedSecretLookup resolves secrets by namespace and key.
+// NamespacedSecretLookup 按命名空间与键名解析密钥。
 type NamespacedSecretLookup interface {
 	Get(ctx context.Context, namespace, key string) (string, error)
 }

@@ -6,19 +6,19 @@ import (
 	"strings"
 )
 
-// Canonical JSON-safe marker keys for opaque secret references.
+// 不透明密钥引用的规范 JSON 安全标记键。
 const (
 	SecretMarkerKey    = "$botgate_secret"
 	SecretTplMarkerKey = "$botgate_secret_tpl"
 )
 
-// SecretRef is an opaque handle referencing a secret in a ValueResolver namespace.
+// SecretRef 表示指向某个 [ValueResolver] 命名空间中密钥的不透明句柄。
 type SecretRef struct {
 	Namespace string `json:"ns,omitempty"`
 	Key       string `json:"key"`
 }
 
-// Redacted returns a safe display string for logs and scripts.
+// Redacted 返回适合写入日志与脚本的安全脱敏文本。
 func (s SecretRef) Redacted() string {
 	if s.Namespace != "" {
 		return fmt.Sprintf("<secret:%s.%s>", s.Namespace, s.Key)
@@ -26,18 +26,18 @@ func (s SecretRef) Redacted() string {
 	return fmt.Sprintf("<secret:%s>", s.Key)
 }
 
-// ToMarker encodes SecretRef as a JSON-safe opaque map.
+// ToMarker 将 SecretRef 编码为 JSON 安全的不透明标记映射。
 func (s SecretRef) ToMarker() map[string]any {
 	return map[string]any{SecretMarkerKey: map[string]any{"ns": s.Namespace, "key": s.Key}}
 }
 
-// SecretTemplate fills `{}` placeholders with SecretRefs.
+// SecretTemplate 使用 [SecretRef] 切片按顺序填充模板中的 `{}` 占位符。
 type SecretTemplate struct {
 	Template string      `json:"template"`
 	Refs     []SecretRef `json:"refs"`
 }
 
-// Redacted returns the template with every secret placeholder redacted.
+// Redacted 返回已将全部密钥占位符脱敏后的模板文本。
 func (t SecretTemplate) Redacted() string {
 	out := t.Template
 	for _, ref := range t.Refs {
@@ -46,7 +46,7 @@ func (t SecretTemplate) Redacted() string {
 	return out
 }
 
-// ToMarker encodes SecretTemplate as a JSON-safe opaque map.
+// ToMarker 将 SecretTemplate 编码为 JSON 安全的不透明标记映射。
 func (t SecretTemplate) ToMarker() map[string]any {
 	refs := make([]any, len(t.Refs))
 	for i, r := range t.Refs {
@@ -55,7 +55,7 @@ func (t SecretTemplate) ToMarker() map[string]any {
 	return map[string]any{SecretTplMarkerKey: map[string]any{"template": t.Template, "refs": refs}}
 }
 
-// ResolveSecrets walks maps and slices and replaces secret markers via resolver.
+// ResolveSecrets 递归遍历映射与切片，并通过 resolver 替换其中的全部密钥标记。
 func ResolveSecrets(ctx context.Context, v any, resolver ValueResolver) (any, error) {
 	switch val := v.(type) {
 	case SecretRef:
@@ -117,6 +117,7 @@ func ResolveSecrets(ctx context.Context, v any, resolver ValueResolver) (any, er
 	}
 }
 
+// parseSecretRefMap 从标记载荷中解析 [SecretRef]。
 func parseSecretRefMap(raw any) (SecretRef, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
@@ -130,6 +131,7 @@ func parseSecretRefMap(raw any) (SecretRef, error) {
 	return SecretRef{Namespace: ns, Key: key}, nil
 }
 
+// parseSecretTplMap 从标记载荷中解析 [SecretTemplate]。
 func parseSecretTplMap(raw any) (SecretTemplate, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
