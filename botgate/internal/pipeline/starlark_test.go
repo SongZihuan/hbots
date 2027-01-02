@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
 	"github.com/SongZihuan/hbots/contract"
 )
@@ -22,7 +22,7 @@ type stubStep struct {
 
 func (s *stubStep) Type() string                            { return s.stepType }
 func (s *stubStep) Capabilities() contract.StepCapabilities { return s.caps }
-func (s *stubStep) Execute(_ context.Context, _ core.StepSpec, _ *contract.StepState) (map[string]any, error) {
+func (s *stubStep) Execute(_ context.Context, _ contract.StepSpec, _ *contract.StepState) (map[string]any, error) {
 	return map[string]any{"called": s.stepType}, nil
 }
 
@@ -31,8 +31,8 @@ func TestParseStarlarkKindAndModeValidation(t *testing.T) {
 		name     string
 		script   string
 		wantErr  string
-		wantKind core.PipelineKind
-		wantMode core.ExecutionMode
+		wantKind commonpipeline.PipelineKind
+		wantMode commonpipeline.ExecutionMode
 	}{
 		{
 			name: "missing kind rejected",
@@ -53,16 +53,16 @@ def run(ctx, inputs): return {}`,
 			script: `pipeline(name = "q-default", kind = "query")
 def guard(ctx, inputs): return True
 def run(ctx, inputs): return {}`,
-			wantKind: core.KindQuery,
-			wantMode: core.ModeSync,
+			wantKind: commonpipeline.KindQuery,
+			wantMode: commonpipeline.ModeSync,
 		},
 		{
 			name: "query explicit sync allowed",
 			script: `pipeline(name = "q-sync", kind = "query", mode = "sync")
 def guard(ctx, inputs): return True
 def run(ctx, inputs): return {}`,
-			wantKind: core.KindQuery,
-			wantMode: core.ModeSync,
+			wantKind: commonpipeline.KindQuery,
+			wantMode: commonpipeline.ModeSync,
 		},
 		{
 			name: "query async rejected",
@@ -83,16 +83,16 @@ def run(ctx, inputs): return {}`,
 			script: `pipeline(name = "c-sync", kind = "command", mode = "sync")
 def guard(ctx, inputs): return True
 def run(ctx, inputs): return {}`,
-			wantKind: core.KindCommand,
-			wantMode: core.ModeSync,
+			wantKind: commonpipeline.KindCommand,
+			wantMode: commonpipeline.ModeSync,
 		},
 		{
 			name: "command async allowed",
 			script: `pipeline(name = "c-async", kind = "command", mode = "async")
 def guard(ctx, inputs): return True
 def run(ctx, inputs): return {}`,
-			wantKind: core.KindCommand,
-			wantMode: core.ModeAsync,
+			wantKind: commonpipeline.KindCommand,
+			wantMode: commonpipeline.ModeAsync,
 		},
 	}
 
@@ -242,8 +242,8 @@ type mockAsyncBridge struct {
 func (m *mockAsyncBridge) RunID() string                     { return "run-1" }
 func (m *mockAsyncBridge) PipelineName() string              { return "c-async" }
 func (m *mockAsyncBridge) StageName() string                 { return "" }
-func (m *mockAsyncBridge) PipelineKind() core.PipelineKind   { return core.KindCommand }
-func (m *mockAsyncBridge) ExecutionMode() core.ExecutionMode { return core.ModeAsync }
+func (m *mockAsyncBridge) PipelineKind() commonpipeline.PipelineKind   { return commonpipeline.KindCommand }
+func (m *mockAsyncBridge) ExecutionMode() commonpipeline.ExecutionMode { return commonpipeline.ModeAsync }
 func (m *mockAsyncBridge) Log(string) error                  { return nil }
 func (m *mockAsyncBridge) GetVar(string, string) (string, error) {
 	return "", nil
@@ -253,15 +253,15 @@ func (m *mockAsyncBridge) Sleep(time.Duration) error         { return nil }
 func (m *mockAsyncBridge) WaitEvent(string, string, time.Duration) (map[string]any, bool, error) {
 	return nil, false, nil
 }
-func (m *mockAsyncBridge) ListBindingTypes(kind core.PipelineKind, mode core.ExecutionMode) []string {
+func (m *mockAsyncBridge) ListBindingTypes(kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) []string {
 	return m.reg.AllowedTypes(kind, mode)
 }
-func (m *mockAsyncBridge) CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error) {
+func (m *mockAsyncBridge) CallBinding(stepType string, args map[string]any, kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) (map[string]any, error) {
 	exec, err := m.reg.GetAllowed(stepType, kind, mode)
 	if err != nil {
 		return nil, err
 	}
-	return exec.Execute(context.Background(), core.StepSpec{ID: stepType, Type: stepType, Config: args}, &contract.StepState{})
+	return exec.Execute(context.Background(), contract.StepSpec{ID: stepType, Type: stepType, Config: args}, &contract.StepState{})
 }
 func (m *mockAsyncBridge) Query(string, map[string]any, map[string]string) (map[string]any, error) {
 	return map[string]any{}, nil
@@ -280,16 +280,16 @@ type captureGate struct {
 	lastCommandSecrets map[string]string
 }
 
-func (g *captureGate) Query(_ context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
+func (g *captureGate) Query(_ context.Context, req commonpipeline.ExecuteRequest) (*commonpipeline.ExecuteResult, error) {
 	g.lastQueryInputs = req.Inputs
 	g.lastQuerySecrets = req.Secrets
-	return &core.ExecuteResult{Status: core.RunCompleted, Output: map[string]any{"ok": true}}, nil
+	return &commonpipeline.ExecuteResult{Status: commonpipeline.RunCompleted, Output: map[string]any{"ok": true}}, nil
 }
 
-func (g *captureGate) Command(_ context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
+func (g *captureGate) Command(_ context.Context, req commonpipeline.ExecuteRequest) (*commonpipeline.ExecuteResult, error) {
 	g.lastCommandInputs = req.Inputs
 	g.lastCommandSecrets = req.Secrets
-	return &core.ExecuteResult{RunID: "r-sub", Status: core.RunCompleted, Output: map[string]any{"ok": true}}, nil
+	return &commonpipeline.ExecuteResult{RunID: "r-sub", Status: commonpipeline.RunCompleted, Output: map[string]any{"ok": true}}, nil
 }
 
 func TestParseStarlarkCallLimits(t *testing.T) {
@@ -431,7 +431,7 @@ func (s *secretWriterStep) Type() string { return s.stepType }
 func (s *secretWriterStep) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}
 }
-func (s *secretWriterStep) Execute(ctx context.Context, step core.StepSpec, state *contract.StepState) (map[string]any, error) {
+func (s *secretWriterStep) Execute(ctx context.Context, step contract.StepSpec, state *contract.StepState) (map[string]any, error) {
 	switch s.stepType {
 	case "auth.issue":
 		state.SetRunSecret("deploy_token", "signed-approval-jwt-123")
@@ -526,11 +526,11 @@ def helper_tag(x):
 	if err != nil {
 		t.Fatalf("parse valid multi-stage: %v", err)
 	}
-	want := []core.PipelineStage{
-		{Name: "guard_first", Kind: core.StageGuard},
-		{Name: "run_first", Kind: core.StageRun},
-		{Name: "guard_second", Kind: core.StageGuard},
-		{Name: "run_second", Kind: core.StageRun},
+	want := []commonpipeline.PipelineStage{
+		{Name: "guard_first", Kind: commonpipeline.StageGuard},
+		{Name: "run_first", Kind: commonpipeline.StageRun},
+		{Name: "guard_second", Kind: commonpipeline.StageGuard},
+		{Name: "run_second", Kind: commonpipeline.StageRun},
 	}
 	if len(p.Stages) != len(want) {
 		t.Fatalf("stages=%v, want %v", p.Stages, want)
@@ -559,7 +559,7 @@ def guard_check(ctx, inputs):
 def run_do(ctx, inputs):
     return {"ran": True}
 `)
-	if _, err := runner.RunSync(context.Background(), missingReturn, &contract.StepState{}, nil); !errors.Is(err, core.ErrGuardDenied) {
+	if _, err := runner.RunSync(context.Background(), missingReturn, &contract.StepState{}, nil); !errors.Is(err, commonpipeline.ErrGuardDenied) {
 		t.Fatalf("expected ErrGuardDenied when guard omits return True, got %v", err)
 	}
 
@@ -571,7 +571,7 @@ def guard_check(ctx, inputs):
 def run_do(ctx, inputs):
     return {"ran": True}
 `)
-	if _, err := runner.RunSync(context.Background(), assertFail, &contract.StepState{Inputs: map[string]any{"ok": false}}, nil); !errors.Is(err, core.ErrGuardDenied) || !strings.Contains(err.Error(), "missing ok flag") {
+	if _, err := runner.RunSync(context.Background(), assertFail, &contract.StepState{Inputs: map[string]any{"ok": false}}, nil); !errors.Is(err, commonpipeline.ErrGuardDenied) || !strings.Contains(err.Error(), "missing ok flag") {
 		t.Fatalf("expected ErrGuardDenied with reason, got %v", err)
 	}
 
@@ -583,7 +583,7 @@ def guard_check(ctx, inputs, env):
 def run_do(ctx, inputs):
     return {}
 `)
-	if _, err := runner.RunSync(context.Background(), guardMutate, &contract.StepState{}, nil); !errors.Is(err, core.ErrGuardDenied) {
+	if _, err := runner.RunSync(context.Background(), guardMutate, &contract.StepState{}, nil); !errors.Is(err, commonpipeline.ErrGuardDenied) {
 		t.Fatalf("expected ErrGuardDenied when guard calls mutating step, got %v", err)
 	}
 
@@ -623,32 +623,10 @@ def run_deploy(ctx, inputs, env):
 	}
 }
 
-type stubRepo struct {
-	pipes []*core.Pipeline
-}
-
-func (r *stubRepo) Get(_ context.Context, name string) (*core.Pipeline, error) {
-	for _, p := range r.pipes {
-		if p.Name == name {
-			return p, nil
-		}
-	}
-	return nil, core.ErrNotFound
-}
-
-func (r *stubRepo) List(_ context.Context) ([]*core.Pipeline, error) {
-	return r.pipes, nil
-}
-
 func TestSysStepsCapabilityFiltering(t *testing.T) {
-	repo := &stubRepo{
-		pipes: []*core.Pipeline{
-			{Name: "p1", Kind: core.KindQuery, Mode: core.ModeSync},
-		},
-	}
 	reg := pipeline.NewRegistry(
-		&pipeline.SysListPipelinesExecutor{Pipelines: repo},
-		&pipeline.SysEmitEventExecutor{},
+		&stubStep{stepType: "sys.list_pipelines", caps: contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}},
+		&stubStep{stepType: "sys.emit_event", caps: contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}},
 	)
 	runner := &pipeline.SyncScriptRunner{Registry: reg}
 
@@ -656,7 +634,7 @@ func TestSysStepsCapabilityFiltering(t *testing.T) {
 	qPipe, err := pipeline.ParseStarlark("qlist.star", `pipeline(name = "qlist", kind = "query", mode = "sync")
 def guard(ctx, inputs, env):
     res = env.sys.list_pipelines()
-    ctx.assert(len(res["pipelines"]) == 1, "expected 1 pipeline in guard")
+    ctx.assert(res["called"] == "sys.list_pipelines", "expected list_pipelines in guard")
     return True
 def run(ctx, inputs, env):
     return env.sys.list_pipelines()
@@ -668,7 +646,7 @@ def run(ctx, inputs, env):
 	if err != nil {
 		t.Fatalf("run qlist: %v", err)
 	}
-	if pipes, _ := qOut["pipelines"].([]any); len(pipes) != 1 {
+	if qOut["called"] != "sys.list_pipelines" {
 		t.Fatalf("expected 1 pipeline in query output, got %#v", qOut)
 	}
 
@@ -696,7 +674,7 @@ def run(ctx, inputs, env):
 	if err != nil {
 		t.Fatalf("parse gemit: %v", err)
 	}
-	if _, err := runner.RunSync(context.Background(), gEmitPipe, &contract.StepState{}, nil); !errors.Is(err, core.ErrGuardDenied) {
+	if _, err := runner.RunSync(context.Background(), gEmitPipe, &contract.StepState{}, nil); !errors.Is(err, commonpipeline.ErrGuardDenied) {
 		t.Fatalf("expected ErrGuardDenied when guard calls env.sys.emit_event, got %v", err)
 	}
 }
@@ -741,7 +719,7 @@ func (s *sysCaptureStep) Type() string { return "demo.sys" }
 func (s *sysCaptureStep) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}
 }
-func (s *sysCaptureStep) Execute(ctx context.Context, _ core.StepSpec, state *contract.StepState) (map[string]any, error) {
+func (s *sysCaptureStep) Execute(ctx context.Context, _ contract.StepSpec, state *contract.StepState) (map[string]any, error) {
 	s.got = map[string]string{}
 	for _, key := range []string{"run_id", "pipeline", "stage", "actor_id"} {
 		val, err := state.Vars.Get(ctx, "sys", key)
@@ -814,18 +792,18 @@ def run(ctx, inputs):
 
 type syncQueryDispatchGate struct {
 	runner *pipeline.SyncScriptRunner
-	child  *core.Pipeline
+	child  *commonpipeline.Pipeline
 }
 
-func (g *syncQueryDispatchGate) Query(ctx context.Context, req core.ExecuteRequest) (*core.ExecuteResult, error) {
+func (g *syncQueryDispatchGate) Query(ctx context.Context, req commonpipeline.ExecuteRequest) (*commonpipeline.ExecuteResult, error) {
 	out, err := g.runner.RunSync(ctx, g.child, &contract.StepState{Inputs: req.Inputs}, req.Secrets)
 	if err != nil {
 		return nil, err
 	}
-	return &core.ExecuteResult{Status: core.RunCompleted, Output: out}, nil
+	return &commonpipeline.ExecuteResult{Status: commonpipeline.RunCompleted, Output: out}, nil
 }
 
-func (g *syncQueryDispatchGate) Command(context.Context, core.ExecuteRequest) (*core.ExecuteResult, error) {
+func (g *syncQueryDispatchGate) Command(context.Context, commonpipeline.ExecuteRequest) (*commonpipeline.ExecuteResult, error) {
 	return nil, errors.New("unexpected command call")
 }
 

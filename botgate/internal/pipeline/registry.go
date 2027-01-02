@@ -5,7 +5,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -41,7 +41,7 @@ func (r *Registry) Get(stepType string) (contract.StepExecutor, error) {
 
 // GetAllowed returns the StepExecutor for stepType only if its capabilities permit
 // running inside a pipeline of the given (kind, mode).
-func (r *Registry) GetAllowed(stepType string, kind core.PipelineKind, mode core.ExecutionMode) (contract.StepExecutor, error) {
+func (r *Registry) GetAllowed(stepType string, kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) (contract.StepExecutor, error) {
 	exec, err := r.Get(stepType)
 	if err != nil {
 		return nil, err
@@ -66,7 +66,7 @@ func (r *Registry) Types() []string {
 
 // AllowedTypes returns all registered step types permitted for a pipeline of (kind, mode)
 // in deterministic sorted order.
-func (r *Registry) AllowedTypes(kind core.PipelineKind, mode core.ExecutionMode) []string {
+func (r *Registry) AllowedTypes(kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]string, 0, len(r.executors))

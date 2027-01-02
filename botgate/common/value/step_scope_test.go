@@ -1,10 +1,11 @@
-package core
+package value_test
 
 import (
 	"context"
 	"strings"
 	"testing"
 
+	"github.com/SongZihuan/hbots/botgate/common/value"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -26,7 +27,7 @@ func (e errString) Error() string { return string(e) }
 type plainExec struct{}
 
 func (plainExec) Type() string { return "plain" }
-func (plainExec) Execute(context.Context, StepSpec, *contract.StepState) (map[string]any, error) {
+func (plainExec) Execute(context.Context, contract.StepSpec, *contract.StepState) (map[string]any, error) {
 	return nil, nil
 }
 
@@ -36,20 +37,20 @@ func (boundExec) Type() string { return "bound" }
 func (boundExec) BoundNamespaces() []string {
 	return []string{"env"}
 }
-func (boundExec) Execute(context.Context, StepSpec, *contract.StepState) (map[string]any, error) {
+func (boundExec) Execute(context.Context, contract.StepSpec, *contract.StepState) (map[string]any, error) {
 	return nil, nil
 }
 
 func TestScopeStepStateSysAndRunner(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	innerVars := NewRunScopedResolverForTest(mapResolver{"env/HOME": "/tmp"}, map[string]string{"actor_id": "bot-1"})
+	innerVars := value.NewRunScoped(mapResolver{"env/HOME": "/tmp"}, map[string]string{"actor_id": "bot-1"})
 	state := &contract.StepState{Vars: innerVars, Secrets: innerVars}
-	sys := SysValues("run-1", "demo", "run_check", "bot-1")
-	scoped := ScopeStepState(state, plainExec{}, StepSpec{Config: map[string]any{}}, sys)
+	sys := value.SysValues("run-1", "demo", "run_check", "bot-1")
+	scoped := value.ScopeStepState(state, plainExec{}, contract.StepSpec{Config: map[string]any{}}, sys)
 
 	for _, key := range []string{"run_id", "pipeline", "stage", "actor_id"} {
-		got, err := scoped.Vars.Get(ctx, SysNamespace, key)
+		got, err := scoped.Vars.Get(ctx, value.SysNamespace, key)
 		if err != nil {
 			t.Fatalf("sys %s: %v", key, err)
 		}
@@ -57,7 +58,7 @@ func TestScopeStepStateSysAndRunner(t *testing.T) {
 			t.Fatalf("sys %s = %q, want %q", key, got, sys[key])
 		}
 	}
-	if _, err := scoped.Vars.Get(ctx, RunNamespace, "missing"); err == nil || !strings.Contains(err.Error(), "runner") {
+	if _, err := scoped.Vars.Get(ctx, value.RunNamespace, "missing"); err == nil || !strings.Contains(err.Error(), "runner") {
 		t.Fatalf("missing runner key should fail without fallback, got %v", err)
 	}
 	if _, err := scoped.Vars.Get(ctx, "env", "HOME"); err == nil || !strings.Contains(err.Error(), "not bound") {
@@ -69,7 +70,7 @@ func TestScopeStepStateBoundNamespaceAndSecretHandles(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	secrets := mapResolver{
-		"runner/token": "runner-secret",
+		"runner/token":     "runner-secret",
 		"env/GITHUB_TOKEN": "gh",
 		"env/OTHER":        "nope",
 		"vault/api":        "vault-secret",
@@ -79,7 +80,7 @@ func TestScopeStepStateBoundNamespaceAndSecretHandles(t *testing.T) {
 		Secrets: secrets,
 	}
 
-	bound := ScopeStepState(state, boundExec{}, StepSpec{}, SysValues("", "p", "", ""))
+	bound := value.ScopeStepState(state, boundExec{}, contract.StepSpec{}, value.SysValues("", "p", "", ""))
 	got, err := bound.Vars.Get(ctx, "env", "HOME")
 	if err != nil || got != "/tmp" {
 		t.Fatalf("bound vars env: got=%q err=%v", got, err)
@@ -92,7 +93,7 @@ func TestScopeStepStateBoundNamespaceAndSecretHandles(t *testing.T) {
 		"token": contract.SecretRef{Namespace: "env", Key: "GITHUB_TOKEN"}.ToMarker(),
 		"auth":  contract.SecretTemplate{Template: "Bearer {}", Refs: []contract.SecretRef{{Namespace: "vault", Key: "api"}}}.ToMarker(),
 	}
-	scoped := ScopeStepState(state, plainExec{}, StepSpec{Config: cfg}, nil)
+	scoped := value.ScopeStepState(state, plainExec{}, contract.StepSpec{Config: cfg}, nil)
 	resolved, err := contract.ResolveSecrets(ctx, cfg, scoped.Secrets)
 	if err != nil {
 		t.Fatalf("ResolveSecrets: %v", err)
@@ -107,24 +108,4 @@ func TestScopeStepStateBoundNamespaceAndSecretHandles(t *testing.T) {
 	if _, err := scoped.Secrets.Get(ctx, "runner", "missing"); err == nil {
 		t.Fatal("missing runner secret should fail")
 	}
-}
-
-// NewRunScopedResolverForTest is a tiny runner wrapper for core tests.
-func NewRunScopedResolverForTest(fallback contract.ValueResolver, initial map[string]string) contract.ValueResolver {
-	return runnerMap{fallback: fallback, local: initial}
-}
-
-type runnerMap struct {
-	fallback contract.ValueResolver
-	local    map[string]string
-}
-
-func (r runnerMap) Get(ctx context.Context, ns, key string) (string, error) {
-	if ns == RunNamespace {
-		if v, ok := r.local[key]; ok {
-			return v, nil
-		}
-		return "", errString("runner \"" + key + "\" not set")
-	}
-	return r.fallback.Get(ctx, ns, key)
 }

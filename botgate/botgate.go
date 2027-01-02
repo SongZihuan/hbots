@@ -1,14 +1,12 @@
-// Package botgate is the public embedding facade for the BotGate microkernel.
 package botgate
 
 import (
 	"context"
 	"fmt"
-	"log"
 	"sort"
 	"sync"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	"github.com/SongZihuan/hbots/botgate/common/value"
 	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
 	"github.com/SongZihuan/hbots/botgate/internal/store"
 	"github.com/SongZihuan/hbots/botgate/internal/supervisor"
@@ -22,12 +20,28 @@ const (
 	stateClosed
 )
 
-// Instance is an assembled BotGate kernel.
+// Option 用于在不暴露内部实现类型的情况下自定义内核装配。
+type Option func(*options)
+
+type options struct {
+	plugins []contract.Plugin
+}
+
+// WithPlugin 向内核挂载一个 contract.Plugin 插件。
+func WithPlugin(p contract.Plugin) Option {
+	return func(o *options) {
+		if p != nil {
+			o.plugins = append(o.plugins, p)
+		}
+	}
+}
+
+// Instance 表示一个已完成装配的 BotGate 内核实例。
 type Instance struct {
 	store      *store.SQLiteStore
 	pipelines  *store.FSPipelineStore
 	workflow   *workflow.Runner
-	engine     *core.Engine
+	dispatcher *dispatcher
 	supervisor *supervisor.Supervisor
 
 	mu                 sync.Mutex
@@ -41,7 +55,7 @@ type Instance struct {
 	closeErr  error
 }
 
-// New assembles a kernel from a caller-populated Config and optional plugins.
+// New 使用调用方填充的 Config 及可选插件装配一个内核实例。
 func New(cfg Config, opts ...Option) (*Instance, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -65,15 +79,9 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	}
 	repo := pipeline.NewRepo(fsStore)
 
-	vars := core.NewProviderRegistry("env")
-	secrets := core.NewProviderRegistry("env")
-	sysListExec := &pipeline.SysListPipelinesExecutor{Pipelines: repo}
-	sysEmitExec := &pipeline.SysEmitEventExecutor{}
-	coreExecutors := []contract.StepExecutor{
-		&pipeline.LogExecutor{},
-		sysListExec,
-		sysEmitExec,
-	}
+	vars := value.NewRegistry("env")
+	secrets := value.NewRegistry("env")
+	coreExecutors, sysEmitExec := newBuiltinSteps(repo)
 	registry := pipeline.NewRegistry(coreExecutors...)
 
 	wf, err := workflow.NewRunner(cfg.WorkflowsDBPath, cfg.WorkerName, st, vars, secrets, registry)
@@ -81,10 +89,10 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		_ = st.Close()
 		return nil, fmt.Errorf("init durable workflow runner: %w", err)
 	}
-	sysEmitExec.Workflow = wf
+	sysEmitExec.workflow = wf
 
 	scriptRunner := &pipeline.SyncScriptRunner{Registry: registry}
-	eng := core.NewEngine(core.EngineDeps{
+	disp := newDispatcher(dispatcherDeps{
 		Store:      st,
 		Pipelines:  repo,
 		Workflow:   wf,
@@ -94,22 +102,22 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		Executors:  coreExecutors,
 		CallLimits: cfg.CallLimits,
 	})
-	scriptRunner.SetGate(eng)
-	wf.SetGate(eng)
+	scriptRunner.SetGate(disp)
+	wf.SetGate(disp)
 
 	sup := supervisor.New()
 	reg := &registrar{
-		host:    eng,
+		host:    disp,
 		mounted: make(map[string]struct{}),
 		onStep: func(exec contract.StepExecutor) {
 			registry.Register(exec)
-			eng.RegisterStep(exec)
+			disp.registerStep(exec)
 		},
 		onVar:    vars.Register,
 		onSecret: secrets.Register,
 		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
 			sup.Add(name, func(ctx context.Context) error {
-				return fn(ctx, eng)
+				return fn(ctx, disp)
 			})
 		},
 	}
@@ -124,18 +132,18 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		store:      st,
 		pipelines:  fsStore,
 		workflow:   wf,
-		engine:     eng,
+		dispatcher: disp,
 		supervisor: sup,
 		ready:      make(chan struct{}),
 	}, nil
 }
 
-// ValidatePipeline parses and validates a Starlark pipeline without modifying runtime state.
+// ValidatePipeline 解析并校验一段 Starlark 流水线脚本，不修改运行时状态。
 func ValidatePipeline(fileName, source string) (*Pipeline, error) {
 	return pipeline.ParseStarlark(fileName, source)
 }
 
-// ListPipelines returns all currently loaded pipelines sorted by name.
+// ListPipelines 按名称排序返回当前已加载的全部流水线。
 func (i *Instance) ListPipelines(ctx context.Context) ([]*Pipeline, error) {
 	if i == nil || i.pipelines == nil {
 		return nil, fmt.Errorf("botgate instance is nil")
@@ -147,7 +155,7 @@ func (i *Instance) ListPipelines(ctx context.Context) ([]*Pipeline, error) {
 	return pipes, err
 }
 
-// GetPipeline returns a currently loaded pipeline by name.
+// GetPipeline 按名称返回当前已加载的流水线。
 func (i *Instance) GetPipeline(ctx context.Context, name string) (*Pipeline, error) {
 	if i == nil || i.pipelines == nil {
 		return nil, fmt.Errorf("botgate instance is nil")
@@ -155,7 +163,7 @@ func (i *Instance) GetPipeline(ctx context.Context, name string) (*Pipeline, err
 	return i.pipelines.Get(ctx, name)
 }
 
-// ReloadPipelines atomically reloads all *.star pipelines from the configured directory.
+// ReloadPipelines 从配置目录原子地重新加载全部 *.star 流水线。
 func (i *Instance) ReloadPipelines() error {
 	if i == nil || i.pipelines == nil {
 		return fmt.Errorf("botgate instance is nil")
@@ -163,23 +171,23 @@ func (i *Instance) ReloadPipelines() error {
 	return i.pipelines.Reload()
 }
 
-// Command executes a state-mutating pipeline (sync fast-path or durable async).
+// Command 执行会变更状态的命令型流水线（同步快路径或持久化异步执行）。
 func (i *Instance) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	if i == nil || i.engine == nil {
+	if i == nil || i.dispatcher == nil {
 		return nil, fmt.Errorf("botgate instance is nil")
 	}
-	return i.engine.Command(ctx, req)
+	return i.dispatcher.Command(ctx, req)
 }
 
-// Query executes a read-only pipeline synchronously.
+// Query 同步执行只读的查询型流水线。
 func (i *Instance) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	if i == nil || i.engine == nil {
+	if i == nil || i.dispatcher == nil {
 		return nil, fmt.Errorf("botgate instance is nil")
 	}
-	return i.engine.Query(ctx, req)
+	return i.dispatcher.Query(ctx, req)
 }
 
-// AddBackground registers a supervised loop. Registration is accepted only before Run.
+// AddBackground 注册一个受托管的后台循环任务；仅在 Run 调用之前生效。
 func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	if i == nil || i.supervisor == nil || fn == nil {
 		return
@@ -196,7 +204,7 @@ var startWorkflow = func(w *workflow.Runner, ctx context.Context) error {
 	return w.Start(ctx)
 }
 
-// Ready returns a channel that is closed once the durable workflow worker has started.
+// Ready 返回一个在持久化工作流 Worker 启动完成后关闭的通道。
 func (i *Instance) Ready() <-chan struct{} {
 	if i == nil {
 		return nil
@@ -204,7 +212,7 @@ func (i *Instance) Ready() <-chan struct{} {
 	return i.ready
 }
 
-// Run starts the kernel and blocks until ctx is cancelled or a background task fails.
+// Run 启动内核并阻塞，直至 ctx 被取消或某个后台任务失败。
 func (i *Instance) Run(ctx context.Context) error {
 	if i == nil || i.workflow == nil || i.supervisor == nil {
 		return fmt.Errorf("botgate instance is nil")
@@ -239,10 +247,8 @@ func (i *Instance) Run(ctx context.Context) error {
 	return i.supervisor.Run(runCtx)
 }
 
-// Close stops any active Run, releases plugin background resources, and closes the engine.
-// It is safe to call more than once.
-// Do not call Close from a supervised background task or request handler; cancel the
-// context passed to Run instead, following the same contract as http.Server.Shutdown.
+// Close 停止运行中的 Run、释放插件后台资源并关闭底层存储与工作流引擎，可重复安全调用。
+// 请勿在受托管后台任务或请求处理器内调用 Close，而应取消传入 Run 的 context。
 func (i *Instance) Close() error {
 	if i == nil {
 		return nil
@@ -283,60 +289,6 @@ func (i *Instance) Close() error {
 		}
 	})
 	return i.closeErr
-}
-
-type registrar struct {
-	host         contract.Host
-	mounted      map[string]struct{}
-	onStep       func(contract.StepExecutor)
-	onVar        func(namespace string, p contract.ValueProvider)
-	onSecret     func(namespace string, p contract.ValueProvider)
-	onBackground func(name string, fn func(ctx context.Context, host contract.Host) error)
-}
-
-func (r *registrar) Host() contract.Host { return r.host }
-
-func (r *registrar) RegisterStep(exec contract.StepExecutor) {
-	if r.onStep != nil {
-		r.onStep(exec)
-	}
-}
-
-func (r *registrar) RegisterVarProvider(namespace string, p contract.ValueProvider) {
-	if r.onVar != nil {
-		r.onVar(namespace, p)
-	}
-}
-
-func (r *registrar) RegisterSecretProvider(namespace string, p contract.ValueProvider) {
-	if r.onSecret != nil {
-		r.onSecret(namespace, p)
-	}
-}
-
-func (r *registrar) AddBackground(name string, fn func(ctx context.Context, host contract.Host) error) {
-	if fn == nil || r.onBackground == nil {
-		return
-	}
-	r.onBackground(name, fn)
-}
-
-func (r *registrar) mount(plugins ...contract.Plugin) error {
-	for _, p := range plugins {
-		if p == nil {
-			continue
-		}
-		name := p.Name()
-		if _, dup := r.mounted[name]; dup {
-			return fmt.Errorf("duplicate plugin %q", name)
-		}
-		if err := p.Register(r); err != nil {
-			return fmt.Errorf("register plugin %q: %w", name, err)
-		}
-		r.mounted[name] = struct{}{}
-		log.Printf("[botgate] mounted plugin %q", name)
-	}
-	return nil
 }
 
 var _ contract.BackgroundHost = (*Instance)(nil)

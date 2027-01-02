@@ -16,29 +16,12 @@ import (
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	"github.com/SongZihuan/hbots/botgate/common/callctx"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
+	"github.com/SongZihuan/hbots/botgate/common/value"
 	"github.com/SongZihuan/hbots/contract"
 )
-
-// HostBridge connects deterministic Starlark execution to either the inline sync runner
-// or the durable go-workflows runtime.
-type HostBridge interface {
-	RunID() string
-	PipelineName() string
-	StageName() string
-	PipelineKind() core.PipelineKind
-	ExecutionMode() core.ExecutionMode
-	Log(msg string) error
-	GetVar(namespace, key string) (string, error)
-	SetRunnerVar(key, value string) error
-	CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error)
-	Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error)
-	Command(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error)
-	FilterRunnerSecrets(keys []string) map[string]string
-	Sleep(d time.Duration) error
-	WaitEvent(event, matchKey string, timeout time.Duration) (map[string]any, bool, error)
-	ListBindingTypes(kind core.PipelineKind, mode core.ExecutionMode) []string
-}
 
 // ParseStarlark evaluates the top-level declarations of a *.star file to extract
 // static pipeline metadata (via `pipeline(...)`) and ordered stages from top-level functions.
@@ -47,13 +30,13 @@ type HostBridge interface {
 //	guard* -> run* -> [guard* -> run* ...] -> [helper_* ...]
 //	- query pipelines must have exactly one guard* -> run* pair (both read-only sync).
 //	- command pipelines may have one or more guard* -> run* pairs.
-func ParseStarlark(fileName string, source string) (*core.Pipeline, error) {
+func ParseStarlark(fileName string, source string) (*commonpipeline.Pipeline, error) {
 	stages, err := extractStagesFromAST(fileName, source)
 	if err != nil {
 		return nil, err
 	}
 
-	var parsed *core.Pipeline
+	var parsed *commonpipeline.Pipeline
 
 	pipelineFn := starlark.NewBuiltin("pipeline", func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		var (
@@ -80,13 +63,13 @@ func ParseStarlark(fileName string, source string) (*core.Pipeline, error) {
 			return nil, fmt.Errorf("pipeline name is required")
 		}
 
-		pKind := core.PipelineKind(kind)
-		pMode := core.ExecutionMode(mode)
-		if pKind == core.KindQuery && pMode == "" {
-			pMode = core.ModeSync
+		pKind := commonpipeline.PipelineKind(kind)
+		pMode := commonpipeline.ExecutionMode(mode)
+		if pKind == commonpipeline.KindQuery && pMode == "" {
+			pMode = commonpipeline.ModeSync
 		}
 
-		p := &core.Pipeline{
+		p := &commonpipeline.Pipeline{
 			Name:        name,
 			Kind:        pKind,
 			Mode:        pMode,
@@ -147,7 +130,7 @@ func ParseStarlark(fileName string, source string) (*core.Pipeline, error) {
 	if len(stages) == 0 {
 		return nil, fmt.Errorf("%s: pipeline must declare at least one guard* -> run* stage pair", fileName)
 	}
-	if parsed.Kind == core.KindQuery && len(stages) != 2 {
+	if parsed.Kind == commonpipeline.KindQuery && len(stages) != 2 {
 		return nil, fmt.Errorf("%s: query pipeline must have exactly one guard* -> run* stage pair (got %d stages)", fileName, len(stages))
 	}
 	for _, st := range stages {
@@ -163,13 +146,13 @@ func ParseStarlark(fileName string, source string) (*core.Pipeline, error) {
 	return parsed, nil
 }
 
-func extractStagesFromAST(fileName, source string) ([]core.PipelineStage, error) {
+func extractStagesFromAST(fileName, source string) ([]commonpipeline.PipelineStage, error) {
 	file, err := (&syntax.FileOptions{}).Parse(fileName, source, 0)
 	if err != nil {
 		return nil, fmt.Errorf("parse starlark %s: %w", fileName, err)
 	}
 	var (
-		stages     []core.PipelineStage
+		stages     []commonpipeline.PipelineStage
 		seenHelper bool
 		lastPos    syntax.Position
 	)
@@ -187,7 +170,7 @@ func extractStagesFromAST(fileName, source string) ([]core.PipelineStage, error)
 			if len(stages)%2 != 0 {
 				return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("expected run* stage after %q, got %q (stages must strictly alternate guard* -> run*)", stages[len(stages)-1].Name, name)}
 			}
-			stages = append(stages, core.PipelineStage{Name: name, Kind: core.StageGuard})
+			stages = append(stages, commonpipeline.PipelineStage{Name: name, Kind: commonpipeline.StageGuard})
 			lastPos = def.Def
 		case name == "run" || strings.HasPrefix(name, "run_"):
 			if seenHelper {
@@ -196,7 +179,7 @@ func extractStagesFromAST(fileName, source string) ([]core.PipelineStage, error)
 			if len(stages)%2 != 1 {
 				return nil, syntax.Error{Pos: def.Def, Msg: fmt.Sprintf("expected guard* stage before %q (stages must strictly alternate guard* -> run*)", name)}
 			}
-			stages = append(stages, core.PipelineStage{Name: name, Kind: core.StageRun})
+			stages = append(stages, commonpipeline.PipelineStage{Name: name, Kind: commonpipeline.StageRun})
 			lastPos = def.Def
 		case strings.HasPrefix(name, "helper_"):
 			seenHelper = true
@@ -211,7 +194,7 @@ func extractStagesFromAST(fileName, source string) ([]core.PipelineStage, error)
 }
 
 // RunStarlark executes all stages of a parsed Starlark pipeline in source order using bridge.
-func RunStarlark(p *core.Pipeline, inputs map[string]any, bridge HostBridge) (map[string]any, error) {
+func RunStarlark(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge) (map[string]any, error) {
 	stages := resolveStages(p)
 	return RunStarlarkStages(p, inputs, bridge, 0, len(stages))
 }
@@ -219,7 +202,7 @@ func RunStarlark(p *core.Pipeline, inputs map[string]any, bridge HostBridge) (ma
 // RunStarlarkStages executes stages [startIdx, endIdx) of p in order.
 // Guard stages automatically tighten the bridge to read-only sync mode, require
 // an explicit `return True` (Fail-Closed), and emit structured audit logs.
-func RunStarlarkStages(p *core.Pipeline, inputs map[string]any, bridge HostBridge, startIdx, endIdx int) (map[string]any, error) {
+func RunStarlarkStages(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge, startIdx, endIdx int) (map[string]any, error) {
 	stages := resolveStages(p)
 	if startIdx < 0 {
 		startIdx = 0
@@ -272,7 +255,7 @@ func RunStarlarkStages(p *core.Pipeline, inputs map[string]any, bridge HostBridg
 		sb := &stageBridge{
 			parent:    bridge,
 			stageName: st.Name,
-			isGuard:   st.Kind == core.StageGuard,
+			isGuard:   st.Kind == commonpipeline.StageGuard,
 		}
 		ctxObj := &starCtx{bridge: sb}
 		envObj := &starEnv{bridge: sb}
@@ -283,19 +266,19 @@ func RunStarlarkStages(p *core.Pipeline, inputs map[string]any, bridge HostBridg
 		}
 
 		retVal, err := starlark.Call(thread, fn, callArgs, nil)
-		if st.Kind == core.StageGuard {
-			actor, _ := bridge.GetVar(RunNamespace, "actor_id")
+		if st.Kind == commonpipeline.StageGuard {
+			actor, _ := bridge.GetVar(value.RunNamespace, "actor_id")
 			if err != nil {
 				_ = bridge.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%v", st.Name, actor, err))
-				if !strings.Contains(err.Error(), core.ErrGuardDenied.Error()) {
-					return nil, fmt.Errorf("%w: stage %q: %v", core.ErrGuardDenied, st.Name, err)
+				if !strings.Contains(err.Error(), commonpipeline.ErrGuardDenied.Error()) {
+					return nil, fmt.Errorf("%w: stage %q: %v", commonpipeline.ErrGuardDenied, st.Name, err)
 				}
 				return nil, err
 			}
 			if retVal != starlark.True {
 				reason := fmt.Sprintf("stage %q must explicitly return True (got %s)", st.Name, retVal.Type())
 				_ = bridge.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%s", st.Name, actor, reason))
-				return nil, fmt.Errorf("%w: %s", core.ErrGuardDenied, reason)
+				return nil, fmt.Errorf("%w: %s", commonpipeline.ErrGuardDenied, reason)
 			}
 			_ = bridge.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=allow", st.Name, actor))
 			continue
@@ -322,7 +305,7 @@ func RunStarlarkStages(p *core.Pipeline, inputs map[string]any, bridge HostBridg
 	return lastOut, nil
 }
 
-func resolveStages(p *core.Pipeline) []core.PipelineStage {
+func resolveStages(p *commonpipeline.Pipeline) []commonpipeline.PipelineStage {
 	if len(p.Stages) > 0 {
 		return p.Stages
 	}
@@ -331,15 +314,15 @@ func resolveStages(p *core.Pipeline) []core.PipelineStage {
 			return parsed
 		}
 	}
-	return []core.PipelineStage{{Name: "run", Kind: core.StageRun}}
+	return []commonpipeline.PipelineStage{{Name: "run", Kind: commonpipeline.StageRun}}
 }
 
 // LeadingGuardCount returns the number of consecutive guard stages at the beginning of p.
-func LeadingGuardCount(p *core.Pipeline) int {
+func LeadingGuardCount(p *commonpipeline.Pipeline) int {
 	stages := resolveStages(p)
 	n := 0
 	for _, st := range stages {
-		if st.Kind != core.StageGuard {
+		if st.Kind != commonpipeline.StageGuard {
 			break
 		}
 		n++
@@ -350,7 +333,7 @@ func LeadingGuardCount(p *core.Pipeline) int {
 // stageBridge wraps HostBridge for a single stage, tightening guard stages to
 // read-only sync mode and exposing the current stage name via vars.sys.
 type stageBridge struct {
-	parent    HostBridge
+	parent    commonscript.HostBridge
 	stageName string
 	isGuard   bool
 }
@@ -358,15 +341,15 @@ type stageBridge struct {
 func (s *stageBridge) RunID() string        { return s.parent.RunID() }
 func (s *stageBridge) PipelineName() string { return s.parent.PipelineName() }
 func (s *stageBridge) StageName() string    { return s.stageName }
-func (s *stageBridge) PipelineKind() core.PipelineKind {
+func (s *stageBridge) PipelineKind() commonpipeline.PipelineKind {
 	if s.isGuard {
-		return core.KindQuery
+		return commonpipeline.KindQuery
 	}
 	return s.parent.PipelineKind()
 }
-func (s *stageBridge) ExecutionMode() core.ExecutionMode {
+func (s *stageBridge) ExecutionMode() commonpipeline.ExecutionMode {
 	if s.isGuard {
-		return core.ModeSync
+		return commonpipeline.ModeSync
 	}
 	return s.parent.ExecutionMode()
 }
@@ -378,17 +361,17 @@ func (s *stageBridge) GetVar(namespace, key string) (string, error) {
 	return s.parent.GetVar(namespace, key)
 }
 func (s *stageBridge) SetRunnerVar(key, value string) error {
-	if s.isGuard || s.PipelineKind() != core.KindCommand {
+	if s.isGuard || s.PipelineKind() != commonpipeline.KindCommand {
 		return fmt.Errorf("ctx.set_var is not allowed in guard or query stage")
 	}
 	return s.parent.SetRunnerVar(key, value)
 }
-func (s *stageBridge) CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error) {
+func (s *stageBridge) CallBinding(stepType string, args map[string]any, kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) (map[string]any, error) {
 	if s.isGuard {
-		kind = core.KindQuery
-		mode = core.ModeSync
+		kind = commonpipeline.KindQuery
+		mode = commonpipeline.ModeSync
 	}
-	if aware, ok := s.parent.(StageAware); ok {
+	if aware, ok := s.parent.(commonscript.StageAware); ok {
 		aware.UseStage(s.stageName)
 	}
 	return s.parent.CallBinding(stepType, args, kind, mode)
@@ -397,7 +380,7 @@ func (s *stageBridge) Query(pipelineName string, inputs map[string]any, secrets 
 	return s.parent.Query(pipelineName, inputs, secrets)
 }
 func (s *stageBridge) Command(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
-	if s.isGuard || s.PipelineKind() != core.KindCommand {
+	if s.isGuard || s.PipelineKind() != commonpipeline.KindCommand {
 		return nil, fmt.Errorf("ctx.command is not allowed in guard or query stage")
 	}
 	return s.parent.Command(pipelineName, inputs, secrets)
@@ -406,21 +389,21 @@ func (s *stageBridge) FilterRunnerSecrets(keys []string) map[string]string {
 	return s.parent.FilterRunnerSecrets(keys)
 }
 func (s *stageBridge) Sleep(d time.Duration) error {
-	if s.isGuard || s.ExecutionMode() != core.ModeAsync {
+	if s.isGuard || s.ExecutionMode() != commonpipeline.ModeAsync {
 		return fmt.Errorf("ctx.sleep is not allowed in guard or sync stage")
 	}
 	return s.parent.Sleep(d)
 }
 func (s *stageBridge) WaitEvent(event, matchKey string, timeout time.Duration) (map[string]any, bool, error) {
-	if s.isGuard || s.ExecutionMode() != core.ModeAsync {
+	if s.isGuard || s.ExecutionMode() != commonpipeline.ModeAsync {
 		return nil, false, fmt.Errorf("ctx.wait_event is not allowed in guard or sync stage")
 	}
 	return s.parent.WaitEvent(event, matchKey, timeout)
 }
-func (s *stageBridge) ListBindingTypes(kind core.PipelineKind, mode core.ExecutionMode) []string {
+func (s *stageBridge) ListBindingTypes(kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) []string {
 	if s.isGuard {
-		kind = core.KindQuery
-		mode = core.ModeSync
+		kind = commonpipeline.KindQuery
+		mode = commonpipeline.ModeSync
 	}
 	return s.parent.ListBindingTypes(kind, mode)
 }
@@ -452,7 +435,7 @@ func (s *starSecretTemplate) Hash() (uint32, error) {
 // --- Starlark ctx Object ---
 
 type starCtx struct {
-	bridge HostBridge
+	bridge commonscript.HostBridge
 }
 
 var _ starlark.HasAttrs = (*starCtx)(nil)
@@ -475,10 +458,10 @@ func (c *starCtx) AttrNames() []string {
 		"stage",
 		"var",
 	}
-	if c.bridge.PipelineKind() == core.KindCommand {
+	if c.bridge.PipelineKind() == commonpipeline.KindCommand {
 		names = append(names, "command", "set_var")
 	}
-	if c.bridge.ExecutionMode() == core.ModeAsync {
+	if c.bridge.ExecutionMode() == commonpipeline.ModeAsync {
 		names = append(names, "sleep", "wait_event")
 	}
 	sort.Strings(names)
@@ -500,7 +483,7 @@ func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	case "var":
 		return starlark.NewBuiltin("ctx.var", c.fnVar), nil
 	case "set_var":
-		if c.bridge.PipelineKind() != core.KindCommand {
+		if c.bridge.PipelineKind() != commonpipeline.KindCommand {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.set_var", c.fnSetVar), nil
@@ -511,17 +494,17 @@ func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	case "query":
 		return starlark.NewBuiltin("ctx.query", c.fnQuery), nil
 	case "command":
-		if c.bridge.PipelineKind() != core.KindCommand {
+		if c.bridge.PipelineKind() != commonpipeline.KindCommand {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.command", c.fnCommand), nil
 	case "sleep":
-		if c.bridge.ExecutionMode() != core.ModeAsync {
+		if c.bridge.ExecutionMode() != commonpipeline.ModeAsync {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.sleep", c.fnSleep), nil
 	case "wait_event":
-		if c.bridge.ExecutionMode() != core.ModeAsync {
+		if c.bridge.ExecutionMode() != commonpipeline.ModeAsync {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.wait_event", c.fnWaitEvent), nil
@@ -544,7 +527,7 @@ func (c *starCtx) fnAssert(_ *starlark.Thread, _ *starlark.Builtin, args starlar
 		if msg == "" {
 			msg = "assertion failed"
 		}
-		return nil, fmt.Errorf("%w: %s", core.ErrGuardDenied, msg)
+		return nil, fmt.Errorf("%w: %s", commonpipeline.ErrGuardDenied, msg)
 	}
 	return starlark.True, nil
 }
@@ -811,7 +794,7 @@ func (c *starCtx) fnWaitEvent(_ *starlark.Thread, _ *starlark.Builtin, args star
 // --- Starlark env Object (Mounted Bindings Namespace) ---
 
 type starEnv struct {
-	bridge HostBridge
+	bridge commonscript.HostBridge
 }
 
 var _ starlark.HasAttrs = (*starEnv)(nil)
@@ -872,7 +855,7 @@ func (e *starEnv) fnCall(_ *starlark.Thread, _ *starlark.Builtin, args starlark.
 
 type starNamespace struct {
 	name   string
-	bridge HostBridge
+	bridge commonscript.HostBridge
 }
 
 var _ starlark.HasAttrs = (*starNamespace)(nil)
@@ -1169,25 +1152,40 @@ func allASCIIDigits(s string) bool {
 // SyncScriptRunner executes sync Starlark pipelines (kind="query" or mode="sync") inline.
 type SyncScriptRunner struct {
 	Registry *Registry
-	Gate     core.Gate
+	Gate     commonpipeline.Gate
 }
 
 // SetGate wires the Gate used by ctx.query and ctx.command inside sync pipelines.
-func (r *SyncScriptRunner) SetGate(g core.Gate) {
+func (r *SyncScriptRunner) SetGate(g commonpipeline.Gate) {
 	r.Gate = g
 }
 
-func (r *SyncScriptRunner) RunSync(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error) {
+// Parse parses and validates a Starlark pipeline definition.
+func (r *SyncScriptRunner) Parse(fileName, source string) (*commonpipeline.Pipeline, error) {
+	return ParseStarlark(fileName, source)
+}
+
+// Run executes all stages of a parsed Starlark pipeline using bridge.
+func (r *SyncScriptRunner) Run(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge) (map[string]any, error) {
+	return RunStarlark(p, inputs, bridge)
+}
+
+// RunStages executes stages [startIdx, endIdx) of p using bridge.
+func (r *SyncScriptRunner) RunStages(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge, startIdx, endIdx int) (map[string]any, error) {
+	return RunStarlarkStages(p, inputs, bridge, startIdx, endIdx)
+}
+
+func (r *SyncScriptRunner) RunSync(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error) {
 	return RunStarlark(p, state.Inputs, r.newBridge(ctx, p, state, initialSecrets))
 }
 
 // RunPreFlightGuards executes the leading guard_* stage synchronously before
 // launching an async pipeline, returning the next stage index along with any
 // vars.runner / secrets.runner populated during pre-flight verification.
-func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string) (*core.PreFlightResult, error) {
+func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (*commonscript.PreFlightResult, error) {
 	guardCount := LeadingGuardCount(p)
 	if guardCount == 0 {
-		return &core.PreFlightResult{
+		return &commonscript.PreFlightResult{
 			NextStage:  0,
 			RunSecrets: initialSecrets,
 		}, nil
@@ -1196,18 +1194,18 @@ func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *core.Pipel
 	if _, err := RunStarlarkStages(p, state.Inputs, bridge, 0, guardCount); err != nil {
 		return nil, err
 	}
-	return &core.PreFlightResult{
+	return &commonscript.PreFlightResult{
 		NextStage:  guardCount,
 		RunVars:    bridge.runVars.Snapshot(),
 		RunSecrets: bridge.runSecrets.Snapshot(),
 	}, nil
 }
 
-func (r *SyncScriptRunner) newBridge(ctx context.Context, p *core.Pipeline, state *contract.StepState, initialSecrets map[string]string) *syncBridge {
-	runVars := NewRunScopedResolver(state.Vars, nil)
-	runSecrets := NewRunScopedResolver(state.Secrets, initialSecrets)
+func (r *SyncScriptRunner) newBridge(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) *syncBridge {
+	runVars := value.NewRunScoped(state.Vars, nil)
+	runSecrets := value.NewRunScoped(state.Secrets, initialSecrets)
 	scopedState := *state
-	scopedState.Vars = core.AttachSys(runVars, core.SysValues(runIDOf(state), p.Name, "", core.ActorIDFromState(ctx, state)))
+	scopedState.Vars = value.AttachSys(runVars, value.SysValues(runIDOf(state), p.Name, "", value.ActorIDFromState(ctx, state)))
 	scopedState.Secrets = runSecrets
 	scopedState.SetRunVar = runVars.Set
 	scopedState.SetRunSecret = runSecrets.Set
@@ -1216,12 +1214,12 @@ func (r *SyncScriptRunner) newBridge(ctx context.Context, p *core.Pipeline, stat
 
 type syncBridge struct {
 	ctx        context.Context
-	pipeline   *core.Pipeline
+	pipeline   *commonpipeline.Pipeline
 	state      *contract.StepState
-	runVars    *RunScopedResolver
-	runSecrets *RunScopedResolver
+	runVars    *value.RunScoped
+	runSecrets *value.RunScoped
 	registry   *Registry
-	gate       core.Gate
+	gate       commonpipeline.Gate
 	stage      string
 }
 
@@ -1239,9 +1237,9 @@ func (b *syncBridge) RunID() string {
 }
 func (b *syncBridge) PipelineName() string            { return b.pipeline.Name }
 func (b *syncBridge) StageName() string               { return b.stage }
-func (b *syncBridge) PipelineKind() core.PipelineKind { return b.pipeline.Kind }
-func (b *syncBridge) ExecutionMode() core.ExecutionMode {
-	return core.ModeSync
+func (b *syncBridge) PipelineKind() commonpipeline.PipelineKind { return b.pipeline.Kind }
+func (b *syncBridge) ExecutionMode() commonpipeline.ExecutionMode {
+	return commonpipeline.ModeSync
 }
 
 func (b *syncBridge) Log(msg string) error {
@@ -1254,8 +1252,8 @@ func (b *syncBridge) Log(msg string) error {
 }
 
 func (b *syncBridge) GetVar(namespace, key string) (string, error) {
-	if namespace == SysNamespace {
-		return core.LookupSys(core.SysValues(b.RunID(), b.PipelineName(), b.StageName(), core.ActorIDFromState(b.ctx, b.state)), key)
+	if namespace == value.SysNamespace {
+		return value.LookupSys(value.SysValues(b.RunID(), b.PipelineName(), b.StageName(), value.ActorIDFromState(b.ctx, b.state)), key)
 	}
 	return b.runVars.Get(b.ctx, namespace, key)
 }
@@ -1265,34 +1263,34 @@ func (b *syncBridge) SetRunnerVar(key, value string) error {
 	return nil
 }
 
-func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error) {
+func (b *syncBridge) CallBinding(stepType string, args map[string]any, kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) (map[string]any, error) {
 	exec, err := b.registry.GetAllowed(stepType, kind, mode)
 	if err != nil {
 		return nil, err
 	}
-	childCtx, err := core.DeriveCall(b.ctx)
+	childCtx, err := callctx.Derive(b.ctx)
 	if err != nil {
 		return nil, err
 	}
-	step := core.StepSpec{
+	step := contract.StepSpec{
 		ID:     stepType,
 		Type:   stepType,
 		Config: args,
 	}
-	sys := core.SysValues(b.RunID(), b.PipelineName(), b.StageName(), core.ActorIDFromState(b.ctx, b.state))
-	return exec.Execute(childCtx, step, core.ScopeStepState(b.state, exec, step, sys))
+	sys := value.SysValues(b.RunID(), b.PipelineName(), b.StageName(), value.ActorIDFromState(b.ctx, b.state))
+	return exec.Execute(childCtx, step, value.ScopeStepState(b.state, exec, step, sys))
 }
 
 func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
 	if b.gate == nil {
 		return nil, fmt.Errorf("ctx.query: gate not configured")
 	}
-	childCtx, err := core.DeriveCall(b.ctx)
+	childCtx, err := callctx.Derive(b.ctx)
 	if err != nil {
 		return nil, err
 	}
 	childCtx = contract.ContextWithCallChain(childCtx, contract.AppendCallFrame(contract.CallChainFromContext(b.ctx), b.PipelineName(), b.state.Inputs))
-	res, err := b.gate.Query(childCtx, core.ExecuteRequest{
+	res, err := b.gate.Query(childCtx, commonpipeline.ExecuteRequest{
 		PipelineName: pipelineName,
 		Inputs:       inputs,
 		Secrets:      secrets,
@@ -1307,18 +1305,18 @@ func (b *syncBridge) Query(pipelineName string, inputs map[string]any, secrets m
 }
 
 func (b *syncBridge) Command(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
-	if b.PipelineKind() != core.KindCommand {
+	if b.PipelineKind() != commonpipeline.KindCommand {
 		return nil, fmt.Errorf("ctx.command is only available in command pipelines")
 	}
 	if b.gate == nil {
 		return nil, fmt.Errorf("ctx.command: gate not configured")
 	}
-	childCtx, err := core.DeriveCall(b.ctx)
+	childCtx, err := callctx.Derive(b.ctx)
 	if err != nil {
 		return nil, err
 	}
 	childCtx = contract.ContextWithCallChain(childCtx, contract.AppendCallFrame(contract.CallChainFromContext(b.ctx), b.PipelineName(), b.state.Inputs))
-	res, err := b.gate.Command(childCtx, core.ExecuteRequest{
+	res, err := b.gate.Command(childCtx, commonpipeline.ExecuteRequest{
 		PipelineName: pipelineName,
 		Inputs:       inputs,
 		Secrets:      secrets,
@@ -1355,7 +1353,7 @@ func (b *syncBridge) WaitEvent(_, _ string, _ time.Duration) (map[string]any, bo
 	return nil, false, fmt.Errorf("ctx.wait_event is only available in async pipelines")
 }
 
-func (b *syncBridge) ListBindingTypes(kind core.PipelineKind, mode core.ExecutionMode) []string {
+func (b *syncBridge) ListBindingTypes(kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) []string {
 	if b.registry == nil {
 		return nil
 	}

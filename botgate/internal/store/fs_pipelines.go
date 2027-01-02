@@ -8,29 +8,28 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 )
 
-// PipelineParser parses raw pipeline source into a core.Pipeline.
-type PipelineParser func(fileName, source string) (*core.Pipeline, error)
+// PipelineParser parses raw pipeline source into a commonpipeline.Pipeline.
+type PipelineParser func(fileName, source string) (*commonpipeline.Pipeline, error)
 
-// FSPipelineStore implements core.PipelineStore backed by a local directory of *.star files.
-// All filesystem I/O is encapsulated here; Core and internal/pipeline remain 100% I/O-free.
+// FSPipelineStore is backed by a local directory of *.star files.
 type FSPipelineStore struct {
 	dir    string
 	parse  PipelineParser
 	mu     sync.RWMutex
-	cached map[string]*core.Pipeline
+	cached map[string]*commonpipeline.Pipeline
 }
 
-var _ core.PipelineStore = (*FSPipelineStore)(nil)
+var _ commonpipeline.Repository = (*FSPipelineStore)(nil)
 
 // OpenFSPipelineStore loads all *.star pipelines from dir into memory at startup.
 func OpenFSPipelineStore(dir string, parse PipelineParser) (*FSPipelineStore, error) {
 	s := &FSPipelineStore{
 		dir:    dir,
 		parse:  parse,
-		cached: make(map[string]*core.Pipeline),
+		cached: make(map[string]*commonpipeline.Pipeline),
 	}
 	if err := s.Reload(); err != nil {
 		return nil, err
@@ -51,7 +50,7 @@ func (s *FSPipelineStore) Reload() error {
 		return fmt.Errorf("read pipelines dir: %w", err)
 	}
 
-	next := make(map[string]*core.Pipeline)
+	next := make(map[string]*commonpipeline.Pipeline)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -79,20 +78,20 @@ func (s *FSPipelineStore) Reload() error {
 	return nil
 }
 
-func (s *FSPipelineStore) Get(_ context.Context, name string) (*core.Pipeline, error) {
+func (s *FSPipelineStore) Get(_ context.Context, name string) (*commonpipeline.Pipeline, error) {
 	s.mu.RLock()
 	p, ok := s.cached[name]
 	s.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("%w: pipeline %q", core.ErrNotFound, name)
+		return nil, fmt.Errorf("%w: pipeline %q", commonpipeline.ErrNotFound, name)
 	}
 	return p, nil
 }
 
-func (s *FSPipelineStore) List(_ context.Context) ([]*core.Pipeline, error) {
+func (s *FSPipelineStore) List(_ context.Context) ([]*commonpipeline.Pipeline, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]*core.Pipeline, 0, len(s.cached))
+	out := make([]*commonpipeline.Pipeline, 0, len(s.cached))
 	for _, p := range s.cached {
 		out = append(out, p)
 	}

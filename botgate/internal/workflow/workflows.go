@@ -18,12 +18,37 @@ import (
 	"github.com/cschleiden/go-workflows/workflow"
 	_ "modernc.org/sqlite"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	"github.com/SongZihuan/hbots/botgate/common/callctx"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
+	"github.com/SongZihuan/hbots/botgate/common/value"
 	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// Runner is the durable core.WorkflowRunner implementation backed by
+// SignalEvent 是工作流等待外部事件时使用的信号名称。
+const SignalEvent = "event.received"
+
+// Event 表示路由给等待中工作流的外部事件或系统信号。
+type Event struct {
+	Name     string         `json:"name"`
+	MatchKey string         `json:"match_key"`
+	Payload  map[string]any `json:"payload,omitempty"`
+}
+
+// StartRunRequest 携带启动持久化异步工作流所需的输入、变量、密钥与调用预算。
+type StartRunRequest struct {
+	RunID      string
+	Pipeline   *commonpipeline.Pipeline
+	Inputs     map[string]any
+	RunVars    map[string]string
+	RunSecrets map[string]string
+	Budget     *callctx.Snapshot
+	CallChain  []contract.CallFrame
+	StartStage int
+}
+
+// Runner is the durable commonpipeline.WorkflowRunner implementation backed by
 // cschleiden/go-workflows and a dedicated SQLite database (workflows.db).
 // Every async Starlark workflow executes deterministically inside go-workflows and survives restarts seamlessly.
 type Runner struct {
@@ -31,11 +56,11 @@ type Runner struct {
 	backend  backend.Backend
 	client   *client.Client
 	worker   *worker.Worker
-	store    core.Store
+	store    commonstore.RunStore
 	vars     contract.ValueResolver
 	secrets  contract.ValueResolver
 	registry *pipeline.Registry
-	gate     core.Gate
+	gate     commonpipeline.Gate
 
 	workerCancel  context.CancelFunc
 	workerStarted bool
@@ -43,7 +68,7 @@ type Runner struct {
 
 // NewRunner opens (or creates) workflows.db and prepares the go-workflows client and worker.
 // It also owns the internal `event_watches` table inside workflows.db for restart-safe wait_event routing.
-func NewRunner(workflowsDBPath string, workerName string, st core.Store, vars, secrets contract.ValueResolver, registry *pipeline.Registry) (*Runner, error) {
+func NewRunner(workflowsDBPath string, workerName string, st commonstore.RunStore, vars, secrets contract.ValueResolver, registry *pipeline.Registry) (*Runner, error) {
 	if workerName == "" {
 		workerName = "botgate-main"
 	}
@@ -107,7 +132,7 @@ func NewRunner(workflowsDBPath string, workerName string, st core.Store, vars, s
 }
 
 // SetGate binds the Core Gate used by ctx.query and ctx.command inside async workflows.
-func (r *Runner) SetGate(g core.Gate) {
+func (r *Runner) SetGate(g commonpipeline.Gate) {
 	r.gate = g
 }
 
@@ -159,9 +184,9 @@ func (r *Runner) registerAll() error {
 	return nil
 }
 
-// --- core.WorkflowRunner & core.EventRouter ---
+// --- commonpipeline.WorkflowRunner & EventRouter ---
 
-func (r *Runner) StartRun(ctx context.Context, req core.StartRunRequest) error {
+func (r *Runner) StartRun(ctx context.Context, req StartRunRequest) error {
 	_, err := r.client.CreateWorkflowInstance(ctx, client.WorkflowInstanceOptions{
 		InstanceID: req.RunID,
 	}, r.runPipelineWorkflow, workflowInput{
@@ -188,11 +213,11 @@ func (r *Runner) SignalRun(ctx context.Context, runID string, signalName string,
 
 func (r *Runner) CancelRun(ctx context.Context, runID string, reason string) error {
 	_ = r.deleteEventWatch(ctx, runID)
-	_ = r.store.UpdateRunStatus(ctx, runID, core.RunCancelled, reason)
+	_ = r.store.UpdateRunStatus(ctx, runID, commonpipeline.RunCancelled, reason)
 	return r.client.CancelWorkflowInstance(ctx, &workflow.Instance{InstanceID: runID})
 }
 
-func (r *Runner) MatchEvent(event core.Event) int {
+func (r *Runner) MatchEvent(event Event) int {
 	ctx := context.Background()
 	runIDs, err := r.findRunsByEventWatch(ctx, event.Name, event.MatchKey)
 	if err != nil {
@@ -200,7 +225,7 @@ func (r *Runner) MatchEvent(event core.Event) int {
 	}
 	matched := 0
 	for _, id := range runIDs {
-		if err := r.client.SignalWorkflow(ctx, id, core.SignalEvent, event.Payload); err == nil {
+		if err := r.client.SignalWorkflow(ctx, id, SignalEvent, event.Payload); err == nil {
 			matched++
 		}
 	}
@@ -264,16 +289,16 @@ func (m *exactJSONMap) UnmarshalJSON(data []byte) error {
 type workflowInput struct {
 	RunID        string                   `json:"run_id"`
 	PipelineName string                   `json:"pipeline_name"`
-	Kind         core.PipelineKind        `json:"kind"`
-	Mode         core.ExecutionMode       `json:"mode"`
+	Kind         commonpipeline.PipelineKind        `json:"kind"`
+	Mode         commonpipeline.ExecutionMode       `json:"mode"`
 	FileName     string                   `json:"file_name"`
 	Script       string                   `json:"script"`
-	Stages       []core.PipelineStage     `json:"stages,omitempty"`
+	Stages       []commonpipeline.PipelineStage     `json:"stages,omitempty"`
 	StartStage   int                      `json:"start_stage,omitempty"`
 	Inputs       exactJSONMap             `json:"inputs"`
 	RunVars      map[string]string        `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string        `json:"run_secrets,omitempty"`
-	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	Budget       *callctx.Snapshot `json:"budget,omitempty"`
 	CallChain    []contract.CallFrame     `json:"call_chain,omitempty"`
 }
 
@@ -285,10 +310,10 @@ var singleAttemptOpts = workflow.ActivityOptions{
 
 func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) error {
 	_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
-		RunID: in.RunID, Status: core.RunRunning,
+		RunID: in.RunID, Status: commonpipeline.RunRunning,
 	}).Get(ctx)
 
-	pipe := &core.Pipeline{
+	pipe := &commonpipeline.Pipeline{
 		Name:     in.PipelineName,
 		Kind:     in.Kind,
 		Mode:     in.Mode,
@@ -308,10 +333,10 @@ func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) err
 		rt:         r,
 		wfCtx:      ctx,
 		in:         in,
-		budget:     core.CallBudgetFromSnapshot(in.Budget),
+		budget:     callctx.FromSnapshot(in.Budget),
 		runVars:    runVars,
 		runSecrets: runSecrets,
-		eventCh:    workflow.NewSignalChannel[map[string]any](ctx, core.SignalEvent),
+		eventCh:    workflow.NewSignalChannel[map[string]any](ctx, SignalEvent),
 	}
 
 	endStage := len(in.Stages)
@@ -321,13 +346,13 @@ func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) err
 	_, err := pipeline.RunStarlarkStages(pipe, map[string]any(in.Inputs), bridge, in.StartStage, endStage)
 	if err != nil {
 		_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
-			RunID: in.RunID, Status: core.RunFailed, ErrMsg: err.Error(),
+			RunID: in.RunID, Status: commonpipeline.RunFailed, ErrMsg: err.Error(),
 		}).Get(ctx)
 		return err
 	}
 
 	_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
-		RunID: in.RunID, Status: core.RunCompleted,
+		RunID: in.RunID, Status: commonpipeline.RunCompleted,
 	}).Get(ctx)
 	return nil
 }
@@ -338,7 +363,7 @@ type workflowBridge struct {
 	rt         *Runner
 	wfCtx      workflow.Context
 	in         workflowInput
-	budget     *core.CallBudget
+	budget     *callctx.Budget
 	runVars    map[string]string
 	runSecrets map[string]string
 	eventCh    workflow.Channel[map[string]any]
@@ -347,7 +372,7 @@ type workflowBridge struct {
 
 func (b *workflowBridge) UseStage(name string) { b.stage = name }
 
-func (b *workflowBridge) deriveBudget() (*core.CallBudgetSnapshot, error) {
+func (b *workflowBridge) deriveBudget() (*callctx.Snapshot, error) {
 	if b.budget == nil {
 		return nil, nil
 	}
@@ -361,17 +386,17 @@ func (b *workflowBridge) deriveBudget() (*core.CallBudgetSnapshot, error) {
 func (b *workflowBridge) RunID() string        { return b.in.RunID }
 func (b *workflowBridge) PipelineName() string { return b.in.PipelineName }
 func (b *workflowBridge) StageName() string    { return b.stage }
-func (b *workflowBridge) PipelineKind() core.PipelineKind {
+func (b *workflowBridge) PipelineKind() commonpipeline.PipelineKind {
 	if b.in.Kind != "" {
 		return b.in.Kind
 	}
-	return core.KindCommand
+	return commonpipeline.KindCommand
 }
-func (b *workflowBridge) ExecutionMode() core.ExecutionMode {
+func (b *workflowBridge) ExecutionMode() commonpipeline.ExecutionMode {
 	if b.in.Mode != "" {
 		return b.in.Mode
 	}
-	return core.ModeAsync
+	return commonpipeline.ModeAsync
 }
 
 func (b *workflowBridge) Log(msg string) error {
@@ -384,10 +409,10 @@ func (b *workflowBridge) Log(msg string) error {
 }
 
 func (b *workflowBridge) GetVar(namespace, key string) (string, error) {
-	if namespace == pipeline.SysNamespace {
-		return core.LookupSys(core.SysValues(b.in.RunID, b.in.PipelineName, b.StageName(), b.runVars["actor_id"]), key)
+	if namespace == value.SysNamespace {
+		return value.LookupSys(value.SysValues(b.in.RunID, b.in.PipelineName, b.StageName(), b.runVars["actor_id"]), key)
 	}
-	if namespace == pipeline.RunNamespace {
+	if namespace == value.RunNamespace {
 		val, ok := b.runVars[key]
 		if !ok {
 			return "", fmt.Errorf("runner %q not set", key)
@@ -405,7 +430,7 @@ func (b *workflowBridge) SetRunnerVar(key, value string) error {
 	return nil
 }
 
-func (b *workflowBridge) CallBinding(stepType string, args map[string]any, kind core.PipelineKind, mode core.ExecutionMode) (map[string]any, error) {
+func (b *workflowBridge) CallBinding(stepType string, args map[string]any, kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) (map[string]any, error) {
 	childBudget, err := b.deriveBudget()
 	if err != nil {
 		return nil, err
@@ -421,7 +446,7 @@ func (b *workflowBridge) CallBinding(stepType string, args map[string]any, kind 
 		RunVars:      copyStringMap(b.runVars),
 		RunSecrets:   copyStringMap(b.runSecrets),
 		Stage:        b.stage,
-		Step: core.StepSpec{
+		Step: contract.StepSpec{
 			ID:     stepType,
 			Type:   stepType,
 			Config: args,
@@ -454,7 +479,7 @@ func (b *workflowBridge) Query(pipelineName string, inputs map[string]any, secre
 }
 
 func (b *workflowBridge) Command(pipelineName string, inputs map[string]any, secrets map[string]string) (map[string]any, error) {
-	if b.PipelineKind() != core.KindCommand {
+	if b.PipelineKind() != commonpipeline.KindCommand {
 		return nil, fmt.Errorf("ctx.command is only available in command pipelines")
 	}
 	childBudget, err := b.deriveBudget()
@@ -482,13 +507,13 @@ func (b *workflowBridge) FilterRunnerSecrets(keys []string) map[string]string {
 
 func (b *workflowBridge) Sleep(d time.Duration) error {
 	_, _ = workflow.ExecuteActivity[bool](b.wfCtx, singleAttemptOpts, b.rt.actUpdateRunStatus, updateRunStatusIn{
-		RunID: b.in.RunID, Status: core.RunWaiting,
+		RunID: b.in.RunID, Status: commonpipeline.RunWaiting,
 	}).Get(b.wfCtx)
 
 	_, err := workflow.ScheduleTimer(b.wfCtx, d).Get(b.wfCtx)
 
 	_, _ = workflow.ExecuteActivity[bool](b.wfCtx, singleAttemptOpts, b.rt.actUpdateRunStatus, updateRunStatusIn{
-		RunID: b.in.RunID, Status: core.RunRunning,
+		RunID: b.in.RunID, Status: commonpipeline.RunRunning,
 	}).Get(b.wfCtx)
 	return err
 }
@@ -525,13 +550,13 @@ func (b *workflowBridge) WaitEvent(eventName, matchKey string, timeout time.Dura
 
 	_, _ = workflow.ExecuteActivity[bool](b.wfCtx, singleAttemptOpts, b.rt.actClearEventWatch, b.in.RunID).Get(b.wfCtx)
 	_, _ = workflow.ExecuteActivity[bool](b.wfCtx, singleAttemptOpts, b.rt.actUpdateRunStatus, updateRunStatusIn{
-		RunID: b.in.RunID, Status: core.RunRunning,
+		RunID: b.in.RunID, Status: commonpipeline.RunRunning,
 	}).Get(b.wfCtx)
 
 	return payload, timedOut, nil
 }
 
-func (b *workflowBridge) ListBindingTypes(kind core.PipelineKind, mode core.ExecutionMode) []string {
+func (b *workflowBridge) ListBindingTypes(kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) []string {
 	if b.rt.registry == nil {
 		return nil
 	}
@@ -573,7 +598,7 @@ func (r *Runner) actRegisterEventWatch(ctx context.Context, in registerEventWatc
 	if err := r.registerEventWatch(ctx, in.RunID, in.EventName, in.MatchKey); err != nil {
 		return false, err
 	}
-	_ = r.store.UpdateRunStatus(ctx, in.RunID, core.RunWaiting, "")
+	_ = r.store.UpdateRunStatus(ctx, in.RunID, commonpipeline.RunWaiting, "")
 	return true, nil
 }
 
@@ -583,7 +608,7 @@ func (r *Runner) actClearEventWatch(ctx context.Context, runID string) (bool, er
 
 type updateRunStatusIn struct {
 	RunID  string         `json:"run_id"`
-	Status core.RunStatus `json:"status"`
+	Status commonpipeline.RunStatus `json:"status"`
 	ErrMsg string         `json:"err_msg"`
 }
 
@@ -594,15 +619,15 @@ func (r *Runner) actUpdateRunStatus(ctx context.Context, in updateRunStatusIn) (
 type execStepIn struct {
 	RunID        string                   `json:"run_id"`
 	PipelineName string                   `json:"pipeline_name"`
-	Kind         core.PipelineKind        `json:"kind"`
-	Mode         core.ExecutionMode       `json:"mode"`
+	Kind         commonpipeline.PipelineKind        `json:"kind"`
+	Mode         commonpipeline.ExecutionMode       `json:"mode"`
 	Inputs       exactJSONMap             `json:"inputs"`
-	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	Budget       *callctx.Snapshot `json:"budget,omitempty"`
 	CallChain    []contract.CallFrame     `json:"call_chain,omitempty"`
 	RunVars      map[string]string        `json:"run_vars,omitempty"`
 	RunSecrets   map[string]string        `json:"run_secrets,omitempty"`
 	Stage        string                   `json:"stage,omitempty"`
-	Step         core.StepSpec            `json:"step"`
+	Step         contract.StepSpec            `json:"step"`
 }
 
 type execStepOut struct {
@@ -613,16 +638,16 @@ type execStepOut struct {
 
 func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut, error) {
 	if in.Budget != nil {
-		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+		ctx = callctx.WithBudget(ctx, callctx.FromSnapshot(in.Budget))
 	}
 	ctx = contract.ContextWithCallChain(ctx, in.CallChain)
 	kind := in.Kind
 	if kind == "" {
-		kind = core.KindCommand
+		kind = commonpipeline.KindCommand
 	}
 	mode := in.Mode
 	if mode == "" {
-		mode = core.ModeAsync
+		mode = commonpipeline.ModeAsync
 	}
 	exec, err := r.registry.GetAllowed(in.Step.Type, kind, mode)
 	if err != nil {
@@ -630,15 +655,15 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 		return execStepOut{}, err
 	}
 
-	runVars := pipeline.NewRunScopedResolver(r.vars, in.RunVars)
-	runSecrets := pipeline.NewRunScopedResolver(r.secrets, in.RunSecrets)
+	runVars := value.NewRunScoped(r.vars, in.RunVars)
+	runSecrets := value.NewRunScoped(r.secrets, in.RunSecrets)
 	var varsDelta, secretsDelta map[string]string
 	actorID := in.RunVars["actor_id"]
-	sys := core.SysValues(in.RunID, in.PipelineName, in.Stage, actorID)
+	sys := value.SysValues(in.RunID, in.PipelineName, in.Stage, actorID)
 	state := &contract.StepState{
 		Run:     &contract.RunMeta{ID: in.RunID, PipelineName: in.PipelineName, ActorID: actorID, Inputs: map[string]any(in.Inputs)},
 		Inputs:  map[string]any(in.Inputs),
-		Vars:    core.AttachSys(runVars, sys),
+		Vars:    value.AttachSys(runVars, sys),
 		Secrets: runSecrets,
 		SetRunVar: func(k, v string) {
 			runVars.Set(k, v)
@@ -655,7 +680,7 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 			secretsDelta[k] = v
 		},
 	}
-	out, err := exec.Execute(ctx, in.Step, core.ScopeStepState(state, exec, in.Step, sys))
+	out, err := exec.Execute(ctx, in.Step, value.ScopeStepState(state, exec, in.Step, sys))
 	if err != nil {
 		log.Printf("[workflow] run=%s pipeline=%s step=%s failed: %v", in.RunID, in.PipelineName, in.Step.ID, err)
 		return execStepOut{}, err
@@ -682,7 +707,7 @@ type subPipelineIn struct {
 	PipelineName string                   `json:"pipeline_name"`
 	Inputs       exactJSONMap             `json:"inputs"`
 	Secrets      map[string]string        `json:"secrets,omitempty"`
-	Budget       *core.CallBudgetSnapshot `json:"budget,omitempty"`
+	Budget       *callctx.Snapshot `json:"budget,omitempty"`
 	CallChain    []contract.CallFrame     `json:"call_chain,omitempty"`
 }
 
@@ -691,10 +716,10 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 		return nil, fmt.Errorf("ctx.query: gate not configured")
 	}
 	if in.Budget != nil {
-		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+		ctx = callctx.WithBudget(ctx, callctx.FromSnapshot(in.Budget))
 	}
 	ctx = contract.ContextWithCallChain(ctx, in.CallChain)
-	res, err := r.gate.Query(ctx, core.ExecuteRequest{
+	res, err := r.gate.Query(ctx, commonpipeline.ExecuteRequest{
 		PipelineName: in.PipelineName,
 		Inputs:       map[string]any(in.Inputs),
 		Secrets:      in.Secrets,
@@ -713,10 +738,10 @@ func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[
 		return nil, fmt.Errorf("ctx.command: gate not configured")
 	}
 	if in.Budget != nil {
-		ctx = core.WithCallBudget(ctx, core.CallBudgetFromSnapshot(in.Budget))
+		ctx = callctx.WithBudget(ctx, callctx.FromSnapshot(in.Budget))
 	}
 	ctx = contract.ContextWithCallChain(ctx, in.CallChain)
-	res, err := r.gate.Command(ctx, core.ExecuteRequest{
+	res, err := r.gate.Command(ctx, commonpipeline.ExecuteRequest{
 		PipelineName: in.PipelineName,
 		Inputs:       map[string]any(in.Inputs),
 		Secrets:      in.Secrets,
