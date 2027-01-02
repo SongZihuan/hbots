@@ -1,5 +1,3 @@
-// Package service implements hook callback verification, persistence, and
-// pipeline dispatch without contract, plugin, botgate, hbots, or sibling dependencies.
 package service
 
 import (
@@ -8,7 +6,7 @@ import (
 	"strings"
 )
 
-// Endpoint binds one callback name to a secret header, secret name, dedup path, and pipeline.
+// Endpoint 将单个回调名称绑定到密钥请求头、密钥名、去重字段路径与目标流水线。
 type Endpoint struct {
 	Name         string `koanf:"name"`
 	SecretHeader string `koanf:"secret_header"`
@@ -17,15 +15,15 @@ type Endpoint struct {
 	Pipeline     string `koanf:"pipeline"`
 }
 
-// Runner executes one pipeline with the hook payload. It must not attach a user identity.
+// Runner 使用回调载荷执行目标流水线，且不得附加用户身份。
 type Runner func(ctx context.Context, pipeline string, inputs map[string]any) error
 
-// SecretLookup reads a stored validation secret by name.
+// SecretLookup 按名称读取已存储的回调校验密钥。
 type SecretLookup interface {
 	Get(ctx context.Context, key string) (string, error)
 }
 
-// Config configures the hook callback service.
+// Config 配置入站 Webhook 回调服务。
 type Config struct {
 	DBPath       string       `koanf:"db_path"`
 	MaxBodyBytes int64        `koanf:"max_body_bytes"`
@@ -34,12 +32,12 @@ type Config struct {
 	Runner       Runner       `koanf:"-"`
 }
 
-// DefaultConfig returns storage defaults. Paths stay relative until the caller resolves them.
+// DefaultConfig 返回存储默认配置；路径在调用方解析前保持相对形式。
 func DefaultConfig() Config {
 	return Config{DBPath: "./data/hook.db", MaxBodyBytes: 1 << 20}
 }
 
-// Validate checks hook configuration invariants.
+// Validate 校验回调配置与端点名称唯一性。
 func (c Config) Validate() error {
 	if len(c.Endpoints) == 0 {
 		return nil
