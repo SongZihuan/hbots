@@ -6,6 +6,9 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/SongZihuan/hbots/botgate/common/callctx"
+	commonflow "github.com/SongZihuan/hbots/botgate/common/flow"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 	"github.com/SongZihuan/hbots/botgate/common/value"
 	"github.com/SongZihuan/hbots/botgate/flow"
 	"github.com/SongZihuan/hbots/botgate/pipeline"
@@ -14,6 +17,53 @@ import (
 	"github.com/SongZihuan/hbots/botgate/store"
 	"github.com/SongZihuan/hbots/botgate/supervisor"
 	"github.com/SongZihuan/hbots/contract"
+)
+
+// RunStatus 表示一次流水线运行的生命周期状态。
+type RunStatus = commonpipeline.RunStatus
+
+const (
+	// RunPending 表示运行已创建但尚未开始执行。
+	RunPending = commonpipeline.RunPending
+	// RunRunning 表示运行正在执行中。
+	RunRunning = commonpipeline.RunRunning
+	// RunWaiting 表示运行正在等待定时器或外部事件。
+	RunWaiting = commonpipeline.RunWaiting
+	// RunCompleted 表示运行已成功完成。
+	RunCompleted = commonpipeline.RunCompleted
+	// RunCancelled 表示运行已被取消。
+	RunCancelled = commonpipeline.RunCancelled
+	// RunFailed 表示运行因错误而失败。
+	RunFailed = commonpipeline.RunFailed
+)
+
+// ExecuteRequest 是 Command 与 Query 执行的统一输入类型。
+type ExecuteRequest = commonpipeline.ExecuteRequest
+
+// ExecuteResult 是 Command 与 Query 执行的统一输出类型。
+type ExecuteResult = commonpipeline.ExecuteResult
+
+// Pipeline 是解析后的流水线定义。
+type Pipeline = commonpipeline.Pipeline
+
+// Command 与 Query 可能返回的标准哨兵错误。
+var (
+	// ErrUnauthorized 表示调用未通过身份认证。
+	ErrUnauthorized = commonpipeline.ErrUnauthorized
+	// ErrForbidden 表示调用方没有执行权限。
+	ErrForbidden = commonpipeline.ErrForbidden
+	// ErrNotFound 表示目标流水线或运行记录不存在。
+	ErrNotFound = commonpipeline.ErrNotFound
+	// ErrInvalidState 表示当前状态不允许执行请求的操作。
+	ErrInvalidState = commonpipeline.ErrInvalidState
+	// ErrInvalidKind 表示流水线类型或模式不合法，或与调用入口不匹配。
+	ErrInvalidKind = commonpipeline.ErrInvalidKind
+	// ErrNotImplemented 表示功能尚未实现。
+	ErrNotImplemented = commonpipeline.ErrNotImplemented
+	// ErrCallLimitExceeded 表示超出调用深度或调用次数上限。
+	ErrCallLimitExceeded = commonpipeline.ErrCallLimitExceeded
+	// ErrGuardDenied 表示流水线的 guard* 门禁阶段拒绝了本次执行。
+	ErrGuardDenied = commonpipeline.ErrGuardDenied
 )
 
 const (
@@ -46,9 +96,9 @@ func WithPlugin(p contract.Plugin) Option {
 type Instance struct {
 	store      *store.SQLiteStore
 	pipelines  *pipeline.Repo
-	flow       *flow.Engine
-	dispatcher *dispatcher
+	flow       commonflow.Engine
 	supervisor *supervisor.Supervisor
+	callLimits CallLimits
 
 	mu                 sync.Mutex
 	state              int
@@ -116,23 +166,26 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	}
 	sysEmitExec.workflow = fl
 
-	disp := newDispatcher(dispatcherDeps{
-		Pipelines:  repo,
-		Flow:       fl,
-		CallLimits: cfg.CallLimits,
-	})
-	rtFactory.SetGate(disp)
-
 	sup := supervisor.New()
+	inst := &Instance{
+		store:      st,
+		pipelines:  repo,
+		flow:       fl,
+		supervisor: sup,
+		callLimits: cfg.CallLimits.Normalize(),
+		ready:      make(chan struct{}),
+	}
+	rtFactory.SetGate(inst)
+
 	reg := &registrar{
-		host:    disp,
-		mounted: make(map[string]struct{}),
-		onStep:  registry.Register,
-		onVar:   vars.Register,
+		host:     inst,
+		mounted:  make(map[string]struct{}),
+		onStep:   registry.Register,
+		onVar:    vars.Register,
 		onSecret: secrets.Register,
 		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
 			sup.Add(name, func(ctx context.Context) error {
-				return fn(ctx, disp)
+				return fn(ctx, inst)
 			})
 		},
 	}
@@ -143,14 +196,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		return nil, err
 	}
 
-	return &Instance{
-		store:      st,
-		pipelines:  repo,
-		flow:       fl,
-		dispatcher: disp,
-		supervisor: sup,
-		ready:      make(chan struct{}),
-	}, nil
+	return inst, nil
 }
 
 // ValidatePipeline 解析并校验一段 Starlark 流水线脚本，不修改运行时状态。
@@ -188,18 +234,62 @@ func (i *Instance) ReloadPipelines() error {
 
 // Command 执行会变更状态的命令型流水线（同步快路径或持久化异步执行）。
 func (i *Instance) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	if i == nil || i.dispatcher == nil {
+	if i == nil || i.pipelines == nil || i.flow == nil {
 		return nil, fmt.Errorf("botgate instance is nil")
 	}
-	return i.dispatcher.Command(ctx, req)
+	pipe, err := i.resolvePipeline(ctx, req.PipelineName, commonpipeline.KindCommand)
+	if err != nil {
+		return nil, err
+	}
+	ctx = i.prepareCallContext(ctx, pipe)
+	return i.flow.Run(ctx, commonflow.RunRequest{
+		Pipeline: pipe,
+		Inputs:   req.Inputs,
+		Secrets:  req.Secrets,
+	})
 }
 
 // Query 同步执行只读的查询型流水线。
 func (i *Instance) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	if i == nil || i.dispatcher == nil {
+	if i == nil || i.pipelines == nil || i.flow == nil {
 		return nil, fmt.Errorf("botgate instance is nil")
 	}
-	return i.dispatcher.Query(ctx, req)
+	pipe, err := i.resolvePipeline(ctx, req.PipelineName, commonpipeline.KindQuery)
+	if err != nil {
+		return nil, err
+	}
+	ctx = i.prepareCallContext(ctx, pipe)
+	return i.flow.Run(ctx, commonflow.RunRequest{
+		Pipeline: pipe,
+		Inputs:   req.Inputs,
+		Secrets:  req.Secrets,
+	})
+}
+
+// resolvePipeline 按名称从缓存加载流水线并校验其声明及与期望类型是否匹配。
+func (i *Instance) resolvePipeline(ctx context.Context, name string, expectedKind commonpipeline.PipelineKind) (*Pipeline, error) {
+	pipe, err := i.pipelines.Get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := pipe.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: pipeline %q: %v", ErrInvalidKind, pipe.Name, err)
+	}
+	if pipe.EffectiveKind() != expectedKind {
+		return nil, fmt.Errorf("%w: pipeline %q is a %s, cannot invoke as %s",
+			ErrInvalidKind, pipe.Name, pipe.EffectiveKind(), expectedKind)
+	}
+	return pipe, nil
+}
+
+// prepareCallContext 为本次调用挂载或收紧调用预算。
+func (i *Instance) prepareCallContext(ctx context.Context, pipe *Pipeline) context.Context {
+	budget := callctx.FromContext(ctx)
+	if budget == nil {
+		budget = callctx.New(i.callLimits)
+	}
+	budget = budget.Tighten(pipe.MaxDepth, pipe.MaxCalls)
+	return callctx.WithBudget(ctx, budget)
 }
 
 // AddBackground 注册一个受托管的后台循环任务；仅在 Run 调用之前生效。
@@ -302,4 +392,7 @@ func (i *Instance) Close() error {
 	return i.closeErr
 }
 
-var _ contract.BackgroundHost = (*Instance)(nil)
+var (
+	_ commonpipeline.Gate     = (*Instance)(nil)
+	_ contract.BackgroundHost = (*Instance)(nil)
+)
