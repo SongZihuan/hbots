@@ -38,9 +38,9 @@ var (
 	}
 )
 
-// ShutdownBudget 根据服务端配置计算完整优雅停止的超时上限，
-// 与 [App.ServeWithOptions] 托管树停止超时共用同一计算公式。
-func ShutdownBudget(cfg config.Config) time.Duration {
+// supervisorStopTimeout 计算 suture 托管树停止超时；
+// 该值仅约束托管树内的服务停止，不包含托管树返回后的 closeHook、存储 Close 与本机 IPC Close。
+func supervisorStopTimeout(cfg config.Config) time.Duration {
 	return max(30*time.Second, resolveHTTPShutdownTimeout(cfg)+20*time.Second)
 }
 
@@ -198,7 +198,7 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 	}
 
 	shutdownTimeout := resolveHTTPShutdownTimeout(cfg)
-	supTimeout := ShutdownBudget(cfg)
+	supTimeout := supervisorStopTimeout(cfg)
 
 	ingressSup := suture.New("hbots-ingress", suture.Spec{
 		Timeout:   supTimeout,

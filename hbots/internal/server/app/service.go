@@ -2,11 +2,9 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/kardianos/service"
 )
@@ -50,14 +48,10 @@ func (p *svcProgram) Stop(service.Service) error {
 	if p.cancel != nil {
 		p.cancel()
 	}
-	timer := time.NewTimer(ShutdownBudgetForHome(p.home, p.config) + serviceStopMargin)
-	defer timer.Stop()
-	select {
-	case err := <-p.done:
-		return err
-	case <-timer.C:
-		return fmt.Errorf("server stop timeout")
+	if p.done == nil {
+		return nil
 	}
+	return <-p.done
 }
 
 func newService(home, configPath string, parent context.Context) (service.Service, error) {
