@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -19,8 +20,8 @@ import (
 )
 
 const (
-	testOAuthOrigin    = "https://as.example.com"
-	testOAuthVerifier  = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	testOAuthOrigin   = "https://as.example.com"
+	testOAuthVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 )
 
 func pkceS256(verifier string) string {
@@ -188,6 +189,55 @@ func TestOAuthClientRegisterPersistenceAndValidation(t *testing.T) {
 		if _, err := reopened.RegisterOAuthClient(tc.req); !errors.Is(err, tc.want) {
 			t.Errorf("RegisterOAuthClient(%+v) err = %v, want %v", tc.req, err, tc.want)
 		}
+	}
+}
+
+func TestOAuthClientRegisterEviction(t *testing.T) {
+	evictSvc, evictDBPath, _, _ := newOAuthTestService(t)
+	seedDB, err := sql.Open("sqlite", evictDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = seedDB.Close() }()
+
+	const maxRegisteredOAuthClients = 1024
+	tx, err := seedDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	_, _ = stmt.Exec("seed_tie_b", "seed", `["https://example.com/cb"]`, `["authorization_code"]`, `["code"]`, "none", 10)
+	_, _ = stmt.Exec("seed_tie_a", "seed", `["https://example.com/cb"]`, `["authorization_code"]`, `["code"]`, "none", 10)
+	for i := range maxRegisteredOAuthClients - 3 {
+		if _, err := stmt.Exec(fmt.Sprintf("seed_%04d", i), "seed", `["https://example.com/cb"]`, `["authorization_code"]`, `["code"]`, "none", 20+i); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := evictSvc.RegisterOAuthClient(auth.OAuthClient{RedirectURIs: []string{"https://example.com/cb"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evictSvc.GetOAuthClient("seed_tie_a"); err != nil {
+		t.Fatalf("seed_tie_a should remain at cap 1024: %v", err)
+	}
+	if _, err := evictSvc.RegisterOAuthClient(auth.OAuthClient{RedirectURIs: []string{"https://example.com/cb"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evictSvc.GetOAuthClient("seed_tie_a"); !errors.Is(err, auth.ErrOAuthClientNotFound) {
+		t.Fatalf("seed_tie_a should be evicted at 1025: %v", err)
+	}
+	if _, err := evictSvc.GetOAuthClient("seed_tie_b"); err != nil {
+		t.Fatalf("seed_tie_b should remain after 1025: %v", err)
 	}
 }
 
