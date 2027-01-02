@@ -10,6 +10,7 @@ import (
 	"fmt"
 )
 
+// Seal 使用服务端 X25519 公钥与 HKDF-SHA256 + AES-256-GCM 密封明文密钥。
 func Seal(serverPubKey []byte, plaintext string) ([]byte, error) {
 	serverPub, err := ecdh.X25519().NewPublicKey(serverPubKey)
 	if err != nil {
@@ -35,6 +36,7 @@ func Seal(serverPubKey []byte, plaintext string) ([]byte, error) {
 	return append(append(ephPub, nonce...), ct...), nil
 }
 
+// unseal 使用服务端 X25519 私钥解封密文载荷。
 func unseal(priv *ecdh.PrivateKey, sealed []byte) (string, error) {
 	if len(sealed) < keySize+nonceSize+16 {
 		return "", fmt.Errorf("sealed payload is truncated")
@@ -56,10 +58,12 @@ func unseal(priv *ecdh.PrivateKey, sealed []byte) (string, error) {
 	return string(plain), err
 }
 
+// deriveSealKey 通过 HKDF-SHA256 从 ECDH 共享密钥与双方公钥派生 AES-256 密钥。
 func deriveSealKey(shared, ephPub, serverPub []byte) ([]byte, error) {
 	return hkdf.Key(sha256.New, shared, append(append([]byte(nil), ephPub...), serverPub...), "hbots/secret/seal", keySize)
 }
 
+// gcmSeal 使用 AES-256-GCM 加密明文并绑定附加认证数据。
 func gcmSeal(key, plaintext, aad []byte) ([]byte, []byte, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
@@ -72,6 +76,7 @@ func gcmSeal(key, plaintext, aad []byte) ([]byte, []byte, error) {
 	return nonce, gcm.Seal(nil, nonce, plaintext, aad), nil
 }
 
+// gcmOpen 使用 AES-256-GCM 校验并解密密文。
 func gcmOpen(key, nonce, ciphertext, aad []byte) ([]byte, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
@@ -83,6 +88,7 @@ func gcmOpen(key, nonce, ciphertext, aad []byte) ([]byte, error) {
 	return gcm.Open(nil, nonce, ciphertext, aad)
 }
 
+// newGCM 根据对称密钥构造 AES-GCM AEAD 实例。
 func newGCM(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {

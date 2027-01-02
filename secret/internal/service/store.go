@@ -1,84 +1,11 @@
 package service
 
 import (
-	"crypto/ecdh"
-	"database/sql"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
-
-	_ "modernc.org/sqlite"
 )
 
-// New opens the encrypted secret store.
-func New(cfg Config) (*Service, error) { return Open(cfg) }
-
-// Open opens the encrypted secret store.
-func Open(cfg Config) (*Service, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	path := strings.TrimSpace(cfg.DBPath)
-	priv, err := ecdh.X25519().NewPrivateKey(append([]byte(nil), cfg.PrivateKey...))
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	for _, pragma := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL"} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS secrets (
-		name TEXT PRIMARY KEY,
-		nonce BLOB NOT NULL,
-		ciphertext BLOB NOT NULL
-	)`); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := chmodStore(path); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	s := &Service{
-		path:   path,
-		db:     db,
-		master: append([]byte(nil), cfg.MasterKey...),
-		priv:   priv,
-		items:  map[string]string{},
-	}
-	if err := s.reload(); err != nil {
-		_ = s.Close()
-		return nil, err
-	}
-	if err := chmodStore(path); err != nil {
-		_ = s.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *Service) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	err := s.db.Close()
-	s.db = nil
-	return err
-}
-
+// reload 从 SQLite 重新加载并解密全部密钥到内存缓存。
 func (s *Service) reload() error {
 	if s.db == nil {
 		return fmt.Errorf("secret store is closed")
@@ -113,6 +40,7 @@ func (s *Service) reload() error {
 	return nil
 }
 
+// put 加密并以 upsert 方式将密钥写入 SQLite。
 func (s *Service) put(name, value string) error {
 	nonce, ct, err := gcmSeal(s.master, []byte(value), []byte(name))
 	if err != nil {
@@ -123,6 +51,7 @@ func (s *Service) put(name, value string) error {
 	return err
 }
 
+// ready 检查底层 SQLite 连接是否仍处于打开状态。
 func (s *Service) ready() error {
 	if s.db == nil {
 		return fmt.Errorf("secret store is closed")
@@ -130,6 +59,7 @@ func (s *Service) ready() error {
 	return nil
 }
 
+// chmodStore 收紧 SQLite 主文件及其 WAL/SHM 附属文件的权限。
 func chmodStore(path string) error {
 	for _, name := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(name, filePerm); err != nil && !os.IsNotExist(err) {

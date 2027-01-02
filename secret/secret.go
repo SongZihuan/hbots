@@ -1,5 +1,3 @@
-// Package secret provides the entry facade for the encrypted secret store
-// service and its decoupled BotGate plugin adapter.
 package secret
 
 import (
@@ -8,26 +6,26 @@ import (
 	"github.com/SongZihuan/hbots/secret/internal/service"
 )
 
-// Service is the encrypted secret store service.
+// Service 表示加密密钥库服务。
 type Service = service.Service
 
-// Resolver resolves stored secret values by key.
+// Resolver 按键名解析已存储的密钥明文。
 type Resolver = service.Resolver
 
-// Config configures the encrypted secret store service.
+// Config 配置加密密钥库服务。
 type Config = service.Config
 
-// NewService opens the encrypted secret store service.
+// NewService 打开加密密钥库服务。
 func NewService(cfg Config) (*Service, error) {
 	return service.New(cfg)
 }
 
-// Seal encrypts plaintext to serverPubKey using X25519 + HKDF-SHA256 + AES-256-GCM.
+// Seal 使用 X25519 + HKDF-SHA256 + AES-256-GCM 针对服务端公钥加密明文。
 func Seal(serverPubKey []byte, plaintext string) ([]byte, error) {
 	return service.Seal(serverPubKey, plaintext)
 }
 
-// NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
+// NewPlugin 通过 plugin.Provider 接口将 svc 适配为 [contract.Plugin]。
 func NewPlugin(svc *Service, namespace string) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil, namespace)
