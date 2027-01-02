@@ -6,14 +6,14 @@ import (
 	"encoding/json"
 )
 
-// CallFrame is one ancestor invocation recorded by the engine.
-// Pipelines and callers cannot supply this data through inputs or secrets.
+// CallFrame 表示引擎记录的单次祖先流水线调用帧。
+// 流水线脚本与外部调用方无法通过输入或密钥伪造该数据。
 type CallFrame struct {
 	Pipeline string         `json:"pipeline"`
 	Inputs   map[string]any `json:"inputs,omitempty"`
 }
 
-// UnmarshalJSON preserves integer precision in ancestor inputs.
+// UnmarshalJSON 反序列化调用帧并保留祖先输入中的大整数精度。
 func (f *CallFrame) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Pipeline string          `json:"pipeline"`
@@ -32,9 +32,10 @@ func (f *CallFrame) UnmarshalJSON(data []byte) error {
 	return dec.Decode(&f.Inputs)
 }
 
+// callChainKey 是用于在 context.Context 中存取祖先调用链的私有键。
 type callChainKey struct{}
 
-// ContextWithCallChain attaches an engine-owned ancestor chain to ctx.
+// ContextWithCallChain 将引擎持有的祖先调用链拷贝并附加到 ctx。
 func ContextWithCallChain(ctx context.Context, chain []CallFrame) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -42,7 +43,7 @@ func ContextWithCallChain(ctx context.Context, chain []CallFrame) context.Contex
 	return context.WithValue(ctx, callChainKey{}, cloneCallChain(chain))
 }
 
-// CallChainFromContext returns the engine-owned ancestor chain, or nil.
+// CallChainFromContext 返回 ctx 中保存的祖先调用链副本；若不存在则返回 nil。
 func CallChainFromContext(ctx context.Context) []CallFrame {
 	if ctx == nil {
 		return nil
@@ -51,12 +52,13 @@ func CallChainFromContext(ctx context.Context) []CallFrame {
 	return cloneCallChain(chain)
 }
 
-// AppendCallFrame returns a new chain with the current pipeline invocation appended.
+// AppendCallFrame 返回附加当前流水线调用帧后的新调用链副本。
 func AppendCallFrame(chain []CallFrame, pipeline string, inputs map[string]any) []CallFrame {
 	out := cloneCallChain(chain)
 	return append(out, CallFrame{Pipeline: pipeline, Inputs: cloneInputs(inputs)})
 }
 
+// cloneCallChain 深拷贝调用链切片及其各帧输入映射。
 func cloneCallChain(chain []CallFrame) []CallFrame {
 	if len(chain) == 0 {
 		return nil
@@ -68,6 +70,7 @@ func cloneCallChain(chain []CallFrame) []CallFrame {
 	return out
 }
 
+// cloneInputs 浅拷贝输入参数映射。
 func cloneInputs(inputs map[string]any) map[string]any {
 	if len(inputs) == 0 {
 		return nil
