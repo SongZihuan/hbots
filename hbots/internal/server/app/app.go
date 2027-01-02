@@ -52,6 +52,8 @@ var hookRunner = func(a *App, ctx context.Context, pipeline string, inputs map[s
 	return a.runHook(ctx, pipeline, inputs)
 }
 
+var closeOpenedStores = closeOpened
+
 // New 打开 7 个业务子系统并将各自插件挂载到 BotGate 内核实例上。
 func New(cfg config.Config) (*App, error) {
 	if err := cfg.Resolve("."); err != nil {
@@ -165,7 +167,7 @@ func (a *App) Close() error {
 		})
 		hookErr = a.hookCloseErr
 	}
-	return errors.Join(hookErr, closeOpened(cronSvc, tickets, inbox, store, users))
+	return errors.Join(hookErr, closeOpenedStores(cronSvc, tickets, inbox, store, users))
 }
 
 // closeHook 停止接收新的 hook 请求并排空处理中的 hook worker，可安全重复调用。
@@ -189,7 +191,7 @@ func (a *App) closeStores() error {
 		})
 		err = a.hookCloseErr
 	}
-	return errors.Join(err, closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth))
+	return errors.Join(err, closeOpenedStores(a.cron, a.ticket, a.notify, a.secrets, a.auth))
 }
 
 func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {

@@ -223,6 +223,63 @@ func TestStopRouteTriggersShutdown(t *testing.T) {
 	}
 }
 
+func TestStartWithOnStopKeepsSocketUntilClose(t *testing.T) {
+	sock := socketPath(t)
+	stopCalled := make(chan struct{}, 1)
+	srv, err := localipc.Listen(localipc.Options{
+		SocketPath: sock,
+		OnStop: func() {
+			stopCalled <- struct{}{}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCh := srv.Start()
+	waitReady(t, sock)
+
+	client := localipc.NewClient(sock, time.Second)
+	if err := client.Stop(context.Background()); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	select {
+	case <-stopCalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnStop was not called")
+	}
+
+	// 宿主显式 Close 前，控制套接字仍应存在且可查询状态。
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatalf("socket removed before Close: %v", err)
+	}
+	if _, err := client.Status(context.Background()); err != nil {
+		t.Fatalf("status after OnStop failed before Close: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("Start exited before Close: %v", err)
+	default:
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("start err: %v", err)
+	}
+	if _, err := os.Stat(sock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket still present after close: %v", err)
+	}
+
+	srv2, err := localipc.Listen(localipc.Options{SocketPath: sock})
+	if err != nil {
+		t.Fatalf("relisten after close: %v", err)
+	}
+	if err := srv2.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+}
+
 func TestClientMissingSocket(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "missing.sock")
 	err := localipc.NewClient(sock, 200*time.Millisecond).Ping(context.Background())

@@ -43,12 +43,15 @@ func (a *App) Serve(ctx context.Context) error {
 	return a.ServeWithOptions(ctx, ServeOptions{})
 }
 
-// ServeWithOptions 使用两层 suture/v4 托管树运行本机 IPC、HTTP 接入层与 BotGate 内核。
+// ServeWithOptions 使用两层 suture/v4 托管树运行 HTTP 接入层与 BotGate 内核，
+// 并将本机 IPC 作为控制通道置于托管树之外，在全部资源关闭完成后最后退出。
 //
 // 关闭顺序：
-//  1. 停止接入层（各 HTTP Server 与本机 IPC），按 shutdown_timeout 排空在途 HTTP 请求；
+//  1. 停止接入层各 HTTP Server，按 shutdown_timeout 排空在途 HTTP 请求；
 //  2. 调用 closeHook 停止接收新 hook 请求并排空处理中的 hook worker（此时内核仍处于运行态）；
-//  3. 取消独立内核上下文，等待 botgate.Instance.Serve 完成退出并释放全部子系统存储。
+//  3. 取消独立内核上下文，等待 botgate.Instance.Serve 完成退出；
+//  4. 调用 Close 释放全部子系统存储并解绑配对认证；
+//  5. 最后关闭本机 IPC、删除 control.sock 并释放单实例文件锁。
 func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
@@ -85,6 +88,10 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 
 	var (
 		ipc           *localipc.Server
+		ipcDone       chan struct{}
+		ipcErrMu      sync.Mutex
+		ipcErr        error
+		stopping      atomic.Bool
 		stopRequested atomic.Bool
 		err           error
 	)
@@ -96,9 +103,17 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 		ipc, err = localipc.Listen(localipc.Options{
 			SocketPath: opts.SocketPath,
 			Handler:    controlMux,
+			OnStop: func() {
+				stopRequested.Store(true)
+				stopping.Store(true)
+				cancelRun()
+			},
 			StatusFunc: func() any {
 				state := "starting"
-				if a.Running() {
+				switch {
+				case stopping.Load() || runCtx.Err() != nil:
+					state = "stopping"
+				case a.Running():
 					state = "running"
 				}
 				return Status{
@@ -119,6 +134,19 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 			a.mu.Unlock()
 			return err
 		}
+		defer func() { _ = ipc.Close() }()
+		ipcDone = make(chan struct{})
+		ipcServeCh := ipc.Start()
+		go func() {
+			defer close(ipcDone)
+			if serveErr := <-ipcServeCh; serveErr != nil {
+				ipcErrMu.Lock()
+				ipcErr = fmt.Errorf("localipc: %w", serveErr)
+				ipcErrMu.Unlock()
+				stopping.Store(true)
+				cancelRun()
+			}
+		}()
 	}
 
 	pm.BindAuth(authSvc)
@@ -134,13 +162,6 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 		Timeout:   supTimeout,
 		EventHook: func(suture.Event) {},
 	})
-	if ipc != nil {
-		ingressSup.Add(&localipcService{
-			ipc:           ipc,
-			cancelRoot:    cancelRun,
-			stopRequested: &stopRequested,
-		})
-	}
 	if !opts.DisableHTTP {
 		for _, spec := range buildHTTPServices(a, cfg, authSvc, secretsSvc, notifySvc, kernel, pm, version, startedAt, shutdownTimeout) {
 			ingressSup.Add(spec)
@@ -182,31 +203,46 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 
 	a.active.Store(true)
 	serveErr := rootSup.Serve(runCtx)
+	stopping.Store(true)
 	a.active.Store(false)
 	markDrained()
 	hookErr := a.closeHook()
 	closeErr := a.Close()
+	if closeErr == nil {
+		closeErr = hookErr
+	}
+	pm.BindAuth(nil)
+
+	var ipcCloseErr error
+	if ipc != nil {
+		ipcCloseErr = ipc.Close()
+		<-ipcDone
+	}
+
+	ipcErrMu.Lock()
+	iErr := ipcErr
+	ipcErrMu.Unlock()
 
 	kernelErrMu.Lock()
 	kErr := kernelErr
 	kernelErrMu.Unlock()
 
 	if stopRequested.Load() {
-		return errors.Join(hookErr, closeErr)
+		return errors.Join(iErr, closeErr, ipcCloseErr)
 	}
 	if kErr != nil {
 		if ctx.Err() != nil && errors.Is(kErr, context.Canceled) {
-			return errors.Join(ctx.Err(), hookErr, closeErr)
+			return errors.Join(ctx.Err(), iErr, closeErr, ipcCloseErr)
 		}
-		return errors.Join(kErr, hookErr, closeErr)
+		return errors.Join(kErr, iErr, closeErr, ipcCloseErr)
 	}
 	if ctx.Err() != nil && (serveErr == nil || errors.Is(serveErr, context.Canceled)) {
-		return errors.Join(ctx.Err(), hookErr, closeErr)
+		return errors.Join(ctx.Err(), iErr, closeErr, ipcCloseErr)
 	}
 	if errors.Is(serveErr, context.Canceled) {
 		serveErr = nil
 	}
-	return errors.Join(serveErr, hookErr, closeErr)
+	return errors.Join(serveErr, iErr, closeErr, ipcCloseErr)
 }
 
 func buildHTTPServices(
@@ -365,27 +401,6 @@ func (s *httpServerService) Serve(ctx context.Context) error {
 		}
 		return ctx.Err()
 	}
-}
-
-type localipcService struct {
-	ipc           *localipc.Server
-	cancelRoot    context.CancelFunc
-	stopRequested *atomic.Bool
-}
-
-func (s *localipcService) String() string { return "hbots.localipc" }
-
-func (s *localipcService) Serve(ctx context.Context) error {
-	err := s.ipc.Serve(ctx)
-	if ctx.Err() == nil {
-		s.stopRequested.Store(true)
-		s.cancelRoot()
-		if err != nil {
-			return fmt.Errorf("%w: localipc: %w", suture.ErrTerminateSupervisorTree, err)
-		}
-		return suture.ErrDoNotRestart
-	}
-	return err
 }
 
 type kernelService struct {

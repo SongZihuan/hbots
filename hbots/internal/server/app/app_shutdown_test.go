@@ -4,19 +4,25 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/cron"
 	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 	"github.com/SongZihuan/hbots/hook"
+	"github.com/SongZihuan/hbots/notify"
+	"github.com/SongZihuan/hbots/secret"
+	"github.com/SongZihuan/hbots/ticket"
 )
 
 func TestStopWaitsForInFlightCronJobBeforeClearingGate(t *testing.T) {
@@ -420,4 +426,215 @@ def run(ctx, inputs, env):
 	t.Run("deadline_ctx", func(t *testing.T) {
 		runCase(t, true)
 	})
+}
+
+func TestHaltWaitsForKernelAndStoresClosed(t *testing.T) {
+	home := t.TempDir()
+	if err := Init(home); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	const pingPipeline = `pipeline(name = "cron.ping", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"ok": True}
+`
+	if err := os.WriteFile(filepath.Join(home, "pipelines", "cron.ping.star"), []byte(pingPipeline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+	cfgPath := filepath.Join(home, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	cfg.Cron.Jobs = []config.CronJob{{
+		Name:      "hold-shutdown",
+		Interval:  time.Hour,
+		Immediate: true,
+		Payload:   map[string]any{"pipeline": "cron.ping"},
+	}}
+
+	var (
+		eventsMu sync.Mutex
+		events   []string
+	)
+	record := func(ev string) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+	}
+	snapshot := func() []string {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return slices.Clone(events)
+	}
+
+	jobStarted := make(chan context.Context, 1)
+	allowJobFinish := make(chan struct{})
+	origCronRunner := cronJobRunner
+	cronJobRunner = func(a *App, ctx context.Context, job cron.JobSpec) error {
+		jobStarted <- ctx
+		<-allowJobFinish
+		err := a.runJob(ctx, job)
+		record("kernel_job_done")
+		return err
+	}
+	t.Cleanup(func() { cronJobRunner = origCronRunner })
+
+	storesClosing := make(chan struct{}, 1)
+	allowStoresClose := make(chan struct{})
+	origCloseOpened := closeOpenedStores
+	closeOpenedStores = func(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {
+		storesClosing <- struct{}{}
+		<-allowStoresClose
+		err := origCloseOpened(cronSvc, tickets, inbox, store, users)
+		record("stores_closed")
+		if _, statErr := os.Stat(SocketPath(home)); statErr != nil {
+			t.Errorf("control.sock removed before stores finished closing: %v", statErr)
+		}
+		return err
+	}
+	t.Cleanup(func() { closeOpenedStores = origCloseOpened })
+
+	hosted, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- hosted.ServeWithOptions(ctx, ServeOptions{
+			SocketPath: SocketPath(home),
+			Home:       home,
+		})
+	}()
+
+	var jobCtx context.Context
+	select {
+	case jobCtx = <-jobStarted:
+	case err := <-serveErrCh:
+		t.Fatalf("Serve exited before cron job started: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for immediate cron job to start")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, pErr := Probe(context.Background(), home)
+		if pErr == nil && st.State == "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not report running: st=%+v err=%v", st, pErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	resp, err := http.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+	}
+
+	haltErrCh := make(chan error, 1)
+	go func() {
+		haltErrCh <- Halt(context.Background(), home)
+	}()
+
+	select {
+	case <-jobCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for kernel shutdown to begin after Halt")
+	}
+
+	// 接入层已停、内核仍在收尾：HTTP 端口应已关闭，control.sock 仍存在且状态为 stopping，Halt 不得提前返回。
+	if conn, dialErr := net.DialTimeout("tcp", addr, 100*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("HTTP listener still accepting connections during kernel shutdown")
+	}
+	if _, err := os.Stat(SocketPath(home)); err != nil {
+		t.Fatalf("control.sock removed while kernel is still shutting down: %v", err)
+	}
+	if st, err := Probe(context.Background(), home); err != nil || st.State != "stopping" {
+		t.Fatalf("Probe during kernel shutdown = %+v, %v; want state=stopping", st, err)
+	}
+	if hosted.Gate() == nil || hosted.Auth() == nil {
+		t.Fatal("kernel and stores must remain open before shutdown finishes")
+	}
+	select {
+	case err := <-haltErrCh:
+		t.Fatalf("Halt returned before kernel finished stopping: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(allowJobFinish)
+	select {
+	case <-storesClosing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stores to start closing")
+	}
+
+	if st, err := Probe(context.Background(), home); err != nil || st.State != "stopping" {
+		t.Fatalf("Probe during store close = %+v, %v; want state=stopping", st, err)
+	}
+	select {
+	case err := <-haltErrCh:
+		t.Fatalf("Halt returned before stores finished closing: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(allowStoresClose)
+	select {
+	case err := <-haltErrCh:
+		if err != nil {
+			t.Fatalf("Halt: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Halt did not return after stores closed")
+	}
+	record("halt_returned")
+
+	wantEvents := []string{"kernel_job_done", "stores_closed", "halt_returned"}
+	if got := snapshot(); !slices.Equal(got, wantEvents) {
+		t.Fatalf("shutdown event order = %v, want %v", got, wantEvents)
+	}
+	if hosted.Gate() != nil || hosted.Kernel() != nil || hosted.Auth() != nil ||
+		hosted.Secrets() != nil || hosted.Notify() != nil || hosted.Tickets() != nil ||
+		hosted.Cron() != nil || hosted.Running() {
+		t.Fatal("app resources must all be closed and stopped when Halt returns")
+	}
+
+	relisten, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("HTTP address still occupied when Halt returned: %v", err)
+	}
+	_ = relisten.Close()
+
+	select {
+	case err := <-serveErrCh:
+		if err != nil {
+			t.Fatalf("ServeWithOptions: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeWithOptions did not exit after Halt returned")
+	}
+	if _, err := os.Stat(SocketPath(home)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("control.sock still present after ServeWithOptions returned: %v", err)
+	}
 }
