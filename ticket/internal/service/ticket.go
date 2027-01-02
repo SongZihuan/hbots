@@ -5,71 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
-// EventSink publishes a standard ticket event using only standard library types.
-// The signature is compatible with botgate/pkg/plugin.EventSink.
-type EventSink interface {
-	Publish(ctx context.Context, name, matchKey string, payload map[string]any) error
-}
-
-// Ticket is a generic approval record. ID and Snapshot are immutable after create.
-type Ticket struct {
-	ID, ApproverRole, Summary, Status, DecidedBy, DecisionNote string
-	Snapshot                                                   map[string]any
-	CreatedAt, UpdatedAt                                       time.Time
-}
-
-// Service stores tickets in SQLite and emits decision events.
-type Service struct {
-	db     *sql.DB
-	events EventSink
-	mu     sync.Mutex
-}
-
-// Open opens or creates the SQLite ticket store at cfg.DBPath.
-func Open(cfg Config, events EventSink) (*Service, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	path := strings.TrimSpace(cfg.DBPath)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := prepareStoreFile(path); err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, approver_role TEXT NOT NULL, summary TEXT NOT NULL, snapshot TEXT NOT NULL, status TEXT NOT NULL, decided_by TEXT NOT NULL, decision_note TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, name TEXT NOT NULL, actor_id TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(ticket_id) REFERENCES tickets(id));`)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	restrictStorePerms(path)
-	return &Service{db: db, events: events}, nil
-}
-
-// Close releases the SQLite handle.
-func (s *Service) Close() error {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	return s.db.Close()
-}
-
-// Create records a pending ticket with an isolated copy of snapshot.
+// Create 记录一条携带隔离快照副本的待审批工单。
 func (s *Service) Create(approverRole, summary string, snapshot map[string]any) (*Ticket, error) {
 	if approverRole = strings.TrimSpace(approverRole); approverRole == "" {
 		return nil, fmt.Errorf("approver_role is required")
@@ -106,7 +46,7 @@ func (s *Service) Create(approverRole, summary string, snapshot map[string]any) 
 	return &out, nil
 }
 
-// Get returns a copy of the ticket identified by id.
+// Get 返回指定 ID 工单的隔离副本。
 func (s *Service) Get(id string) (*Ticket, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,7 +61,7 @@ func (s *Service) Get(id string) (*Ticket, error) {
 	return &out, nil
 }
 
-// List returns tickets filtered by status and/or approver role. Empty filters match all.
+// List 按状态与/或审批角色过滤工单；空过滤条件匹配全部记录。
 func (s *Service) List(status, approverRole string) ([]Ticket, error) {
 	status, approverRole = strings.TrimSpace(status), strings.TrimSpace(approverRole)
 	s.mu.Lock()
@@ -142,16 +82,17 @@ func (s *Service) List(status, approverRole string) ([]Ticket, error) {
 	return out, rows.Err()
 }
 
-// Approve marks a pending ticket approved and publishes ticket.approved.
+// Approve 将待审批工单标记为已批准并发布 ticket.approved 事件。
 func (s *Service) Approve(ctx context.Context, ticketID, actorID string, actorRoles []string, note string) (*Ticket, error) {
 	return s.decide(ctx, ticketID, actorID, actorRoles, note, StatusApproved, eventApproved)
 }
 
-// Reject marks a pending ticket rejected and publishes ticket.rejected.
+// Reject 将待审批工单标记为已驳回并发布 ticket.rejected 事件。
 func (s *Service) Reject(ctx context.Context, ticketID, actorID string, actorRoles []string, note string) (*Ticket, error) {
 	return s.decide(ctx, ticketID, actorID, actorRoles, note, StatusRejected, eventRejected)
 }
 
+// decide 在事务内校验待审批状态与审批角色，原子更新工单并发布决策事件。
 func (s *Service) decide(ctx context.Context, ticketID, actorID string, actorRoles []string, note, status, event string) (*Ticket, error) {
 	if actorID = strings.TrimSpace(actorID); actorID == "" {
 		return nil, fmt.Errorf("actor_id is required")
@@ -206,6 +147,7 @@ func (s *Service) decide(ctx context.Context, ticketID, actorID string, actorRol
 	return &out, nil
 }
 
+// hasRole 报告角色列表中是否包含目标审批角色。
 func hasRole(roles []string, want string) bool {
 	want = strings.TrimSpace(want)
 	for _, role := range roles {
@@ -216,6 +158,7 @@ func hasRole(roles []string, want string) bool {
 	return false
 }
 
+// eventPayload 构造工单决策事件载荷。
 func eventPayload(item Ticket) map[string]any {
 	return map[string]any{"ticket_id": item.ID, "status": item.Status, "decided_by": item.DecidedBy, "decision_note": item.DecisionNote, "snapshot": mustCloneMap(item.Snapshot)}
 }
