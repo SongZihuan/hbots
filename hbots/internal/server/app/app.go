@@ -126,6 +126,9 @@ func New(cfg Config) (*App, error) {
 	return a, nil
 }
 
+// Start 启动应用并阻塞直到内核退出。
+// 关闭时先停止接收新 hook 请求并排空处理中的 hook worker，再取消独立内核上下文；
+// 若外部 ctx 已结束且内核仅因内部取消返回 context.Canceled，则原样返回 ctx.Err() 以保留结束原因。
 func (a *App) Start(ctx context.Context) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
@@ -171,7 +174,13 @@ func (a *App) Start(ctx context.Context) error {
 		close(stopWatch)
 		<-watchDone
 	}()
-	return kernel.Serve(kernelCtx)
+	err := kernel.Serve(kernelCtx)
+	// kernel.Serve 跑在独立的 kernelCtx 上；若外部 ctx 已结束且内核仅因内部取消退出，
+	// 返回外部 ctx.Err() 以保留 context.DeadlineExceeded 等原始结束原因，同时不吞掉关闭阶段拼接的其它错误。
+	if ctx.Err() != nil && err == context.Canceled {
+		return ctx.Err()
+	}
+	return err
 }
 
 // closeHook 停止接收新 hook 请求并排空处理中的 hook worker，可安全重复调用。
