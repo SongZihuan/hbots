@@ -9,5 +9,5 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - callctx.go：[Snapshot]、[Budget]、[New]、[FromSnapshot]、[Budget.Tighten]、[Budget.Derive]、[WithBudget]、[FromContext] 与 [Derive]
+//   - callctx.go：[Budget] 调用预算、快照编解码及在 context 上的收紧与派生
 package callctx

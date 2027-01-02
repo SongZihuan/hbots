@@ -8,5 +8,5 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - pipeline.go：[Load]、[Repo]、[NewRepo]、[Repo.Reload]、[Repo.Get] 与 [Repo.List]
+//   - pipeline.go：[Repo] 流水线仓储、批量加载校验、内存缓存与原子重载
 package pipeline

@@ -9,10 +9,10 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - script.go：[Engine]、[NewEngine] 及对 common/script.Engine 接口方法的实现
-//   - parser.go：[ParseStarlark] 流水线声明解析与 [extractStagesFromAST] 阶段顺序校验
-//   - executor.go：[RunStarlarkStage] 加载脚本并调用单个阶段函数
-//   - star_ctx.go：[starCtx] 宿主原语对象、[starSecretRef]/[starSecretTemplate] 不透明密钥值与 [unpackSubPipelineArgs]
-//   - star_env.go：[starEnv] 插件入口对象与 [starNamespace] 动态命名空间代理
-//   - convert.go：[kwargsToMap]、[starlarkToGo]、[goToStarlark]、[jsonNumberToStarlark] 与 [parseExactJSONBigInt] 值转换辅助
+//   - script.go：[Engine] 定义与脚本解析、单阶段执行接口转发
+//   - parser.go：顶层 pipeline 声明解析与阶段函数交替顺序校验
+//   - executor.go：加载脚本并调用单个阶段函数，返回门禁判定或脱敏输出
+//   - star_ctx.go：向脚本暴露 [starCtx] 宿主原语及不透明密钥引用包装
+//   - star_env.go：向脚本暴露 [starEnv] 插件入口与动态命名空间代理
+//   - convert.go：Starlark 与 Go 值互转及 JSON 大整数精度保留
 package script

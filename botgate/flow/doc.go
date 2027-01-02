@@ -11,11 +11,11 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - flow.go：[idGenerator]、[Deps]、[Engine]、[New]、[Engine.Run] 统一入口及共享的 [Engine.createRun] 与 [Engine.runStages]
-//   - sync.go：同步内联编排（[syncWaitHooks]、[Engine.runSyncQuery]、[Engine.executeSyncCommand]、[Engine.runInline] 与 [runMeta]）
-//   - preflight.go：异步开跑前的同步前置门禁预检（[preFlightResult]、[Engine.runPreFlightGuards] 与 [copySecrets]）
-//   - async.go：持久化异步工作流初始化、阻塞式 Serve/Ready 生命周期、资源关闭、信号/取消控制、主工作流与等待钩子（[Engine.initAsync]、[Engine.markReady]、[Engine.Ready]、[Engine.Serve]、[Engine.Close]、[Engine.startAsyncRequest]、[Engine.startAsyncRun]、[Engine.SignalRun]、[Engine.CancelRun]、[singleAttemptOpts]、[Engine.runPipelineWorkflow]、[Engine.asyncSleep] 与 [Engine.asyncWaitEvent]）
-//   - async_activity.go：委托给 runtime.Factory 的确定性 Activity 实现
-//   - async_codec.go：[exactJSONMap] 精度保留编解码与 [workflowInput] 序列化载荷
-//   - async_event_watch.go：[Engine.MatchEvent]、[Engine.HasEventWatch] 与 event_watches 表读写
+//   - flow.go：[Engine] 定义、[New] 装配、统一调度入口与共享的阶段执行循环
+//   - sync.go：同步 query/command 内联编排与运行状态回写
+//   - preflight.go：异步启动前同步执行前置门禁预检并提取状态快照
+//   - async.go：持久化工作流 Worker 生命周期、启动/取消/信号控制与主工作流编排
+//   - async_activity.go：委托给运行时的确定性 Activity 封装与事件监听更新
+//   - async_event_watch.go：event_watches 表读写与外部事件匹配唤醒
+//   - async_codec.go：工作流序列化载荷与保留数字精度的 JSON 映射
 package flow

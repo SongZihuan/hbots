@@ -24,9 +24,9 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、三层依赖规则与阅读顺序
-//   - botgate.go：对外类型与哨兵错误导出、[Option]/[WithPlugin]、[Instance] 定义、[New] 纯构造、[ValidatePipeline] 与 [ValidatePipelineDir]
-//   - call.go：[Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、[Instance.GetPipeline]、[Instance.ReloadPipelines] 与调用校验/预算辅助
-//   - serve.go：生命周期状态常量、suture 服务适配器（[flowService]/[bgService]）、[backgroundTask]、[Instance.AddBackground]、[Instance.Ready] 与 [Instance.Serve]
-//   - config.go：[Config]、[CallLimits]、[Unlimited]、[DefaultMaxDepth]、[DefaultMaxCalls] 与 [Config.Validate]
-//   - plugin_mount.go：[registrar] 插件挂载器、[newBuiltinSteps] 与 [logExecutor]、[sysListPipelinesExecutor]、[sysEmitEventExecutor] 内置步骤
+//   - botgate.go：[Instance] 定义、[New] 装配、对外类型转发与纯校验入口
+//   - config.go：[Config] 与调用上限配置及其合法性校验
+//   - serve.go：实例状态机、[Instance.Serve] 生命周期与 suture 后台托管
+//   - plugin_mount.go：插件挂载器与日志、列表、发事件等内置步骤
+//   - call.go：运行态调用校验、流水线查询重载与命令/查询入口
 package botgate

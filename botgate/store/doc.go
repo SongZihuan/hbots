@@ -8,7 +8,7 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - store.go：[SQLiteStore]、[OpenSQLite]、[SQLiteStore.Close] 与建表迁移
-//   - run.go：[SQLiteStore.CreateRun]、[SQLiteStore.GetRun] 与 [SQLiteStore.UpdateRunStatus]
-//   - pipeline.go：[PipelineDir]、[NewPipelineDir] 与 [PipelineDir.ListSources]
+//   - store.go：[SQLiteStore] 打开 SQLite 连接、配置 WAL 与初始化 runs 表
+//   - run.go：runs 运行记录的创建、查询与状态更新
+//   - pipeline.go：[PipelineDir] 本地目录 *.star 流水线脚本原文读取
 package store
