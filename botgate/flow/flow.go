@@ -32,7 +32,6 @@ type Deps struct {
 	Secrets         contract.ValueResolver
 	Scripts         commonscript.Engine
 	Runtime         commonruntime.Factory
-	Registry        commonruntime.StepRegistry
 	NewID           idGenerator
 }
 
@@ -47,7 +46,6 @@ type Engine struct {
 	secrets  contract.ValueResolver
 	scripts  commonscript.Engine
 	runtime  commonruntime.Factory
-	registry commonruntime.StepRegistry
 	newID    idGenerator
 
 	workerCancel  context.CancelFunc
@@ -76,7 +74,6 @@ func New(deps Deps) (*Engine, error) {
 		secrets:  deps.Secrets,
 		scripts:  deps.Scripts,
 		runtime:  deps.Runtime,
-		registry: deps.Registry,
 		newID:    idGen,
 	}
 	if deps.WorkflowsDBPath != "" {

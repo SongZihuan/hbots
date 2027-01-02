@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/common/callctx"
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
 	"github.com/SongZihuan/hbots/botgate/common/value"
@@ -28,7 +27,7 @@ func syncWaitHooks() commonruntime.Hooks {
 func (e *Engine) runSyncQuery(ctx context.Context, pipe *commonpipeline.Pipeline, inputs map[string]any, secrets map[string]string) (*commonpipeline.ExecuteResult, error) {
 	state := &contract.StepState{
 		Inputs:  inputs,
-		StepOut: make(map[string]map[string]any, len(pipe.Steps)),
+		StepOut: make(map[string]map[string]any),
 		Vars:    value.AttachSys(e.vars, value.SysValues("", pipe.Name, "", "")),
 		Secrets: e.secrets,
 	}
@@ -51,7 +50,7 @@ func (e *Engine) executeSyncCommand(ctx context.Context, pipe *commonpipeline.Pi
 	state := &contract.StepState{
 		Run:     runMeta(run),
 		Inputs:  run.Inputs,
-		StepOut: make(map[string]map[string]any, len(pipe.Steps)),
+		StepOut: make(map[string]map[string]any),
 		Vars:    value.AttachSys(e.vars, value.SysValues(run.ID, pipe.Name, "", run.ActorID)),
 		Secrets: e.secrets,
 	}
@@ -73,72 +72,25 @@ func (e *Engine) executeSyncCommand(ctx context.Context, pipe *commonpipeline.Pi
 	}, nil
 }
 
-// runInline 在当前 goroutine 内联执行 Starlark 脚本或内置步骤型流水线。
+// runInline 在当前 goroutine 内联执行 Starlark 脚本流水线。
 func (e *Engine) runInline(ctx context.Context, pipe *commonpipeline.Pipeline, state *contract.StepState, secrets map[string]string) (map[string]any, error) {
-	if pipe.Script != "" {
-		var runID string
-		if state != nil && state.Run != nil {
-			runID = state.Run.ID
-		}
-		sess := e.runtime.NewSession(ctx, commonruntime.SessionOptions{
-			RunID:          runID,
-			Pipeline:       pipe,
-			Mode:           commonpipeline.ModeSync,
-			ActorID:        value.ActorIDFromState(ctx, state),
-			Inputs:         state.Inputs,
-			InitialSecrets: secrets,
-			Hooks:          syncWaitHooks(),
-		})
-		return e.runStages(pipe, state.Inputs, sess, 0, len(pipe.EffectiveStages()))
+	if pipe.Script == "" {
+		return nil, fmt.Errorf("pipeline %q has empty script", pipe.Name)
 	}
-
-	if e.registry == nil {
-		return nil, fmt.Errorf("step registry not configured")
+	var runID string
+	if state != nil && state.Run != nil {
+		runID = state.Run.ID
 	}
-	// 内置步骤型流水线同样通过 runner 命名空间接收传入的密钥。
-	if len(secrets) > 0 {
-		state.Secrets = &inlineSecretResolver{local: secrets, fallback: state.Secrets}
-	}
-
-	var lastOut map[string]any
-	for _, step := range pipe.Steps {
-		exec, err := e.registry.GetAllowed(step.Type, pipe.Kind, pipe.Mode)
-		if err != nil {
-			return nil, err
-		}
-		stepCtx, err := callctx.Derive(ctx)
-		if err != nil {
-			return nil, err
-		}
-		sys := value.SysFromState(stepCtx, state, pipe.Name, "")
-		out, err := exec.Execute(stepCtx, step, value.ScopeStepState(state, exec, step, sys))
-		if err != nil {
-			return nil, err
-		}
-		state.StepOut[step.ID] = out
-		lastOut = out
-	}
-	return lastOut, nil
-}
-
-// inlineSecretResolver 为内联步骤流水线提供 runner 作用域密钥覆盖与回退查询。
-type inlineSecretResolver struct {
-	local    map[string]string
-	fallback contract.ValueResolver
-}
-
-// Get 对 runner 命名空间从本地映射取值，其余命名空间委托给 fallback。
-func (r *inlineSecretResolver) Get(ctx context.Context, namespace, key string) (string, error) {
-	if namespace == value.RunNamespace {
-		if v, ok := r.local[key]; ok {
-			return v, nil
-		}
-		return "", fmt.Errorf("runner secret %q not set", key)
-	}
-	if r.fallback == nil {
-		return "", fmt.Errorf("secret provider not configured for namespace %q", namespace)
-	}
-	return r.fallback.Get(ctx, namespace, key)
+	sess := e.runtime.NewSession(ctx, commonruntime.SessionOptions{
+		RunID:          runID,
+		Pipeline:       pipe,
+		Mode:           commonpipeline.ModeSync,
+		ActorID:        value.ActorIDFromState(ctx, state),
+		Inputs:         state.Inputs,
+		InitialSecrets: secrets,
+		Hooks:          syncWaitHooks(),
+	})
+	return e.runStages(pipe, state.Inputs, sess, 0, len(pipe.EffectiveStages()))
 }
 
 // runMeta 将持久化运行记录转换为契约层的只读运行元数据。

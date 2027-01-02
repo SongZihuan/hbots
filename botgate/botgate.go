@@ -158,7 +158,6 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		Secrets:         secrets,
 		Scripts:         scriptEngine,
 		Runtime:         rtFactory,
-		Registry:        registry,
 	})
 	if err != nil {
 		_ = st.Close()

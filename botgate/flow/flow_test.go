@@ -119,7 +119,6 @@ func newTestFlow(t *testing.T, reg *runtime.Registry) (*flow.Engine, *memRunStor
 		Store:    st,
 		Scripts:  script.NewEngine(),
 		Runtime:  rtFactory,
-		Registry: reg,
 		NewID:    func() string { return "run-sync-1" },
 	})
 	if err != nil {
@@ -295,45 +294,5 @@ def run(ctx, inputs, env):
 	}
 	if res.Output["stage"] != "run" || res.Output["run_id"] != "run-sync-1" {
 		t.Fatalf("starlark sys = %#v", res.Output)
-	}
-}
-
-type inlineSecretStep struct {
-	got string
-}
-
-func (s *inlineSecretStep) Type() string { return "inline.sec" }
-func (s *inlineSecretStep) Capabilities() contract.StepCapabilities {
-	return contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}
-}
-func (s *inlineSecretStep) Execute(ctx context.Context, _ contract.StepSpec, state *contract.StepState) (map[string]any, error) {
-	val, err := state.Secrets.Get(ctx, "runner", "token")
-	if err != nil {
-		return nil, err
-	}
-	s.got = val
-	return map[string]any{"ok": true}, nil
-}
-
-func TestInlineStepsPipelineWithRunnerSecrets(t *testing.T) {
-	secStep := &inlineSecretStep{}
-	eng, _ := newTestFlow(t, runtime.NewRegistry(secStep))
-	pipe := &commonpipeline.Pipeline{
-		Name: "inline-query",
-		Kind: commonpipeline.KindQuery,
-		Mode: commonpipeline.ModeSync,
-		Steps: []commonpipeline.StepSpec{
-			{ID: "s1", Type: "inline.sec"},
-		},
-	}
-	res, err := eng.Run(context.Background(), commonflow.RunRequest{
-		Pipeline: pipe,
-		Secrets:  map[string]string{"token": "tok-inline"},
-	})
-	if err != nil {
-		t.Fatalf("run inline steps: %v", err)
-	}
-	if res.Status != commonpipeline.RunCompleted || res.Output["ok"] != true || secStep.got != "tok-inline" {
-		t.Fatalf("unexpected inline result: res=%+v secret=%q", res, secStep.got)
 	}
 }
