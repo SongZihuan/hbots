@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 )
 
+// oauthNowTime 返回当前 UTC 时间，测试可通过 oauthNow 注入时钟。
 func (s *Service) oauthNowTime() time.Time {
 	if s != nil && s.oauthNow != nil {
 		return s.oauthNow()
@@ -21,6 +22,7 @@ func (s *Service) oauthNowTime() time.Time {
 	return time.Now().UTC()
 }
 
+// grantTTLDuration 返回一次性授权码的有效期，未设置时回退默认值。
 func (s *Service) grantTTLDuration() time.Duration {
 	if s != nil && s.grantTTL > 0 {
 		return s.grantTTL
@@ -28,6 +30,7 @@ func (s *Service) grantTTLDuration() time.Duration {
 	return DefaultOAuthGrantTTL
 }
 
+// withImmediateTx 在持有写锁的情况下开启 SQLite IMMEDIATE 事务并执行 fn。
 func (s *Service) withImmediateTx(fn func(context.Context, *sql.Conn) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -59,11 +62,13 @@ func (s *Service) withImmediateTx(fn func(context.Context, *sql.Conn) error) err
 	return nil
 }
 
+// sqlQuerier 抽象 *sql.DB 与 *sql.Conn 的查询方法。
 type sqlQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+// lookupUserRoles 查询指定用户的全部已排序角色名。
 func lookupUserRoles(ctx context.Context, q sqlQuerier, userID string) ([]string, error) {
 	rows, err := q.QueryContext(ctx, `SELECT role FROM user_roles WHERE user_id = ? ORDER BY role`, userID)
 	if err != nil {
@@ -84,6 +89,7 @@ func lookupUserRoles(ctx context.Context, q sqlQuerier, userID string) ([]string
 	return roles, nil
 }
 
+// lookupUser 按用户 ID 查询用户及其角色；不存在时返回 nil, nil。
 func lookupUser(ctx context.Context, q sqlQuerier, userID string) (*User, error) {
 	if userID == "" {
 		return nil, nil
@@ -113,6 +119,7 @@ func lookupUser(ctx context.Context, q sqlQuerier, userID string) (*User, error)
 	return &u, nil
 }
 
+// lookupActiveUser 查询用户并要求其处于活跃状态，否则返回 [ErrOAuthInvalidGrant]。
 func lookupActiveUser(ctx context.Context, q sqlQuerier, userID string) (*User, error) {
 	u, err := lookupUser(ctx, q, userID)
 	if err != nil {
@@ -124,6 +131,7 @@ func lookupActiveUser(ctx context.Context, q sqlQuerier, userID string) (*User, 
 	return u, nil
 }
 
+// lookupUserByIDOrName 优先按 ID 查找用户，未命中时按用户名精确查找并拒绝重名歧义。
 func lookupUserByIDOrName(ctx context.Context, q sqlQuerier, target string) (*User, error) {
 	if u, err := lookupUser(ctx, q, target); err != nil {
 		return nil, err
@@ -173,6 +181,7 @@ func lookupUserByIDOrName(ctx context.Context, q sqlQuerier, target string) (*Us
 	return &u, nil
 }
 
+// validateOAuthClientRegistration 校验并归一化动态注册的公共 OAuth 客户端元数据。
 func validateOAuthClientRegistration(req OAuthClient) (OAuthClient, error) {
 	if err := ValidateOAuthRedirectURIs(req.RedirectURIs); err != nil {
 		return OAuthClient{}, err
@@ -214,7 +223,7 @@ func validateOAuthClientRegistration(req OAuthClient) (OAuthClient, error) {
 	}, nil
 }
 
-// RegisterOAuthClient validates and persists a dynamically registered public OAuth client.
+// RegisterOAuthClient 校验并持久化一个动态注册的公共 OAuth 客户端。
 func (s *Service) RegisterOAuthClient(req OAuthClient) (OAuthClient, error) {
 	c, err := validateOAuthClientRegistration(req)
 	if err != nil {
@@ -232,6 +241,7 @@ func (s *Service) RegisterOAuthClient(req OAuthClient) (OAuthClient, error) {
 	return c, nil
 }
 
+// createOAuthClient 在事务中写入动态注册客户端并在超上限时淘汰最旧记录。
 func (s *Service) createOAuthClient(c OAuthClient) error {
 	ru, e1 := json.Marshal(c.RedirectURIs)
 	gt, e2 := json.Marshal(c.GrantTypes)
@@ -256,7 +266,7 @@ func (s *Service) createOAuthClient(c OAuthClient) error {
 	})
 }
 
-// GetOAuthClient loads a dynamically registered OAuth client by ID.
+// GetOAuthClient 按客户端 ID 读取动态注册的 OAuth 客户端信息。
 func (s *Service) GetOAuthClient(clientID string) (OAuthClient, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -276,7 +286,7 @@ func (s *Service) GetOAuthClient(clientID string) (OAuthClient, error) {
 	return c, errors.Join(json.Unmarshal([]byte(ru), &c.RedirectURIs), json.Unmarshal([]byte(gt), &c.GrantTypes), json.Unmarshal([]byte(rt), &c.ResponseTypes))
 }
 
-// IssueOAuthGrant generates an in-memory one-time OAuth grant code for an active user.
+// IssueOAuthGrant 为指定活跃用户在内存中生成一次性 OAuth 授权码。
 func (s *Service) IssueOAuthGrant(userIDOrName string) (OAuthGrant, error) {
 	target := strings.TrimSpace(userIDOrName)
 	if target == "" {
@@ -322,7 +332,7 @@ func (s *Service) IssueOAuthGrant(userIDOrName string) (OAuthGrant, error) {
 	return res, nil
 }
 
-// ConsumeOAuthGrant verifies and removes a one-time OAuth grant code, re-checking user status.
+// ConsumeOAuthGrant 校验并消费一次性 OAuth 授权码，并再次核验用户是否处于活跃状态。
 func (s *Service) ConsumeOAuthGrant(code string) (*User, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
@@ -369,7 +379,7 @@ func (s *Service) ConsumeOAuthGrant(code string) (*User, error) {
 	return u, nil
 }
 
-// IssueOAuthAuthCode stores only the SHA-256 hash of a 32-byte random authorization code.
+// IssueOAuthAuthCode 仅持久化 32 字节随机授权码的 SHA-256 摘要。
 func (s *Service) IssueOAuthAuthCode(ac OAuthAuthCode) (string, error) {
 	if ac.ClientID == "" || ac.UserID == "" || ac.RedirectURI == "" || ac.CodeChallenge == "" || ac.CodeChallengeMethod != "S256" {
 		return "", errors.New("授权码参数不完整或不支持的 code_challenge_method")
@@ -425,6 +435,7 @@ WHERE expires_at <= ?
 	return code, nil
 }
 
+// insertOAuthTokenPairTx 在事务内生成并写入同族的访问令牌与刷新令牌。
 func insertOAuthTokenPairTx(ctx context.Context, conn *sql.Conn, familyID, clientID, userID, resource, scope string, now time.Time) (OAuthTokenResponse, error) {
 	if scope == "" {
 		scope = "mcp"
@@ -457,6 +468,7 @@ func insertOAuthTokenPairTx(ctx context.Context, conn *sql.Conn, familyID, clien
 	}, nil
 }
 
+// revokeOAuthFamilyTx 在事务内吊销指定令牌族下的全部访问令牌与刷新令牌。
 func revokeOAuthFamilyTx(ctx context.Context, conn *sql.Conn, familyID string, nowUnix int64) error {
 	if _, err := conn.ExecContext(ctx, `UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ? AND (revoked_at IS NULL OR revoked_at = 0)`, nowUnix, familyID); err != nil {
 		return err
@@ -465,6 +477,7 @@ func revokeOAuthFamilyTx(ctx context.Context, conn *sql.Conn, familyID string, n
 	return err
 }
 
+// handleAuthCodeReplayTx 在授权码被重放时吊销关联令牌族或写入重放哨兵标记。
 func handleAuthCodeReplayTx(ctx context.Context, conn *sql.Conn, hash string, nowUnix int64) error {
 	var consumedAt sql.NullInt64
 	var familyID sql.NullString
@@ -488,14 +501,15 @@ func handleAuthCodeReplayTx(ctx context.Context, conn *sql.Conn, hash string, no
 	return uErr
 }
 
+// handleAuthCodeReplay 在独立事务中处理授权码重放吊销。
 func (s *Service) handleAuthCodeReplay(hash string) error {
 	return s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {
 		return handleAuthCodeReplayTx(ctx, conn, hash, s.oauthNowTime().Unix())
 	})
 }
 
-// ExchangeOAuthAuthCode validates an authorization code (without consuming on PKCE/param failure),
-// atomically consumes it and issues a linked token pair, and revokes the family on replay.
+// ExchangeOAuthAuthCode 校验授权码（PKCE 或参数错误时不消费），
+// 原子消费并签发同族令牌对，重放时吊销整个令牌族。
 func (s *Service) ExchangeOAuthAuthCode(req OAuthCodeExchangeRequest) (OAuthTokenResponse, error) {
 	code := strings.TrimSpace(req.Code)
 	if code == "" {
@@ -579,7 +593,7 @@ func (s *Service) ExchangeOAuthAuthCode(req OAuthCodeExchangeRequest) (OAuthToke
 			if hErr := handleAuthCodeReplayTx(ctx, conn, hash, txNowUnix); hErr != nil {
 				return hErr
 			}
-			// Return nil so withImmediateTx commits any family revocation or replay sentinel instead of rolling it back.
+			// 返回 nil，以便 withImmediateTx 提交令牌族吊销或重放哨兵标记而非回滚。
 			outcomeErr = ErrOAuthInvalidAuthCode
 			return nil
 		}
@@ -605,8 +619,8 @@ func (s *Service) ExchangeOAuthAuthCode(req OAuthCodeExchangeRequest) (OAuthToke
 	return resp, nil
 }
 
-// RotateOAuthRefreshToken atomically rotates a refresh token within its family.
-// Reusing a rotated or revoked refresh token commits family-wide revocation before returning ErrOAuthInvalidGrant.
+// RotateOAuthRefreshToken 在同一令牌族内原子轮换刷新令牌；
+// 重用已轮换或已吊销的刷新令牌会先提交整族吊销再返回 [ErrOAuthInvalidGrant]。
 func (s *Service) RotateOAuthRefreshToken(req OAuthRefreshRequest) (OAuthTokenResponse, error) {
 	refreshToken := strings.TrimSpace(req.RefreshToken)
 	if refreshToken == "" {
@@ -633,7 +647,7 @@ func (s *Service) RotateOAuthRefreshToken(req OAuthRefreshRequest) (OAuthTokenRe
 			if rErr := revokeOAuthFamilyTx(ctx, conn, familyID, nowUnix); rErr != nil {
 				return rErr
 			}
-			// Return nil so withImmediateTx commits the family revocation instead of rolling it back.
+			// 返回 nil，以便 withImmediateTx 提交令牌族吊销而非回滚。
 			outcomeErr = ErrOAuthInvalidGrant
 			return nil
 		}
@@ -668,8 +682,8 @@ func (s *Service) RotateOAuthRefreshToken(req OAuthRefreshRequest) (OAuthTokenRe
 	return resp, nil
 }
 
-// RevokeOAuthToken revokes an access token or the entire token family of a refresh token.
-// Unknown tokens are treated as no-ops per RFC 7009.
+// RevokeOAuthToken 吊销访问令牌或刷新令牌所属的整个令牌族；
+// 按 RFC 7009 约定，未知令牌视为空操作。
 func (s *Service) RevokeOAuthToken(plain, hint string) error {
 	token := strings.TrimSpace(plain)
 	if token == "" {
@@ -719,8 +733,7 @@ func (s *Service) RevokeOAuthToken(plain, hint string) error {
 	})
 }
 
-// VerifyOAuthAccessToken validates an OAuth access token, its audience binding,
-// and the backing user's current active status.
+// VerifyOAuthAccessToken 校验 OAuth 访问令牌、受众资源绑定以及所属用户的活跃状态。
 func (s *Service) VerifyOAuthAccessToken(plain, publicURL string) (*User, error) {
 	token := strings.TrimSpace(plain)
 	if token == "" {
@@ -754,7 +767,7 @@ func (s *Service) VerifyOAuthAccessToken(plain, publicURL string) (*User, error)
 	return &out, nil
 }
 
-// ListOAuthSessions returns active (unrevoked, unexpired) OAuth token families for userID.
+// ListOAuthSessions 返回 userID 当前活跃（未吊销且未过期）的 OAuth 令牌族列表。
 func (s *Service) ListOAuthSessions(userID string) ([]OAuthSessionInfo, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -804,7 +817,7 @@ ORDER BY MIN(created_at) ASC, family_id ASC`, userID, nowUnix, userID, nowUnix)
 	return out, nil
 }
 
-// RevokeOAuthSession revokes all access and refresh tokens in the given family belonging to userID.
+// RevokeOAuthSession 吊销 userID 名下指定令牌族的全部访问令牌与刷新令牌。
 func (s *Service) RevokeOAuthSession(userID, familyID string) error {
 	nowUnix := s.oauthNowTime().Unix()
 	return s.withImmediateTx(func(ctx context.Context, conn *sql.Conn) error {

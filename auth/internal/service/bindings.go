@@ -7,6 +7,7 @@ import (
 	"time"
 )
 
+// ChannelBinding 表示外部渠道账号与内部用户的绑定关系。
 type ChannelBinding struct {
 	Channel    string    `json:"channel"`
 	ExternalID string    `json:"external_id"`
@@ -14,10 +15,12 @@ type ChannelBinding struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// ChannelIssuer 返回指定渠道对应的票据签发方标识。
 func ChannelIssuer(channel string) string {
 	return "channel:" + strings.TrimSpace(channel)
 }
 
+// PutChannelBinding 创建或覆盖外部渠道账号与内部用户的绑定关系。
 func (s *Service) PutChannelBinding(channel, externalID, userID string) error {
 	channel, externalID, userID, err := normalizeBinding(channel, externalID, userID)
 	if err != nil {
@@ -37,6 +40,7 @@ func (s *Service) PutChannelBinding(channel, externalID, userID string) error {
 	return err
 }
 
+// GetChannelBinding 查询指定外部渠道账号的绑定记录。
 func (s *Service) GetChannelBinding(channel, externalID string) (*ChannelBinding, error) {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
@@ -50,6 +54,7 @@ func (s *Service) GetChannelBinding(channel, externalID string) (*ChannelBinding
 	return s.getChannelBindingLocked(channel, externalID)
 }
 
+// DeleteChannelBinding 删除指定外部渠道账号的绑定记录。
 func (s *Service) DeleteChannelBinding(channel, externalID string) error {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
@@ -74,6 +79,7 @@ func (s *Service) DeleteChannelBinding(channel, externalID string) error {
 	return nil
 }
 
+// IssueBoundPipelineToken 按渠道绑定为目标流水线签发请求人身份的签名票据。
 func (s *Service) IssueBoundPipelineToken(channel, externalID, pipeline string, inputs map[string]any) (string, error) {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
@@ -110,6 +116,7 @@ func (s *Service) IssueBoundPipelineToken(channel, externalID, pipeline string, 
 	return EncodeSignedContext(signed)
 }
 
+// getChannelBindingLocked 在持有锁时从数据库读取单条渠道绑定。
 func (s *Service) getChannelBindingLocked(channel, externalID string) (*ChannelBinding, error) {
 	var rec ChannelBinding
 	var created string
@@ -128,6 +135,7 @@ func (s *Service) getChannelBindingLocked(channel, externalID string) (*ChannelB
 	return &rec, nil
 }
 
+// normalizeBinding 规范化并校验渠道、外部 ID 与用户 ID。
 func normalizeBinding(channel, externalID, userID string) (string, string, string, error) {
 	channel, externalID, err := normalizeBindingKey(channel, externalID)
 	if err != nil {
@@ -140,6 +148,7 @@ func normalizeBinding(channel, externalID, userID string) (string, string, strin
 	return channel, externalID, userID, nil
 }
 
+// normalizeBindingKey 规范化并校验渠道名与外部账号 ID。
 func normalizeBindingKey(channel, externalID string) (string, string, error) {
 	channel, externalID = strings.TrimSpace(channel), strings.TrimSpace(externalID)
 	if channel == "" || externalID == "" {

@@ -11,6 +11,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// openStore 打开或初始化 SQLite 身份数据库，配置 WAL、外键并设置文件权限。
 func openStore(path string) (*sql.DB, error) {
 	if path != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -55,6 +56,7 @@ func openStore(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+// storeSchema 定义用户、角色与静态令牌表结构。
 const storeSchema = `
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY,
@@ -90,6 +92,7 @@ CREATE TABLE IF NOT EXISTS channel_bindings (
 );
 `
 
+// OAuth 客户端、授权码、访问令牌与刷新令牌表结构定义。
 const (
 	oauthClientsSchema = `CREATE TABLE IF NOT EXISTS oauth_clients (
 	client_id TEXT PRIMARY KEY,
@@ -144,6 +147,7 @@ CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_family_id ON oauth_refresh_t
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_expires_at ON oauth_refresh_tokens(expires_at);`
 )
 
+// loadState 从 SQLite 读取全部用户与静态令牌记录。
 func loadState(db *sql.DB) (diskState, error) {
 	users, err := loadUsers(db)
 	if err != nil {
@@ -156,6 +160,7 @@ func loadState(db *sql.DB) (diskState, error) {
 	return diskState{Users: users, Tokens: tokens}, nil
 }
 
+// loadUsers 从 SQLite 读取全部用户及其关联角色并按创建时间排序。
 func loadUsers(db *sql.DB) ([]User, error) {
 	rows, err := db.Query(`SELECT id, name, status, created_at, updated_at FROM users ORDER BY created_at, id`)
 	if err != nil {
@@ -219,6 +224,7 @@ func loadUsers(db *sql.DB) ([]User, error) {
 	return users, nil
 }
 
+// loadTokens 从 SQLite 读取全部静态令牌记录并按创建时间排序。
 func loadTokens(db *sql.DB) ([]storedToken, error) {
 	rows, err := db.Query(`SELECT id, user_id, hash, created_at, revoked FROM tokens ORDER BY created_at, id`)
 	if err != nil {
@@ -252,6 +258,7 @@ func loadTokens(db *sql.DB) ([]storedToken, error) {
 	return tokens, nil
 }
 
+// saveState 在单个事务内整表重写用户、角色与静态令牌状态。
 func saveState(db *sql.DB, path string, state diskState) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -293,6 +300,7 @@ func saveState(db *sql.DB, path string, state diskState) error {
 	return chmodStore(path)
 }
 
+// chmodStore 收紧 SQLite 主文件及其 WAL/SHM 附属文件的权限。
 func chmodStore(path string) error {
 	for _, name := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(name, storeFileMode); err != nil && !os.IsNotExist(err) {
@@ -302,10 +310,13 @@ func chmodStore(path string) error {
 	return nil
 }
 
+// storeTimeLayout 定义 SQLite 持久化使用的 UTC 时间格式。
 const storeTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
+// formatTime 将时间格式化为统一的 UTC 字符串。
 func formatTime(t time.Time) string { return t.UTC().Format(storeTimeLayout) }
 
+// parseTime 解析持久化时间字符串，兼容纳秒与秒级 RFC 3339 格式。
 func parseTime(value string) (time.Time, error) {
 	if ts, err := time.Parse(storeTimeLayout, value); err == nil {
 		return ts.UTC(), nil

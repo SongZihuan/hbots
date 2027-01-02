@@ -6,14 +6,15 @@ import (
 	"time"
 )
 
+// OAuth 2.1 默认有效期与内存容量限制常量。
 const (
-	// DefaultOAuthGrantTTL is the lifetime of in-memory one-time OAuth grant codes.
+	// DefaultOAuthGrantTTL 是内存中一次性 OAuth 授权码的有效期。
 	DefaultOAuthGrantTTL = 10 * time.Minute
-	// DefaultOAuthAuthCodeTTL is the lifetime of issued OAuth authorization codes.
+	// DefaultOAuthAuthCodeTTL 是已签发 OAuth 授权码的有效期。
 	DefaultOAuthAuthCodeTTL = 5 * time.Minute
-	// DefaultOAuthAccessTokenTTL is the lifetime of issued OAuth access tokens.
+	// DefaultOAuthAccessTokenTTL 是已签发 OAuth 访问令牌的有效期。
 	DefaultOAuthAccessTokenTTL = time.Hour
-	// DefaultOAuthRefreshTokenTTL is the lifetime of issued OAuth refresh tokens.
+	// DefaultOAuthRefreshTokenTTL 是已签发 OAuth 刷新令牌的有效期。
 	DefaultOAuthRefreshTokenTTL = 30 * 24 * time.Hour
 
 	maxRegisteredOAuthClients = 1024
@@ -21,6 +22,7 @@ const (
 	authCodeReplaySentinel    = "replay:revoked"
 )
 
+// OAuth 2.1 流程中的哨兵错误定义。
 var (
 	ErrOAuthClientNotFound        = errors.New("oauth client not found")
 	ErrOAuthInvalidRedirectURI    = errors.New("oauth invalid redirect uri")
@@ -36,7 +38,7 @@ var (
 	ErrOAuthInvalidGrantCode      = errors.New("一次性授权码无效或已过期")
 )
 
-// OAuthClient represents a dynamically registered or CIMD-resolved public OAuth client.
+// OAuthClient 表示动态注册或经 CIMD 解析得到的公共 OAuth 客户端。
 type OAuthClient struct {
 	ClientID                string   `json:"client_id"`
 	ClientName              string   `json:"client_name"`
@@ -47,7 +49,7 @@ type OAuthClient struct {
 	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
 }
 
-// OAuthGrant is the response returned when issuing a one-time OAuth grant code.
+// OAuthGrant 表示签发一次性 OAuth 授权码时的返回载荷。
 type OAuthGrant struct {
 	Code      string    `json:"code"`
 	UserID    string    `json:"user_id"`
@@ -55,7 +57,7 @@ type OAuthGrant struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// OAuthAuthCode stores metadata associated with a short-lived OAuth authorization code.
+// OAuthAuthCode 保存短期 OAuth 授权码关联的元数据。
 type OAuthAuthCode struct {
 	ClientID            string
 	UserID              string
@@ -67,7 +69,7 @@ type OAuthAuthCode struct {
 	ExpiresAt           time.Time
 }
 
-// OAuthCodeExchangeRequest contains validated parameters for exchanging an authorization code.
+// OAuthCodeExchangeRequest 包含使用授权码换取令牌所需的已校验参数。
 type OAuthCodeExchangeRequest struct {
 	Code              string
 	ClientID          string
@@ -77,7 +79,7 @@ type OAuthCodeExchangeRequest struct {
 	ExpectedResource  string
 }
 
-// OAuthRefreshRequest contains validated parameters for rotating a refresh token.
+// OAuthRefreshRequest 包含轮换刷新令牌所需的已校验参数。
 type OAuthRefreshRequest struct {
 	RefreshToken      string
 	ClientID          string
@@ -87,7 +89,7 @@ type OAuthRefreshRequest struct {
 	PublicURL         string
 }
 
-// OAuthTokenResponse is the RFC 6749 token payload returned after code exchange or refresh.
+// OAuthTokenResponse 是授权码换取或令牌刷新后返回的 RFC 6749 载荷。
 type OAuthTokenResponse struct {
 	AccessToken  string `json:"access_token"`
 	TokenType    string `json:"token_type"`
@@ -96,7 +98,7 @@ type OAuthTokenResponse struct {
 	Scope        string `json:"scope"`
 }
 
-// OAuthSessionInfo describes an active OAuth token family bound to a user.
+// OAuthSessionInfo 描述绑定到某个用户的活跃 OAuth 令牌族。
 type OAuthSessionInfo struct {
 	FamilyID  string    `json:"family_id"`
 	ClientID  string    `json:"client_id"`
@@ -107,6 +109,7 @@ type OAuthSessionInfo struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// oauthGrantEntry 保存内存中一次性授权码的摘要、过期时间与目标用户。
 type oauthGrantEntry struct {
 	hash      [sha256.Size]byte
 	expiresAt time.Time
