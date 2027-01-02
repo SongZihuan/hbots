@@ -7,7 +7,7 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - store.go：[ErrSourceNotFound] 哨兵错误
-//   - pipeline.go：[PipelineSource] 与 [PipelineSourceStore] 接口
-//   - run.go：[RunStore] 接口
+//   - store.go：脚本源不存在时的哨兵错误 [ErrSourceNotFound]
+//   - run.go：[RunStore] 运行记录持久化读写接口
+//   - pipeline.go：[PipelineSourceStore] 流水线脚本原文读取接口与源文件结构
 package store

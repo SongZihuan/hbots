@@ -8,5 +8,5 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - script.go：[Parser]、[StageResult] 与 [Engine] 接口
+//   - script.go：脚本解析与单阶段执行的 [Engine] 接口及阶段结果摘要
 package script

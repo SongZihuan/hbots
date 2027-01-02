@@ -9,8 +9,8 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - value.go：[RunNamespace]、[SysNamespace]、[Registry] 与 [NewRegistry]
-//   - sys.go：[SysValues]、[LookupSys]、[AttachSys]、[ActorIDFromState] 与 [SysFromState]
-//   - run_scoped.go：[RunScoped] 与 [NewRunScoped]
-//   - step_scope.go：[ScopedStepResolver] 与 [ScopeStepState]
+//   - value.go：保留命名空间常量与按命名空间取值注册表 [Registry]
+//   - sys.go：只读 sys 运行元数据构建、叠加视图与 actor 提取
+//   - run_scoped.go：[RunScoped] 单次运行私有 runner 作用域隔离与回退查询
+//   - step_scope.go：[ScopeStepState] 按绑定命名空间与密钥句柄裁剪步骤最小权限
 package value

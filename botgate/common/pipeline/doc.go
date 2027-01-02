@@ -9,8 +9,8 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - pipeline.go：[Pipeline]、[PipelineKind]、[ExecutionMode]、[StageKind]、[PipelineStage]、[Pipeline.EffectiveStages]、[Pipeline.LeadingGuardCount] 与 [Repository] 接口
-//   - run.go：[Run]、[RunStatus]、[ExecuteRequest]、[ExecuteResult] 与 [Gate] 接口
-//   - limits.go：[CallLimits]、[Unlimited]、[DefaultMaxDepth]、[DefaultMaxCalls] 与 [CallLimits.Normalize]
-//   - errors.go：[ErrUnauthorized]、[ErrForbidden]、[ErrNotFound]、[ErrInvalidState]、[ErrInvalidKind]、[ErrNotImplemented]、[ErrCallLimitExceeded] 与 [ErrGuardDenied]
+//   - pipeline.go：[Pipeline] 定义、类型与阶段校验及只读仓储接口
+//   - run.go：[Run] 运行记录、统一请求响应结构与 [Gate] 入站契约
+//   - limits.go：[CallLimits] 派生调用上限常量与默认值归一化
+//   - errors.go：内核与插件共享的标准哨兵错误定义
 package pipeline

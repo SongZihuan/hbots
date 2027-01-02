@@ -9,8 +9,8 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - runtime.go：[Deps]、[Factory]、[NewFactory]、[Factory.SetGate]、[Factory.NewSession]、[Factory.ForStage] 及日志/变量/步骤/子流水线执行实现
-//   - session.go：[Session] 实现及同步/异步共享的钩子委托、变量与密钥作用域管理
-//   - stage.go：[ForStage] 与 [stageRuntime] 门禁阶段只读同步收紧及 sys.stage 暴露
-//   - registry.go：[Registry]、[NewRegistry] 及步骤执行器注册与能力过滤查询
+//   - runtime.go：[Factory] 定义与日志、变量、步骤及子流水线的执行实现
+//   - session.go：[Session] 会话实现，管理运行作用域变量密钥、预算派生与钩子委托
+//   - stage.go：[ForStage] 阶段包装器，门禁阶段强制收紧为只读同步并注入阶段名
+//   - registry.go：[Registry] 步骤执行器注册与按流水线能力过滤查询
 package runtime

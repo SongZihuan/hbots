@@ -9,6 +9,6 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - runtime.go：[Runtime]、[StageAware]、[StepCall]、[StepResult]、[SubPipelineCall]、[Hooks]、[SessionOptions]、[Session] 与 [Factory] 接口
-//   - registry.go：[StepRegistry] 接口
+//   - runtime.go：[Runtime] 与 [Factory] 接口、跨边界调用载荷及钩子契约
+//   - registry.go：[StepRegistry] 按流水线能力查询步骤执行器的只读接口
 package runtime
