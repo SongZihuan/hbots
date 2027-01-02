@@ -9,6 +9,7 @@ import (
 	"github.com/kardianos/service"
 )
 
+// svcProgram 实现 kardianos/service 的服务生命周期接口。
 type svcProgram struct {
 	home, config string
 	parent       context.Context
@@ -19,6 +20,7 @@ type svcProgram struct {
 	stopping     bool
 }
 
+// Start 在后台 goroutine 中启动服务端主循环。
 func (p *svcProgram) Start(service.Service) error {
 	parent := p.parent
 	if parent == nil {
@@ -41,6 +43,7 @@ func (p *svcProgram) Start(service.Service) error {
 	return nil
 }
 
+// Stop 触发服务端优雅取消并等待退出完成（最长 20 秒）。
 func (p *svcProgram) Stop(service.Service) error {
 	p.mu.Lock()
 	p.stopping = true
@@ -54,6 +57,7 @@ func (p *svcProgram) Stop(service.Service) error {
 	return <-p.done
 }
 
+// newService 构造用户级 hbots-server 系统服务封装对象。
 func newService(home, configPath string, parent context.Context) (service.Service, error) {
 	exe, err := executablePath()
 	if err != nil {

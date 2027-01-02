@@ -20,17 +20,18 @@ import (
 )
 
 const (
-	// DefaultEnvPrefix is the default environment variable prefix.
-	// Use double underscore "__" for nesting (e.g. BOTGATE_HTTP__ADDR=:9090)
-	// so single "_" stays part of snake_case field names.
+	// DefaultEnvPrefix 是默认环境变量前缀；使用双下划线 "__" 表示嵌套层级（如 BOTGATE_HTTP__ADDR=:9090），
+	// 以便单个下划线保留在 snake_case 字段名中。
 	DefaultEnvPrefix = "BOTGATE_"
 )
 
+// extraProvider 封装附加的自定义 koanf 配置源及其解析器。
 type extraProvider struct {
 	provider koanf.Provider
 	parser   koanf.Parser
 }
 
+// loadOptions 聚合 [Load] 的全部配置加载选项。
 type loadOptions struct {
 	filePath       string
 	fileOptional   bool
@@ -41,11 +42,11 @@ type loadOptions struct {
 	setOverrides   []string
 }
 
-// Option configures Load behavior.
+// Option 配置 [Load] 的行为。
 type Option func(*loadOptions)
 
-// WithFile configures Layer 2 (config file: .yaml/.yml, .toml, or .json).
-// If path is empty, no file is loaded. If non-empty and missing, Load returns an error.
+// WithFile 配置第 2 层配置文件（.yaml/.yml、.toml 或 .json）；
+// path 为空时不加载文件，非空但文件缺失时返回错误。
 func WithFile(path string) Option {
 	return func(o *loadOptions) {
 		o.filePath = path
@@ -53,7 +54,7 @@ func WithFile(path string) Option {
 	}
 }
 
-// WithOptionalFile configures Layer 2, ignoring os.ErrNotExist if the file is absent.
+// WithOptionalFile 配置第 2 层配置文件，并在文件不存在时忽略 os.ErrNotExist。
 func WithOptionalFile(path string) Option {
 	return func(o *loadOptions) {
 		o.filePath = path
@@ -61,8 +62,7 @@ func WithOptionalFile(path string) Option {
 	}
 }
 
-// WithProvider registers an additional koanf Provider loaded between the config file
-// and environment variables (e.g. an enterprise remote config center).
+// WithProvider 注册位于配置文件与环境变量之间的额外 koanf 配置源（如远端配置中心）。
 func WithProvider(p koanf.Provider, parser koanf.Parser) Option {
 	return func(o *loadOptions) {
 		if p != nil {
@@ -71,8 +71,7 @@ func WithProvider(p koanf.Provider, parser koanf.Parser) Option {
 	}
 }
 
-// WithEnvPrefix sets the Layer 3 environment variable prefix (defaults to "BOTGATE_").
-// Pass "" to disable environment variable loading.
+// WithEnvPrefix 设置第 3 层环境变量前缀（默认 "BOTGATE_"）；传空串则禁用环境变量加载。
 func WithEnvPrefix(prefix string) Option {
 	return func(o *loadOptions) {
 		if prefix == "" {
@@ -84,9 +83,7 @@ func WithEnvPrefix(prefix string) Option {
 	}
 }
 
-// WithFlagSet binds Layer 4a CLI flags directly via koanf's posflag provider.
-// Flag names follow koanf dotted paths (e.g. "http.addr", "engine.db_path").
-// Only flags explicitly changed on the command line override lower layers.
+// WithFlagSet 通过 koanf 的 posflag 提供者绑定第 4a 层 CLI 标志；仅显式修改过的标志会覆盖下层配置。
 func WithFlagSet(fs *pflag.FlagSet) Option {
 	return func(o *loadOptions) {
 		if fs != nil {
@@ -95,19 +92,18 @@ func WithFlagSet(fs *pflag.FlagSet) Option {
 	}
 }
 
-// WithSetOverrides applies Layer 4b explicit `--set key=value` overrides at highest priority.
+// WithSetOverrides 应用最高优先级的第 4b 层 `--set key=value` 显式覆写。
 func WithSetOverrides(overrides []string) Option {
 	return func(o *loadOptions) {
 		o.setOverrides = append(o.setOverrides, overrides...)
 	}
 }
 
-// Load merges four configuration layers onto defaults and decodes into a typed struct T:
-//
-//	1. Program defaults (defaults struct)
-//	2. Config file (YAML / TOML / JSON) + optional extra providers
-//	3. Environment variables (BOTGATE_* with "__" nesting)
-//	4. CLI flags (explicitly changed flags via posflag) + `--set key=value` overrides
+// Load 按四层优先级合并配置并解码到结构体 T：
+//  1. 程序默认值（defaults）
+//  2. 配置文件（YAML / TOML / JSON）与可选附加配置源
+//  3. 环境变量（BOTGATE_*，使用 "__" 表示嵌套）
+//  4. CLI 标志（经 posflag 仅取显式修改项）与 `--set key=value` 覆写
 func Load[T any](defaults T, opts ...Option) (T, error) {
 	out := defaults
 	cfg := loadOptions{
@@ -121,7 +117,7 @@ func Load[T any](defaults T, opts ...Option) (T, error) {
 
 	k := koanf.New(".")
 
-	// Layer 2: Config file
+	// 第 2 层：配置文件
 	if cfg.filePath != "" {
 		if _, err := os.Stat(cfg.filePath); err != nil {
 			if !cfg.fileOptional || !errors.Is(err, os.ErrNotExist) {
@@ -138,14 +134,14 @@ func Load[T any](defaults T, opts ...Option) (T, error) {
 		}
 	}
 
-	// Layer 2.5: Extra custom providers (e.g. enterprise config centers)
+	// 第 2.5 层：附加自定义配置源（如企业配置中心）
 	for _, ep := range cfg.extraProviders {
 		if err := k.Load(ep.provider, ep.parser); err != nil {
 			return out, fmt.Errorf("load custom config provider: %w", err)
 		}
 	}
 
-	// Layer 3: Environment variables
+	// 第 3 层：环境变量
 	if !cfg.envDisabled {
 		prefix := cfg.envPrefix
 		envProv := env.Provider(".", env.Opt{
@@ -164,7 +160,7 @@ func Load[T any](defaults T, opts ...Option) (T, error) {
 		}
 	}
 
-	// Layer 4a: CLI flags (only explicitly changed flags, mapped natively by posflag)
+	// 第 4a 层：CLI 标志（仅取显式修改过的标志）
 	for _, fs := range cfg.flagSets {
 		prov := posflag.ProviderWithFlag(fs, ".", k, func(f *pflag.Flag) (string, any) {
 			if !f.Changed {
@@ -177,7 +173,7 @@ func Load[T any](defaults T, opts ...Option) (T, error) {
 		}
 	}
 
-	// Layer 4b: Explicit `--set key=value` overrides
+	// 第 4b 层：显式 `--set key=value` 覆写
 	if len(cfg.setOverrides) > 0 {
 		setMap := make(map[string]any, len(cfg.setOverrides))
 		for _, item := range cfg.setOverrides {
@@ -201,8 +197,7 @@ func Load[T any](defaults T, opts ...Option) (T, error) {
 	return out, nil
 }
 
-// Decode decodes an arbitrary map/payload (such as a plugin's opaque config block)
-// onto defaults using the same struct tags and duration/slice decode hooks as Load.
+// Decode 使用与 [Load] 相同的标签与解码钩子，将任意载荷解码到 defaults 副本中。
 func Decode[T any](raw any, defaults T) (T, error) {
 	out := defaults
 	if err := DecodeInto(raw, &out); err != nil {
@@ -211,8 +206,7 @@ func Decode[T any](raw any, defaults T) (T, error) {
 	return out, nil
 }
 
-// DecodeInto decodes raw into target (a pointer to a struct pre-populated with defaults)
-// using the same struct tags and duration/slice decode hooks as Load.
+// DecodeInto 使用与 [Load] 相同的标签与解码钩子，将 raw 解码到目标结构体指针 target。
 func DecodeInto(raw any, target any) error {
 	if raw == nil {
 		return nil
@@ -224,6 +218,7 @@ func DecodeInto(raw any, target any) error {
 	return dec.Decode(raw)
 }
 
+// newDecoderConfig 构造支持 time.Duration 与逗号分隔切片的 mapstructure 解码配置。
 func newDecoderConfig(target any) *mapstructure.DecoderConfig {
 	return &mapstructure.DecoderConfig{
 		TagName:          "koanf",
@@ -236,6 +231,7 @@ func newDecoderConfig(target any) *mapstructure.DecoderConfig {
 	}
 }
 
+// parserForPath 根据配置文件扩展名选择对应的 koanf 解析器。
 func parserForPath(path string) (koanf.Parser, error) {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".yaml", ".yml":

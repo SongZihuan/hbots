@@ -44,14 +44,17 @@ type App struct {
 	hookCloseErr  error
 }
 
+// cronJobRunner 与 hookRunner 为便于单元测试替换的定时任务与回调派发钩子。
 var cronJobRunner = func(a *App, ctx context.Context, job cron.JobSpec) error {
 	return a.runJob(ctx, job)
 }
 
+// hookRunner 调用指定实例的入站回调执行入口。
 var hookRunner = func(a *App, ctx context.Context, pipeline string, inputs map[string]any) error {
 	return a.runHook(ctx, pipeline, inputs)
 }
 
+// closeOpenedStores 按打开顺序的逆序关闭已打开的存储，测试可替换以观察关闭顺序。
 var closeOpenedStores = closeOpened
 
 // New 打开 7 个业务子系统并将各自插件挂载到 BotGate 内核实例上。
@@ -183,6 +186,7 @@ func (a *App) closeHook() error {
 	return a.hookCloseErr
 }
 
+// closeStores 关闭当前实例持有的 hook 与全部其他子系统存储。
 func (a *App) closeStores() error {
 	var err error
 	if a.hook != nil {
@@ -194,6 +198,7 @@ func (a *App) closeStores() error {
 	return errors.Join(err, closeOpenedStores(a.cron, a.ticket, a.notify, a.secrets, a.auth))
 }
 
+// closeOpened 依次关闭非空的 cron、ticket、notify、secret 与 auth 服务。
 func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {
 	var errs []error
 	if cronSvc != nil {
@@ -300,6 +305,7 @@ func (a *App) ReplayHooks() {
 	}
 }
 
+// lockGet 在实例写锁保护下读取子系统句柄；实例为空或已停止时返回零值。
 func lockGet[T any](a *App, get func() T) T {
 	var zero T
 	if a == nil {
@@ -313,6 +319,7 @@ func lockGet[T any](a *App, get func() T) T {
 	return get()
 }
 
+// runHook 以不附加用户身份的方式触发入站回调流水线。
 func (a *App) runHook(ctx context.Context, pipeline string, inputs map[string]any) error {
 	gateAPI := a.Gate()
 	if gateAPI == nil {
@@ -326,6 +333,7 @@ func (a *App) runHook(ctx context.Context, pipeline string, inputs map[string]an
 	return err
 }
 
+// runJob 附加进程内 cron 触发令牌并执行定时任务流水线。
 func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 	name, _ := job.Payload["pipeline"].(string)
 	if strings.TrimSpace(name) == "" {
@@ -355,11 +363,13 @@ func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 	return err
 }
 
+// namespacedSecrets 将单命名空间密钥解析器包装为带命名空间校验的 [contract.ValueResolver]。
 type namespacedSecrets struct {
 	ns    string
 	inner secret.Resolver
 }
 
+// Get 校验命名空间匹配后委托给底层密钥解析器。
 func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (string, error) {
 	if namespace != "" && namespace != s.ns {
 		return "", fmt.Errorf("secret namespace %q is not available", namespace)
@@ -367,6 +377,7 @@ func (s namespacedSecrets) Get(ctx context.Context, namespace, key string) (stri
 	return s.inner.Get(ctx, key)
 }
 
+// roleMembers 查询并返回拥有指定角色的全部活跃用户 ID。
 func roleMembers(authSvc *auth.Service, role string) ([]string, error) {
 	if authSvc == nil {
 		return nil, fmt.Errorf("auth service unavailable")
@@ -390,6 +401,7 @@ func roleMembers(authSvc *auth.Service, role string) ([]string, error) {
 	return ids, nil
 }
 
+// notifyHooks 将装配层静态 Webhook 配置转换为 notify 子系统配置切片。
 func notifyHooks(in []config.NotifyWebhook) []notify.WebhookConfig {
 	out := make([]notify.WebhookConfig, len(in))
 	for i, h := range in {
@@ -398,6 +410,7 @@ func notifyHooks(in []config.NotifyWebhook) []notify.WebhookConfig {
 	return out
 }
 
+// cronJobs 将装配层静态定时任务配置转换为 cron 子系统任务规格切片。
 func cronJobs(in []config.CronJob) []cron.JobSpec {
 	out := make([]cron.JobSpec, len(in))
 	for i, job := range in {
@@ -406,4 +419,5 @@ func cronJobs(in []config.CronJob) []cron.JobSpec {
 	return out
 }
 
+// 编译期断言 namespacedSecrets 满足 contract.ValueResolver 接口。
 var _ contract.ValueResolver = namespacedSecrets{}

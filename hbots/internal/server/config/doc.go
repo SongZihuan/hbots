@@ -13,9 +13,7 @@
 //   - [Load]、[Decode]、[DecodeInto]：通用多层配置合并与解码。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - config.go：服务端配置结构体、路径解析、密钥注入与合法性校验；
-//   - loader.go：基于 koanf 的通用四层配置加载与解码器；
-//   - config_test.go：外部测试，覆盖 public_url 规范化与 hook 配置校验；
-//   - loader_test.go：多层优先级与插件配置块解码测试。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - config.go：服务端配置结构体、路径解析、密钥注入与合法性校验
+//   - loader.go：基于 koanf 的通用四层配置加载与解码器
 package config

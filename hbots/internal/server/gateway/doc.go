@@ -12,8 +12,7 @@
 //   - [ServiceNotReadyMessage]：未就绪错误文案常量。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - gateway.go：[Options]、[NewHandler]、[RequireReady] 与各执行面路由装配；
-//   - httpapi.go：/v1/command 与 /v1/query 的请求认证、签名上下文交换与错误映射；
-//   - httpapi_test.go：外部测试，覆盖就绪门禁、Bearer 解析、签名边界、大整数精度与路由隔离。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - gateway.go：[Options]、[NewHandler]、[RequireReady] 与各执行面路由装配
+//   - httpapi.go：/v1/command 与 /v1/query 的请求认证、签名上下文交换与错误映射
 package gateway

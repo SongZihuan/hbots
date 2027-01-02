@@ -50,14 +50,17 @@ type InitResult struct {
 	RequiredSecrets []string
 }
 
+// defaultHaltPollInterval 是 [Halt] 探测服务端是否已停止的默认轮询间隔。
 const defaultHaltPollInterval = 20 * time.Millisecond
 
+// executablePath 返回当前可执行文件路径；haltPollInterval 与 haltWait 控制 [Halt] 轮询，测试可替换。
 var (
 	executablePath   = os.Executable
 	haltPollInterval = defaultHaltPollInterval
 	haltWait         = waitWithContext
 )
 
+// waitWithContext 等待 d 或 ctx 结束，ctx 先结束时返回 ctx.Err()。
 func waitWithContext(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -96,6 +99,7 @@ func DialAddr(addr string) string {
 	return net.JoinHostPort(host, port)
 }
 
+// ipcClient 构造访问指定服务端数据目录下 control.sock 的本机客户端。
 func ipcClient(home string) *localipc.Client { return localipc.NewClient(SocketPath(home), 0) }
 
 // InitWithOptions 初始化服务端数据目录，并可选释放内置官方流水线模板。

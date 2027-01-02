@@ -7,15 +7,18 @@ import (
 	"time"
 )
 
+// 文件锁获取超时与重试轮询间隔常量。
 const (
 	defaultLockTimeout = 30 * time.Second
 	lockRetryInterval  = 25 * time.Millisecond
 )
 
+// fileLock 封装跨平台排他文件锁句柄。
 type fileLock struct {
 	f *os.File
 }
 
+// Unlock 释放文件锁并关闭底层文件句柄。
 func (l *fileLock) Unlock() error {
 	if l == nil || l.f == nil {
 		return nil
@@ -29,6 +32,7 @@ func (l *fileLock) Unlock() error {
 	return cerr
 }
 
+// acquireFileLock 在超时时间与 ctx 控制下循环尝试获取非阻塞排他文件锁。
 func acquireFileLock(ctx context.Context, lockPath string, timeout time.Duration) (*fileLock, error) {
 	if ctx == nil {
 		ctx = context.Background()

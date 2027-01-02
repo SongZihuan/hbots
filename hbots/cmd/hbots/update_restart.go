@@ -16,6 +16,7 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
+// 供自更新后进程探测与重启测试覆写的包级接缝变量与哨兵错误。
 var (
 	errRestartSkipped        = errors.New("restart skipped")
 	updateReadProcessArgs    = readProcessArgs
@@ -29,6 +30,7 @@ var (
 	updateDaemonProbe        = clientapp.ProbeDaemon
 )
 
+// handleUpdatedProcesses 探测运行中的旧进程并按 --restart 决定重启或输出指引。
 func handleUpdatedProcesses(ctx context.Context, out io.Writer, restart bool) error {
 	home, sock, state, pathErr := resolveUpdateProbePaths()
 	if pathErr != nil {
@@ -90,6 +92,7 @@ func handleUpdatedProcesses(ctx context.Context, out io.Writer, restart bool) er
 	return nil
 }
 
+// applyRestart 统一格式化单个后台进程的重启成功、跳过或失败结果。
 func applyRestart(out io.Writer, name string, err error) error {
 	if err == nil {
 		_, printErr := fmt.Fprintf(out, "已重启 %s\n", name)
@@ -102,6 +105,7 @@ func applyRestart(out io.Writer, name string, err error) error {
 	return fmt.Errorf("重启 %s 失败：%w", name, err)
 }
 
+// resolveUpdateProbePaths 解析探测 server 与 daemon 所需的默认或覆写路径。
 func resolveUpdateProbePaths() (home, sock, state string, err error) {
 	home, err = app.ResolveHome(updateServerHome)
 	if err != nil {
@@ -114,6 +118,7 @@ func resolveUpdateProbePaths() (home, sock, state string, err error) {
 	return home, sock, state, nil
 }
 
+// probeLocalServer 探测本机 hbots server 是否处于运行或启动态。
 func probeLocalServer() (bool, error) {
 	home, _, _, err := resolveUpdateProbePaths()
 	if err != nil {
@@ -126,6 +131,7 @@ func probeLocalServer() (bool, error) {
 	return st.State == "running" || st.State == "starting", nil
 }
 
+// probeLocalDaemon 探测本机 hbots client daemon 是否处于运行态。
 func probeLocalDaemon() (bool, error) {
 	_, sock, state, err := resolveUpdateProbePaths()
 	if err != nil {
@@ -138,6 +144,7 @@ func probeLocalDaemon() (bool, error) {
 	return st.State == "running", nil
 }
 
+// serverRestartHint 返回与当前托管模式匹配的 server 重启建议命令。
 func serverRestartHint() string {
 	home, _, _, err := resolveUpdateProbePaths()
 	if err == nil {
@@ -151,6 +158,7 @@ func serverRestartHint() string {
 	return "停止当前 hbots server 进程后重新执行：hbots server start"
 }
 
+// daemonRestartHint 返回与当前托管模式匹配的 daemon 重启建议命令。
 func daemonRestartHint() string {
 	if owned, err := updateDaemonSupervisor(0); err == nil && owned {
 		switch runtime.GOOS {
@@ -168,6 +176,7 @@ func daemonRestartHint() string {
 	return cmd
 }
 
+// restartLocalServer 在确认由用户级系统服务监管时重启 hbots server，否则跳过并提示。
 func restartLocalServer(ctx context.Context) error {
 	home, _, _, err := resolveUpdateProbePaths()
 	if err != nil {
@@ -199,6 +208,7 @@ func restartLocalServer(ctx context.Context) error {
 	return fmt.Errorf("%w: 当前 hbots server 非用户级系统服务托管，请停止原进程后重新执行 hbots server start", errRestartSkipped)
 }
 
+// restartLocalDaemon 在确认无凭据泄漏与托管冲突的前提下重启运行中的通知守护进程。
 func restartLocalDaemon(ctx context.Context) error {
 	_, sock, state, err := resolveUpdateProbePaths()
 	if err != nil {
@@ -272,15 +282,18 @@ func restartLocalDaemon(ctx context.Context) error {
 	return err
 }
 
+// localServerServiceState 查询用户级 hbots server 系统服务状态。
 func localServerServiceState(home string) (string, error) {
 	return app.ControlService(home, "", "status")
 }
 
+// serviceQueryMeansUnmanaged 判定服务状态查询错误是否表示未安装系统服务。
 func serviceQueryMeansUnmanaged(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "not installed") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not found") || strings.Contains(msg, "could not find")
 }
 
+// serverProcessMatchesService 核对探测到的 server 进程 PID 是否与系统服务主 PID 一致。
 func serverProcessMatchesService(st app.Status) (bool, error) {
 	pid, err := localServerServicePID()
 	if err != nil {
@@ -289,6 +302,7 @@ func serverProcessMatchesService(st app.Status) (bool, error) {
 	return pid > 0 && st.PID == pid, nil
 }
 
+// localDaemonSupervisor 检查指定 PID 是否由 launchd 或 systemd --user 监管。
 func localDaemonSupervisor(pid int) (bool, error) {
 	switch runtime.GOOS {
 	case "linux":
@@ -330,6 +344,7 @@ func localDaemonSupervisor(pid int) (bool, error) {
 	}
 }
 
+// restartSupervisedDaemon 通过平台服务管理器重启受监管的通知守护进程。
 func restartSupervisedDaemon(ctx context.Context) error {
 	switch runtime.GOOS {
 	case "linux":
@@ -341,6 +356,7 @@ func restartSupervisedDaemon(ctx context.Context) error {
 	}
 }
 
+// localServerServicePID 读取平台服务管理器报告的 hbots-server 主进程 PID。
 func localServerServicePID() (int, error) {
 	switch runtime.GOOS {
 	case "linux":
@@ -382,6 +398,7 @@ func localServerServicePID() (int, error) {
 	}
 }
 
+// envValueFold 忽略键名大小写从环境变量映射中取值。
 func envValueFold(env map[string]string, key string) string {
 	if v, ok := env[key]; ok {
 		return v
@@ -394,10 +411,12 @@ func envValueFold(env map[string]string, key string) string {
 	return ""
 }
 
+// launchdOutputHasPID 报告 launchctl 输出中的主 PID 是否等于指定 pid。
 func launchdOutputHasPID(out string, pid int) bool {
 	return parseLaunchdPID(out) == pid && pid > 0
 }
 
+// parseLaunchdPID 从 launchctl print 输出文本中提取主进程 PID。
 func parseLaunchdPID(out string) int {
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
@@ -411,6 +430,7 @@ func parseLaunchdPID(out string) int {
 	return 0
 }
 
+// processFlag 从进程命令行参数切片中提取指定标志的参数值。
 func processFlag(args []string, name string) string {
 	for i := 0; i < len(args); i++ {
 		if args[i] == name && i+1 < len(args) {
@@ -423,6 +443,7 @@ func processFlag(args []string, name string) string {
 	return ""
 }
 
+// hasProcessFlag 报告进程命令行参数切片中是否包含指定标志。
 func hasProcessFlag(args []string, name string) bool {
 	for _, arg := range args {
 		if arg == name || strings.HasPrefix(arg, name+"=") {

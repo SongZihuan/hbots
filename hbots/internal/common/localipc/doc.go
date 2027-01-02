@@ -11,7 +11,6 @@
 //   - [NewClient]：创建通过 Unix 域套接字访问控制面的 [*Client]。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - localipc.go：单实例控制面服务端 [Server]、客户端 [Client] 与状态响应定义；
-//   - localipc_test.go：外部测试，覆盖单实例锁、陈旧套接字清理、权限与取消语义。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - localipc.go：单实例控制面服务端 [Server]、客户端 [Client] 与状态响应定义
 package localipc

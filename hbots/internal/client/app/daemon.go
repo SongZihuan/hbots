@@ -237,6 +237,7 @@ func ClassifyDaemonError(err error) error {
 	}
 }
 
+// absIfSet 在路径非空时将其归一化为绝对路径。
 func absIfSet(path string) string {
 	p := strings.TrimSpace(path)
 	if p == "" {

@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// newVersionCmd 构造 `hbots version` 子命令。
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",

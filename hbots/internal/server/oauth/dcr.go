@@ -11,15 +11,16 @@ import (
 )
 
 const (
-	// RegistrationPath is the RFC 7591 dynamic client registration endpoint path.
-	RegistrationPath         = "/oauth/register"
+	// RegistrationPath 是 RFC 7591 动态客户端注册端点路径。
+	RegistrationPath = "/oauth/register"
+	// maxRegistrationBodyBytes 限制动态客户端注册请求体大小上限。
 	maxRegistrationBodyBytes = 64 << 10
 )
 
-// Client is an alias for auth.OAuthClient.
+// Client 是 [auth.OAuthClient] 的别名。
 type Client = auth.OAuthClient
 
-// RegisterRegistrationRoute mounts POST /oauth/register on mux.
+// RegisterRegistrationRoute 在 mux 上挂载 POST /oauth/register 路由。
 func RegisterRegistrationRoute(mux *http.ServeMux, authSvc *auth.Service) {
 	mux.HandleFunc(RegistrationPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -58,6 +59,7 @@ func RegisterRegistrationRoute(mux *http.ServeMux, authSvc *auth.Service) {
 	})
 }
 
+// writeOAuthErr 按 RFC 6749 格式写出 OAuth 错误 JSON 响应。
 func writeOAuthErr(w http.ResponseWriter, status int, code, desc string) {
 	writeJSONStatus(w, status, map[string]string{"error": code, "error_description": desc})
 }

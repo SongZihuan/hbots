@@ -1,5 +1,3 @@
-// Package oauth provides request origin derivation, OAuth 2.1 metadata endpoints,
-// and WWW-Authenticate challenge formatting for the /mcp endpoint.
 package oauth
 
 import (
@@ -9,9 +7,8 @@ import (
 	"strings"
 )
 
-// RequestOrigin derives the external origin (scheme://host[:port]) for r.
-// A non-empty publicURL takes precedence. Forwarded headers are trusted only
-// when r.RemoteAddr resolves to a loopback IP.
+// RequestOrigin 推导请求 r 的外部来源（scheme://host[:port]）；
+// 非空 publicURL 优先，仅当 r.RemoteAddr 为回环地址时才信任转发头。
 func RequestOrigin(r *http.Request, publicURL string) string {
 	if p := strings.TrimRight(strings.TrimSpace(publicURL), "/"); p != "" {
 		return p
@@ -52,7 +49,7 @@ func RequestOrigin(r *http.Request, publicURL string) string {
 	return proto + "://" + host
 }
 
-// WWWAuthenticate formats a Bearer WWW-Authenticate challenge header for /mcp.
+// WWWAuthenticate 格式化用于 /mcp 端点的 Bearer WWW-Authenticate 质询响应头。
 func WWWAuthenticate(origin, errCode string) string {
 	hdr := fmt.Sprintf(`Bearer realm="mcp", resource_metadata="%s%s", scope="mcp"`, origin, MCPProtectedResourcePath)
 	if errCode != "" {
@@ -61,6 +58,7 @@ func WWWAuthenticate(origin, errCode string) string {
 	return hdr
 }
 
+// isLoopbackRemote 报告 remoteAddr 是否解析为回环 IP 地址。
 func isLoopbackRemote(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
 	if err != nil {
@@ -70,6 +68,7 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isValidForwardedHost 校验 X-Forwarded-Host 不含控制字符或路径/userinfo 分隔符。
 func isValidForwardedHost(h string) bool {
 	if h == "" {
 		return false

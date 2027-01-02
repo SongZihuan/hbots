@@ -80,6 +80,7 @@ type APIError struct {
 	Body       []byte
 }
 
+// Error 返回包含 HTTP 状态码的错误描述。
 func (e *APIError) Error() string {
 	return fmt.Sprintf("server returned HTTP %d", e.StatusCode)
 }
@@ -133,6 +134,7 @@ func (c *Client) Healthz(ctx context.Context) (*Response, error) {
 	return c.doJSON(ctx, http.MethodGet, "/healthz", false, nil)
 }
 
+// doJSON 发送 JSON 请求并按需附加 Bearer 令牌头，将 >=400 响应包装为 [*APIError]。
 func (c *Client) doJSON(ctx context.Context, method, path string, withAuth bool, payload any) (*Response, error) {
 	var bodyReader io.Reader
 	if payload != nil {

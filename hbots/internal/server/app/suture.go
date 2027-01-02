@@ -330,6 +330,7 @@ func stripCancelErr(err error, cancelErrs ...error) error {
 	return err
 }
 
+// buildHTTPServices 根据监听端口配置构造 gateway、ops 与可选 hook HTTP 服务项。
 func buildHTTPServices(
 	a *App,
 	cfg config.Config,
@@ -422,14 +423,17 @@ func buildHTTPServices(
 	return svcs
 }
 
+// ingressCoordinatorService 托管接入层子监督树并在退出时先排空 hook worker。
 type ingressCoordinatorService struct {
 	sup       *suture.Supervisor
 	closeHook func() error
 	onDrained func()
 }
 
+// String 返回服务在 suture 托管树中的标识名。
 func (s *ingressCoordinatorService) String() string { return "hbots.ingress" }
 
+// Serve 运行接入层托管树，在退出前执行 closeHook 并通知内核接入层已排空。
 func (s *ingressCoordinatorService) Serve(ctx context.Context) error {
 	defer func() {
 		_ = s.closeHook()
@@ -445,6 +449,7 @@ func (s *ingressCoordinatorService) Serve(ctx context.Context) error {
 	return suture.ErrDoNotRestart
 }
 
+// httpServerService 将单个 net/http.Server 适配为 suture.Service。
 type httpServerService struct {
 	name            string
 	addr            string
@@ -452,8 +457,10 @@ type httpServerService struct {
 	server          *http.Server
 }
 
+// String 返回 HTTP 监听服务名。
 func (s *httpServerService) String() string { return s.name }
 
+// Serve 监听 TCP 端口并在上下文取消时执行带超时的优雅关闭。
 func (s *httpServerService) Serve(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
@@ -488,6 +495,7 @@ func (s *httpServerService) Serve(ctx context.Context) error {
 	}
 }
 
+// kernelService 将 BotGate 内核生命周期适配为 suture.Service，确保先停接入层再停内核。
 type kernelService struct {
 	app            *App
 	kernel         *botgate.Instance
@@ -495,8 +503,10 @@ type kernelService struct {
 	recordErr      func(error)
 }
 
+// String 返回内核服务标识名。
 func (s *kernelService) String() string { return "hbots.kernel" }
 
+// Serve 运行内核并在就绪后触发 hook 重放，关闭前等待接入层与 hook 排空。
 func (s *kernelService) Serve(ctx context.Context) error {
 	kernelCtx, kernelCancel := context.WithCancel(context.Background())
 	defer kernelCancel()

@@ -69,6 +69,7 @@ func TryRunBareTUI(ctx context.Context, runFunc WorkbenchRunner) (launched bool,
 	return true, launchPreparedWorkbench(ctx, "", serverURL, "", token, false, sock, state, daemon.DefaultPipeline, "", daemon.DefaultInterval, DefaultTimeout, runFunc)
 }
 
+// resolveBareRuntime 解析裸命令快捷入口所需的服务端地址与用户令牌。
 func resolveBareRuntime() (cfgPath, cleanURL, token string, err error) {
 	serverURL, token, err := ResolveRuntime(RuntimeOptions{RequireToken: false})
 	if err != nil {
@@ -77,6 +78,7 @@ func resolveBareRuntime() (cfgPath, cleanURL, token string, err error) {
 	return "", strings.TrimSpace(serverURL), strings.TrimSpace(token), nil
 }
 
+// launchPreparedWorkbench 装配审批工作台依赖并启动 TUI 主循环。
 func launchPreparedWorkbench(
 	ctx context.Context,
 	cfgPath, serverURL, spawnURL, token string,

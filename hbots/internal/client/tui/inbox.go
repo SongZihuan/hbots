@@ -1,4 +1,3 @@
-// Package tui is the human approval workbench. Demo TUI remains in cmd/hbots/tui.
 package tui
 
 import (
@@ -11,12 +10,14 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 )
 
+// 审批工作台视图交互模式常量。
 const (
 	modeBrowse = iota
 	modeConfirmApprove
 	modeRejectReason
 )
 
+// API 定义轻量级 PR 审批收件箱 TUI 所需的后端操作接口。
 type API interface {
 	PullInbox(context.Context) (approval.Inbox, error)
 	GetFlow(context.Context, string) (approval.Flow, error)
@@ -24,6 +25,7 @@ type API interface {
 	Reject(context.Context, string, string) (approval.Flow, error)
 }
 
+// inboxModel 是轻量级 PR 审批收件箱的 Bubble Tea 状态机。
 type inboxModel struct {
 	ctx             context.Context
 	api             API
@@ -35,6 +37,7 @@ type inboxModel struct {
 	busy            bool
 	reqID           int
 }
+// resultMsg 承载收件箱异步拉取或审批操作的结果消息。
 type resultMsg struct {
 	reqID   int
 	text    string
@@ -44,15 +47,19 @@ type resultMsg struct {
 	actedID string
 }
 
+// Run 启动轻量级 PR 审批收件箱 TUI 主循环。
 func Run(ctx context.Context, api API, gatewayURL string) error {
 	_, err := tea.NewProgram(newInbox(ctx, api, gatewayURL), tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
 }
+// newInbox 构造初始化后的轻量级审批收件箱状态模型。
 func newInbox(ctx context.Context, api API, gatewayURL string) inboxModel {
 	return inboxModel{ctx: ctx, api: api, gatewayURL: gatewayURL, reqID: 1}
 }
+// Init 返回首次拉取待审批工单的初始化命令。
 func (m inboxModel) Init() tea.Cmd { return m.pull(m.reqID) }
 
+// Update 处理异步结果与键盘输入消息。
 func (m inboxModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case resultMsg:
@@ -87,6 +94,7 @@ func (m inboxModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleKey 处理浏览与确认模式下的键盘事件。
 func (m inboxModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
@@ -135,6 +143,7 @@ func (m inboxModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleReasonKey 处理驳回原因输入模式下的键盘事件。
 func (m inboxModel) handleReasonKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -154,6 +163,7 @@ func (m inboxModel) handleReasonKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// act 异步提交对当前选中工单的批准或驳回操作并刷新列表。
 func (m inboxModel) act(approve bool) (tea.Model, tea.Cmd) {
 	t := m.current()
 	if t == nil || m.busy {
@@ -188,6 +198,7 @@ func (m inboxModel) act(approve bool) (tea.Model, tea.Cmd) {
 	}
 }
 
+// reload 触发全量刷新待审批工单列表。
 func (m inboxModel) reload() (tea.Model, tea.Cmd) {
 	if m.busy {
 		return m, nil
@@ -197,6 +208,7 @@ func (m inboxModel) reload() (tea.Model, tea.Cmd) {
 	return m, m.pull(m.reqID)
 }
 
+// refreshDetail 刷新当前选中工单的权威审批流状态。
 func (m inboxModel) refreshDetail() (tea.Model, tea.Cmd) {
 	if m.current() == nil || m.busy {
 		return m, nil
@@ -206,12 +218,14 @@ func (m inboxModel) refreshDetail() (tea.Model, tea.Cmd) {
 	return m, m.refreshSelected(m.reqID)
 }
 
+// pull 生成异步拉取待审批收件箱的 Bubble Tea 命令。
 func (m inboxModel) pull(reqID int) tea.Cmd {
 	return func() tea.Msg {
 		inbox, err := m.api.PullInbox(m.ctx)
 		return resultMsg{reqID: reqID, tickets: inbox.Tickets, warning: inbox.Warning, err: err}
 	}
 }
+// refreshSelected 生成刷新当前选中工单权威状态的异步命令。
 func (m inboxModel) refreshSelected(reqID int) tea.Cmd {
 	t := m.current()
 	if t == nil {
@@ -231,6 +245,7 @@ func (m inboxModel) refreshSelected(reqID int) tea.Cmd {
 		return resultMsg{reqID: reqID, tickets: tickets}
 	}
 }
+// current 返回当前选中工单的指针；越界时返回 nil。
 func (m inboxModel) current() *approval.Ticket {
 	if m.selected < 0 || m.selected >= len(m.tickets) {
 		return nil
@@ -238,10 +253,12 @@ func (m inboxModel) current() *approval.Ticket {
 	return &m.tickets[m.selected]
 }
 
+// canApprove 报告工单状态是否允许执行批准操作。
 func canApprove(status string) bool {
 	return status == "pending" || status == "approved" || status == "settling"
 }
 
+// dropTicket 从列表中移除指定 flowID 对应的工单。
 func dropTicket(tickets []approval.Ticket, flowID string) []approval.Ticket {
 	if flowID == "" {
 		return tickets
@@ -255,6 +272,7 @@ func dropTicket(tickets []approval.Ticket, flowID string) []approval.Ticket {
 	return kept
 }
 
+// View 渲染轻量级 PR 审批收件箱界面文本。
 func (m inboxModel) View() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "HBots 审批工作台  %s\n↑/↓ 选择  a 批准  r 驳回  R 刷新  q 退出\n\n", m.gatewayURL)
@@ -303,6 +321,7 @@ func (m inboxModel) View() string {
 	return b.String()
 }
 
+// ticketLabel 返回用于展示的工单标识，优先使用 FlowID。
 func ticketLabel(t approval.Ticket) string {
 	if t.FlowID != "" {
 		return t.FlowID
@@ -310,6 +329,7 @@ func ticketLabel(t approval.Ticket) string {
 	return t.MessageID
 }
 
+// dash 在字符串为空白时返回占位符 "-"。
 func dash(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return "-"

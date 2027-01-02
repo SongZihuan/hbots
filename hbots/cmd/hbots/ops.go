@@ -14,11 +14,13 @@ import (
 	opsapp "github.com/SongZihuan/hbots/hbots/internal/ops/app"
 )
 
+// opsFlags 保存 `hbots ops` 及其子命令的持久连接标志。
 type opsFlags struct {
 	configPath, opsURL, opsToken string
 	timeout                      time.Duration
 }
 
+// withClient 解析连接信息并构造 Ops 客户端后执行回调函数。
 func (f *opsFlags) withClient(requireToken bool, fn func(*cobra.Command, []string, opsapp.Client, string, string) error) func(*cobra.Command, []string) error {
 	return func(c *cobra.Command, args []string) error {
 		cl, cfgPath, opsURL, err := opsapp.Connect(opsapp.Options{
@@ -34,10 +36,12 @@ func (f *opsFlags) withClient(requireToken bool, fn func(*cobra.Command, []strin
 	}
 }
 
+// run 包装需要管理员令牌的 Ops 子命令执行函数。
 func (f *opsFlags) run(fn func(*cobra.Command, []string, opsapp.Client) error) func(*cobra.Command, []string) error {
 	return f.withClient(true, func(c *cobra.Command, args []string, cl opsapp.Client, _, _ string) error { return fn(c, args, cl) })
 }
 
+// oneArg 构造接受单个位置参数或同名标志的 Ops 子命令。
 func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn func(*cobra.Command, opsapp.Client, string) error) *cobra.Command {
 	var val string
 	sub := &cobra.Command{Use: use, Short: short, Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl opsapp.Client) error {
@@ -51,6 +55,7 @@ func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn fu
 	return sub
 }
 
+// newOpsCmd 构造 `hbots ops` 命令树。
 func newOpsCmd() *cobra.Command {
 	f := &opsFlags{timeout: opsapp.DefaultTimeout}
 	cmd := &cobra.Command{Use: "ops", Short: "远程运维与管理服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
@@ -103,18 +108,21 @@ func newOpsCmd() *cobra.Command {
 	return cmd
 }
 
+// newOpsAuthCmd 构造 `hbots ops auth` 子命令树。
 func newOpsAuthCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "auth", Short: "远程管理身份认证（用户、Token 与 OAuth 会话）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	cmd.AddCommand(newOpsUserCmd(f), newOpsOAuthCmd(f))
 	return cmd
 }
 
+// newOpsNotifyCmd 构造 `hbots ops notify` 子命令树。
 func newOpsNotifyCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "notify", Short: "远程管理通知与出站 Webhook", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	cmd.AddCommand(newOpsWebhookCmd(f))
 	return cmd
 }
 
+// newOpsOAuthCmd 构造 `hbots ops auth oauth` 子命令树。
 func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "oauth", Short: "远程管理 OAuth 授权与活跃会话", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	grant := f.oneArg("grant [user_id_or_name]", "为指定用户签发一次性 OAuth 授权码", "user", "目标用户名或用户 ID", "目标用户（请传入位置参数或 --user）", func(c *cobra.Command, cl opsapp.Client, target string) error {
@@ -157,6 +165,7 @@ func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
 	return cmd
 }
 
+// newOpsUserCmd 构造 `hbots ops auth user` 子命令树。
 func newOpsUserCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "user", Short: "远程管理用户与 Token", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	printUser := func(w io.Writer, u opsapi.User, err error) error {
@@ -244,6 +253,7 @@ func newOpsUserCmd(f *opsFlags) *cobra.Command {
 	return cmd
 }
 
+// newOpsSecretCmd 构造 `hbots ops secret` 子命令树。
 func newOpsSecretCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "secret", Short: "远程管理密钥（客户端公钥密封上传，不回显明文）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	var valueFile string
@@ -277,6 +287,7 @@ func newOpsSecretCmd(f *opsFlags) *cobra.Command {
 	return cmd
 }
 
+// newOpsPipelineCmd 构造 `hbots ops pipeline` 子命令树。
 func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "pipeline", Short: "管理与推送流水线（list/check/push/get/delete/template）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	list := &cobra.Command{Use: "list", Short: "列出远端已加载流水线", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl opsapp.Client) error {
@@ -379,6 +390,7 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	return cmd
 }
 
+// newOpsPipelineTemplateCmd 构造 `hbots ops pipeline template` 离线子命令树。
 func newOpsPipelineTemplateCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "template", Short: "离线查看与导出内置官方流水线模板", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	list := &cobra.Command{Use: "list", Short: "列出内置官方流水线模板", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
@@ -413,6 +425,7 @@ func newOpsPipelineTemplateCmd() *cobra.Command {
 	return cmd
 }
 
+// cleanRoles 去除空白项并保留原始顺序返回角色列表。
 func cleanRoles(roles []string) []string {
 	out := make([]string, 0, len(roles))
 	for _, r := range roles {
@@ -423,6 +436,7 @@ func cleanRoles(roles []string) []string {
 	return out
 }
 
+// pickArg 优先返回标志值，否则取首个位置参数，均为空时返回缺少参数错误。
 func pickArg(args []string, flagVal, label string) (string, error) {
 	if v := strings.TrimSpace(flagVal); v != "" {
 		return v, nil
@@ -435,6 +449,7 @@ func pickArg(args []string, flagVal, label string) (string, error) {
 	return "", fmt.Errorf("缺少%s", label)
 }
 
+// readPipelineSource 从指定文件或标准输入读取非空 Starlark 流水线源码。
 func readPipelineSource(c *cobra.Command, filePath string) (string, string, error) {
 	var raw []byte
 	var err error
@@ -454,6 +469,7 @@ func readPipelineSource(c *cobra.Command, filePath string) (string, string, erro
 	return string(raw), fileName, nil
 }
 
+// readSecretValue 从指定文件或标准输入读取非空密钥明文并去除末尾换行。
 func readSecretValue(cmd *cobra.Command, valueFile string) (string, error) {
 	var raw []byte
 	var err error

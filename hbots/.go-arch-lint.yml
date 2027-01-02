@@ -1,0 +1,19 @@
+version: 3
+allow: { depOnAnyVendor: true, deepScan: false }
+excludeFiles: ["^.*_test\\.go$"]
+components:
+  cmd: { in: cmd/** }
+  server_app: { in: internal/server/app }
+  server_gateway: { in: [internal/server/gateway, internal/server/mcp, internal/server/oauth] }
+  server_opsapi: { in: internal/server/opsapi }
+  server_config: { in: internal/server/config }
+  client: { in: internal/client/** }
+  ops: { in: internal/ops/** }
+  common: { in: internal/common/** }
+deps:
+  cmd: { mayDependOn: [server_app, client, ops, common] }
+  server_app: { mayDependOn: [server_config, server_gateway, server_opsapi, common] }
+  server_gateway: { mayDependOn: [server_gateway, common] }
+  server_opsapi: { mayDependOn: [common] }
+  client: { mayDependOn: [client, common] }
+  ops: { mayDependOn: [ops, common] }

@@ -16,6 +16,7 @@ import (
 	"github.com/SongZihuan/hbots/secret"
 )
 
+// Ops HTTP 客户端默认超时时间与最大响应体字节数。
 const (
 	// DefaultTimeout 是未指定超时时间时 Ops HTTP 客户端使用的默认请求超时。
 	DefaultTimeout = 30 * time.Second
@@ -41,6 +42,7 @@ func New(baseURL, token string, timeout time.Duration) (*Client, error) {
 	return &Client{baseURL: baseURL, token: strings.TrimSpace(token), http: &http.Client{Timeout: timeout}}, nil
 }
 
+// doJSON 发送 HTTP JSON 请求并将响应体解码到类型参数 T。
 func doJSON[T any](c *Client, ctx context.Context, method, path string, auth bool, body any) (T, error) {
 	var out T
 	return out, c.do(ctx, method, path, auth, body, &out)
@@ -215,6 +217,7 @@ func (c *Client) TestWebhook(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/v1/ops/webhooks/"+url.PathEscape(strings.TrimSpace(id))+"/test", true, nil, nil)
 }
 
+// do 执行底层 HTTP 请求、Bearer 鉴权头注入、错误脱敏与响应解析。
 func (c *Client) do(ctx context.Context, method, path string, auth bool, body, out any) error {
 	if auth && c.token == "" {
 		return fmt.Errorf("缺少管理员 Token：请先运行 hbots ops pair，或通过 --ops-token / HBOTS_OPS_TOKEN 指定")
@@ -259,6 +262,7 @@ func (c *Client) do(ctx context.Context, method, path string, auth bool, body, o
 	return nil
 }
 
+// formatAPIError 将服务端 HTTP >= 400 的响应体格式化为中文错误文案。
 func formatAPIError(path string, status int, raw []byte) error {
 	var e struct {
 		Error          string `json:"error"`

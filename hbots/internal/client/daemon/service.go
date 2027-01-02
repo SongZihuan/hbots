@@ -24,6 +24,7 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
+// 守护进程默认流水线名、测试通知文案与关闭时游标刷新超时常量。
 const (
 	DefaultPipeline    = approval.DefaultNotifyPipeline
 	defaultTestTitle   = "HBots 测试通知"
@@ -31,14 +32,16 @@ const (
 	cursorFlushTimeout = 2 * time.Second
 )
 
+// beeepOnce 确保 beeep 应用名只初始化一次，executablePath 便于测试替换。
 var (
 	beeepOnce      sync.Once
 	executablePath = os.Executable
 )
 
-// BeeepNotifier delivers native desktop notifications via pure-Go beeep (no CGO).
+// BeeepNotifier 通过纯 Go 的 beeep（无 CGO）弹出原生桌面通知。
 type BeeepNotifier struct{}
 
+// Notify 调用系统原生通知接口展示标题与正文。
 func (BeeepNotifier) Notify(ctx context.Context, title, body string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -59,13 +62,13 @@ type InboxClient = approval.InboxClient
 // HTTPInboxClient 复导出 [approval.HTTPInboxClient]。
 type HTTPInboxClient = approval.HTTPInboxClient
 
-// CredentialResolver reloads the active server URL and user token before each poll.
+// CredentialResolver 在每轮轮询前重新加载当前服务端地址与用户令牌。
 type CredentialResolver func() (serverURL, token string, err error)
 
-// PullerFactory builds an InboxClient for the given server URL and user token.
+// PullerFactory 为指定的服务端地址与用户令牌构造 [InboxClient]。
 type PullerFactory func(serverURL, token string) InboxClient
 
-// ServiceStatus is returned by GET /status on daemon.sock and `daemon status`.
+// ServiceStatus 是 daemon.sock 的 GET /status 与 `daemon status` 返回的状态载荷。
 type ServiceStatus struct {
 	OK         bool      `json:"ok"`
 	State      string    `json:"state"`
@@ -81,26 +84,30 @@ type ServiceStatus struct {
 	Version    string    `json:"version,omitempty"`
 }
 
+// daemonVersion 保存 /status 报告的守护进程版本号。
 var daemonVersion = "0.0.0-dev"
 
-// SetVersion sets the build version reported by the daemon control /status payload.
+// SetVersion 设置控制面 /status 返回的构建版本号。
 func SetVersion(v string) {
 	if trimmed := strings.TrimSpace(v); trimmed != "" {
 		daemonVersion = trimmed
 	}
 }
 
+// TestRequest 描述 POST /test 的可选自定义通知标题与正文。
 type TestRequest struct {
 	Title string `json:"title,omitempty"`
 	Body  string `json:"body,omitempty"`
 }
 
+// TestResult 描述 POST /test 的发送结果。
 type TestResult struct {
 	OK    bool   `json:"ok"`
 	Title string `json:"title"`
 	Body  string `json:"body"`
 }
 
+// ServiceOptions 配置带控制套接字的常驻通知守护进程。
 type ServiceOptions struct {
 	Puller             InboxClient
 	PullerFactory      PullerFactory
@@ -114,12 +121,14 @@ type ServiceOptions struct {
 	Stderr             io.Writer
 }
 
+// SpawnOptions 配置在后台拉起通知守护进程所需的参数。
 type SpawnOptions struct {
 	ConfigPath, ServerURL, Token, SocketPath, StatePath, Pipeline, To string
 	TokenSet                                                          bool
 	Interval, Timeout                                                 time.Duration
 }
 
+// DefaultSocketPath 返回默认的守护进程控制套接字路径 ~/.hbots/daemon.sock。
 func DefaultSocketPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -128,8 +137,8 @@ func DefaultSocketPath() (string, error) {
 	return filepath.Join(home, ".hbots", "daemon.sock"), nil
 }
 
-// CursorScopeKey returns the SHA-256 hex bucket key for a (serverURL, token) pair.
-// Plaintext tokens are never written to daemon-state.json.
+// CursorScopeKey 返回 (serverURL, token) 组合对应的 SHA-256 十六进制分桶键；
+// daemon-state.json 绝不写入明文令牌。
 func CursorScopeKey(serverURL, token string) string {
 	u := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	t := strings.TrimSpace(token)
@@ -137,6 +146,7 @@ func CursorScopeKey(serverURL, token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// normalizeScopeKey 规范化游标作用域键，空值时回退到空凭据作用域。
 func normalizeScopeKey(scopeKey string) string {
 	if s := strings.TrimSpace(scopeKey); s != "" {
 		return s
@@ -144,10 +154,12 @@ func normalizeScopeKey(scopeKey string) string {
 	return CursorScopeKey("", "")
 }
 
+// cursorState 表示持久化在 daemon-state.json 中的分作用域游标映射。
 type cursorState struct {
 	ClientCursors map[string]int64 `json:"client_cursors"`
 }
 
+// readCursorState 读取并校验磁盘上的分作用域游标映射。
 func readCursorState(path string) (map[string]int64, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -171,7 +183,7 @@ func readCursorState(path string) (map[string]int64, error) {
 	return state.ClientCursors, nil
 }
 
-// LoadCursor reads the saved cursor for scopeKey from daemon-state.json.
+// LoadCursor 从 daemon-state.json 读取指定 scopeKey 保存的游标位置。
 func LoadCursor(path, scopeKey string) (int64, error) {
 	cursors, err := readCursorState(path)
 	if err != nil {
@@ -180,13 +192,12 @@ func LoadCursor(path, scopeKey string) (int64, error) {
 	return cursors[normalizeScopeKey(scopeKey)], nil
 }
 
-// SaveCursor atomically updates client_cursors[scopeKey] in daemon-state.json (0600).
+// SaveCursor 以 0600 权限原子更新 daemon-state.json 中指定 scopeKey 的游标位置。
 func SaveCursor(path, scopeKey string, cursor int64) error {
 	return SaveCursorContext(context.Background(), path, scopeKey, cursor)
 }
 
-// SaveCursorContext atomically updates client_cursors[scopeKey] in daemon-state.json (0600),
-// honoring ctx while waiting for the state lock.
+// SaveCursorContext 在 ctx 控制下加锁并原子更新 daemon-state.json 中的游标位置（0600）。
 func SaveCursorContext(ctx context.Context, path, scopeKey string, cursor int64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -213,6 +224,7 @@ func SaveCursorContext(ctx context.Context, path, scopeKey string, cursor int64)
 	return writeFileAtomic0600(path, append(raw, '\n'))
 }
 
+// writeFileAtomic0600 创建私有父目录并以 0600 权限原子写入目标文件。
 func writeFileAtomic0600(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := ensurePrivateDir(dir); err != nil {
@@ -242,6 +254,7 @@ func writeFileAtomic0600(path string, data []byte) error {
 	return err
 }
 
+// ensurePrivateDir 确保父目录存在并在新建或为 .hbots 时收紧权限为 0700。
 func ensurePrivateDir(dir string) error {
 	_, statErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, stateDirMode); err != nil {
@@ -253,8 +266,7 @@ func ensurePrivateDir(dir string) error {
 	return nil
 }
 
-// RunService runs the client notification daemon in the current process with a
-// localipc control socket, single-instance lock, and notify-then-commit cursor.
+// RunService 在当前进程中启动带 localipc 控制套接字、单实例锁与“先弹后落”游标策略的通知守护进程。
 func RunService(ctx context.Context, opts ServiceOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -287,7 +299,8 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 
 	var mu sync.Mutex
 	startedAt := time.Now().UTC()
-	var (
+	// beeepOnce 确保 beeep 应用名只初始化一次，executablePath 便于测试替换。
+var (
 		cursor           int64
 		lastPollAt       time.Time
 		lastErr          string
@@ -355,9 +368,9 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 		return err
 	}
 
-	// Load initial cursor only after acquiring the single-instance lock so concurrent
-	// restarts never observe a stale cursor before the previous instance finishes flushing.
-	var (
+	// 仅在取得单实例锁后再加载初始游标，避免并发重启读到旧实例尚未刷盘的游标。
+	// beeepOnce 确保 beeep 应用名只初始化一次，executablePath 便于测试替换。
+var (
 		activeScope    string
 		activePuller   InboxClient
 		lastKnownToken = currentToken
@@ -414,7 +427,8 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	}
 
 	pollOnce := func() {
-		var (
+		// beeepOnce 确保 beeep 应用名只初始化一次，executablePath 便于测试替换。
+var (
 			scope  string
 			puller InboxClient
 			tok    string
@@ -571,6 +585,7 @@ func RunService(ctx context.Context, opts ServiceOptions) error {
 	return ipc.Serve(ctx)
 }
 
+// Probe 探测本机通知守护进程状态；未运行时附带返回磁盘保存的游标位置。
 func Probe(ctx context.Context, socketPath, statePath, scopeKey string) (ServiceStatus, error) {
 	var st ServiceStatus
 	err := localipc.NewClient(socketPath, 0).DoJSON(ctx, http.MethodGet, "/status", nil, &st)
@@ -589,6 +604,7 @@ func Probe(ctx context.Context, socketPath, statePath, scopeKey string) (Service
 	return st, err
 }
 
+// Stop 通过控制套接字请求后台通知守护进程优雅退出并等待停止完成。
 func Stop(ctx context.Context, socketPath string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -610,11 +626,13 @@ func Stop(ctx context.Context, socketPath string) error {
 	return fmt.Errorf("通知守护进程未能在预期时间内停止")
 }
 
+// SendTest 通过控制套接字向运行中的通知守护进程触发一条测试通知。
 func SendTest(ctx context.Context, socketPath string, req TestRequest) (TestResult, error) {
 	var res TestResult
 	return res, localipc.NewClient(socketPath, 0).DoJSON(ctx, http.MethodPost, "/test", req, &res)
 }
 
+// Spawn 在后台分离拉起新的通知守护进程并等待其控制套接字就绪。
 func Spawn(ctx context.Context, opts SpawnOptions) (ServiceStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -697,6 +715,7 @@ func Spawn(ctx context.Context, opts SpawnOptions) (ServiceStatus, error) {
 	return ServiceStatus{}, fmt.Errorf("守护进程启动超时")
 }
 
+// stopSpawned 在启动超时或取消时停止并回收刚拉起的子进程。
 func stopSpawned(sock string, cmd *exec.Cmd, waitErr <-chan error) {
 	if cmd.Process != nil {
 		if st, err := Probe(context.Background(), sock, "", ""); err == nil && st.PID == cmd.Process.Pid {
@@ -711,6 +730,7 @@ func stopSpawned(sock string, cmd *exec.Cmd, waitErr <-chan error) {
 	}
 }
 
+// FormatInboxItem 将通知条目格式化为适合桌面弹框展示的标题与正文。
 func FormatInboxItem(item InboxItem) (string, string) {
 	title := firstPayloadString(item.Payload, "title", "subject")
 	switch {
@@ -742,6 +762,7 @@ func FormatInboxItem(item InboxItem) (string, string) {
 	return stripNUL(title), stripNUL(body)
 }
 
+// firstPayloadString 按顺序从载荷映射中返回首个非空字符串值。
 func firstPayloadString(m map[string]any, keys ...string) string {
 	for _, k := range keys {
 		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
@@ -751,6 +772,7 @@ func firstPayloadString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// payloadInt 从载荷映射中提取整型数值。
 func payloadInt(m map[string]any, key string) (int, bool) {
 	switch v := m[key].(type) {
 	case float64:
@@ -763,6 +785,7 @@ func payloadInt(m map[string]any, key string) (int, bool) {
 	return 0, false
 }
 
+// absPath 将路径归一化为绝对路径。
 func absPath(p string) string {
 	if abs, err := filepath.Abs(strings.TrimSpace(p)); err == nil {
 		return abs
@@ -770,8 +793,10 @@ func absPath(p string) string {
 	return strings.TrimSpace(p)
 }
 
+// stripNUL 移除字符串中的空字符。
 func stripNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
 
+// redactToken 将文本中的明文令牌替换为脱敏占位符。
 func redactToken(s, token string) string {
 	if t := strings.TrimSpace(token); t != "" {
 		return strings.ReplaceAll(s, t, "<redacted>")
@@ -779,6 +804,7 @@ func redactToken(s, token string) string {
 	return s
 }
 
+// redactTokens 依次将多个候选明文令牌替换为脱敏占位符。
 func redactTokens(s string, tokens ...string) string {
 	for _, tok := range tokens {
 		s = redactToken(s, tok)

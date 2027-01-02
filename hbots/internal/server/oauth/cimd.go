@@ -21,6 +21,7 @@ import (
 	"github.com/SongZihuan/hbots/auth"
 )
 
+// CIMD 文档请求超时、响应体上限、缓存有效期与最大缓存条数常量。
 const (
 	cimdTimeout         = 5 * time.Second
 	maxCIMDBodyBytes    = 64 << 10
@@ -28,6 +29,7 @@ const (
 	maxCIMDCacheEntries = 128
 )
 
+// reservedCIMDPrefixes 定义禁止 CIMD 访问的保留网段，defaultCIMDClient 为默认安全客户端。
 var (
 	reservedCIMDPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
@@ -39,13 +41,14 @@ var (
 	defaultCIMDClient = newCIMDHTTPClient(isAllowedCIMDIP, nil, nil)
 )
 
+// cimdCacheEntry 保存单条已解析 CIMD 客户端元数据及其过期时间。
 type cimdCacheEntry struct {
 	client    auth.OAuthClient
 	expiresAt time.Time
 }
 
-// ClientResolver resolves https client_id values via CIMD (with SSRF guards and
-// in-memory caching) and delegates all other client_id values to auth.Service.
+// ClientResolver 通过 CIMD 解析 https client_id（带 SSRF 防护与内存缓存），
+// 其余 client_id 委托给 [auth.Service] 查询。
 type ClientResolver struct {
 	auth       *auth.Service
 	mu         sync.Mutex
@@ -54,11 +57,12 @@ type ClientResolver struct {
 	now        func() time.Time
 }
 
-// NewClientResolver returns a ClientResolver backed by authSvc.
+// NewClientResolver 构造基于 authSvc 的 [ClientResolver]。
 func NewClientResolver(authSvc *auth.Service) *ClientResolver {
 	return &ClientResolver{auth: authSvc}
 }
 
+// nowTime 返回当前 UTC 时间，测试可通过 now 字段注入时钟。
 func (r *ClientResolver) nowTime() time.Time {
 	if r != nil && r.now != nil {
 		return r.now()
@@ -66,7 +70,7 @@ func (r *ClientResolver) nowTime() time.Time {
 	return time.Now().UTC()
 }
 
-// Resolve resolves an https client_id via CIMD or falls back to auth DCR storage.
+// Resolve 解析 https client_id（CIMD）或回退查询 DCR 存储。
 func (r *ClientResolver) Resolve(ctx context.Context, clientID string) (auth.OAuthClient, error) {
 	if strings.HasPrefix(clientID, "https://") {
 		return r.resolveCIMDClient(ctx, clientID)
@@ -77,6 +81,7 @@ func (r *ClientResolver) Resolve(ctx context.Context, clientID string) (auth.OAu
 	return r.auth.GetOAuthClient(clientID)
 }
 
+// resolveCIMDClient 安全抓取、校验并缓存远端 CIMD 客户端元数据文档。
 func (r *ClientResolver) resolveCIMDClient(ctx context.Context, clientID string) (auth.OAuthClient, error) {
 	if _, err := validateCIMDURL(clientID); err != nil {
 		return auth.OAuthClient{}, err
@@ -149,6 +154,7 @@ func (r *ClientResolver) resolveCIMDClient(ctx context.Context, clientID string)
 	return cloneClient(c), nil
 }
 
+// validateCIMDURL 校验 CIMD client_id 必须为包含非根路径且无穿越段的 HTTPS URL。
 func validateCIMDURL(raw string) (*url.URL, error) {
 	if raw == "" || strings.TrimSpace(raw) != raw || strings.Contains(raw, "#") || strings.ContainsFunc(raw, func(r rune) bool { return r <= 0x20 || r == 0x7f }) {
 		return nil, errors.New("无效的 CIMD client_id URL")
@@ -163,6 +169,7 @@ func validateCIMDURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// isAllowedCIMDIP 报告 IP 是否为允许 CIMD 访问的公网单播地址。
 func isAllowedCIMDIP(ip netip.Addr) bool {
 	if !ip.IsValid() || ip.Zone() != "" {
 		return false
@@ -171,6 +178,7 @@ func isAllowedCIMDIP(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !slices.ContainsFunc(reservedCIMDPrefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
+// newCIMDHTTPClient 构造禁止代理、禁止重定向并校验解析 IP 的专用 HTTP 客户端。
 func newCIMDHTTPClient(allowIP func(netip.Addr) bool, lookup func(context.Context, string) ([]netip.Addr, error), tlsCfg *tls.Config) *http.Client {
 	dialer := &net.Dialer{Timeout: cimdTimeout}
 	if lookup == nil {
@@ -207,6 +215,7 @@ func newCIMDHTTPClient(allowIP func(netip.Addr) bool, lookup func(context.Contex
 	return &http.Client{Timeout: cimdTimeout, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+// cloneClient 克隆 OAuth 客户端元数据及其切片字段。
 func cloneClient(c auth.OAuthClient) auth.OAuthClient {
 	c.RedirectURIs = slices.Clone(c.RedirectURIs)
 	c.GrantTypes = slices.Clone(c.GrantTypes)
@@ -214,6 +223,7 @@ func cloneClient(c auth.OAuthClient) auth.OAuthClient {
 	return c
 }
 
+// getCache 查询内存缓存中未过期的 CIMD 客户端元数据。
 func (r *ClientResolver) getCache(clientID string) (auth.OAuthClient, bool) {
 	now := r.nowTime()
 	r.mu.Lock()
@@ -227,6 +237,7 @@ func (r *ClientResolver) getCache(clientID string) (auth.OAuthClient, bool) {
 	return auth.OAuthClient{}, false
 }
 
+// putCache 写入或更新 CIMD 客户端元数据缓存并在超上限时淘汰最旧条目。
 func (r *ClientResolver) putCache(c auth.OAuthClient) {
 	now := r.nowTime()
 	entry := cimdCacheEntry{client: cloneClient(c), expiresAt: now.Add(cimdCacheTTL)}

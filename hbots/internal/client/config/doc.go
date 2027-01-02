@@ -12,7 +12,6 @@
 //   - [Load]、[Save]、[SaveClient]、[ClearClient]、[CheckWritable]：权限与带外密钥检查下的读写操作。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - config.go：配置结构体、路径与优先级解析、权限/密钥校验及原子读写；
-//   - config_test.go：外部测试，覆盖权限、带外密钥拒绝、优先级、登录与清除逻辑。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - config.go：配置结构体、路径与优先级解析、权限/密钥校验及原子读写
 package config

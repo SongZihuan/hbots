@@ -21,13 +21,16 @@ import (
 // DefaultPairTTL 是一次性管理员配对码的默认有效时长。
 const DefaultPairTTL = 10 * time.Minute
 
+// pairError 携带 HTTP 状态码的配对业务错误。
 type pairError struct {
 	status int
 	msg    string
 }
 
+// Error 返回配对错误提示文案。
 func (e *pairError) Error() string { return e.msg }
 
+// 配对管理器的哨兵错误定义。
 var (
 	// ErrPairNotReady 表示认证服务尚未绑定到配对管理器。
 	ErrPairNotReady = &pairError{http.StatusServiceUnavailable, ServiceNotReadyMessage}
@@ -39,6 +42,7 @@ var (
 	ErrPairRevokeRequiresRecover = &pairError{http.StatusBadRequest, "--revoke-old 只能配合 --recover 使用"}
 )
 
+// pairEntry 保存单条内存一次性配对码的摘要、过期时间与恢复选项。
 type pairEntry struct {
 	hash           [sha256.Size]byte
 	expiresAt      time.Time
@@ -48,12 +52,14 @@ type pairEntry struct {
 	orphanTokenIDs []string
 }
 
+// pairToken 保存配对吊销流程所需的令牌元数据。
 type pairToken struct {
 	ID        string
 	CreatedAt time.Time
 	Revoked   bool
 }
 
+// pairAuth 抽象配对管理器依赖的用户与令牌操作接口。
 type pairAuth interface {
 	ListUsers() ([]commonopsapi.User, error)
 	CreateUser(name string, roles []string) (commonopsapi.User, error)
@@ -190,6 +196,7 @@ func (p *PairManager) Redeem(req commonopsapi.PairRedeemRequest) (commonopsapi.P
 	return commonopsapi.PairRedeemResponse{User: target, Token: plain, TokenID: info.ID, CreatedAt: info.CreatedAt, RevokedOldTokens: totalRevoked}, nil
 }
 
+// lookupLocked 在持有锁时清理过期项并以常量时间匹配配对码摘要。
 func (p *PairManager) lookupLocked(digest [sha256.Size]byte, now time.Time) int {
 	p.entries = slices.DeleteFunc(p.entries, func(e pairEntry) bool { return !now.Before(e.expiresAt) })
 	matched, dummy := -1, [sha256.Size]byte{}
@@ -204,6 +211,7 @@ func (p *PairManager) lookupLocked(digest [sha256.Size]byte, now time.Time) int 
 	return matched
 }
 
+// resolveRedeemTargetLocked 确定配对兑换应作用的目标管理员账号。
 func (p *PairManager) resolveRedeemTargetLocked(users []commonopsapi.User, recoverUserID, reqName string) (commonopsapi.User, error) {
 	if recoverUserID != "" {
 		return resolveActiveAdmin(users, recoverUserID)
@@ -224,6 +232,7 @@ func (p *PairManager) resolveRedeemTargetLocked(users []commonopsapi.User, recov
 	return target, nil
 }
 
+// bootstrapTargetLocked 校验是否允许执行首次引导配对或复用未领令牌的待定管理员。
 func (p *PairManager) bootstrapTargetLocked(users []commonopsapi.User) (commonopsapi.User, bool, error) {
 	var only commonopsapi.User
 	activeCount := 0
@@ -278,6 +287,7 @@ func (p *PairManager) HandleOpsRedeem(w http.ResponseWriter, r *http.Request) {
 	writePairResponse(w, res, err, true)
 }
 
+// writePairResponse 将配对操作结果或错误映射为 HTTP JSON 响应。
 func writePairResponse(w http.ResponseWriter, res any, err error, hideInternal bool) {
 	if err == nil {
 		writeJSON(w, http.StatusOK, res)
@@ -295,6 +305,7 @@ func writePairResponse(w http.ResponseWriter, res any, err error, hideInternal b
 	writeOpsErr(w, http.StatusInternalServerError, msg)
 }
 
+// listUsersLocked 在持有锁时查询全部用户列表。
 func (p *PairManager) listUsersLocked() ([]commonopsapi.User, error) {
 	if p.auth == nil {
 		return nil, ErrPairNotReady
@@ -302,8 +313,10 @@ func (p *PairManager) listUsersLocked() ([]commonopsapi.User, error) {
 	return p.auth.ListUsers()
 }
 
+// authServiceAdapter 将 *auth.Service 适配为 [pairAuth]。
 type authServiceAdapter struct{ svc *auth.Service }
 
+// ListUsers 查询全部用户并转换为 Ops 传输对象。
 func (a authServiceAdapter) ListUsers() ([]commonopsapi.User, error) {
 	raw, err := a.svc.ListUsers()
 	if err != nil {
@@ -316,6 +329,7 @@ func (a authServiceAdapter) ListUsers() ([]commonopsapi.User, error) {
 	return out, nil
 }
 
+// CreateUser 创建用户并返回 Ops 传输对象。
 func (a authServiceAdapter) CreateUser(name string, roles []string) (commonopsapi.User, error) {
 	u, err := a.svc.CreateUser(name, roles)
 	if err != nil {
@@ -324,6 +338,7 @@ func (a authServiceAdapter) CreateUser(name string, roles []string) (commonopsap
 	return toDTOUser(*u), nil
 }
 
+// IssueToken 为指定用户签发新访问令牌。
 func (a authServiceAdapter) IssueToken(userID string) (string, pairToken, error) {
 	plain, info, err := a.svc.IssueToken(userID)
 	if err != nil {
@@ -332,6 +347,7 @@ func (a authServiceAdapter) IssueToken(userID string) (string, pairToken, error)
 	return plain, pairToken{ID: info.ID, CreatedAt: info.CreatedAt, Revoked: info.Revoked}, nil
 }
 
+// ListTokens 查询指定用户的全部访问令牌元数据。
 func (a authServiceAdapter) ListTokens(userID string) ([]pairToken, error) {
 	raw, err := a.svc.ListTokens(userID)
 	if err != nil {
@@ -344,12 +360,15 @@ func (a authServiceAdapter) ListTokens(userID string) ([]pairToken, error) {
 	return out, nil
 }
 
+// RevokeToken 吊销指定 ID 的访问令牌。
 func (a authServiceAdapter) RevokeToken(id string) error { return a.svc.RevokeToken(id) }
 
+// isActiveAdmin 报告用户是否处于活跃状态且具有 admin 角色。
 func isActiveAdmin(u commonopsapi.User) bool {
 	return u.Status == "active" && slices.Contains(u.Roles, "admin")
 }
 
+// resolveActiveAdmin 按 ID 或用户名查找唯一的活跃管理员账号。
 func resolveActiveAdmin(users []commonopsapi.User, target string) (commonopsapi.User, error) {
 	var matched bool
 	var active []commonopsapi.User

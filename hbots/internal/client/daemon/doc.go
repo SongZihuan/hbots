@@ -13,9 +13,13 @@
 //   - [Run]：无套接字的轻量轮询运行入口。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - daemon.go：轻量轮询循环、通知格式化与基于 MessageID 的去重状态存储；
-//   - service.go：常驻守护进程服务、游标作用域、控制套接字与后台拉起逻辑；
-//   - install.go：macOS launchd / Linux systemd --user / Windows 计划任务生成与安装；
-//   - lock*.go / detach*.go：跨平台文件锁与后台进程分离辅助。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - daemon.go：轻量轮询循环、通知格式化与基于 MessageID 的去重状态存储
+//   - service.go：常驻守护进程服务、游标作用域、控制套接字与后台拉起逻辑
+//   - install.go：macOS launchd / Linux systemd --user / Windows 计划任务生成与安装
+//   - lock.go：守护进程单实例文件锁封装
+//   - lock_unix.go：Unix 平台非阻塞 flock 文件锁实现
+//   - lock_windows.go：Windows 平台 LockFileEx 文件锁实现
+//   - detach.go：非 Windows 平台子进程会话分离与文件权限辅助
+//   - detach_windows.go：Windows 平台子进程隐藏窗口与进程组创建参数
 package daemon

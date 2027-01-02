@@ -16,6 +16,7 @@ import (
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
+// 流水线重载、文件写入删除接缝与合法流水线名正则。
 var (
 	reloadPipelines     = func(s PipelineStore) error { return s.ReloadPipelines() }
 	writePipelineFile   = writeFileAtomic
@@ -23,6 +24,7 @@ var (
 	validPipelineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
+// pipelineReloadError 描述流水线重载失败及后续回滚状态。
 type pipelineReloadError struct {
 	ReloadErr         error
 	RestoreErr        error
@@ -30,6 +32,7 @@ type pipelineReloadError struct {
 	Existed           bool
 }
 
+// Error 返回包含重载与回滚结果的错误描述。
 func (e *pipelineReloadError) Error() string {
 	switch {
 	case e.RestoreErr != nil:
@@ -49,6 +52,7 @@ func (e *pipelineReloadError) Error() string {
 	}
 }
 
+// Unwrap 返回重载、恢复与回滚重载阶段的全部底层错误。
 func (e *pipelineReloadError) Unwrap() []error {
 	errs := []error{e.ReloadErr}
 	if e.RestoreErr != nil {
@@ -60,10 +64,12 @@ func (e *pipelineReloadError) Unwrap() []error {
 	return errs
 }
 
+// newPipeErr 构造统一格式的流水线错误响应载荷。
 func newPipeErr(file, msg string) *commonopsapi.PipelineErrorResponse {
 	return &commonopsapi.PipelineErrorResponse{Error: msg, Reason: msg, File: file}
 }
 
+// toDTOPipeline 将 BotGate 流水线对象转换为 Ops 传输对象。
 func toDTOPipeline(p *botgate.Pipeline, includeContent bool) commonopsapi.Pipeline {
 	if p == nil {
 		return commonopsapi.Pipeline{}
@@ -80,6 +86,7 @@ func toDTOPipeline(p *botgate.Pipeline, includeContent bool) commonopsapi.Pipeli
 	return dto
 }
 
+// withPipelines 中间件确保流水线存储与目录已装配。
 func (h *opsHandler) withPipelines(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.pipelines == nil || strings.TrimSpace(h.pipelinesDir) == "" {
@@ -90,6 +97,7 @@ func (h *opsHandler) withPipelines(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// handleListPipelines 处理 GET /v1/ops/pipelines 列表查询。
 func (h *opsHandler) handleListPipelines(w http.ResponseWriter, r *http.Request) {
 	pipes, err := h.pipelines.ListPipelines(r.Context())
 	if errors.Is(err, botgate.ErrInvalidState) {
@@ -107,6 +115,7 @@ func (h *opsHandler) handleListPipelines(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, commonopsapi.PipelineListResponse{Pipelines: out})
 }
 
+// handleGetPipeline 处理 GET /v1/ops/pipelines/{name} 详情与脚本查询。
 func (h *opsHandler) handleGetPipeline(w http.ResponseWriter, r *http.Request) {
 	if name := r.PathValue("name"); validatePipelineName(name) != nil {
 		writeOpsErr(w, http.StatusBadRequest, fmt.Sprintf("invalid pipeline name %q", name))
@@ -121,6 +130,7 @@ func (h *opsHandler) handleGetPipeline(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleCheckPipeline 处理 POST /v1/ops/pipelines/check 远程校验请求。
 func (h *opsHandler) handleCheckPipeline(w http.ResponseWriter, r *http.Request) {
 	var req commonopsapi.CheckPipelineRequest
 	if !decodeOpsJSON(w, r, &req) {
@@ -154,6 +164,7 @@ func (h *opsHandler) handleCheckPipeline(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusBadRequest, errResp)
 }
 
+// handlePushPipeline 处理 PUT /v1/ops/pipelines/{name} 原子写入、热加载与失败回滚。
 func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var req commonopsapi.PushPipelineRequest
@@ -189,7 +200,8 @@ func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var (
+	// 流水线重载、文件写入删除接缝与合法流水线名正则。
+var (
 		targetPath string
 		orig       []byte
 		perm       os.FileMode = 0o644
@@ -237,6 +249,7 @@ func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, toDTOPipeline(parsed, false))
 }
 
+// handleDeletePipeline 处理 DELETE /v1/ops/pipelines/{name} 文件删除、热卸载与失败恢复。
 func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if err := validatePipelineName(name); err != nil {
@@ -285,6 +298,7 @@ func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, commonopsapi.DeletePipelineResponse{Name: name, Deleted: true})
 }
 
+// snapshotFile 读取目标文件的原始内容与权限位以备回滚。
 func snapshotFile(targetPath string) ([]byte, os.FileMode, bool, error) {
 	info, err := os.Stat(targetPath)
 	if os.IsNotExist(err) {
@@ -300,6 +314,7 @@ func snapshotFile(targetPath string) ([]byte, os.FileMode, bool, error) {
 	return data, perm, true, err
 }
 
+// reloadOrRollback 触发流水线热重载，失败时恢复或删除目标文件并再次重载。
 func (h *opsHandler) reloadOrRollback(targetPath string, orig []byte, perm os.FileMode, existed bool) error {
 	reloadErr := reloadPipelines(h.pipelines)
 	if reloadErr == nil {
@@ -320,6 +335,7 @@ func (h *opsHandler) reloadOrRollback(targetPath string, orig []byte, perm os.Fi
 	return rbErr
 }
 
+// writePipelineReloadError 将流水线重载及回滚状态映射为 HTTP JSON 错误响应。
 func writePipelineReloadError(w http.ResponseWriter, prefix, successNotice string, allowConflict bool, err error) {
 	var rbErr *pipelineReloadError
 	if !errors.As(err, &rbErr) {
@@ -352,6 +368,7 @@ func writePipelineReloadError(w http.ResponseWriter, prefix, successNotice strin
 	writeJSON(w, status, resp)
 }
 
+// validatePipelineSource 解析并校验流水线源码语法、名称格式与期望名一致性。
 func validatePipelineSource(fileName, expectedName, content string) (*botgate.Pipeline, *commonopsapi.PipelineErrorResponse) {
 	if strings.TrimSpace(content) == "" {
 		return nil, newPipeErr(fileName, "pipeline content is required")
@@ -369,6 +386,7 @@ func validatePipelineSource(fileName, expectedName, content string) (*botgate.Pi
 	return parsed, nil
 }
 
+// validatePipelineName 校验流水线名称合法且不包含路径穿越或 .star 后缀。
 func validatePipelineName(name string) error {
 	if !validPipelineNameRE.MatchString(name) || strings.Contains(name, "..") || strings.HasSuffix(name, ".") || strings.EqualFold(filepath.Ext(name), ".star") {
 		return fmt.Errorf("invalid pipeline name %q", name)
@@ -376,6 +394,7 @@ func validatePipelineName(name string) error {
 	return nil
 }
 
+// safePipelinePath 校验新建流水线文件名合法且位于 pipelines 目录内。
 func safePipelinePath(dir, fileName string) (string, error) {
 	ext := filepath.Ext(fileName)
 	if !strings.EqualFold(ext, ".star") || validatePipelineName(strings.TrimSuffix(fileName, ext)) != nil {
@@ -384,6 +403,7 @@ func safePipelinePath(dir, fileName string) (string, error) {
 	return safeExistingPipelinePath(dir, fileName)
 }
 
+// safeExistingPipelinePath 确保目标 *.star 文件路径不会逃逸出 pipelines 目录。
 func safeExistingPipelinePath(dir, fileName string) (string, error) {
 	if strings.TrimSpace(dir) == "" || fileName == "" || fileName == "." || fileName == ".." ||
 		strings.ContainsAny(fileName, "/\\\x00") || filepath.Base(fileName) != fileName ||
@@ -407,6 +427,7 @@ func safeExistingPipelinePath(dir, fileName string) (string, error) {
 	return target, nil
 }
 
+// parsePipelineError 从 Starlark 语法或求值错误中提取行列号与错误原因。
 func parsePipelineError(fileName string, err error) *commonopsapi.PipelineErrorResponse {
 	resp := newPipeErr(fileName, err.Error())
 	setPos := func(pos syntax.Position) {
@@ -431,6 +452,7 @@ func parsePipelineError(fileName string, err error) *commonopsapi.PipelineErrorR
 	return resp
 }
 
+// writeFileAtomic 通过临时文件加原子重命名写入目标流水线文件。
 func writeFileAtomic(dir, targetPath string, content []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

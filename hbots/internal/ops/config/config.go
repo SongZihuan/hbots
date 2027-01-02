@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// 管理员客户端默认地址、文件名、环境变量与严格文件权限常量。
 const (
 	// DefaultOpsURL 是未指定 Ops 地址时使用的默认地址。
 	DefaultOpsURL = "http://127.0.0.1:8080"
@@ -26,6 +27,7 @@ const (
 	fileMode = 0o600
 )
 
+// forbiddenKeys 列出禁止出现在管理员配置文件中的带外执行密钥字段。
 var forbiddenKeys = []string{"github_token", "notify_signing_secret", "github_webhook_secret"}
 
 // Config 是持久化在 ~/.hbots/ops.yaml 的管理员客户端独立配置。
@@ -213,6 +215,7 @@ func Save(path string, cfg Config) error {
 	return os.Chmod(cleanPath, fileMode)
 }
 
+// loadOptional 读取管理员配置文件；文件不存在时返回零值配置。
 func loadOptional(path string) (Config, error) {
 	cfg, err := Load(path)
 	if os.IsNotExist(err) {
@@ -221,6 +224,7 @@ func loadOptional(path string) (Config, error) {
 	return cfg, err
 }
 
+// normalizeConfigPath 校验并规范化管理员配置文件路径，拒绝目录形式。
 func normalizeConfigPath(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -244,6 +248,7 @@ func normalizeConfigPath(path string) (string, error) {
 	return clean, nil
 }
 
+// missingAncestors 自底向上收集尚未创建的父目录路径。
 func missingAncestors(dir string) ([]string, error) {
 	var missing []string
 	cur := filepath.Clean(dir)
@@ -280,6 +285,7 @@ func missingAncestors(dir string) ([]string, error) {
 	}
 }
 
+// rejectForbidden 解析 YAML 内容并拒绝任何带外执行密钥字段。
 func rejectForbidden(raw []byte) error {
 	var doc any
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -288,6 +294,7 @@ func rejectForbidden(raw []byte) error {
 	return walkForbidden(doc)
 }
 
+// walkForbidden 递归遍历 YAML 文档节点以检测禁用键名。
 func walkForbidden(v any) error {
 	switch node := v.(type) {
 	case map[string]any:
@@ -312,6 +319,7 @@ func walkForbidden(v any) error {
 	return nil
 }
 
+// checkPerms 在非 Windows 平台上校验配置文件（0600）与 .hbots 目录（0700）权限。
 func checkPerms(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -340,6 +348,7 @@ func checkPerms(path string) error {
 	return nil
 }
 
+// firstNonEmpty 返回参数列表中首个去除空白后非空的字符串。
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if s := strings.TrimSpace(v); s != "" {

@@ -6,15 +6,15 @@ import (
 )
 
 const (
-	// ProtectedResourcePath is the root RFC 9728 metadata path.
+	// ProtectedResourcePath 是根级 RFC 9728 受保护资源元数据路径。
 	ProtectedResourcePath = "/.well-known/oauth-protected-resource"
-	// MCPProtectedResourcePath is the /mcp-scoped RFC 9728 metadata path.
+	// MCPProtectedResourcePath 是 /mcp 作用域下的 RFC 9728 元数据路径。
 	MCPProtectedResourcePath = "/.well-known/oauth-protected-resource/mcp"
-	// AuthServerMetadataPath is the RFC 8414 authorization server metadata path.
+	// AuthServerMetadataPath 是 RFC 8414 授权服务器元数据路径。
 	AuthServerMetadataPath = "/.well-known/oauth-authorization-server"
 )
 
-// ProtectedResourceMetadata is the RFC 9728 response payload.
+// ProtectedResourceMetadata 是 RFC 9728 元数据响应载荷。
 type ProtectedResourceMetadata struct {
 	Resource               string   `json:"resource"`
 	AuthorizationServers   []string `json:"authorization_servers"`
@@ -22,7 +22,7 @@ type ProtectedResourceMetadata struct {
 	BearerMethodsSupported []string `json:"bearer_methods_supported"`
 }
 
-// AuthorizationServerMetadata is the RFC 8414 response payload.
+// AuthorizationServerMetadata 是 RFC 8414 授权服务器元数据响应载荷。
 type AuthorizationServerMetadata struct {
 	Issuer                            string   `json:"issuer"`
 	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
@@ -37,8 +37,8 @@ type AuthorizationServerMetadata struct {
 	ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported"`
 }
 
-// RegisterMetadataRoutes registers unauthenticated RFC 9728 and RFC 8414
-// metadata endpoints on mux. Non-GET requests return 405 with Allow: GET.
+// RegisterMetadataRoutes 在 mux 上注册无鉴权的 RFC 9728 与 RFC 8414 元数据端点；
+// 非 GET 请求返回 405 与 Allow: GET。
 func RegisterMetadataRoutes(mux *http.ServeMux, publicURL string) {
 	pr := protectedResourceHandler(publicURL)
 	mux.Handle(ProtectedResourcePath, pr)
@@ -46,6 +46,7 @@ func RegisterMetadataRoutes(mux *http.ServeMux, publicURL string) {
 	mux.Handle(AuthServerMetadataPath, authorizationServerHandler(publicURL))
 }
 
+// protectedResourceHandler 返回处理 RFC 9728 元数据请求的 HTTP 处理器。
 func protectedResourceHandler(publicURL string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -63,6 +64,7 @@ func protectedResourceHandler(publicURL string) http.Handler {
 	})
 }
 
+// authorizationServerHandler 返回处理 RFC 8414 元数据请求的 HTTP 处理器。
 func authorizationServerHandler(publicURL string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -87,8 +89,10 @@ func authorizationServerHandler(publicURL string) http.Handler {
 	})
 }
 
+// writeJSON 以 HTTP 200 写出 JSON 响应体。
 func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }
 
+// writeJSONStatus 以指定状态码写出 JSON 响应体。
 func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

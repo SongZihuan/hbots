@@ -22,7 +22,8 @@ import (
 const (
 	// ServiceNotReadyMessage 是内核未就绪时 Ops 接口统一返回的错误文案。
 	ServiceNotReadyMessage = "服务未就绪"
-	opsMaxBodyBytes        = 256 << 10
+	// opsMaxBodyBytes 限制 Ops 管理接口 JSON 请求体大小上限。
+	opsMaxBodyBytes = 256 << 10
 )
 
 // PipelineStore 定义 /v1/ops/pipelines* 所需的流水线查询与热重载接口。
@@ -58,6 +59,7 @@ type Options struct {
 	Ready func() bool
 }
 
+// opsHandler 保存 Ops HTTP 处理器依赖的各子系统服务与运行态配置。
 type opsHandler struct {
 	auth                   *auth.Service
 	secrets                *secret.Service
@@ -203,6 +205,7 @@ func NewHandler(opts Options) http.Handler {
 	})
 }
 
+// requireAdmin 中间件校验 Bearer 令牌并要求具备 admin 角色。
 func (h *opsHandler) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.auth == nil {
@@ -222,6 +225,7 @@ func (h *opsHandler) requireAdmin(next http.Handler) http.Handler {
 	})
 }
 
+// withSecrets 中间件确保密钥子系统已装配。
 func (h *opsHandler) withSecrets(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.secrets == nil {
@@ -232,6 +236,7 @@ func (h *opsHandler) withSecrets(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// handleListUsers 处理 GET /v1/ops/users 用户列表查询。
 func (h *opsHandler) handleListUsers(w http.ResponseWriter, _ *http.Request) {
 	raw, err := h.auth.ListUsers()
 	if err != nil {
@@ -245,6 +250,7 @@ func (h *opsHandler) handleListUsers(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, commonopsapi.UserListResponse{Users: users})
 }
 
+// handleCreateUser 处理 POST /v1/ops/users 创建用户请求。
 func (h *opsHandler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req commonopsapi.CreateUserRequest
 	if !decodeOpsJSON(w, r, &req) {
@@ -258,6 +264,7 @@ func (h *opsHandler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	writeOpsAuth(w, http.StatusCreated, toDTOUserPtr(u), err)
 }
 
+// handleSetRoles 处理 PUT /v1/ops/users/{id}/roles 更新用户角色请求。
 func (h *opsHandler) handleSetRoles(w http.ResponseWriter, r *http.Request) {
 	var req commonopsapi.SetUserRolesRequest
 	if !decodeOpsJSON(w, r, &req) {
@@ -271,6 +278,7 @@ func (h *opsHandler) handleSetRoles(w http.ResponseWriter, r *http.Request) {
 	writeOpsAuth(w, http.StatusOK, toDTOUserPtr(u), err)
 }
 
+// handleListTokens 处理 GET /v1/ops/users/{id}/tokens 令牌元数据查询。
 func (h *opsHandler) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	raw, err := h.auth.ListTokens(r.PathValue("id"))
 	if err != nil {
@@ -289,6 +297,7 @@ func (h *opsHandler) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, commonopsapi.TokenListResponse{Tokens: tokens})
 }
 
+// handleRevokeToken 处理 DELETE /v1/ops/users/{id}/tokens/{token_id} 吊销令牌请求。
 func (h *opsHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	userID, tokenID := r.PathValue("id"), r.PathValue("token_id")
 	tokens, err := h.auth.ListTokens(userID)
@@ -309,6 +318,7 @@ func (h *opsHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	writeOpsErr(w, http.StatusNotFound, "token not found")
 }
 
+// handleIssueOAuthGrant 处理 POST /v1/ops/oauth/grants 签发一次性 OAuth 授权码。
 func (h *opsHandler) handleIssueOAuthGrant(w http.ResponseWriter, r *http.Request) {
 	var req commonopsapi.IssueOAuthGrantRequest
 	if !decodeOpsJSON(w, r, &req) {
@@ -336,6 +346,7 @@ func (h *opsHandler) handleIssueOAuthGrant(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// handleListOAuthSessions 处理 GET /v1/ops/users/{id}/oauth/sessions 会话列表查询。
 func (h *opsHandler) handleListOAuthSessions(w http.ResponseWriter, r *http.Request) {
 	raw, err := h.auth.ListOAuthSessions(r.PathValue("id"))
 	if err != nil {
@@ -357,6 +368,7 @@ func (h *opsHandler) handleListOAuthSessions(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, commonopsapi.OAuthSessionListResponse{Sessions: sessions})
 }
 
+// handleSetSecret 处理 PUT /v1/ops/secrets/{name} 密文密钥写入请求。
 func (h *opsHandler) handleSetSecret(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))
 	var req commonopsapi.SetSecretRequest
@@ -385,6 +397,7 @@ func (h *opsHandler) handleSetSecret(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, commonopsapi.SetSecretResponse{Name: name})
 }
 
+// toDTOUser 将 auth.User 转换为 Ops API 传输对象。
 func toDTOUser(u auth.User) commonopsapi.User {
 	return commonopsapi.User{
 		ID:     u.ID,
@@ -394,6 +407,7 @@ func toDTOUser(u auth.User) commonopsapi.User {
 	}
 }
 
+// toDTOUserPtr 安全转换可选的 *auth.User 指针为传输对象。
 func toDTOUserPtr(u *auth.User) any {
 	if u == nil {
 		return nil
@@ -401,6 +415,7 @@ func toDTOUserPtr(u *auth.User) any {
 	return toDTOUser(*u)
 }
 
+// parseBearerToken 从 Authorization 请求头中提取 Bearer 令牌。
 func parseBearerToken(hdr string) string {
 	trimmed := strings.TrimSpace(hdr)
 	if trimmed == "" {
@@ -419,6 +434,7 @@ func parseBearerToken(hdr string) string {
 	return trimmed
 }
 
+// decodeOpsJSON 按大小上限解码请求体 JSON；失败时自动写出 400 响应。
 func decodeOpsJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err := json.NewDecoder(io.LimitReader(r.Body, opsMaxBodyBytes)).Decode(dst); err != nil {
 		writeOpsErr(w, http.StatusBadRequest, "invalid json body")
@@ -427,20 +443,24 @@ func decodeOpsJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// validRolesInput 校验角色列表非空且不包含空白条目。
 func validRolesInput(roles []string) bool {
 	return len(roles) > 0 && !slices.ContainsFunc(roles, func(r string) bool { return strings.TrimSpace(r) == "" })
 }
 
+// writeJSON 以指定状态码写出 JSON 响应体。
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeOpsErr 写出统一格式的 Ops JSON 错误响应。
 func writeOpsErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, commonopsapi.ErrorResponse{Error: msg})
 }
 
+// writeOpsAuth 将认证服务错误映射为对应的 HTTP 状态码并写出响应。
 func writeOpsAuth(w http.ResponseWriter, status int, payload any, err error) {
 	if err == nil {
 		writeJSON(w, status, payload)

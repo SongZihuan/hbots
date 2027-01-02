@@ -11,6 +11,7 @@ import (
 	clientgw "github.com/SongZihuan/hbots/hbots/internal/client/gateway"
 )
 
+// 分页拉取通知收件箱的每页条数与最大翻页次数上限。
 const (
 	pageLimit = 50
 	maxPages  = 40
@@ -122,6 +123,7 @@ func (c *Client) PullInbox(ctx context.Context) (Inbox, error) {
 	return Inbox{Tickets: kept, Warning: strings.Join(warns, "；")}, nil
 }
 
+// latestMatching 返回同一审批流下最新一条与权威状态一致的通知工单。
 func latestMatching(tickets []Ticket, flow Flow) (Ticket, bool) {
 	for i := len(tickets) - 1; i >= 0; i-- {
 		if ticketMatchesFlow(tickets[i], flow) {
@@ -131,6 +133,7 @@ func latestMatching(tickets []Ticket, flow Flow) (Ticket, bool) {
 	return Ticket{}, false
 }
 
+// pullAll 分页拉取并去重全部 PR 审批通知条目。
 func (c *Client) pullAll(ctx context.Context) ([]Ticket, error) {
 	after := ""
 	seenMsg := map[string]bool{}
@@ -183,6 +186,7 @@ func (c *Client) Reject(ctx context.Context, id, reason string) (Flow, error) {
 	return c.flow(ctx, true, "githubflow.reject", id, reason)
 }
 
+// flow 调用 githubflow.* 查询或命令并将输出映射为 [Flow]。
 func (c *Client) flow(ctx context.Context, command bool, pipeline, id, reason string) (Flow, error) {
 	in := map[string]any{"flow_id": id}
 	if command {
@@ -211,6 +215,7 @@ func (c *Client) flow(ctx context.Context, command bool, pipeline, id, reason st
 	return flow, nil
 }
 
+// exec 通过底层网关客户端执行命令或查询流水线并解码输出映射。
 func (c *Client) exec(ctx context.Context, command bool, pipeline string, inputs map[string]any) (map[string]any, error) {
 	var (
 		resp *clientgw.Response
@@ -234,6 +239,7 @@ func (c *Client) exec(ctx context.Context, command bool, pipeline string, inputs
 	return res.Output, nil
 }
 
+// parseMessages 将 notify.pull 返回的消息数组解析为工单切片。
 func parseMessages(out map[string]any) []Ticket {
 	raw, _ := json.Marshal(out["messages"])
 	var msgs []struct {
@@ -266,6 +272,7 @@ func parseMessages(out map[string]any) []Ticket {
 	return tickets
 }
 
+// ticketMatchesFlow 校验通知工单快照的关键字段是否与权威审批流一致。
 func ticketMatchesFlow(ticket Ticket, flow Flow) bool {
 	if flow.FlowID != "" && ticket.FlowID != flow.FlowID {
 		return false
@@ -318,10 +325,12 @@ func (f Flow) FullName() string {
 	return f.Repo
 }
 
+// actionable 报告审批流状态是否仍需要人工关注或处理。
 func actionable(status string) bool {
 	return status == "pending" || status == "approved" || status == "settling"
 }
 
+// formatChecks 将检查汇总字段格式化为单行可读摘要。
 func formatChecks(v any) string {
 	if s, ok := v.(string); ok {
 		return s
@@ -343,6 +352,7 @@ func formatChecks(v any) string {
 	return strings.Join(parts, " · ")
 }
 
+// failureNames 提取失败检查项的名称列表并以逗号拼接。
 func failureNames(v any) string {
 	raw, _ := json.Marshal(v)
 	var items []map[string]any
@@ -362,7 +372,10 @@ func failureNames(v any) string {
 	return strings.Join(names, ",")
 }
 
+// asString 将任意值安全断言为字符串，失败时返回空串。
 func asString(v any) string { s, _ := v.(string); return s }
+
+// asInt 将 JSON float64 或 int 安全转换为 int。
 func asInt(v any) int {
 	switch n := v.(type) {
 	case float64:

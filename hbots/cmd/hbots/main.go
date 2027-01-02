@@ -11,10 +11,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// version is the CLI version printed by `hbots version` and `--version`.
-// Release builds may override it with -ldflags "-X main.version=...".
+// version 是 `hbots version` 与 `--version` 打印的 CLI 版本号，
+// 发布构建可通过 -ldflags "-X main.version=..." 覆写。
 var version = "0.0.0-dev"
 
+// main 是 hbots CLI 入口，负责监听退出信号、执行根命令并按退出码退出进程。
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -34,6 +35,7 @@ func main() {
 	}
 }
 
+// newRootCmd 构造并注册 hbots 全部顶层子命令。
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "hbots",

@@ -8,6 +8,7 @@ import (
 	"syscall"
 )
 
+// tryLockFile 尝试以非阻塞排他方式对文件加 flock 锁。
 func tryLockFile(f *os.File) (bool, error) {
 	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err == nil {
@@ -19,6 +20,7 @@ func tryLockFile(f *os.File) (bool, error) {
 	return false, err
 }
 
+// unlockFile 释放文件上的 flock 锁。
 func unlockFile(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
