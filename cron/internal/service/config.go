@@ -1,6 +1,3 @@
-// Package service implements the in-process scheduled polling service without
-// any contract, plugin, botgate, hbots, or sibling subsystem dependencies.
-// After ctx is cancelled, Run waits for in-flight jobs and returns nil.
 package service
 
 import (
@@ -10,8 +7,10 @@ import (
 	"time"
 )
 
+// storeFileMode 与 maxErrorLen 分别定义数据库文件权限与错误摘要最大长度。
 const storeFileMode, maxErrorLen = 0o600, 256
 
+// JobSpec 描述单个定时任务的调度规格与触发载荷。
 type JobSpec struct {
 	Name      string
 	Schedule  string
@@ -20,11 +19,13 @@ type JobSpec struct {
 	Payload   map[string]any
 }
 
-// Runner executes one job trigger. EventSink is the same callback shape.
+// Runner 执行单次定时任务触发回调；EventSink 与其签名一致。
 type Runner func(ctx context.Context, job JobSpec) error
 
+// EventSink 是 [Runner] 的别名，表示相同签名的任务触发回调。
 type EventSink = Runner
 
+// Config 配置定时任务调度服务。
 type Config struct {
 	DBPath       string
 	SyncInterval time.Duration
@@ -34,6 +35,7 @@ type Config struct {
 	OnError      func(JobSpec, error)
 }
 
+// JobStatus 表示单个定时任务的最近运行状态快照。
 type JobStatus struct {
 	Name        string    `json:"name"`
 	LastTrigger time.Time `json:"last_trigger,omitempty"`
@@ -43,7 +45,7 @@ type JobStatus struct {
 	Running     bool      `json:"-"`
 }
 
-// Validate checks cron configuration invariants.
+// Validate 校验定时任务调度配置的不变式。
 func (c Config) Validate() error {
 	if strings.TrimSpace(c.DBPath) == "" {
 		return fmt.Errorf("db_path is required")
