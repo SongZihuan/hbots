@@ -3,7 +3,7 @@
 //
 // 本包属于中层领域包，仅依赖 common/callctx、common/pipeline、common/runtime、common/value 契约包、
 // github.com/SongZihuan/hbots/contract 及 Go 标准库，
-// 不依赖其他领域包（如 pipeline、script、flow、store、supervisor）、根包或 Starlark。
+// 不依赖其他领域包（如 pipeline、script、flow、store）、根包或 Starlark。
 //
 // 对外入口为 [Deps]、[Factory]、[NewFactory]、[Session]、[ForStage]、[Registry] 与 [NewRegistry]。
 //

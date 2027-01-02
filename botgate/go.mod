@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/SongZihuan/hbots/contract v0.0.0
 	github.com/cschleiden/go-workflows v1.4.2
+	github.com/thejerf/suture/v4 v4.0.6
 	go.starlark.net v0.0.0-20261216210017-a2370b75088e
 	modernc.org/sqlite v1.64.0
 )
