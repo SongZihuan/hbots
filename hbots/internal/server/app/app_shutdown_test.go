@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -214,8 +215,61 @@ func TestReadyAndRunningLifecycle(t *testing.T) {
 	}
 }
 
+// deadlineTriggerContext 在测试中确定性地触发 context.DeadlineExceeded，避免固定超时带来的抖动。
+type deadlineTriggerContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+}
+
+// newDeadlineTriggerContext 构造一个初始未过期且可在任意时刻手动触发超时的测试上下文。
+func newDeadlineTriggerContext(parent context.Context) *deadlineTriggerContext {
+	return &deadlineTriggerContext{
+		Context:  parent,
+		deadline: time.Now().Add(time.Minute),
+		done:     make(chan struct{}),
+	}
+}
+
+// Deadline 返回预置的截止时间。
+func (c *deadlineTriggerContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+// Done 返回在触发超时后关闭的通道。
+func (c *deadlineTriggerContext) Done() <-chan struct{} {
+	return c.done
+}
+
+// Err 返回当前上下文的结束错误。
+func (c *deadlineTriggerContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+// expire 将上下文标记为 context.DeadlineExceeded 并关闭 Done 通道。
+func (c *deadlineTriggerContext) expire() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = context.DeadlineExceeded
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
 func TestStopWaitsForInFlightHookBeforeStoppingKernel(t *testing.T) {
-	runCase := func(t *testing.T, cancelStartCtx bool) {
+	type shutdownMode int
+	const (
+		modeDirectStop shutdownMode = iota
+		modeCancelStartCtx
+		modeDeadlineStartCtx
+	)
+
+	runCase := func(t *testing.T, mode shutdownMode) {
 		t.Helper()
 		dir := t.TempDir()
 		pipeDir := filepath.Join(dir, "pipelines")
@@ -286,7 +340,18 @@ def run(ctx, inputs, env):
 			t.Fatalf("Set hook_secret: %v", err)
 		}
 
-		startCtx, startCancel := context.WithCancel(context.Background())
+		var (
+			startCtx    context.Context
+			startCancel context.CancelFunc
+			deadlineCtx *deadlineTriggerContext
+		)
+		if mode == modeDeadlineStartCtx {
+			deadlineCtx = newDeadlineTriggerContext(context.Background())
+			startCtx = deadlineCtx
+			startCancel = func() {}
+		} else {
+			startCtx, startCancel = context.WithCancel(context.Background())
+		}
 		defer startCancel()
 		startErrCh := make(chan error, 1)
 		go func() { startErrCh <- hosted.Start(startCtx) }()
@@ -319,9 +384,12 @@ def run(ctx, inputs, env):
 		}
 
 		var stopErrCh chan error
-		if cancelStartCtx {
+		switch mode {
+		case modeCancelStartCtx:
 			startCancel()
-		} else {
+		case modeDeadlineStartCtx:
+			deadlineCtx.expire()
+		default:
 			stopErrCh = make(chan error, 1)
 			go func() { stopErrCh <- hosted.Stop(context.Background()) }()
 		}
@@ -384,8 +452,15 @@ def run(ctx, inputs, env):
 
 		select {
 		case err := <-startErrCh:
-			if err != nil && !errors.Is(err, context.Canceled) {
-				t.Fatalf("Start: %v", err)
+			if mode == modeDeadlineStartCtx {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Start err = %v, want context.DeadlineExceeded", err)
+				}
+				if errors.Is(err, context.Canceled) {
+					t.Fatalf("Start err = %v, must not be context.Canceled", err)
+				}
+			} else if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start err = %v, want context.Canceled", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("Start did not return after hook drained")
@@ -402,9 +477,12 @@ def run(ctx, inputs, env):
 	}
 
 	t.Run("direct_stop", func(t *testing.T) {
-		runCase(t, false)
+		runCase(t, modeDirectStop)
 	})
 	t.Run("cancel_start_ctx_before_stop", func(t *testing.T) {
-		runCase(t, true)
+		runCase(t, modeCancelStartCtx)
+	})
+	t.Run("deadline_start_ctx_before_stop", func(t *testing.T) {
+		runCase(t, modeDeadlineStartCtx)
 	})
 }
