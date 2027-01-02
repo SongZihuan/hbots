@@ -20,7 +20,7 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
-	"github.com/SongZihuan/hbots/hbots/internal/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 func shortSocketPath(t *testing.T, name string) string {

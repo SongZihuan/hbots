@@ -21,7 +21,7 @@ import (
 	"github.com/gen2brain/beeep"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
-	"github.com/SongZihuan/hbots/hbots/internal/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 const (

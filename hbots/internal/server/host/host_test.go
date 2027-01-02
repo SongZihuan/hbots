@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/hbots/internal/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 )
 

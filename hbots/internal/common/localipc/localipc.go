@@ -1,5 +1,3 @@
-// Package localipc provides a Unix-domain HTTP control server and client with a
-// single-instance file lock. It is reused by hbots server and client daemon.
 package localipc
 
 import (
@@ -26,29 +24,39 @@ import (
 const (
 	dirMode         = 0o700
 	fileMode        = 0o600
-	DefaultTimeout  = 5 * time.Second
 	shutdownTimeout = 5 * time.Second
+	// DefaultTimeout 是本机控制面客户端未指定超时时使用的默认请求超时。
+	DefaultTimeout = 5 * time.Second
 )
 
 var (
-	// ErrAlreadyRunning is returned when another process already holds the socket lock.
+	// ErrAlreadyRunning 表示已有其他进程持有该套接字路径对应的单实例文件锁。
 	ErrAlreadyRunning = errors.New("localipc: instance already running")
-	// ErrNotRunning is returned when the client cannot reach the control socket.
+	// ErrNotRunning 表示客户端无法连接目标本机控制套接字。
 	ErrNotRunning = errors.New("localipc: socket not available")
 )
 
+// Status 描述控制面 GET /status 的默认响应体。
 type Status struct {
-	OK  bool `json:"ok"`
-	PID int  `json:"pid"`
+	// OK 表示控制面实例是否正常可用。
+	OK bool `json:"ok"`
+	// PID 是当前控制面进程 ID。
+	PID int `json:"pid"`
 }
 
+// Options 配置 [Listen] 创建的本机控制面服务端。
 type Options struct {
+	// SocketPath 是 Unix 域套接字文件路径（必填）。
 	SocketPath string
-	Handler    http.Handler
+	// Handler 挂载除 /status 与 /stop 之外的自定义控制面路由。
+	Handler http.Handler
+	// OnShutdown 在关闭 HTTP 监听后、删除套接字与释放锁之前执行。
 	OnShutdown func(context.Context) error
+	// StatusFunc 自定义 GET /status 的 JSON 响应对象；为 nil 时返回默认 [Status]。
 	StatusFunc func() any
 }
 
+// Server 表示基于 Unix 域套接字与单实例文件锁的本机控制面 HTTP 服务端。
 type Server struct {
 	opts                Options
 	lock                *flock.Flock
@@ -59,7 +67,7 @@ type Server struct {
 	closeErr            error
 }
 
-// Listen acquires the lock, removes a leftover socket, and starts listening.
+// Listen 获取单实例文件锁、清理陈旧套接字并开始监听 Unix 域套接字。
 func Listen(opts Options) (*Server, error) {
 	if opts.SocketPath == "" {
 		return nil, errors.New("localipc: socket path is required")
@@ -117,7 +125,7 @@ func Listen(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// Serve handles control requests until ctx ends, SIGINT/SIGTERM, POST /stop, or Close.
+// Serve 处理控制面请求，直到 ctx 取消、收到 SIGINT/SIGTERM、触发 POST /stop 或调用 [Server.Close]。
 func (s *Server) Serve(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -141,7 +149,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	return errors.Join(serveErr, s.Close())
 }
 
-// Close shuts down HTTP, runs OnShutdown, removes the socket, and releases the lock.
+// Close 幂等地关闭 HTTP 服务、执行 OnShutdown 回调、删除套接字文件并释放文件锁。
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.requestStop()
@@ -205,13 +213,13 @@ func removeStaleSocket(path string) error {
 	return nil
 }
 
-// Client talks to a localipc Server over a Unix socket.
+// Client 通过 Unix 域套接字访问 [Server]。
 type Client struct {
 	path string
 	hc   *http.Client
 }
 
-// NewClient returns a Client that dials socketPath. Non-positive timeout uses DefaultTimeout.
+// NewClient 创建一个拨号到 socketPath 的控制面客户端；timeout 非正时采用 [DefaultTimeout]。
 func NewClient(socketPath string, timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -227,25 +235,25 @@ func NewClient(socketPath string, timeout time.Duration) *Client {
 	}}}
 }
 
-// Ping checks that the control server is reachable.
+// Ping 检查本机控制面服务端是否可达。
 func (c *Client) Ping(ctx context.Context) error {
 	_, err := c.Status(ctx)
 	return err
 }
 
-// Status fetches GET /status.
+// Status 请求 GET /status 并解码默认状态响应。
 func (c *Client) Status(ctx context.Context) (Status, error) {
 	var st Status
 	err := c.DoJSON(ctx, http.MethodGet, "/status", nil, &st)
 	return st, err
 }
 
-// Stop requests POST /stop so the server begins graceful shutdown.
+// Stop 发送 POST /stop 触发本机控制面优雅停机。
 func (c *Client) Stop(ctx context.Context) error {
 	return c.DoJSON(ctx, http.MethodPost, "/stop", nil, nil)
 }
 
-// DoJSON sends an HTTP request over the Unix socket with optional JSON bodies.
+// DoJSON 通过 Unix 域套接字发送可选 JSON 请求体并将成功响应解码到 out。
 func (c *Client) DoJSON(ctx context.Context, method, path string, in, out any) error {
 	if ctx == nil {
 		ctx = context.Background()

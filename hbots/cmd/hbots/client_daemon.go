@@ -12,7 +12,7 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
-	"github.com/SongZihuan/hbots/hbots/internal/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 // Package-level test seams for `hbots client daemon`.
