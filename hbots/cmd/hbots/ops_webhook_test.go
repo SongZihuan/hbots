@@ -21,7 +21,7 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
-	cfgPath := filepath.Join(t.TempDir(), ".hbots", "opsconfig.yaml")
+	cfgPath := filepath.Join(t.TempDir(), ".hbots", "ops.yaml")
 	issued, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +225,7 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Setenv("HBOTS_CONFIG", filepath.Join(t.TempDir(), "opsconfig.yaml"))
+	t.Setenv("HBOTS_OPS_CONFIG", filepath.Join(t.TempDir(), "ops.yaml"))
 	t.Setenv("HBOTS_OPS_URL", srv.URL)
 	t.Setenv("HBOTS_OPS_TOKEN", "dummy")
 

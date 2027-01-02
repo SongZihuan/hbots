@@ -89,7 +89,6 @@ hbots version
 
 ```bash
 hbots server init --template github-pr-triage
-hbots server validate
 hbots server start
 ```
 
@@ -101,7 +100,7 @@ hbots ops pipeline template export github-pr-triage
 hbots ops pipeline push ./github-pr-triage/*.star
 ```
 
-如果只需要先启动无外部依赖的空白服务端，去掉 `--template github-pr-triage` 直接运行 `hbots server init && hbots server validate && hbots server start`（Windows 命令与分步说明见 [INSTALL.md](./INSTALL.md)）。
+如果只需要先启动无外部依赖的空白服务端，去掉 `--template github-pr-triage` 直接运行 `hbots server init && hbots server start`（Windows 命令与分步说明见 [INSTALL.md](./INSTALL.md)）。
 
 ### 3. 管理员配对、托管密钥与创建账号
 
@@ -148,7 +147,7 @@ hbots client daemon start && hbots client tui
 | 从零安装、冷启动、升级与排查常见问题 | [INSTALL.md](./INSTALL.md) |
 | 把支持 MCP 的 AI Bot / 编码 Agent 接入 `hbots` | [SKILL.md](./SKILL.md) |
 | 了解内置 PR 审批模板与入参 / 流水线结构 | [templates/github-pr-triage/README.md](./templates/github-pr-triage/README.md) |
-| 了解 CLI / TUI 命令与 `~/.hbots/` 共享配置 | [hbots/README.md](./hbots/README.md) |
+| 了解 CLI / TUI 命令与 `~/.hbots/` 客户端/管理员独立配置 | [hbots/README.md](./hbots/README.md) |
 | 在 Go 项目中嵌入 `botgate` 编排微内核 | [botgate/README.md](./botgate/README.md) |
 | 了解模块分层、目录拓扑与依赖边界守卫 | [ARCHITECTURE.md](./ARCHITECTURE.md) |
 | 查阅项目核心术语定义 | [GLOSSARY.md](./GLOSSARY.md) |

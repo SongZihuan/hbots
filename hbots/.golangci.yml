@@ -15,8 +15,8 @@ linters:
             - pkg: "github.com/SongZihuan/hbots/hbots/cmd"
               desc: "禁止依赖 cmd/"
 
-        # 规则 2：internal/client 禁止依赖 botgate 或 internal/server
-        no_client_import_server_or_botgate:
+        # 规则 2：internal/client 禁止依赖 botgate、internal/server 或 internal/ops
+        no_client_import_server_ops_or_botgate:
           files:
             - "**/internal/client/**/*.go"
           deny:
@@ -24,8 +24,67 @@ linters:
               desc: "internal/client 禁止依赖 botgate，必须通过公开 HTTP API 通信"
             - pkg: "github.com/SongZihuan/hbots/hbots/internal/server"
               desc: "internal/client 禁止依赖 internal/server，必须保持客户端与服务端隔离"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/ops"
+              desc: "internal/client 禁止依赖 internal/ops，普通用户客户端与管理员客户端必须隔离"
 
-        # 规则 3：cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统
+        # 规则 3：internal/ops 禁止依赖 botgate、internal/server 或 internal/client
+        no_ops_import_server_client_or_botgate:
+          files:
+            - "**/internal/ops/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate"
+              desc: "internal/ops 禁止依赖 botgate，必须通过 Ops HTTP API 通信"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server"
+              desc: "internal/ops 禁止依赖 internal/server，管理员客户端与服务端必须隔离"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/client"
+              desc: "internal/ops 禁止依赖 internal/client，管理员客户端与普通用户客户端必须隔离"
+
+        # 规则 4：internal/common 禁止依赖服务端、管理端、用户端或 botgate
+        no_common_import_upper_layers:
+          files:
+            - "**/internal/common/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/botgate"
+              desc: "internal/common 禁止依赖 botgate"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server"
+              desc: "internal/common 禁止依赖 internal/server"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/ops"
+              desc: "internal/common 禁止依赖 internal/ops"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/client"
+              desc: "internal/common 禁止依赖 internal/client"
+
+        # 规则 5：internal/server/gateway 与 opsapi 平级对称，互不依赖且不反向依赖 app
+        no_gateway_import_app_or_opsapi:
+          files:
+            - "**/internal/server/gateway/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/app"
+              desc: "internal/server/gateway 禁止反向依赖 internal/server/app"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
+              desc: "internal/server/gateway 与 internal/server/opsapi 必须完全分离"
+
+        no_opsapi_import_app_or_gateway:
+          files:
+            - "**/internal/server/opsapi/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/app"
+              desc: "internal/server/opsapi 禁止反向依赖 internal/server/app"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+              desc: "internal/server/opsapi 与 internal/server/gateway 必须完全分离"
+
+        # 规则 6：internal/server/config 禁止反向依赖 app、gateway、opsapi
+        no_server_config_import_upper_layers:
+          files:
+            - "**/internal/server/config/**/*.go"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/app"
+              desc: "internal/server/config 禁止反向依赖 internal/server/app"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+              desc: "internal/server/config 禁止依赖 internal/server/gateway"
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
+              desc: "internal/server/config 禁止依赖 internal/server/opsapi"
+
+        # 规则 7：cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统
         no_cmd_import_subsystems_or_kernel:
           files:
             - "**/cmd/**/*.go"

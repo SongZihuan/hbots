@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 )
 
 type sentNote struct {
@@ -53,10 +53,10 @@ func (f *fakeNotifier) snapshot() []sentNote {
 type fakePuller struct {
 	mu    sync.Mutex
 	calls int
-	fn    func(ctx context.Context, call int) (gateway.Inbox, error)
+	fn    func(ctx context.Context, call int) (approval.Inbox, error)
 }
 
-func (p *fakePuller) PullInbox(ctx context.Context) (gateway.Inbox, error) {
+func (p *fakePuller) PullInbox(ctx context.Context) (approval.Inbox, error) {
 	p.mu.Lock()
 	p.calls++
 	call := p.calls
@@ -76,13 +76,13 @@ func TestOnceAndDedupAcrossRestartWith0600State(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), ".hbots")
 	statePath := filepath.Join(stateDir, "daemon-state.json")
 
-	tickets := []gateway.Ticket{
+	tickets := []approval.Ticket{
 		{MessageID: "msg-1", FlowID: "flow-1", Repo: "acme/app", PRNumber: 10, Title: "add feature", Status: "pending", ChecksSummary: "passed"},
 		{MessageID: "", FlowID: "flow-2", Repo: "acme/api", PRNumber: 11, Title: "fix bug", Status: "pending"},
 		{MessageID: "", FlowID: ""}, // ignored
 	}
-	puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
-		return gateway.Inbox{Tickets: tickets}, nil
+	puller := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
+		return approval.Inbox{Tickets: tickets}, nil
 	}}
 	notifier := &fakeNotifier{}
 	var stderr bytes.Buffer
@@ -132,7 +132,7 @@ func TestOnceAndDedupAcrossRestartWith0600State(t *testing.T) {
 	}
 
 	// Simulate daemon restart with one additional unseen ticket.
-	tickets = append(tickets, gateway.Ticket{MessageID: "msg-3", FlowID: "flow-3", Repo: "acme/web", PRNumber: 12, Title: "release"})
+	tickets = append(tickets, approval.Ticket{MessageID: "msg-3", FlowID: "flow-3", Repo: "acme/web", PRNumber: 12, Title: "release"})
 	notifier2 := &fakeNotifier{}
 	if err := Run(context.Background(), Options{
 		Puller:    puller,
@@ -160,12 +160,12 @@ func TestSingleNotificationFailureAndPullFailureRetry(t *testing.T) {
 	notifier := &fakeNotifier{
 		failFor: map[string]error{"flaky": errors.New("osascript transient error")},
 	}
-	puller := &fakePuller{fn: func(_ context.Context, call int) (gateway.Inbox, error) {
+	puller := &fakePuller{fn: func(_ context.Context, call int) (approval.Inbox, error) {
 		switch call {
 		case 1:
-			return gateway.Inbox{}, errors.New("temporary gateway outage")
+			return approval.Inbox{}, errors.New("temporary gateway outage")
 		case 2:
-			return gateway.Inbox{Tickets: []gateway.Ticket{
+			return approval.Inbox{Tickets: []approval.Ticket{
 				{MessageID: "msg-bad", FlowID: "flow-bad", Repo: "acme/app", PRNumber: 1, Title: "flaky item"},
 				{MessageID: "msg-ok", FlowID: "flow-ok", Repo: "acme/app", PRNumber: 2, Title: "good item"},
 			}}, nil
@@ -179,7 +179,7 @@ func TestSingleNotificationFailureAndPullFailureRetry(t *testing.T) {
 					cancel()
 				}
 			}
-			return gateway.Inbox{Tickets: []gateway.Ticket{
+			return approval.Inbox{Tickets: []approval.Ticket{
 				{MessageID: "msg-bad", FlowID: "flow-bad", Repo: "acme/app", PRNumber: 1, Title: "flaky item"},
 				{MessageID: "msg-ok", FlowID: "flow-ok", Repo: "acme/app", PRNumber: 2, Title: "good item"},
 			}}, nil
@@ -215,9 +215,9 @@ func TestCancelExitsGracefully(t *testing.T) {
 	// Already canceled context exits without pulling.
 	canceled, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	p0 := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+	p0 := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
 		t.Fatal("should not pull when context is already canceled")
-		return gateway.Inbox{}, nil
+		return approval.Inbox{}, nil
 	}}
 	if err := Run(canceled, Options{Puller: p0, Notifier: &fakeNotifier{}, StatePath: statePath, Interval: time.Hour}); err != nil {
 		t.Fatalf("already-canceled Run: %v", err)
@@ -226,12 +226,12 @@ func TestCancelExitsGracefully(t *testing.T) {
 	// Active daemon exits promptly when context is canceled.
 	ctx, cancel := context.WithCancel(context.Background())
 	polled := make(chan struct{}, 1)
-	p1 := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+	p1 := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
 		select {
 		case polled <- struct{}{}:
 		default:
 		}
-		return gateway.Inbox{}, nil
+		return approval.Inbox{}, nil
 	}}
 	done := make(chan error, 1)
 	go func() {
@@ -251,8 +251,8 @@ func TestCancelExitsGracefully(t *testing.T) {
 
 func TestOnceReturnsPullError(t *testing.T) {
 	t.Parallel()
-	puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
-		return gateway.Inbox{}, errors.New("boom")
+	puller := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
+		return approval.Inbox{}, errors.New("boom")
 	}}
 	err := Run(context.Background(), Options{
 		Puller:    puller,
@@ -373,9 +373,9 @@ func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
 		parentDir := filepath.Join(t.TempDir(), "state-parent")
 		statePath := filepath.Join(parentDir, "state.json")
 
-		ticket := gateway.Ticket{MessageID: "msg-once-fail", Repo: "acme/app", PRNumber: 1, Title: "save fail"}
-		puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
-			return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+		ticket := approval.Ticket{MessageID: "msg-once-fail", Repo: "acme/app", PRNumber: 1, Title: "save fail"}
+		puller := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
+			return approval.Inbox{Tickets: []approval.Ticket{ticket}}, nil
 		}}
 		notifier := &fakeNotifier{
 			onNote: func(sentNote) {
@@ -408,7 +408,7 @@ func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
 			t.Fatalf("LoadState: %v", err)
 		}
 
-		ticket := gateway.Ticket{MessageID: "msg-retry-1", Repo: "acme/app", PRNumber: 2, Title: "retry save"}
+		ticket := approval.Ticket{MessageID: "msg-retry-1", Repo: "acme/app", PRNumber: 2, Title: "retry save"}
 		var repair func()
 		notifier := &fakeNotifier{}
 		notifier.onNote = func(sentNote) {
@@ -416,11 +416,11 @@ func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
 			notifier.onNote = nil
 		}
 
-		pullSame := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
-			return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+		pullSame := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
+			return approval.Inbox{Tickets: []approval.Ticket{ticket}}, nil
 		}}
-		pullEmpty := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
-			return gateway.Inbox{}, nil
+		pullEmpty := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
+			return approval.Inbox{}, nil
 		}}
 
 		// Round 1: Notify succeeds, Save fails -> returns error and keeps dirty state.
@@ -487,7 +487,7 @@ func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
 			repair   func()
 			repaired bool
 		)
-		ticket := gateway.Ticket{MessageID: "msg-loop-retry", Repo: "acme/app", PRNumber: 3, Title: "loop retry"}
+		ticket := approval.Ticket{MessageID: "msg-loop-retry", Repo: "acme/app", PRNumber: 3, Title: "loop retry"}
 		notifier := &fakeNotifier{}
 		notifier.onNote = func(sentNote) {
 			mu.Lock()
@@ -496,7 +496,7 @@ func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
 			notifier.onNote = nil
 		}
 
-		puller := &fakePuller{fn: func(_ context.Context, call int) (gateway.Inbox, error) {
+		puller := &fakePuller{fn: func(_ context.Context, call int) (approval.Inbox, error) {
 			if call >= 2 {
 				mu.Lock()
 				if repair != nil && !repaired {
@@ -510,7 +510,7 @@ func TestSaveFailureRetryAndOnceReturnsError(t *testing.T) {
 					cancel()
 				}
 			}
-			return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+			return approval.Inbox{Tickets: []approval.Ticket{ticket}}, nil
 		}}
 
 		var stderr bytes.Buffer
@@ -625,7 +625,7 @@ func TestConcurrentOnceRunsDeduplicateAndMerge(t *testing.T) {
 
 		const runners = 4
 		start := make(chan struct{})
-		sharedTicket := gateway.Ticket{MessageID: "msg-shared", Repo: "acme/app", PRNumber: 99, Title: "concurrent pr"}
+		sharedTicket := approval.Ticket{MessageID: "msg-shared", Repo: "acme/app", PRNumber: 99, Title: "concurrent pr"}
 		notifier := &fakeNotifier{
 			onNote: func(sentNote) {
 				// Hold lock briefly to guarantee overlap with sibling goroutines.
@@ -639,9 +639,9 @@ func TestConcurrentOnceRunsDeduplicateAndMerge(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+				puller := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
 					<-start
-					return gateway.Inbox{Tickets: []gateway.Ticket{sharedTicket}}, nil
+					return approval.Inbox{Tickets: []approval.Ticket{sharedTicket}}, nil
 				}}
 				var stderr bytes.Buffer
 				errCh <- Run(context.Background(), Options{
@@ -678,7 +678,7 @@ func TestConcurrentOnceRunsDeduplicateAndMerge(t *testing.T) {
 		t.Parallel()
 		statePath := filepath.Join(t.TempDir(), "state.json")
 
-		tickets := []gateway.Ticket{
+		tickets := []approval.Ticket{
 			{MessageID: "msg-alpha", Repo: "acme/a", PRNumber: 1, Title: "alpha"},
 			{MessageID: "msg-beta", Repo: "acme/b", PRNumber: 2, Title: "beta"},
 		}
@@ -693,11 +693,11 @@ func TestConcurrentOnceRunsDeduplicateAndMerge(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, tk := range tickets {
 			wg.Add(1)
-			go func(ticket gateway.Ticket) {
+			go func(ticket approval.Ticket) {
 				defer wg.Done()
-				puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
+				puller := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
 					<-start
-					return gateway.Inbox{Tickets: []gateway.Ticket{ticket}}, nil
+					return approval.Inbox{Tickets: []approval.Ticket{ticket}}, nil
 				}}
 				var stderr bytes.Buffer
 				errCh <- Run(context.Background(), Options{
@@ -747,8 +747,8 @@ func TestLockWaitRespectsContextCancel(t *testing.T) {
 	defer cancel()
 
 	notifier := &fakeNotifier{}
-	puller := &fakePuller{fn: func(_ context.Context, _ int) (gateway.Inbox, error) {
-		return gateway.Inbox{Tickets: []gateway.Ticket{
+	puller := &fakePuller{fn: func(_ context.Context, _ int) (approval.Inbox, error) {
+		return approval.Inbox{Tickets: []approval.Ticket{
 			{MessageID: "msg-blocked", Repo: "acme/app", PRNumber: 7, Title: "blocked"},
 		}}, nil
 	}}

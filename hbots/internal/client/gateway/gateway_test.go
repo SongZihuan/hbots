@@ -1,4 +1,4 @@
-package httpapi_test
+package gateway_test
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
+	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -46,12 +46,12 @@ func TestClientEndpoints(t *testing.T) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(bytes.NewBufferString(`{"ok":true}`)),
+				Body:       io.NopCloser(bytes.NewBufferString(`{"status":"completed","output":{"ok":true}}`)),
 			}, nil
 		}),
 	}
 
-	c := httpapi.New(httpapi.Config{
+	c := gateway.New(gateway.Config{
 		BaseURL:    "http://botgate.local",
 		Token:      "tok_123",
 		HTTPClient: hc,
@@ -59,7 +59,6 @@ func TestClientEndpoints(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Command
 	resp, err := c.Command(ctx, "quick-echo", map[string]any{"text": "hi"})
 	if err != nil {
 		t.Fatalf("Command failed: %v", err)
@@ -70,14 +69,13 @@ func TestClientEndpoints(t *testing.T) {
 	if gotBody["pipeline"] != "quick-echo" {
 		t.Fatalf("unexpected Command payload: %+v", gotBody)
 	}
-	var decoded map[string]bool
-	if err := resp.Decode(&decoded); err != nil || !decoded["ok"] {
-		t.Fatalf("unexpected decode result: %+v err=%v", decoded, err)
+	execRes, err := resp.DecodeExecute()
+	if err != nil || execRes.Status != "completed" || execRes.Output["ok"] != true {
+		t.Fatalf("unexpected execute result: %+v err=%v", execRes, err)
 	}
 
-	// APIError preserves response body and HTTP status code.
 	resp, err = c.WithToken("bad").Query(ctx, "auth.me", nil)
-	var apiErr *httpapi.APIError
+	var apiErr *gateway.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 APIError, got err=%v", err)
 	}

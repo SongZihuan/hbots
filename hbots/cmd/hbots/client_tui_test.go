@@ -151,7 +151,7 @@ func TestBareHbotsQuickEntryBranches(t *testing.T) {
 		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		cfgPath := filepath.Join(cfgDir, "client.yaml")
 		if err := os.WriteFile(cfgPath, []byte("gateway_url: http://127.0.0.1:8080\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +171,7 @@ func TestBareHbotsQuickEntryBranches(t *testing.T) {
 		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		cfgPath := filepath.Join(cfgDir, "client.yaml")
 		if err := os.WriteFile(cfgPath, []byte("gateway_url: [broken\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +197,7 @@ func TestBareHbotsQuickEntryBranches(t *testing.T) {
 		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		cfgPath := filepath.Join(cfgDir, "client.yaml")
 		if err := os.WriteFile(cfgPath, []byte("gateway_url: http://127.0.0.1:8080\naccess_token: "+testClientToken+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -312,12 +312,13 @@ func TestClientTUIEndToEndWithRealServerTicketsAndNotify(t *testing.T) {
 	srv := startRemoteOpsServer(t, true)
 
 	// Pair admin and push real ticket + notify pipelines.
-	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	opsCfgPath := filepath.Join(t.TempDir(), ".hbots", "ops.yaml")
+	clientCfgPath := filepath.Join(t.TempDir(), ".hbots", "client.yaml")
 	pairResp, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
 	}
-	if out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", srv.opsBase, "--name", "rootadmin", pairResp.Code); err != nil {
+	if out, err := execute(t, "ops", "pair", "--config", opsCfgPath, "--ops-url", srv.opsBase, "--name", "rootadmin", pairResp.Code); err != nil {
 		t.Fatalf("ops pair: %v\n%s", err, out)
 	}
 
@@ -373,37 +374,37 @@ def run(ctx, inputs, env):
 `,
 	}
 	for name, src := range pipelines {
-		if out, err := executeIn(t, src, "ops", "pipeline", "push", "--config", cfgPath, "--name", name); err != nil {
+		if out, err := executeIn(t, src, "ops", "pipeline", "push", "--config", opsCfgPath, "--name", name); err != nil {
 			t.Fatalf("push %s: %v\n%s", name, err, out)
 		}
 	}
 
 	// Create approver user alice and login via `hbots client login`.
-	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "alice", "--role", "approver")
+	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", opsCfgPath, "--name", "alice", "--role", "approver")
 	if err != nil {
 		t.Fatalf("create alice: %v\n%s", err, createdOut)
 	}
 	aliceID := fieldValue(t, createdOut, "id=")
-	tokOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", cfgPath, aliceID)
+	tokOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", opsCfgPath, aliceID)
 	if err != nil {
 		t.Fatalf("issue token: %v\n%s", err, tokOut)
 	}
 	aliceToken := extractPlainToken(t, tokOut)
-	if out, err := executeIn(t, aliceToken+"\n", "client", "login", "--config", cfgPath, "--url", srv.execBase); err != nil {
+	if out, err := executeIn(t, aliceToken+"\n", "client", "login", "--config", clientCfgPath, "--url", srv.execBase); err != nil {
 		t.Fatalf("client login: %v\n%s", err, out)
 	}
 
 	// Create 2 pending tickets and 1 notification on the real server.
-	tk1 := createTicketViaCLI(t, cfgPath, `{"approver_role":"approver","summary":"发布生产版本","snapshot":{"version":"v2.0.0"}}`)
-	tk2 := createTicketViaCLI(t, cfgPath, `{"approver_role":"approver","summary":"扩容数据库","snapshot":{"replicas":3}}`)
+	tk1 := createTicketViaCLI(t, clientCfgPath, `{"approver_role":"approver","summary":"发布生产版本","snapshot":{"version":"v2.0.0"}}`)
+	tk2 := createTicketViaCLI(t, clientCfgPath, `{"approver_role":"approver","summary":"扩容数据库","snapshot":{"replicas":3}}`)
 	notifyInput, _ := json.Marshal(map[string]any{"to": "user:" + aliceID, "kind": "approval", "payload": map[string]any{"title": "新工单待审", "body": "请尽快审批"}})
-	if out, err := execute(t, "client", "cmd", "notify.send", "--config", cfgPath, "--input", string(notifyInput)); err != nil {
+	if out, err := execute(t, "client", "cmd", "notify.send", "--config", clientCfgPath, "--input", string(notifyInput)); err != nil {
 		t.Fatalf("notify.send: %v\n%s", err, out)
 	}
 
 	// Drive real WorkbenchModel through bare `hbots` quick entry (TTY + logged in)!
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("HBOTS_CONFIG", cfgPath)
+	t.Setenv("HBOTS_CONFIG", clientCfgPath)
 	stubClientTUI(t, true, func(ctx context.Context, opts tui.WorkbenchOptions) error {
 		opts.PollInterval = 0
 		m := tui.NewWorkbench(ctx, opts)
@@ -447,10 +448,10 @@ def run(ctx, inputs, env):
 	}
 
 	// Verify real server ticket state changed for both tickets!
-	if st1 := queryTicketStatusViaCLI(t, cfgPath, tk1); st1 != "approved" {
+	if st1 := queryTicketStatusViaCLI(t, clientCfgPath, tk1); st1 != "approved" {
 		t.Fatalf("server ticket %s status = %q, want approved", tk1, st1)
 	}
-	if st2 := queryTicketStatusViaCLI(t, cfgPath, tk2); st2 != "rejected" {
+	if st2 := queryTicketStatusViaCLI(t, clientCfgPath, tk2); st2 != "rejected" {
 		t.Fatalf("server ticket %s status = %q, want rejected", tk2, st2)
 	}
 }

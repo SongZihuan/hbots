@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
@@ -96,7 +96,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- RunService(ctx, ServiceOptions{
-			Puller:     &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: srv.URL, Token: tok}), Token: tok},
+			Puller:     approval.NewHTTPInboxClient(srv.URL, tok, 0, "", ""),
 			Notifier:   notifier,
 			SocketPath: sockPath,
 			StatePath:  statePath,
@@ -189,7 +189,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	done2 := make(chan error, 1)
 	go func() {
 		done2 <- RunService(ctx, ServiceOptions{
-			Puller:     &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: srv.URL, Token: tok}), Token: tok},
+			Puller:     approval.NewHTTPInboxClient(srv.URL, tok, 0, "", ""),
 			Notifier:   notifier2,
 			SocketPath: sockPath,
 			StatePath:  statePath,
@@ -708,7 +708,7 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 	go func() {
 		done <- RunService(context.Background(), ServiceOptions{
 			PullerFactory: func(sURL, tok string) InboxClient {
-				return &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok}), Token: tok}
+				return approval.NewHTTPInboxClient(sURL, tok, 0, "", "")
 			},
 			CredentialResolver: func() (string, string, error) {
 				credMu.Lock()
@@ -1148,7 +1148,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 	defer srv2.Close()
 
 	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
 	sockPath := shortSocketPath(t, "hot-reload.sock")
 
@@ -1166,7 +1166,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 		done <- RunService(context.Background(), ServiceOptions{
 			PullerFactory: func(sURL, tok string) InboxClient {
 				factoryCalls.Add(1)
-				return &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok}), Token: tok}
+				return approval.NewHTTPInboxClient(sURL, tok, 0, "", "")
 			},
 			CredentialResolver: func() (string, string, error) {
 				_, u, tok, err := config.ResolveClient(cfgPath, "", "")
@@ -1269,7 +1269,7 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 	defer srv.Close()
 
 	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
 	sockPath := shortSocketPath(t, "corrupt-heal.sock")
 	if err := config.SaveClient(cfgPath, srv.URL, secretTok); err != nil {
@@ -1285,7 +1285,7 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 	go func() {
 		done <- RunService(context.Background(), ServiceOptions{
 			PullerFactory: func(sURL, tok string) InboxClient {
-				return &HTTPInboxClient{API: httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok}), Token: tok}
+				return approval.NewHTTPInboxClient(sURL, tok, 0, "", "")
 			},
 			CredentialResolver: func() (string, string, error) {
 				if injectLeakErr.Load() {

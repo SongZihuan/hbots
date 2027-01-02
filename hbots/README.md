@@ -4,20 +4,20 @@
 
 HBots 是仓库对外唯一二进制（`hbots`），作为装配层把平级业务子系统接入嵌入式库 [BotGate](../botgate/README.md)，对外提供 6 个顶层命令：
 
-- `hbots server`：管理装配层服务端生命周期、配置校验、一次性配对码与系统服务托管
+- `hbots server`：管理装配层服务端生命周期、一次性配对码与系统服务托管（`init` / `start` / `pair` / `service`）
 - `hbots ops`：通过 Ops HTTP 接口远程配对管理员并管理用户、密钥与流水线
 - `hbots client`：普通用户执行面客户端命令行（登录、健康检查、查询/命令调用与后台通知守护进程）
 - `hbots version`：查看 `hbots` 版本
 - `hbots update`：从 GitHub Releases 检查并升级当前二进制（`--check` / `--version` / `--rc` / `--restart`）
-- `hbots doctor`：只读诊断版本一致性、配置权限、本机服务与 `/healthz` 连通性（`--json` / `--home` / `--config` / `--socket` / `--state-file`）
+- `hbots doctor`：只读诊断版本一致性、配置权限、本机服务与 `/healthz` 连通性（`--json` / `--home` / `--config` / `--ops-config` / `--socket` / `--state-file`）
 
-## 共享客户端配置（`~/.hbots/`）
+## 客户端与管理员独立配置（`~/.hbots/`）
 
-客户端与运维端共享配置默认写入 `~/.hbots/config.yaml`，与服务端数据目录（默认 `~/.hbots/server`）严格隔离：
+普通用户客户端配置与管理员运维配置分文件存放，且均与服务端数据目录（默认 `~/.hbots/server`）严格隔离：
 
 - 目录权限强制 `0700`，配置文件权限强制 `0600`
-- 运维配置（`ops_url` / `ops_token`）与普通用户凭据（`gateway_url` / `access_token`）分字段保存，互不覆盖
-- 可通过 `--config` 或环境变量 `HBOTS_CONFIG` 覆盖路径
+- 管理员运维配置默认写入 `~/.hbots/ops.yaml`（`ops_url` / `ops_token`），可通过 `--config` 或环境变量 `HBOTS_OPS_CONFIG` 覆盖
+- 普通用户客户端配置默认写入 `~/.hbots/client.yaml`（`gateway_url` / `access_token`），可通过 `--config` 或环境变量 `HBOTS_CONFIG` 覆盖
 
 ## 服务端管理（`hbots server`）
 
@@ -25,24 +25,20 @@ HBots 是仓库对外唯一二进制（`hbots`），作为装配层把平级业�
 # 服务端默认数据目录 ~/.hbots/server，可用 --home 覆盖
 hbots server init
 hbots server init --template github-pr-triage   # 释放内置官方模板 .star（默认不覆盖同名文件，--force 才覆盖）
-hbots server validate
-hbots server config
-hbots server start
-hbots server status
-hbots server pair
-hbots server stop
-hbots server service install
+hbots server start                              # 前台启动服务端
+hbots server pair                               # 向运行中的服务端申请一次性管理员配对码
+hbots server service install                    # 注册用户级系统服务（后台常驻）
+hbots server service start                      # 启动/停止/重启/查看状态：start/stop/restart/status
 ```
 
 Webhook 回调（`POST /v1/hooks/{name}`）由顶层 `hook` 模块处理，与 `cron` 对称；服务端 `config.yaml` 的 `hook` 段只做透传，校验串存 secret 库。可选 `server.http.hook_addr` 单独监听且只暴露回调路径。部署时通过反向隧道仅转发该回调路径，说明见 [INSTALL.md](../INSTALL.md)。
 
-- `hbots server validate` 离线校验配置、密钥、工作区与 Starlark 流水线语法/加载，不启动监听端口。
 - `hbots server pair` 向运行中的服务端申请一次性管理员配对码（支持 `--recover` 与 `--revoke-old`）。
 
 ## 远程运维管理（`hbots ops`）
 
 ```bash
-# 提交一次性配对码，将管理员凭据写入 ~/.hbots/config.yaml（0600）
+# 提交一次性配对码，将管理员凭据写入 ~/.hbots/ops.yaml（0600）
 hbots ops pair --ops-url http://127.0.0.1:8080 <pairing_code>
 hbots ops status
 

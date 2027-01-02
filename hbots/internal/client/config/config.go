@@ -13,9 +13,12 @@ import (
 )
 
 const (
+	// DefaultGatewayURL 是未指定服务端地址时的默认执行面地址。
 	DefaultGatewayURL = "http://127.0.0.1:8080"
-	dirMode           = 0o700
-	fileMode          = 0o600
+	// DefaultFileName 是普通用户客户端默认配置文件名。
+	DefaultFileName = "client.yaml"
+	dirMode         = 0o700
+	fileMode        = 0o600
 )
 
 var forbiddenKeys = []string{"github_token", "notify_signing_secret", "github_webhook_secret"}
@@ -223,7 +226,7 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// ResolvePath returns --config, then HBOTS_CONFIG, then ~/.hbots/config.yaml.
+// ResolvePath returns --config, then HBOTS_CONFIG, then ~/.hbots/client.yaml.
 func ResolvePath(explicit string) (string, error) {
 	if path := strings.TrimSpace(explicit); path != "" {
 		return path, nil
@@ -235,7 +238,7 @@ func ResolvePath(explicit string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".hbots", "config.yaml"), nil
+	return filepath.Join(home, ".hbots", DefaultFileName), nil
 }
 
 // Load reads a client config, rejecting out-of-band secrets and overly open permissions.
