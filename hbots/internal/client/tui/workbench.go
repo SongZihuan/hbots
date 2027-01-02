@@ -23,6 +23,13 @@ const (
 	tabInbox
 )
 
+// 审批工作台视图交互模式常量。
+const (
+	modeBrowse = iota
+	modeConfirmApprove
+	modeRejectReason
+)
+
 // LocalDaemonControl 通过 daemon.sock 控制本机守护进程并支持后台拉起。
 type LocalDaemonControl struct {
 	SocketPath, StatePath, ScopeKey string
@@ -628,6 +635,14 @@ func joinErrors(errs ...error) error {
 // tickDaemon 生成周期性探测守护进程状态的定时命令。
 func tickDaemon(d time.Duration) tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg { return wbTickMsg{} })
+}
+
+// dash 在字符串为空白时返回占位符 "-"。
+func dash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
 }
 
 
