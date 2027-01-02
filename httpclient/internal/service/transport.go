@@ -8,6 +8,7 @@ import (
 	"net/netip"
 )
 
+// blockedNets 列出禁止出站连接访问的非公网及保留 IP 网段。
 var blockedNets = []*net.IPNet{
 	mustCIDR("0.0.0.0/8"),
 	mustCIDR("100.64.0.0/10"),
@@ -22,6 +23,7 @@ var blockedNets = []*net.IPNet{
 	mustCIDR("2001:db8::/32"),
 }
 
+// publicTransport 构造禁用代理并使用安全公网拨号器的 HTTP Transport。
 func publicTransport() stdhttp.RoundTripper {
 	base, ok := stdhttp.DefaultTransport.(*stdhttp.Transport)
 	if !ok {
@@ -33,6 +35,7 @@ func publicTransport() stdhttp.RoundTripper {
 	return transport
 }
 
+// safeDialContext 解析目标主机并拒绝任何非公网或保留地址后再直连目标 IP。
 func safeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -62,6 +65,7 @@ func safeDialContext(ctx context.Context, network, address string) (net.Conn, er
 	return nil, last
 }
 
+// blockedIP 报告 IP 是否属于回环、私有、链路本地、组播、未指定或保留网段。
 func blockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -86,6 +90,7 @@ func blockedIP(ip net.IP) bool {
 	return false
 }
 
+// mustCIDR 解析内置常量 CIDR 网段，解析失败时 panic。
 func mustCIDR(raw string) *net.IPNet {
 	_, network, err := net.ParseCIDR(raw)
 	if err != nil {

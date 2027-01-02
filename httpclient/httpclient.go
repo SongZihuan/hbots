@@ -1,5 +1,3 @@
-// Package httpclient provides the entry facade for the controlled outbound HTTPS
-// service and its decoupled BotGate plugin adapter.
 package httpclient
 
 import (
@@ -10,18 +8,18 @@ import (
 	"github.com/SongZihuan/hbots/httpclient/internal/service"
 )
 
-// Service is the controlled outbound HTTPS service.
+// Service 表示受控出站 HTTPS 服务。
 type Service = service.Service
 
-// Config configures the controlled outbound HTTPS service.
+// Config 配置受控出站 HTTPS 服务。
 type Config = service.Config
 
-// NewService constructs the controlled outbound HTTPS service.
+// NewService 构造受控出站 HTTPS 服务。
 func NewService(cfg Config, secrets service.SecretResolver) (*Service, error) {
 	return service.New(cfg, secrets)
 }
 
-// NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
+// NewPlugin 通过 plugin.Provider 接口将 svc 适配为 [contract.Plugin]。
 func NewPlugin(svc *Service) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil)
@@ -29,8 +27,10 @@ func NewPlugin(svc *Service) contract.Plugin {
 	return plugin.New(providerAdapter{svc: svc})
 }
 
+// providerAdapter 将 *service.Service 适配为 plugin.Provider。
 type providerAdapter struct{ svc *service.Service }
 
+// Do 将插件请求转换为服务请求并执行受控出站 HTTPS 调用。
 func (a providerAdapter) Do(ctx context.Context, req plugin.Request) (*plugin.Response, error) {
 	resp, err := a.svc.Do(ctx, service.Request{
 		Method:        req.Method,
@@ -49,6 +49,7 @@ func (a providerAdapter) Do(ctx context.Context, req plugin.Request) (*plugin.Re
 	return &plugin.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: resp.Body}, nil
 }
 
+// toServiceTemplatePtr 将可选的契约密钥模板转换为服务层指针。
 func toServiceTemplatePtr(t *contract.SecretTemplate) *service.SecretTemplate {
 	if t == nil {
 		return nil
@@ -57,6 +58,7 @@ func toServiceTemplatePtr(t *contract.SecretTemplate) *service.SecretTemplate {
 	return &out
 }
 
+// toServiceTemplateMap 批量转换契约密钥模板映射为服务层映射。
 func toServiceTemplateMap(in map[string]contract.SecretTemplate) map[string]service.SecretTemplate {
 	if len(in) == 0 {
 		return nil
@@ -68,6 +70,7 @@ func toServiceTemplateMap(in map[string]contract.SecretTemplate) map[string]serv
 	return out
 }
 
+// toServiceTemplate 将单个契约密钥模板转换为服务层密钥模板。
 func toServiceTemplate(t contract.SecretTemplate) service.SecretTemplate {
 	refs := make([]service.SecretRef, len(t.Refs))
 	for i, r := range t.Refs {

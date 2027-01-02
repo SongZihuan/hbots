@@ -7,6 +7,7 @@ import (
 	"strings"
 )
 
+// guardPath 校验 URL 路径解码后不包含父目录穿越段。
 func guardPath(target *url.URL) error {
 	raw := strings.TrimSpace(target.EscapedPath())
 	if raw == "" || raw[0] != '/' {
@@ -22,6 +23,7 @@ func guardPath(target *url.URL) error {
 	return nil
 }
 
+// checkRedirect 构造重定向检查回调，限制 HTTPS、同源、最大跳转次数与路径安全。
 func checkRedirect(disable bool) func(*stdhttp.Request, []*stdhttp.Request) error {
 	return func(req *stdhttp.Request, via []*stdhttp.Request) error {
 		if disable {
@@ -40,6 +42,7 @@ func checkRedirect(disable bool) func(*stdhttp.Request, []*stdhttp.Request) erro
 	}
 }
 
+// parseHTTPS 解析并校验目标地址必须为带主机名的 HTTPS URL。
 func parseHTTPS(raw string) (*url.URL, error) {
 	target, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -51,6 +54,7 @@ func parseHTTPS(raw string) (*url.URL, error) {
 	return target, nil
 }
 
+// requestURL 从请求中提取原始 URL 或已校验的 URL 密钥模板。
 func requestURL(in Request) (string, *SecretTemplate, error) {
 	if strings.TrimSpace(in.URL) != "" && in.URLTemplate != nil {
 		return "", nil, fmt.Errorf("url and url template cannot both be set")
@@ -70,6 +74,7 @@ func requestURL(in Request) (string, *SecretTemplate, error) {
 	return in.URL, nil, nil
 }
 
+// rejectPlaceholderAuthority 禁止密钥占位符出现在 scheme、用户信息、主机名或端口中。
 func rejectPlaceholderAuthority(raw string) error {
 	rest := strings.TrimSpace(raw)
 	if i := strings.Index(rest, "://"); i >= 0 {
@@ -87,6 +92,7 @@ func rejectPlaceholderAuthority(raw string) error {
 	return nil
 }
 
+// sameOrigin 报告两个 URL 的协议、主机名与端口（默认 443）是否同源。
 func sameOrigin(a, b *url.URL) bool {
 	ap, bp := a.Port(), b.Port()
 	if ap == "" {

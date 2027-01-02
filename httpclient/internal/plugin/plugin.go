@@ -1,4 +1,3 @@
-// Package plugin adapts a Provider as a BotGate contract.Plugin for controlled HTTPS requests.
 package plugin
 
 import (
@@ -12,7 +11,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// Request is the plugin-owned outbound HTTPS request model.
+// Request 表示插件侧的受控出站 HTTPS 请求模型。
 type Request struct {
 	Method        string
 	URL           string
@@ -25,25 +24,28 @@ type Request struct {
 	BodyTemplate  *contract.SecretTemplate
 }
 
-// Response is the plugin-owned outbound HTTPS response model.
+// Response 表示插件侧的受控出站 HTTPS 响应模型。
 type Response struct {
 	StatusCode int
 	Header     http.Header
 	Body       []byte
 }
 
-// Provider executes controlled outbound HTTPS requests.
+// Provider 执行受控出站 HTTPS 请求。
 type Provider interface {
 	Do(ctx context.Context, req Request) (*Response, error)
 }
 
+// plugin 实现注册 http.request 步骤的 [contract.Plugin]。
 type plugin struct{ provider Provider }
 
-// New adapts Provider as a contract.Plugin that executes controlled HTTPS requests.
+// New 将 [Provider] 适配为执行受控出站 HTTPS 请求的 [contract.Plugin]。
 func New(p Provider) contract.Plugin { return &plugin{provider: p} }
 
+// Name 返回插件名称。
 func (p *plugin) Name() string { return "httpclient" }
 
+// Register 向宿主注册 http.request 步骤。
 func (p *plugin) Register(r contract.Registrar) error {
 	if p.provider == nil {
 		return fmt.Errorf("httpclient provider is required")
@@ -52,13 +54,18 @@ func (p *plugin) Register(r contract.Registrar) error {
 	return nil
 }
 
+// step 实现 http.request 步骤执行器。
 type step struct{ provider Provider }
 
+// Type 返回步骤类型名。
 func (step) Type() string { return "http.request" }
+
+// Capabilities 声明 http.request 为可写且支持双模式的步骤。
 func (step) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{Modes: contract.StepBoth}
 }
 
+// Execute 解析步骤配置并发起受控出站 HTTPS 请求。
 func (s step) Execute(ctx context.Context, spec contract.StepSpec, _ *contract.StepState) (map[string]any, error) {
 	req, err := requestFrom(spec.Config)
 	if err != nil {
@@ -71,6 +78,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, _ *contract.S
 	return map[string]any{"status": resp.StatusCode, "body": string(resp.Body)}, nil
 }
 
+// requestFrom 从步骤配置构造出站 HTTPS 请求模型。
 func requestFrom(cfg map[string]any) (Request, error) {
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -117,10 +125,12 @@ func requestFrom(cfg map[string]any) (Request, error) {
 	return req, nil
 }
 
+// refTemplate 将单个密钥引用包装为单占位符模板。
 func refTemplate(ref contract.SecretRef) contract.SecretTemplate {
 	return contract.SecretTemplate{Template: "{}", Refs: []contract.SecretRef{ref}}
 }
 
+// validateTemplate 校验模板占位符数量与密钥引用列表一致且键名非空。
 func validateTemplate(t contract.SecretTemplate) error {
 	if strings.Count(t.Template, "{}") != len(t.Refs) {
 		return fmt.Errorf("secret template placeholder count must match refs")
@@ -133,6 +143,7 @@ func validateTemplate(t contract.SecretTemplate) error {
 	return nil
 }
 
+// asTemplate 尝试将任意配置值识别并解析为密钥模板。
 func asTemplate(v any) (contract.SecretTemplate, bool, error) {
 	switch val := v.(type) {
 	case contract.SecretTemplate:
@@ -165,6 +176,7 @@ func asTemplate(v any) (contract.SecretTemplate, bool, error) {
 	return contract.SecretTemplate{}, false, nil
 }
 
+// parseRef 从配置载荷中解析单个 [contract.SecretRef]。
 func parseRef(raw any) (contract.SecretRef, error) {
 	if val, ok := raw.(contract.SecretRef); ok {
 		if strings.TrimSpace(val.Key) == "" {
@@ -181,6 +193,7 @@ func parseRef(raw any) (contract.SecretRef, error) {
 	return contract.SecretRef{Namespace: ns, Key: key}, nil
 }
 
+// parseTpl 从配置载荷中解析 [contract.SecretTemplate]。
 func parseTpl(raw any) (contract.SecretTemplate, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
@@ -201,6 +214,7 @@ func parseTpl(raw any) (contract.SecretTemplate, error) {
 	return out, validateTemplate(out)
 }
 
+// asSecretMap 将配置映射解析为仅包含密钥句柄的值映射。
 func asSecretMap(v any) (map[string]contract.SecretTemplate, error) {
 	m, _ := v.(map[string]any)
 	if len(m) == 0 {
@@ -220,6 +234,7 @@ func asSecretMap(v any) (map[string]contract.SecretTemplate, error) {
 	return out, nil
 }
 
+// asQuery 将配置映射转换为 URL 查询参数。
 func asQuery(v any) url.Values {
 	m, _ := v.(map[string]any)
 	if len(m) == 0 {
@@ -232,6 +247,7 @@ func asQuery(v any) url.Values {
 	return out
 }
 
+// containsSecretHandle 递归检测结构化值中是否嵌套了密钥句柄。
 func containsSecretHandle(v any) bool {
 	switch val := v.(type) {
 	case contract.SecretRef, contract.SecretTemplate:
@@ -258,6 +274,7 @@ func containsSecretHandle(v any) bool {
 	return false
 }
 
+// asHeader 将配置映射转换为 HTTP 请求头。
 func asHeader(v any) http.Header {
 	m, _ := v.(map[string]any)
 	if len(m) == 0 {
