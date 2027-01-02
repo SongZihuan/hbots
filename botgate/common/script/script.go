@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/SongZihuan/hbots/botgate/common/pipeline"
+	"github.com/SongZihuan/hbots/botgate/common/runtime"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -24,9 +25,9 @@ type PreFlightResult struct {
 type Engine interface {
 	Parser
 	// Run 按源码顺序执行流水线的全部阶段。
-	Run(p *pipeline.Pipeline, inputs map[string]any, bridge HostBridge) (map[string]any, error)
+	Run(p *pipeline.Pipeline, inputs map[string]any, rt runtime.Runtime) (map[string]any, error)
 	// RunStages 按顺序执行流水线的 [startIdx, endIdx) 阶段区间。
-	RunStages(p *pipeline.Pipeline, inputs map[string]any, bridge HostBridge, startIdx, endIdx int) (map[string]any, error)
+	RunStages(p *pipeline.Pipeline, inputs map[string]any, rt runtime.Runtime, startIdx, endIdx int) (map[string]any, error)
 	// RunSync 在当前 goroutine 内联执行同步流水线。
 	RunSync(ctx context.Context, p *pipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error)
 	// RunPreFlightGuards 在启动异步流水线前同步执行开头连续的 guard_* 阶段。

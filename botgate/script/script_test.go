@@ -11,6 +11,8 @@ import (
 	"time"
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
+	"github.com/SongZihuan/hbots/botgate/runtime"
 	"github.com/SongZihuan/hbots/botgate/script"
 	"github.com/SongZihuan/hbots/contract"
 )
@@ -118,9 +120,16 @@ def run(ctx, inputs): return {}`,
 	}
 }
 
+func newTestEngine(reg commonruntime.StepRegistry, gate commonpipeline.Gate) *script.Engine {
+	return script.NewEngine(runtime.NewFactory(runtime.Deps{
+		Registry: reg,
+		Gate:     gate,
+	}))
+}
+
 func TestSyncCtxHidesAsyncMethods(t *testing.T) {
-	reg := script.NewRegistry()
-	runner := &script.Engine{Registry: reg}
+	reg := runtime.NewRegistry()
+	runner := newTestEngine(reg, nil)
 
 	inspectSrc := `pipeline(name = "inspect", kind = "query")
 def guard(ctx, inputs):
@@ -161,13 +170,13 @@ def run(ctx, inputs):
 }
 
 func TestEnvFiltersPluginStepsByKindAndMode(t *testing.T) {
-	reg := script.NewRegistry(
+	reg := runtime.NewRegistry(
 		&stubStep{stepType: "demo.read", caps: contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}},
 		&stubStep{stepType: "demo.write", caps: contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}},
 		&stubStep{stepType: "demo.sync_only", caps: contract.StepCapabilities{ReadOnly: false, Modes: contract.StepSync}},
 		&stubStep{stepType: "demo.async_only", caps: contract.StepCapabilities{ReadOnly: false, Modes: contract.StepAsync}},
 	)
-	runner := &script.Engine{Registry: reg}
+	runner := newTestEngine(reg, nil)
 
 	qSrc := `pipeline(name = "q-check", kind = "query")
 def guard(ctx, inputs, env):
@@ -236,7 +245,7 @@ def run(ctx, inputs, env):
 }
 
 type mockAsyncBridge struct {
-	reg *script.Registry
+	reg *runtime.Registry
 }
 
 func (m *mockAsyncBridge) RunID() string        { return "run-1" }
@@ -331,7 +340,7 @@ def run(ctx, inputs): return {}
 
 func TestCtxQueryAndCommandVisibilityAndSecretForwarding(t *testing.T) {
 	gate := &captureGate{}
-	runner := &script.Engine{Registry: script.NewRegistry(), Gate: gate}
+	runner := newTestEngine(runtime.NewRegistry(), gate)
 
 	qPipe, err := script.ParseStarlark("q.star", `pipeline(name = "q", kind = "query")
 def guard(ctx, inputs):
@@ -549,12 +558,12 @@ def helper_tag(x):
 func TestFailClosedGuardsAndRunnerNamespaces(t *testing.T) {
 	issueStep := &secretWriterStep{stepType: "auth.issue"}
 	deployStep := &secretWriterStep{stepType: "devops.deploy"}
-	reg := script.NewRegistry(
+	reg := runtime.NewRegistry(
 		issueStep,
 		deployStep,
 		&stubStep{stepType: "demo.write", caps: contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}},
 	)
-	runner := &script.Engine{Registry: reg}
+	runner := newTestEngine(reg, nil)
 
 	// 1. Guard returning None (missing return True) must fail closed with ErrGuardDenied.
 	missingReturn, _ := script.ParseStarlark("failclosed.star", `pipeline(name = "fc", kind = "command", mode = "sync")
@@ -628,11 +637,11 @@ def run_deploy(ctx, inputs, env):
 }
 
 func TestSysStepsCapabilityFiltering(t *testing.T) {
-	reg := script.NewRegistry(
+	reg := runtime.NewRegistry(
 		&stubStep{stepType: "sys.list_pipelines", caps: contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}},
 		&stubStep{stepType: "sys.emit_event", caps: contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}},
 	)
-	runner := &script.Engine{Registry: reg}
+	runner := newTestEngine(reg, nil)
 
 	// 1. query pipeline CAN call env.sys.list_pipelines (even in guard) and CANNOT call env.sys.emit_event.
 	qPipe, err := script.ParseStarlark("qlist.star", `pipeline(name = "qlist", kind = "query", mode = "sync")
@@ -743,8 +752,8 @@ func (s *sysCaptureStep) Execute(ctx context.Context, _ contract.StepSpec, state
 
 func TestSyncStepReadsReadonlySys(t *testing.T) {
 	step := &sysCaptureStep{}
-	reg := script.NewRegistry(step)
-	runner := &script.Engine{Registry: reg}
+	reg := runtime.NewRegistry(step)
+	runner := newTestEngine(reg, nil)
 	p, err := script.ParseStarlark("sys.star", `pipeline(name = "sys-demo", kind = "command", mode = "sync")
 def guard(ctx, inputs):
     ctx.assert(ctx.var("sys", "pipeline") == "sys-demo", "pipeline")
@@ -772,7 +781,7 @@ def run(ctx, inputs, env):
 }
 
 func TestStarlarkJSONModule(t *testing.T) {
-	runner := &script.Engine{Registry: script.NewRegistry()}
+	runner := newTestEngine(runtime.NewRegistry(), nil)
 	p, err := script.ParseStarlark("json-demo.star", `pipeline(name = "json-demo", kind = "query", mode = "sync")
 def guard(ctx, inputs):
     return True
@@ -812,7 +821,7 @@ func (g *syncQueryDispatchGate) Command(context.Context, commonpipeline.ExecuteR
 }
 
 func TestStarlarkNumericConversionsAndRoundTrip(t *testing.T) {
-	runner := &script.Engine{Registry: script.NewRegistry()}
+	runner := newTestEngine(runtime.NewRegistry(), nil)
 	inspectPipe, err := script.ParseStarlark("num-inspect.star", `pipeline(name = "num-inspect", kind = "query", mode = "sync")
 def guard(ctx, inputs):
     return True
@@ -1017,8 +1026,7 @@ def run(ctx, inputs):
 		if err != nil {
 			t.Fatalf("parse parent: %v", err)
 		}
-		parentRunner := &script.Engine{Registry: script.NewRegistry()}
-		parentRunner.SetGate(&syncQueryDispatchGate{runner: runner, child: inspectPipe})
+		parentRunner := newTestEngine(runtime.NewRegistry(), &syncQueryDispatchGate{runner: runner, child: inspectPipe})
 
 		for _, tc := range []struct {
 			name string

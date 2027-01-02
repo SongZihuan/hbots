@@ -12,7 +12,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// workflowBridge 基于确定性的 go-workflows Activity、Timer 与 Signal 实现 common/script.HostBridge。
+// workflowBridge 基于确定性的 go-workflows Activity、Timer 与 Signal 实现 common/runtime.Runtime。
 type workflowBridge struct {
 	rt         *Runner
 	wfCtx      workflow.Context

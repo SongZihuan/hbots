@@ -8,7 +8,7 @@ import (
 	"go.starlark.net/starlark"
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
-	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
+	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -60,7 +60,7 @@ func (s *starSecretTemplate) Hash() (uint32, error) {
 
 // starCtx 向 Starlark 阶段函数暴露 ctx 属性与宿主调用方法。
 type starCtx struct {
-	bridge commonscript.HostBridge
+	rt commonruntime.Runtime
 }
 
 var _ starlark.HasAttrs = (*starCtx)(nil)
@@ -93,10 +93,10 @@ func (c *starCtx) AttrNames() []string {
 		"stage",
 		"var",
 	}
-	if c.bridge.PipelineKind() == commonpipeline.KindCommand {
+	if c.rt.PipelineKind() == commonpipeline.KindCommand {
 		names = append(names, "command", "set_var")
 	}
-	if c.bridge.ExecutionMode() == commonpipeline.ModeAsync {
+	if c.rt.ExecutionMode() == commonpipeline.ModeAsync {
 		names = append(names, "sleep", "wait_event")
 	}
 	sort.Strings(names)
@@ -107,11 +107,11 @@ func (c *starCtx) AttrNames() []string {
 func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	switch name {
 	case "run_id":
-		return starlark.String(c.bridge.RunID()), nil
+		return starlark.String(c.rt.RunID()), nil
 	case "pipeline":
-		return starlark.String(c.bridge.PipelineName()), nil
+		return starlark.String(c.rt.PipelineName()), nil
 	case "stage":
-		return starlark.String(c.bridge.StageName()), nil
+		return starlark.String(c.rt.StageName()), nil
 	case "assert":
 		return starlark.NewBuiltin("ctx.assert", c.fnAssert), nil
 	case "log":
@@ -119,7 +119,7 @@ func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	case "var":
 		return starlark.NewBuiltin("ctx.var", c.fnVar), nil
 	case "set_var":
-		if c.bridge.PipelineKind() != commonpipeline.KindCommand {
+		if c.rt.PipelineKind() != commonpipeline.KindCommand {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.set_var", c.fnSetVar), nil
@@ -130,17 +130,17 @@ func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	case "query":
 		return starlark.NewBuiltin("ctx.query", c.fnQuery), nil
 	case "command":
-		if c.bridge.PipelineKind() != commonpipeline.KindCommand {
+		if c.rt.PipelineKind() != commonpipeline.KindCommand {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.command", c.fnCommand), nil
 	case "sleep":
-		if c.bridge.ExecutionMode() != commonpipeline.ModeAsync {
+		if c.rt.ExecutionMode() != commonpipeline.ModeAsync {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.sleep", c.fnSleep), nil
 	case "wait_event":
-		if c.bridge.ExecutionMode() != commonpipeline.ModeAsync {
+		if c.rt.ExecutionMode() != commonpipeline.ModeAsync {
 			return nil, nil
 		}
 		return starlark.NewBuiltin("ctx.wait_event", c.fnWaitEvent), nil
@@ -191,7 +191,7 @@ func (c *starCtx) fnSetVar(_ *starlark.Thread, _ *starlark.Builtin, args starlar
 		// 绝不将原始密钥标记序列化进 vars.runner。
 		strVal = fmt.Sprint(starlarkToGo(val, false))
 	}
-	if err := c.bridge.SetRunnerVar(key, strVal); err != nil {
+	if err := c.rt.SetRunnerVar(key, strVal); err != nil {
 		return nil, err
 	}
 	return starlark.None, nil
@@ -209,7 +209,7 @@ func (c *starCtx) fnLog(_ *starlark.Thread, _ *starlark.Builtin, args starlark.T
 	} else {
 		text = msg.String()
 	}
-	if err := c.bridge.Log(text); err != nil {
+	if err := c.rt.Log(text); err != nil {
 		return nil, err
 	}
 	return starlark.None, nil
@@ -235,7 +235,7 @@ func (c *starCtx) fnVar(_ *starlark.Thread, _ *starlark.Builtin, args starlark.T
 	default:
 		return nil, fmt.Errorf("ctx.var: expected (key) or (namespace, key)")
 	}
-	val, err := c.bridge.GetVar(ns, key)
+	val, err := c.rt.GetVar(ns, key)
 	if err != nil {
 		return nil, err
 	}
@@ -293,9 +293,9 @@ func (c *starCtx) fnQuery(_ *starlark.Thread, _ *starlark.Builtin, args starlark
 	}
 	secrets := map[string]string{}
 	if filterSecrets {
-		secrets = c.bridge.FilterRunnerSecrets(secretKeys)
+		secrets = c.rt.FilterRunnerSecrets(secretKeys)
 	}
-	out, err := c.bridge.Query(pipelineName, inputs, secrets)
+	out, err := c.rt.Query(pipelineName, inputs, secrets)
 	if err != nil {
 		return nil, err
 	}
@@ -313,9 +313,9 @@ func (c *starCtx) fnCommand(_ *starlark.Thread, _ *starlark.Builtin, args starla
 	}
 	secrets := map[string]string{}
 	if filterSecrets {
-		secrets = c.bridge.FilterRunnerSecrets(secretKeys)
+		secrets = c.rt.FilterRunnerSecrets(secretKeys)
 	}
-	out, err := c.bridge.Command(pipelineName, inputs, secrets)
+	out, err := c.rt.Command(pipelineName, inputs, secrets)
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +396,7 @@ func (c *starCtx) fnSleep(_ *starlark.Thread, _ *starlark.Builtin, args starlark
 	if err != nil {
 		return nil, fmt.Errorf("ctx.sleep: invalid duration %q: %w", durStr, err)
 	}
-	if err := c.bridge.Sleep(d); err != nil {
+	if err := c.rt.Sleep(d); err != nil {
 		return nil, err
 	}
 	return starlark.None, nil
@@ -425,7 +425,7 @@ func (c *starCtx) fnWaitEvent(_ *starlark.Thread, _ *starlark.Builtin, args star
 		timeout = d
 	}
 
-	payload, timedOut, err := c.bridge.WaitEvent(eventName, matchKey, timeout)
+	payload, timedOut, err := c.rt.WaitEvent(eventName, matchKey, timeout)
 	if err != nil {
 		return nil, err
 	}

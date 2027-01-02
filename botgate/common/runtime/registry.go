@@ -1,4 +1,4 @@
-package script
+package runtime
 
 import (
 	"github.com/SongZihuan/hbots/botgate/common/pipeline"

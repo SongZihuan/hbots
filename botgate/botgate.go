@@ -8,6 +8,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/common/value"
 	"github.com/SongZihuan/hbots/botgate/pipeline"
+	"github.com/SongZihuan/hbots/botgate/runtime"
 	"github.com/SongZihuan/hbots/botgate/script"
 	"github.com/SongZihuan/hbots/botgate/store"
 	"github.com/SongZihuan/hbots/botgate/supervisor"
@@ -79,8 +80,13 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 
 	vars := value.NewRegistry("env")
 	secrets := value.NewRegistry("env")
-	registry := script.NewRegistry()
-	scriptEngine := script.NewEngine(registry)
+	registry := runtime.NewRegistry()
+	rtFactory := runtime.NewFactory(runtime.Deps{
+		Vars:     vars,
+		Secrets:  secrets,
+		Registry: registry,
+	})
+	scriptEngine := script.NewEngine(rtFactory)
 
 	srcStore := store.NewPipelineDir(cfg.PipelinesDir)
 	repo, err := pipeline.NewRepo(srcStore, scriptEngine)
@@ -119,7 +125,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		Executors:  coreExecutors,
 		CallLimits: cfg.CallLimits,
 	})
-	scriptEngine.SetGate(disp)
+	rtFactory.SetGate(disp)
 	wf.SetGate(disp)
 
 	sup := supervisor.New()
