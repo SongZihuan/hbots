@@ -16,7 +16,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
@@ -378,10 +378,7 @@ func TestHTTPWorkbenchClientContractAndRedaction(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl := &HTTPWorkbenchClient{
-		API:   httpapi.New(httpapi.Config{BaseURL: srv.URL, Token: secretTok}),
-		Token: secretTok,
-	}
+	cl := approval.NewHTTPWorkbenchClient(srv.URL, secretTok, 0, "", "")
 	tickets, err := cl.ListPendingTickets(context.Background())
 	if err != nil || len(tickets) != 1 || tickets[0].ID != "tk-1" {
 		t.Fatalf("ListPendingTickets = %+v, %v", tickets, err)
@@ -408,7 +405,8 @@ func TestHTTPWorkbenchClientContractAndRedaction(t *testing.T) {
 	}
 
 	// Token must be redacted from HTTP errors.
-	bad := &HTTPWorkbenchClient{API: httpapi.New(httpapi.Config{BaseURL: srv.URL, Token: "wrong"}), Token: secretTok}
+	bad := approval.NewHTTPWorkbenchClient(srv.URL, "wrong", 0, "", "")
+	bad.Token = secretTok
 	_, err = bad.ListPendingTickets(context.Background())
 	if err == nil || strings.Contains(err.Error(), secretTok) {
 		t.Fatalf("expected redacted error, got %v", err)
@@ -461,7 +459,7 @@ func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing
 	}))
 	defer srv.Close()
 
-	cl := &HTTPWorkbenchClient{API: httpapi.New(httpapi.Config{BaseURL: srv.URL, Token: "tok"}), Token: "tok"}
+	cl := approval.NewHTTPWorkbenchClient(srv.URL, "tok", 0, "", "")
 
 	// Direct client call: HTTP 202 + status=pending must return AsyncCommandError.
 	_, err := cl.ApproveTicket(context.Background(), "tk-async", "")

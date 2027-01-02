@@ -1,13 +1,12 @@
 package tui
 
 import (
-	"cmp"
 	"context"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -15,7 +14,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
@@ -23,149 +21,6 @@ const (
 	tabTickets = iota
 	tabInbox
 )
-
-// Ticket mirrors the ticket plugin record returned by ticket.list/get/approve/reject.
-type Ticket struct {
-	ID           string         `json:"id"`
-	Status       string         `json:"status"`
-	ApproverRole string         `json:"approver_role,omitempty"`
-	Summary      string         `json:"summary,omitempty"`
-	DecidedBy    string         `json:"decided_by,omitempty"`
-	DecisionNote string         `json:"decision_note,omitempty"`
-	Snapshot     map[string]any `json:"snapshot,omitempty"`
-}
-
-// WorkbenchAPI accesses approval tickets and notification inbox via BotGate query/cmd APIs.
-type WorkbenchAPI interface {
-	ListPendingTickets(ctx context.Context) ([]Ticket, error)
-	GetTicket(ctx context.Context, id string) (Ticket, error)
-	ApproveTicket(ctx context.Context, id, note string) (Ticket, error)
-	RejectTicket(ctx context.Context, id, note string) (Ticket, error)
-	ListInbox(ctx context.Context) ([]daemon.InboxItem, error)
-}
-
-// DaemonControl queries and controls the local background notification daemon over daemon.sock.
-type DaemonControl interface {
-	Status(ctx context.Context) (daemon.ServiceStatus, error)
-	Start(ctx context.Context) (daemon.ServiceStatus, error)
-	Stop(ctx context.Context) error
-	Test(ctx context.Context) (daemon.TestResult, error)
-}
-
-// HTTPWorkbenchClient implements WorkbenchAPI strictly on top of httpapi.Client.
-type HTTPWorkbenchClient struct {
-	API                             *httpapi.Client
-	Token, NotifyPipeline, NotifyTo string
-}
-
-func (c *HTTPWorkbenchClient) ListPendingTickets(ctx context.Context) ([]Ticket, error) {
-	var out struct {
-		Tickets []Ticket `json:"tickets"`
-	}
-	err := c.call(ctx, false, "ticket.list", map[string]any{"status": "pending"}, &out)
-	return out.Tickets, err
-}
-
-func (c *HTTPWorkbenchClient) GetTicket(ctx context.Context, id string) (Ticket, error) {
-	return c.callTicket(ctx, false, "ticket.get", map[string]any{"id": id})
-}
-
-func (c *HTTPWorkbenchClient) ApproveTicket(ctx context.Context, id, note string) (Ticket, error) {
-	return c.callTicket(ctx, true, "ticket.approve", map[string]any{"id": id, "note": note})
-}
-
-func (c *HTTPWorkbenchClient) RejectTicket(ctx context.Context, id, note string) (Ticket, error) {
-	return c.callTicket(ctx, true, "ticket.reject", map[string]any{"id": id, "note": note})
-}
-
-func (c *HTTPWorkbenchClient) ListInbox(ctx context.Context) ([]daemon.InboxItem, error) {
-	if c == nil || c.API == nil {
-		return nil, fmt.Errorf("缺少服务端 HTTP 客户端")
-	}
-	cl := &daemon.HTTPInboxClient{API: c.API, Pipeline: cmp.Or(strings.TrimSpace(c.NotifyPipeline), daemon.DefaultPipeline), To: c.NotifyTo, Token: c.Token}
-	return cl.PullUnread(ctx, 0)
-}
-
-func (c *HTTPWorkbenchClient) callTicket(ctx context.Context, isCmd bool, pipeline string, inputs map[string]any) (Ticket, error) {
-	var out Ticket
-	return out, c.call(ctx, isCmd, pipeline, inputs, &out)
-}
-
-// AsyncCommandError indicates the server accepted a request asynchronously without a final result yet.
-type AsyncCommandError struct {
-	Pipeline string
-	Status   string
-	RunID    string
-}
-
-func (e *AsyncCommandError) Error() string {
-	status := cmp.Or(strings.TrimSpace(e.Status), "pending")
-	if runID := strings.TrimSpace(e.RunID); runID != "" {
-		return fmt.Sprintf("流水线 %s 请求已提交（run_id=%s，status=%s），正在后台异步执行，请按 r 刷新查看最终结果", e.Pipeline, runID, status)
-	}
-	return fmt.Sprintf("流水线 %s 请求已提交（status=%s），正在后台异步执行，请按 r 刷新查看最终结果", e.Pipeline, status)
-}
-
-func (c *HTTPWorkbenchClient) call(ctx context.Context, isCmd bool, pipeline string, inputs map[string]any, dst any) error {
-	if c == nil || c.API == nil {
-		return fmt.Errorf("缺少服务端 HTTP 客户端")
-	}
-	fn := c.API.Query
-	if isCmd {
-		fn = c.API.Command
-	}
-	resp, err := fn(ctx, pipeline, inputs)
-	if err != nil {
-		return c.formatErr(pipeline, err)
-	}
-	if resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s 返回异常响应", pipeline)
-	}
-	var env struct {
-		RunID  string          `json:"run_id"`
-		Status string          `json:"status"`
-		Output json.RawMessage `json:"output"`
-	}
-	if len(strings.TrimSpace(string(resp.Body))) > 0 {
-		if err := resp.Decode(&env); err != nil {
-			return fmt.Errorf("解析 %s 响应失败: %w", pipeline, err)
-		}
-	} else if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("解析 %s 响应失败: 响应体为空", pipeline)
-	}
-	status := strings.ToLower(strings.TrimSpace(env.Status))
-	if status == "failed" {
-		return fmt.Errorf("流水线执行失败（%s）", pipeline)
-	}
-	if resp.StatusCode == http.StatusAccepted || (status != "" && status != "completed" && status != "ok") {
-		return &AsyncCommandError{
-			Pipeline: pipeline,
-			Status:   cmp.Or(status, "pending"),
-			RunID:    strings.TrimSpace(env.RunID),
-		}
-	}
-	if dst != nil && len(env.Output) > 0 && string(env.Output) != "null" {
-		if err := json.Unmarshal(env.Output, dst); err != nil {
-			return fmt.Errorf("解析 %s 输出失败: %w", pipeline, err)
-		}
-	}
-	return nil
-}
-
-func (c *HTTPWorkbenchClient) formatErr(pipeline string, err error) error {
-	var apiErr *httpapi.APIError
-	if errors.As(err, &apiErr) {
-		var body struct {
-			Error string `json:"error"`
-		}
-		detail := strings.TrimSpace(string(apiErr.Body))
-		if json.Unmarshal(apiErr.Body, &body) == nil && strings.TrimSpace(body.Error) != "" {
-			detail = strings.TrimSpace(body.Error)
-		}
-		return fmt.Errorf("%s 失败（HTTP %d）: %s", pipeline, apiErr.StatusCode, redactToken(detail, c.Token))
-	}
-	return fmt.Errorf("%s 请求失败: %s", pipeline, redactToken(err.Error(), c.Token))
-}
 
 // LocalDaemonControl talks to daemon.sock and spawns detached background daemons.
 type LocalDaemonControl struct {
@@ -745,9 +600,4 @@ func tickDaemon(d time.Duration) tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg { return wbTickMsg{} })
 }
 
-func redactToken(s, token string) string {
-	if t := strings.TrimSpace(token); t != "" {
-		return strings.ReplaceAll(s, t, "<redacted>")
-	}
-	return s
-}
+

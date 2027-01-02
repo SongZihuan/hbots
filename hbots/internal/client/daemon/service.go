@@ -20,12 +20,12 @@ import (
 
 	"github.com/gen2brain/beeep"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 const (
-	DefaultPipeline    = "notify.pull"
+	DefaultPipeline    = approval.DefaultNotifyPipeline
 	defaultTestTitle   = "HBots 测试通知"
 	defaultTestBody    = "hbots client daemon 桌面通知工作正常"
 	cursorFlushTimeout = 2 * time.Second
@@ -47,62 +47,17 @@ func (BeeepNotifier) Notify(ctx context.Context, title, body string) error {
 	return beeep.Notify(stripNUL(title), stripNUL(body), "")
 }
 
-// InboxItem mirrors notify.Service inbox entries returned by notify.pull.
-type InboxItem struct {
-	Seq     int64          `json:"seq"`
-	To      string         `json:"to,omitempty"`
-	UserID  string         `json:"user_id,omitempty"`
-	Role    string         `json:"role,omitempty"`
-	Kind    string         `json:"kind,omitempty"`
-	Payload map[string]any `json:"payload,omitempty"`
-	Actions []InboxAction  `json:"actions,omitempty"`
-	Read    bool           `json:"read"`
-}
+// InboxItem 复导出 [approval.InboxItem]。
+type InboxItem = approval.InboxItem
 
-// InboxAction mirrors one generic notify action returned by notify.pull.
-type InboxAction struct {
-	Label    string         `json:"label"`
-	Pipeline string         `json:"pipeline"`
-	Params   map[string]any `json:"params,omitempty"`
-}
+// InboxAction 复导出 [approval.InboxAction]。
+type InboxAction = approval.InboxAction
 
-// InboxClient pulls unread inbox items from the BotGate server.
-type InboxClient interface {
-	PullUnread(ctx context.Context, sinceSeq int64) ([]InboxItem, error)
-}
+// InboxClient 复导出 [approval.InboxClient]。
+type InboxClient = approval.InboxClient
 
-// HTTPInboxClient queries notify.pull through the client httpapi layer.
-type HTTPInboxClient struct {
-	API                 *httpapi.Client
-	Pipeline, To, Token string
-}
-
-func (c *HTTPInboxClient) PullUnread(ctx context.Context, sinceSeq int64) ([]InboxItem, error) {
-	if c == nil || c.API == nil {
-		return nil, fmt.Errorf("缺少服务端 HTTP 客户端")
-	}
-	inputs := map[string]any{"since_seq": sinceSeq}
-	if to := strings.TrimSpace(c.To); to != "" {
-		inputs["to"] = to
-	}
-	resp, err := c.API.Query(ctx, cmp.Or(strings.TrimSpace(c.Pipeline), DefaultPipeline), inputs)
-	if err != nil {
-		return nil, errors.New(redactToken(err.Error(), c.Token))
-	}
-	var res struct {
-		Status string `json:"status"`
-		Output struct {
-			Messages []InboxItem `json:"messages"`
-		} `json:"output"`
-	}
-	if err := resp.Decode(&res); err != nil {
-		return nil, fmt.Errorf("解析 notify 收件箱响应失败: %w", err)
-	}
-	if strings.EqualFold(strings.TrimSpace(res.Status), "failed") {
-		return nil, fmt.Errorf("notify 收件箱查询失败（status=%s）", res.Status)
-	}
-	return res.Output.Messages, nil
-}
+// HTTPInboxClient 复导出 [approval.HTTPInboxClient]。
+type HTTPInboxClient = approval.HTTPInboxClient
 
 // CredentialResolver reloads the active server URL and user token before each poll.
 type CredentialResolver func() (serverURL, token string, err error)

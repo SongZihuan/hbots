@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
@@ -637,7 +638,7 @@ func TestValidateServerURLRejectsUnsafeForms(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := validateServerURL(tc.raw); err == nil {
+			if _, err := clientapp.ValidateServerURL(tc.raw); err == nil {
 				t.Fatalf("validateServerURL(%q) unexpectedly succeeded", tc.raw)
 			} else {
 				if !strings.Contains(err.Error(), tc.wantSub) {
@@ -674,7 +675,7 @@ func TestValidateServerURLRejectsUnsafeForms(t *testing.T) {
 		"  https://botgate.local:8443": "https://botgate.local:8443",
 	}
 	for raw, want := range validCases {
-		got, err := validateServerURL(raw)
+		got, err := clientapp.ValidateServerURL(raw)
 		if err != nil || got != want {
 			t.Fatalf("validateServerURL(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
 		}

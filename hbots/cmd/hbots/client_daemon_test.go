@@ -121,7 +121,7 @@ func TestClientDaemonLifecycleAndJSONEnvelopes(t *testing.T) {
 	defer srv.Close()
 
 	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 	if err := config.Save(cfgPath, config.Config{GatewayURL: srv.URL, AccessToken: testClientToken}); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestClientDaemonReloadsCredentialsOnLogoutAndLogin(t *testing.T) {
 	defer srv2.Close()
 
 	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 	if err := config.Save(cfgPath, config.Config{GatewayURL: srv1.URL, AccessToken: testClientToken}); err != nil {
 		t.Fatalf("save initial config: %v", err)
 	}
@@ -477,7 +477,7 @@ func TestClientDaemonForegroundStartsUnauthenticatedAndSelfHealsOnLoginAndCorrup
 	defer srv.Close()
 
 	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+	cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 	sock := testSocketPath(t)
 	statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
 
@@ -643,7 +643,7 @@ func TestClientDaemonHonorsExplicitFlagAndEnvPrecedenceOnRelogin(t *testing.T) {
 		t.Setenv("HBOTS_TOKEN", envTok)
 
 		tmp := t.TempDir()
-		cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+		cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 		sock := testSocketPath(t)
 		statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
 		if err := config.SaveClient(cfgPath, srv1.URL, "ignored_initial_tok"); err != nil {
@@ -699,7 +699,7 @@ func TestClientDaemonHonorsExplicitFlagAndEnvPrecedenceOnRelogin(t *testing.T) {
 		clearClientEnv(t)
 
 		tmp := t.TempDir()
-		cfgPath := filepath.Join(tmp, ".hbots", "config.yaml")
+		cfgPath := filepath.Join(tmp, ".hbots", "client.yaml")
 		sock := testSocketPath(t)
 		statePath := filepath.Join(tmp, ".hbots", "daemon-state.json")
 		if err := config.SaveClient(cfgPath, srv2.URL, "wrong_tok"); err != nil {

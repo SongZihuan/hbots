@@ -107,17 +107,13 @@ hbots doctor
 > [!WARNING]
 > 配对码、管理员 Token、Bot Token、审批人 Token 与 GitHub Token 都是真实凭据，请你本人在终端输入，不要贴给 AI 助手，也不要提交到仓库。
 
-### 1. 初始化、校验并启动服务端
+### 1. 初始化并启动服务端
 
 服务端数据目录默认为 `~/.hbots/server`（可用 `--home` 覆盖）。
 
 ```bash
 hbots server init
-hbots server validate
-hbots server start              # 默认后台常驻
-# 或前台运行，便于看日志：hbots server start --foreground
-hbots server status             # 输出 JSON 状态
-hbots server config             # 查看已解析的非敏感配置（含监听地址）
+hbots server start              # 前台运行，便于看日志；后台托管请用 hbots server service
 ```
 
 默认监听 `127.0.0.1:8080`。如需让其他机器访问，把 `server.http.addr` 改为 `0.0.0.0:8080` 或具体的非回环地址；macOS 上首次跨机访问可能被应用防火墙挂起，见文末「六、常见问题与环境变量」。
@@ -130,7 +126,7 @@ hbots server config             # 查看已解析的非敏感配置（含监听�
 hbots server pair
 ```
 
-再用配对码换取管理员 Token（会写入 `~/.hbots/config.yaml` 的 `ops_url` / `ops_token`，权限 `0600`）：
+再用配对码换取管理员 Token（会写入独立管理端配置文件 `~/.hbots/ops.yaml`，权限 `0600`）：
 
 ```bash
 hbots ops pair --ops-url http://127.0.0.1:8080 <配对码>
@@ -154,7 +150,7 @@ hbots client login --url http://127.0.0.1:8080
 hbots client health
 ```
 
-登录信息保存在同一个 `~/.hbots/config.yaml` 的 `gateway_url` / `access_token` 字段，与 ops 凭据互不覆盖。
+登录信息保存在独立的用户端配置文件 `~/.hbots/client.yaml`（与管理端 `~/.hbots/ops.yaml` 完全分离）。
 
 ### 4. 启动通知守护进程与审批 TUI
 
@@ -183,8 +179,7 @@ hbots ops pipeline template list
 
 # 将模板 .star 释放到 ~/.hbots/server/pipelines/（不覆盖已有 config.yaml；默认拒绝覆盖同名 .star，显式 --force 才覆盖）
 hbots server init --template github-pr-triage
-hbots server validate
-hbots server stop && hbots server start
+# 前台运行的服务端按 Ctrl+C 后重新执行 hbots server start
 # 如由用户级系统服务托管服务端，改为：hbots server service stop && hbots server service start
 ```
 
@@ -322,8 +317,8 @@ irm https://raw.githubusercontent.com/SongZihuan/hbots/main/scripts/install.ps1 
 替换二进制后，正在运行的进程仍为旧版本。`hbots update` 会打印当前探测的 server home 与 daemon socket / state 路径；默认只提示并打印下面的重启命令。仅在传入 `--restart` 时才会自动重启已在运行的进程（没有在运行的进程不会被启动）。若进程由 `hbots server service` 或 launchd / systemd 监管，`--restart` 会走对应的服务管理方式，不会把受管服务停掉后拉成孤立进程。若无法无损还原自定义 `--config` 或其他启动参数，会跳过自动重启并提示手动按原参数重启。状态探测失败时会明确告警，不会当成未运行。也可手动重启，最后用 `hbots version` 核对版本：
 
 ```bash
-# 1. 重启服务端（直接后台运行）
-hbots server stop && hbots server start
+# 1. 重启服务端（前台运行：按 Ctrl+C 停止后重新执行）
+hbots server start
 
 # 如由用户级系统服务托管服务端，改为：
 hbots server service stop && hbots server service start
@@ -344,7 +339,7 @@ hbots doctor
 ```bash
 hbots doctor
 hbots doctor --json
-hbots doctor --home /path --config /path/config.yaml --socket /path/daemon.sock --state-file /path/daemon-state.json
+hbots doctor --home /path --config /path/client.yaml --ops-config /path/ops.yaml --socket /path/daemon.sock --state-file /path/daemon-state.json
 ```
 
 ### 2. 系统服务与开机自启
@@ -352,7 +347,7 @@ hbots doctor --home /path --config /path/config.yaml --socket /path/daemon.sock 
 如需将服务端作为用户级系统服务托管，或让通知守护进程开机自启：
 
 ```bash
-hbots server service install|start|stop|status|uninstall
+hbots server service install|start|stop|restart|status|uninstall
 hbots client daemon install
 ```
 
@@ -452,15 +447,15 @@ server:
 | 现象 | 排查 |
 | --- | --- |
 | `hbots: command not found` / 无法识别 | 安装目录不在 PATH。macOS / Linux 默认为 `$HOME/.local/bin`，可执行 `export PATH="$HOME/.local/bin:$PATH"` 并写入 shell 配置；Windows 默认为 `%LOCALAPPDATA%\hbots\bin`，加入用户 PATH 后重开终端 |
-| 配置文件权限报错 | 共享配置目录 `~/.hbots/` 必须为 `0700`，`config.yaml` 必须为 `0600`：`chmod 700 ~/.hbots && chmod 600 ~/.hbots/config.yaml`。Windows 已跳过 POSIX 权限位校验。也可用 `hbots doctor` 一次性核对 |
+| 配置文件权限报错 | 共享配置目录 `~/.hbots/` 必须为 `0700`，`client.yaml` 与 `ops.yaml` 必须为 `0600`：`chmod 700 ~/.hbots && chmod 600 ~/.hbots/client.yaml ~/.hbots/ops.yaml`。Windows 已跳过 POSIX 权限位校验。也可用 `hbots doctor` 一次性核对 |
 | 升级后行为仍像旧版本 | 磁盘二进制已替换，但 `hbots server` / `hbots client daemon` 仍是旧进程。运行 `hbots doctor`，按提示重启后再核对 |
 | 启动失败，端口被占用 | 默认监听 `127.0.0.1:8080`。修改服务端 `config.yaml` 的 `server.http.addr`，并用 `--url` / `--ops-url` 或 `HBOTS_URL` / `HBOTS_OPS_URL` 指向新地址 |
 | 配对码无效或已过期 | 配对码一次性且 10 分钟过期，重新执行 `hbots server pair`。提示已存在活跃管理员时，改用 `--recover` |
 | `缺少管理员 Token` | 先完成 `hbots ops pair`，或通过 `--ops-token` / `HBOTS_OPS_TOKEN` 指定 |
 | `未登录或缺少用户凭据` / 401、403 | 重新执行 `hbots client login`，或通过 `--token` / `HBOTS_TOKEN` 指定；确认 Token 对应用户未被冻结且角色正确 |
-| `hbots server validate` 失败 | 确认已执行 `hbots server init`（或 `hbots server init --template github-pr-triage`），且 `config.yaml` 与 `pipelines/*.star` 完整 |
+| 服务端启动失败 | 确认已执行 `hbots server init`（或 `hbots server init --template github-pr-triage`），且服务端 `config.yaml` 与 `pipelines/*.star` 完整 |
 | macOS 上其他机器能连上端口，但请求一直无响应 / 超时，本机 `127.0.0.1` 正常 | 开启了 macOS 应用防火墙，且服务端监听 `0.0.0.0` 或其他非回环地址（`server.http.addr`）。未签名的 `~/.local/bin/hbots` 首次被外部访问时，连接会被系统挂起等待确认。请在系统弹窗中点「允许」，或在「系统设置 → 网络 → 防火墙 → 选项」中添加 `~/.local/bin/hbots` 并设为「允许传入连接」 |
 | 通过私有内网域名（如 Tailscale MagicDNS `*.ts.net`）访问 `/oauth/authorize` 等页面时，终端 `ping`/`curl` 正常，但浏览器报 `DNS_PROBE_FINISHED_NXDOMAIN` | 浏览器开启了自定义「安全 DNS（DNS-over-HTTPS / DoH）」（如固定指向公网 `1.1.1.1` 或 `8.8.8.8`），绕过了系统 DNS，导致无法解析私有内网域名。处理方式：① 在浏览器设置中将「安全 DNS」切回「使用当前服务提供商 / 系统默认」（或改用默认走系统 DNS 的浏览器）；② 或改用自有公网域名（如 `hbots.example.com`，走反向代理 / Tunnel，或将公网 A 记录指向内网 IP）并配合 `server.http.public_url` |
 | TUI 没有打开 | 需要交互终端且已登录；否则请使用 `hbots client tui` 并查看报错 |
 
-常用环境变量：`HBOTS_CONFIG`（配置路径）、`HBOTS_OPS_URL`、`HBOTS_OPS_TOKEN`、`HBOTS_URL`、`HBOTS_TOKEN`。优先级为命令行参数、环境变量、配置文件。
+常用环境变量：`HBOTS_CONFIG`（用户端配置路径，默认 `~/.hbots/client.yaml`）、`HBOTS_OPS_CONFIG`（管理端配置路径，默认 `~/.hbots/ops.yaml`）、`HBOTS_OPS_URL`、`HBOTS_OPS_TOKEN`、`HBOTS_URL`、`HBOTS_TOKEN`。优先级为命令行参数、环境变量、配置文件。

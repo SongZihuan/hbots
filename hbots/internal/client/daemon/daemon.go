@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 )
 
 const (
@@ -25,7 +25,7 @@ const (
 )
 
 type InboxPuller interface {
-	PullInbox(context.Context) (gateway.Inbox, error)
+	PullInbox(context.Context) (approval.Inbox, error)
 }
 type Notifier interface {
 	Notify(ctx context.Context, title, body string) error
@@ -347,7 +347,7 @@ func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store 
 	return nil
 }
 
-func FormatNotification(t gateway.Ticket) (string, string) {
+func FormatNotification(t approval.Ticket) (string, string) {
 	title := "HBots 待审批工单"
 	if t.Repo != "" && t.PRNumber > 0 {
 		title = fmt.Sprintf("HBots 审批：%s #%d", t.Repo, t.PRNumber)
@@ -365,7 +365,7 @@ func FormatNotification(t gateway.Ticket) (string, string) {
 	}
 	return title, strings.Join(parts, " · ")
 }
-func ticketID(t gateway.Ticket) string {
+func ticketID(t approval.Ticket) string {
 	if id := strings.TrimSpace(t.MessageID); id != "" {
 		return id
 	}

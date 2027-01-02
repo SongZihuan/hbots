@@ -70,7 +70,7 @@ func newDoctorCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "以 JSON 输出结构化诊断结果")
 	cmd.Flags().StringVar(&opts.home, "home", "", "server 数据目录（默认 ~/.hbots/server）")
-	cmd.Flags().StringVar(&opts.config, "config", "", "普通用户客户端配置路径（默认 ~/.hbots/config.yaml）")
+	cmd.Flags().StringVar(&opts.config, "config", "", "普通用户客户端配置路径（默认 ~/.hbots/client.yaml）")
 	cmd.Flags().StringVar(&opts.opsConfig, "ops-config", "", "管理员客户端配置路径（默认 ~/.hbots/ops.yaml）")
 	cmd.Flags().StringVar(&opts.socket, "socket", "", "daemon 控制 Socket 路径（默认 ~/.hbots/daemon.sock）")
 	cmd.Flags().StringVar(&opts.state, "state-file", "", "daemon 游标状态文件路径（默认 ~/.hbots/daemon-state.json）")
@@ -94,7 +94,7 @@ func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
 		return err
 	}
 	if report.Fail > 0 {
-		return &cliError{code: ExitError, errCode: "doctor_failed", msg: fmt.Sprintf("诊断发现 %d 项失败", report.Fail), silent: true}
+		return &cliError{Code: ExitError, ErrCode: "doctor_failed", Message: fmt.Sprintf("诊断发现 %d 项失败", report.Fail), SilentFlag: true}
 	}
 	return nil
 }

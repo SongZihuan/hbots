@@ -1,4 +1,4 @@
-package httpapi
+package gateway
 
 import (
 	"bytes"
@@ -9,39 +9,43 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/SongZihuan/hbots/hbots/internal/common/gateapi"
 )
 
 const (
-	// DefaultBaseURL is the default BotGate HTTP server address.
+	// DefaultBaseURL 是未指定服务端地址时的默认执行面地址。
 	DefaultBaseURL = "http://127.0.0.1:8080"
-	// DefaultTimeout is the default HTTP request timeout.
+	// DefaultTimeout 是未指定超时时间时的默认 HTTP 请求超时。
 	DefaultTimeout = 30 * time.Second
 )
 
-// Config configures a protocol-level BotGate HTTP client.
+// Config 配置底层 BotGate 执行面 HTTP 客户端。
 type Config struct {
-	BaseURL    string
-	Token      string
-	Timeout    time.Duration
+	// BaseURL 是服务端执行面基础地址。
+	BaseURL string
+	// Token 是普通用户访问令牌（Bearer）。
+	Token string
+	// Timeout 是单次请求超时时间。
+	Timeout time.Duration
+	// HTTPClient 是可选的自定义 HTTP 客户端。
 	HTTPClient *http.Client
 }
 
-// Client is a protocol-level HTTP client for BotGate's /v1/* endpoints.
-// It has zero dependency on CLI flags, demo conventions, or specific pipeline names.
+// Client 是面向 BotGate /v1/* 与 /healthz 接口的底层协议客户端。
 type Client struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
 }
 
-// Response holds the raw HTTP response returned by the BotGate server.
+// Response 保存服务端返回的原始 HTTP 状态码与响应体。
 type Response struct {
 	StatusCode int
 	Body       []byte
 }
 
-// PrettyJSON returns an indented JSON string when Body is valid JSON,
-// otherwise it returns Body as a plain string.
+// PrettyJSON 在响应体为合法 JSON 时返回缩进格式化字符串，否则原样返回文本。
 func (r *Response) PrettyJSON() string {
 	if r == nil {
 		return ""
@@ -53,7 +57,7 @@ func (r *Response) PrettyJSON() string {
 	return string(r.Body)
 }
 
-// Decode unmarshals the JSON response body into v.
+// Decode 将响应体 JSON 解码到 v。
 func (r *Response) Decode(v any) error {
 	if r == nil {
 		return fmt.Errorf("nil response")
@@ -61,7 +65,16 @@ func (r *Response) Decode(v any) error {
 	return json.Unmarshal(r.Body, v)
 }
 
-// APIError is returned when the BotGate server responds with HTTP status >= 400.
+// DecodeExecute 将执行面响应体解码为 [gateapi.ExecuteResponse]。
+func (r *Response) DecodeExecute() (gateapi.ExecuteResponse, error) {
+	var out gateapi.ExecuteResponse
+	if err := r.Decode(&out); err != nil {
+		return gateapi.ExecuteResponse{}, err
+	}
+	return out, nil
+}
+
+// APIError 表示服务端返回了 HTTP 状态码 >= 400 的响应。
 type APIError struct {
 	StatusCode int
 	Body       []byte
@@ -71,7 +84,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("server returned HTTP %d", e.StatusCode)
 }
 
-// New constructs a Client from cfg, applying sensible defaults for BaseURL and Timeout.
+// New 根据 cfg 构造 [*Client]，并对空 BaseURL 和非正 Timeout 应用默认值。
 func New(cfg Config) *Client {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	if baseURL == "" {
@@ -92,30 +105,30 @@ func New(cfg Config) *Client {
 	}
 }
 
-// WithToken returns a shallow copy of Client authenticated with token.
+// WithToken 返回携带指定 Bearer 令牌的浅拷贝客户端。
 func (c *Client) WithToken(token string) *Client {
 	cp := *c
 	cp.token = token
 	return &cp
 }
 
-// Command executes a Command pipeline via POST /v1/command.
+// Command 通过 POST /v1/command 调用命令型流水线。
 func (c *Client) Command(ctx context.Context, pipeline string, inputs map[string]any) (*Response, error) {
-	return c.doJSON(ctx, http.MethodPost, "/v1/command", true, map[string]any{
-		"pipeline": pipeline,
-		"inputs":   inputs,
+	return c.doJSON(ctx, http.MethodPost, "/v1/command", true, gateapi.ExecuteRequest{
+		Pipeline: pipeline,
+		Inputs:   inputs,
 	})
 }
 
-// Query executes a read-only Query pipeline via POST /v1/query.
+// Query 通过 POST /v1/query 调用只读查询型流水线。
 func (c *Client) Query(ctx context.Context, pipeline string, inputs map[string]any) (*Response, error) {
-	return c.doJSON(ctx, http.MethodPost, "/v1/query", true, map[string]any{
-		"pipeline": pipeline,
-		"inputs":   inputs,
+	return c.doJSON(ctx, http.MethodPost, "/v1/query", true, gateapi.ExecuteRequest{
+		Pipeline: pipeline,
+		Inputs:   inputs,
 	})
 }
 
-// Healthz checks server liveness via GET /healthz.
+// Healthz 通过 GET /healthz 检查服务端可用性。
 func (c *Client) Healthz(ctx context.Context) (*Response, error) {
 	return c.doJSON(ctx, http.MethodGet, "/healthz", false, nil)
 }

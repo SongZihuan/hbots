@@ -8,11 +8,11 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 )
 
 func TestInboxListAndDetailShowAntiSpoofFields(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 
@@ -33,7 +33,7 @@ func TestInboxListAndDetailShowAntiSpoofFields(t *testing.T) {
 }
 
 func TestApproveRefreshesInbox(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = sendKey(t, m, tea.KeyRunes, 'a')
@@ -56,7 +56,7 @@ func TestApproveRefreshesInbox(t *testing.T) {
 }
 
 func TestRejectAsksReasonThenRefreshes(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = sendKey(t, m, tea.KeyRunes, 'r')
@@ -74,13 +74,13 @@ func TestRejectAsksReasonThenRefreshes(t *testing.T) {
 }
 
 func TestStaleRefreshDoesNotOverrideAction(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	staleID := m.reqID
 	m.reqID++
 	m.busy = true
-	next, _ := m.Update(resultMsg{reqID: staleID, tickets: []gateway.Ticket{sampleTicket()}, err: errString("stale")})
+	next, _ := m.Update(resultMsg{reqID: staleID, tickets: []approval.Ticket{sampleTicket()}, err: errString("stale")})
 	m = next.(inboxModel)
 	if !m.busy {
 		t.Fatal("stale refresh cleared busy")
@@ -94,7 +94,7 @@ func TestRefreshFailureClampsSelectionAfterDroppingLastTicket(t *testing.T) {
 	first := sampleTicket()
 	second := sampleTicket()
 	second.FlowID, second.Title, second.PRNumber = "flow-2", "second pr", 13
-	api := &fakeAPI{tickets: []gateway.Ticket{first, second}}
+	api := &fakeAPI{tickets: []approval.Ticket{first, second}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m.selected = 1
@@ -109,7 +109,7 @@ func TestRefreshFailureClampsSelectionAfterDroppingLastTicket(t *testing.T) {
 }
 
 func TestRefreshFailureKeepsSuccessfulAction(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, pullErr: errString("gateway down")}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}, pullErr: errString("gateway down")}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	api.pullErr = nil
 	m = applyInit(t, m)
@@ -127,7 +127,7 @@ func TestRefreshFailureKeepsSuccessfulAction(t *testing.T) {
 func TestInterruptedApprovalStaysActionable(t *testing.T) {
 	ticket := sampleTicket()
 	ticket.Status = "approved"
-	api := &fakeAPI{tickets: []gateway.Ticket{ticket}}
+	api := &fakeAPI{tickets: []approval.Ticket{ticket}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	if !strings.Contains(m.View(), "[approved]") {
@@ -143,7 +143,7 @@ func TestInterruptedApprovalStaysActionable(t *testing.T) {
 }
 
 func TestActionErrorIsShown(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}, approveErr: errString("guard denied")}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}, approveErr: errString("guard denied")}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = confirmApprove(t, m)
@@ -161,7 +161,7 @@ func TestActionErrorIsShown(t *testing.T) {
 }
 
 func TestApproveConfirmCtrlCQuits(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = sendKey(t, m, tea.KeyRunes, 'a')
@@ -175,7 +175,7 @@ func TestApproveConfirmCtrlCQuits(t *testing.T) {
 }
 
 func TestRefreshDetailBlocksApproveUntilDone(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -194,7 +194,7 @@ func TestRefreshDetailBlocksApproveUntilDone(t *testing.T) {
 }
 
 func TestApproveCancelDoesNotSendCommand(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = sendKey(t, m, tea.KeyRunes, 'a')
@@ -217,7 +217,7 @@ func TestPullErrorIsShown(t *testing.T) {
 }
 
 func TestDetailShowsFlowMetadataAfterRefresh(t *testing.T) {
-	api := &fakeAPI{tickets: []gateway.Ticket{sampleTicket()}}
+	api := &fakeAPI{tickets: []approval.Ticket{sampleTicket()}}
 	m := newInbox(context.Background(), api, "http://127.0.0.1:8080")
 	m = applyInit(t, m)
 	m = sendKey(t, m, tea.KeyEnter)
@@ -235,8 +235,8 @@ func confirmApprove(t *testing.T, m inboxModel) inboxModel {
 	return sendKey(t, m, tea.KeyEnter)
 }
 
-func sampleTicket() gateway.Ticket {
-	return gateway.Ticket{
+func sampleTicket() approval.Ticket {
+	return approval.Ticket{
 		FlowID: "flow-1", Repo: "acme/app", PRNumber: 12, Title: "ship it",
 		HTMLURL: "https://github.com/acme/app/pull/12", LockedHeadSHA: "abc123",
 		ChangedFiles: 3, Additions: 10, Deletions: 2, ChecksSummary: "passed",
@@ -245,7 +245,7 @@ func sampleTicket() gateway.Ticket {
 }
 
 type fakeAPI struct {
-	tickets    []gateway.Ticket
+	tickets    []approval.Ticket
 	approved   string
 	rejected   string
 	reason     string
@@ -253,37 +253,37 @@ type fakeAPI struct {
 	pullErr    error
 }
 
-func (f *fakeAPI) PullInbox(context.Context) (gateway.Inbox, error) {
+func (f *fakeAPI) PullInbox(context.Context) (approval.Inbox, error) {
 	if f.pullErr != nil {
-		return gateway.Inbox{}, f.pullErr
+		return approval.Inbox{}, f.pullErr
 	}
-	out := make([]gateway.Ticket, 0, len(f.tickets))
+	out := make([]approval.Ticket, 0, len(f.tickets))
 	for _, t := range f.tickets {
 		if t.Status == "" || t.Status == "pending" || t.Status == "approved" || t.Status == "settling" {
 			out = append(out, t)
 		}
 	}
-	return gateway.Inbox{Tickets: out}, nil
+	return approval.Inbox{Tickets: out}, nil
 }
 
-func (f *fakeAPI) GetFlow(_ context.Context, flowID string) (gateway.Flow, error) {
-	return gateway.Flow{FlowID: flowID, Status: "pending", HeadSHA: "abc123", MergeMethod: "squash", Owner: "acme", Repo: "app", PRNumber: 12, Requester: "bot-1", Mode: "release"}, nil
+func (f *fakeAPI) GetFlow(_ context.Context, flowID string) (approval.Flow, error) {
+	return approval.Flow{FlowID: flowID, Status: "pending", HeadSHA: "abc123", MergeMethod: "squash", Owner: "acme", Repo: "app", PRNumber: 12, Requester: "bot-1", Mode: "release"}, nil
 }
 
-func (f *fakeAPI) Approve(_ context.Context, flowID, _ string) (gateway.Flow, error) {
+func (f *fakeAPI) Approve(_ context.Context, flowID, _ string) (approval.Flow, error) {
 	if f.approveErr != nil {
-		return gateway.Flow{}, f.approveErr
+		return approval.Flow{}, f.approveErr
 	}
 	f.approved = flowID
 	f.drop(flowID)
-	return gateway.Flow{FlowID: flowID, Status: "executed"}, nil
+	return approval.Flow{FlowID: flowID, Status: "executed"}, nil
 }
 
-func (f *fakeAPI) Reject(_ context.Context, flowID, reason string) (gateway.Flow, error) {
+func (f *fakeAPI) Reject(_ context.Context, flowID, reason string) (approval.Flow, error) {
 	f.rejected = flowID
 	f.reason = reason
 	f.drop(flowID)
-	return gateway.Flow{FlowID: flowID, Status: "rejected", Reason: reason}, nil
+	return approval.Flow{FlowID: flowID, Status: "rejected", Reason: reason}, nil
 }
 
 func (f *fakeAPI) drop(flowID string) {

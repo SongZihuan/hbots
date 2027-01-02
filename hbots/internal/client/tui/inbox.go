@@ -8,7 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 )
 
 const (
@@ -18,17 +18,17 @@ const (
 )
 
 type API interface {
-	PullInbox(context.Context) (gateway.Inbox, error)
-	GetFlow(context.Context, string) (gateway.Flow, error)
-	Approve(context.Context, string, string) (gateway.Flow, error)
-	Reject(context.Context, string, string) (gateway.Flow, error)
+	PullInbox(context.Context) (approval.Inbox, error)
+	GetFlow(context.Context, string) (approval.Flow, error)
+	Approve(context.Context, string, string) (approval.Flow, error)
+	Reject(context.Context, string, string) (approval.Flow, error)
 }
 
 type inboxModel struct {
 	ctx             context.Context
 	api             API
 	gatewayURL      string
-	tickets         []gateway.Ticket
+	tickets         []approval.Ticket
 	selected, mode  int
 	reason          string
 	notice, errText string
@@ -38,7 +38,7 @@ type inboxModel struct {
 type resultMsg struct {
 	reqID   int
 	text    string
-	tickets []gateway.Ticket
+	tickets []approval.Ticket
 	warning string
 	err     error
 	actedID string
@@ -169,7 +169,7 @@ func (m inboxModel) act(approve bool) (tea.Model, tea.Cmd) {
 	m.reqID++
 	id, reason, reqID := t.FlowID, strings.TrimSpace(m.reason), m.reqID
 	return m, func() tea.Msg {
-		verb, flow, err := "已驳回", gateway.Flow{}, error(nil)
+		verb, flow, err := "已驳回", approval.Flow{}, error(nil)
 		if approve {
 			verb = "已批准"
 			flow, err = m.api.Approve(m.ctx, id, "")
@@ -217,7 +217,7 @@ func (m inboxModel) refreshSelected(reqID int) tea.Cmd {
 	if t == nil {
 		return nil
 	}
-	id, tickets := t.FlowID, append([]gateway.Ticket(nil), m.tickets...)
+	id, tickets := t.FlowID, append([]approval.Ticket(nil), m.tickets...)
 	return func() tea.Msg {
 		flow, err := m.api.GetFlow(m.ctx, id)
 		if err != nil {
@@ -225,13 +225,13 @@ func (m inboxModel) refreshSelected(reqID int) tea.Cmd {
 		}
 		for i := range tickets {
 			if tickets[i].FlowID == id {
-				tickets[i] = gateway.ApplyFlow(tickets[i], flow)
+				tickets[i] = approval.ApplyFlow(tickets[i], flow)
 			}
 		}
 		return resultMsg{reqID: reqID, tickets: tickets}
 	}
 }
-func (m inboxModel) current() *gateway.Ticket {
+func (m inboxModel) current() *approval.Ticket {
 	if m.selected < 0 || m.selected >= len(m.tickets) {
 		return nil
 	}
@@ -242,7 +242,7 @@ func canApprove(status string) bool {
 	return status == "pending" || status == "approved" || status == "settling"
 }
 
-func dropTicket(tickets []gateway.Ticket, flowID string) []gateway.Ticket {
+func dropTicket(tickets []approval.Ticket, flowID string) []approval.Ticket {
 	if flowID == "" {
 		return tickets
 	}
@@ -303,7 +303,7 @@ func (m inboxModel) View() string {
 	return b.String()
 }
 
-func ticketLabel(t gateway.Ticket) string {
+func ticketLabel(t approval.Ticket) string {
 	if t.FlowID != "" {
 		return t.FlowID
 	}

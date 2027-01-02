@@ -1,4 +1,4 @@
-package gateway
+package approval
 
 import (
 	"context"
@@ -274,7 +274,7 @@ func flowRec(id, status string, pr int) map[string]any {
 }
 
 func TestClientNeverTouchesSQLiteOrGitHubToken(t *testing.T) {
-	src, err := os.ReadFile("client.go")
+	src, err := os.ReadFile("approval.go")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,7 +25,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
+	"github.com/SongZihuan/hbots/hbots/internal/client/gateway"
 	"github.com/SongZihuan/hbots/hbots/internal/ops/client"
 	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
@@ -246,7 +246,7 @@ server:
 	}
 
 	// Prepare human TUI workbench client using admin token against Execution HTTP.
-	adminAPI := httpapi.New(httpapi.Config{
+	adminAPI := gateway.New(gateway.Config{
 		BaseURL: execBase,
 		Token:   adminToken,
 		Timeout: 10 * time.Second,
@@ -2344,7 +2344,7 @@ func assertNoBotInboxMessage(t *testing.T, botMCP *mcpTestClient, forbiddenKind 
 	}
 }
 
-func countTicketsForPR(t *testing.T, adminAPI *httpapi.Client, repo string, prNum int, headSHA string) int {
+func countTicketsForPR(t *testing.T, adminAPI *gateway.Client, repo string, prNum int, headSHA string) int {
 	t.Helper()
 	resp, err := adminAPI.Query(context.Background(), "ticket.list", map[string]any{})
 	if err != nil {

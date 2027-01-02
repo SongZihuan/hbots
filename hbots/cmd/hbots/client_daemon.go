@@ -1,18 +1,13 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
-	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 // Package-level test seams for `hbots client daemon`.
@@ -27,6 +22,22 @@ type clientDaemonFlags struct {
 	pipeline   string
 	to         string
 	interval   time.Duration
+}
+
+func (df *clientDaemonFlags) options(c *cobra.Command, f *clientFlags, foreground bool) clientapp.DaemonOptions {
+	return clientapp.DaemonOptions{
+		Runtime:    f.runtimeOpts(c, false),
+		SocketPath: df.socketPath,
+		StatePath:  df.statePath,
+		Pipeline:   df.pipeline,
+		To:         df.to,
+		Interval:   df.interval,
+		Foreground: foreground,
+		Version:    version,
+		Stderr:     c.ErrOrStderr(),
+		Notifier:   newClientDaemonNotifier(),
+		Runner:     daemonAutostartRunner,
+	}
 }
 
 func newClientDaemonCmd(f *clientFlags) *cobra.Command {
@@ -58,7 +69,17 @@ func newClientDaemonCmd(f *clientFlags) *cobra.Command {
 		Use: "start", Short: "启动后台通知守护进程（默认后台常驻，--foreground 前台运行）",
 		Args: cobra.ArbitraryArgs, DisableFlagParsing: true,
 		RunE: f.run("daemon start", func(c *cobra.Command, args []string) (any, string, error) {
-			return df.doStart(c, f, args, foreground)
+			if len(args) > 0 {
+				return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon start 不接受位置参数")
+			}
+			st, sock, err := clientapp.DaemonStart(c.Context(), df.options(c, f, foreground))
+			if err != nil {
+				return nil, "", err
+			}
+			if foreground {
+				return map[string]any{"state": "stopped", "socket_path": sock}, fmt.Sprintf("通知守护进程已退出（%s）", sock), nil
+			}
+			return st, fmt.Sprintf("通知守护进程已启动（pid=%d，socket=%s，cursor=%d）", st.PID, st.SocketPath, st.Cursor), nil
 		}),
 	}
 	startCmd.Flags().BoolVar(&foreground, "foreground", false, "在前台运行通知守护进程")
@@ -71,7 +92,14 @@ func newClientDaemonCmd(f *clientFlags) *cobra.Command {
 		Use: "test", Short: "通过运行中的守护进程发送一条测试桌面通知",
 		Args: cobra.ArbitraryArgs, DisableFlagParsing: true,
 		RunE: f.run("daemon test", func(c *cobra.Command, args []string) (any, string, error) {
-			return df.doTest(c, args, testTitle, testBody)
+			if len(args) > 0 {
+				return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon test 不接受位置参数")
+			}
+			res, err := clientapp.DaemonTest(c.Context(), df.socketPath, df.statePath, testTitle, testBody)
+			if err != nil {
+				return nil, "", err
+			}
+			return res, fmt.Sprintf("已通过守护进程发送测试通知：%s", res.Title), nil
 		}),
 	}
 	testCmd.Flags().StringVar(&testTitle, "title", "", "测试通知标题")
@@ -81,7 +109,18 @@ func newClientDaemonCmd(f *clientFlags) *cobra.Command {
 		Use: "install", Short: "生成并安装用户级开机自启配置（launchd / systemd --user / Windows 计划任务）",
 		Args: cobra.ArbitraryArgs, DisableFlagParsing: true,
 		RunE: f.run("daemon install", func(c *cobra.Command, args []string) (any, string, error) {
-			return df.doInstall(c, f, args)
+			if len(args) > 0 {
+				return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon install 不接受位置参数")
+			}
+			res, err := clientapp.DaemonInstall(c.Context(), df.options(c, f, false))
+			if err != nil {
+				return nil, "", err
+			}
+			msg := fmt.Sprintf("已生成用户级开机自启配置（%s）：%s\n启用方式：%s", res.Kind, res.Path, res.Command)
+			if res.Registered {
+				msg = fmt.Sprintf("已安装并注册用户级开机自启任务（%s）：%s", res.Kind, res.Path)
+			}
+			return res, msg, nil
 		}),
 	}
 	installCmd.Flags().DurationVar(&df.interval, "interval", df.interval, "写入自启配置的轮询间隔")
@@ -90,211 +129,38 @@ func newClientDaemonCmd(f *clientFlags) *cobra.Command {
 
 	cmd.AddCommand(
 		startCmd,
-		&cobra.Command{Use: "stop", Short: "通过控制 Socket 优雅停止通知守护进程", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("daemon stop", df.doStop)},
+		&cobra.Command{Use: "stop", Short: "通过控制 Socket 优雅停止通知守护进程", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("daemon stop", func(c *cobra.Command, args []string) (any, string, error) {
+			if len(args) > 0 {
+				return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon stop 不接受位置参数")
+			}
+			sock, err := clientapp.DaemonStop(c.Context(), df.socketPath, df.statePath)
+			if err != nil {
+				return nil, "", err
+			}
+			return map[string]any{"state": "stopped", "socket_path": sock}, fmt.Sprintf("通知守护进程已停止（%s）", sock), nil
+		})},
 		&cobra.Command{Use: "status", Short: "通过控制 Socket 查询通知守护进程状态与游标位置", Args: cobra.ArbitraryArgs, DisableFlagParsing: true, RunE: f.run("daemon status", func(c *cobra.Command, args []string) (any, string, error) {
-			return df.doStatus(c, f, args)
+			if len(args) > 0 {
+				return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon status 不接受位置参数")
+			}
+			st, err := clientapp.DaemonStatus(c.Context(), df.options(c, f, false))
+			if err != nil {
+				return nil, "", err
+			}
+			if st.State != "running" {
+				return st, fmt.Sprintf("通知守护进程未运行（socket=%s，cursor=%d）", st.SocketPath, st.Cursor), nil
+			}
+			msg := fmt.Sprintf("通知守护进程运行中（pid=%d，cursor=%d，socket=%s）", st.PID, st.Cursor, st.SocketPath)
+			if !st.LastPollAt.IsZero() {
+				msg += fmt.Sprintf("，上次轮询=%s", st.LastPollAt.UTC().Format(time.RFC3339))
+			}
+			if st.LastError != "" {
+				msg += fmt.Sprintf("，最近错误=%s", st.LastError)
+			}
+			return st, msg, nil
 		})},
 		testCmd,
 		installCmd,
 	)
 	return cmd
-}
-
-func (df *clientDaemonFlags) resolvePaths() (string, string, error) {
-	sock := strings.TrimSpace(df.socketPath)
-	if sock == "" {
-		var err error
-		if sock, err = daemon.DefaultSocketPath(); err != nil {
-			return "", "", errCLI(ExitUsage, "config_error", fmt.Sprintf("解析控制 Socket 路径失败：%v", err))
-		}
-	}
-	state := strings.TrimSpace(df.statePath)
-	if state == "" {
-		var err error
-		if state, err = daemon.DefaultStatePath(); err != nil {
-			return "", "", errCLI(ExitUsage, "config_error", fmt.Sprintf("解析游标状态路径失败：%v", err))
-		}
-	}
-	return sock, state, nil
-}
-
-func (df *clientDaemonFlags) doStart(c *cobra.Command, f *clientFlags, args []string, foreground bool) (any, string, error) {
-	if len(args) > 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon start 不接受位置参数")
-	}
-	if df.interval <= 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "--interval 必须大于 0")
-	}
-	requireToken := !foreground || flagChanged(c, "token")
-	serverURL, token, err := f.resolveRuntime(c, requireToken)
-	if err != nil {
-		return nil, "", err
-	}
-	sock, state, err := df.resolvePaths()
-	if err != nil {
-		return nil, "", err
-	}
-	daemon.SetVersion(version)
-	if foreground {
-		cfgPath := effectiveConfigOverride(f.configPath)
-		urlFlag, urlSet := f.url, flagChanged(c, "url")
-		tokFlag, tokSet := f.token, flagChanged(c, "token")
-		timeout, pipeline, to := f.timeout, df.pipeline, df.to
-		resolveCreds := func() (string, string, error) {
-			return resolveClientRuntime(cfgPath, urlFlag, urlSet, tokFlag, tokSet, true)
-		}
-		if err := daemon.RunService(c.Context(), daemon.ServiceOptions{
-			PullerFactory: func(sURL, tok string) daemon.InboxClient {
-				api := httpapi.New(httpapi.Config{BaseURL: sURL, Token: tok, Timeout: timeout})
-				return &daemon.HTTPInboxClient{API: api, Pipeline: pipeline, To: to, Token: tok}
-			},
-			CredentialResolver: resolveCreds,
-			Notifier:           newClientDaemonNotifier(),
-			SocketPath:         sock,
-			StatePath:          state,
-			ServerURL:          serverURL,
-			Token:              token,
-			Interval:           df.interval,
-			Stderr:             c.ErrOrStderr(),
-		}); err != nil {
-			return nil, "", classifyDaemonError(err)
-		}
-		return map[string]any{"state": "stopped", "socket_path": sock}, fmt.Sprintf("通知守护进程已退出（%s）", sock), nil
-	}
-	spawnURL := ""
-	if flagChanged(c, "url") {
-		spawnURL = serverURL
-	}
-	st, err := daemon.Spawn(c.Context(), daemon.SpawnOptions{
-		ConfigPath: effectiveConfigOverride(f.configPath),
-		ServerURL:  spawnURL,
-		Token:      token,
-		TokenSet:   flagChanged(c, "token"),
-		SocketPath: sock, StatePath: state, Pipeline: df.pipeline, To: df.to,
-		Interval: df.interval, Timeout: f.timeout,
-	})
-	if err != nil {
-		return nil, "", classifyDaemonError(err)
-	}
-	return st, fmt.Sprintf("通知守护进程已启动（pid=%d，socket=%s，cursor=%d）", st.PID, st.SocketPath, st.Cursor), nil
-}
-
-func (df *clientDaemonFlags) doStop(c *cobra.Command, args []string) (any, string, error) {
-	if len(args) > 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon stop 不接受位置参数")
-	}
-	sock, _, err := df.resolvePaths()
-	if err != nil {
-		return nil, "", err
-	}
-	if err := daemon.Stop(c.Context(), sock); err != nil {
-		return nil, "", classifyDaemonError(err)
-	}
-	return map[string]any{"state": "stopped", "socket_path": sock}, fmt.Sprintf("通知守护进程已停止（%s）", sock), nil
-}
-
-func (df *clientDaemonFlags) doStatus(c *cobra.Command, f *clientFlags, args []string) (any, string, error) {
-	if len(args) > 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon status 不接受位置参数")
-	}
-	sock, state, err := df.resolvePaths()
-	if err != nil {
-		return nil, "", err
-	}
-	scopeKey := ""
-	if serverURL, token, rerr := f.resolveRuntime(c, false); rerr == nil && token != "" {
-		scopeKey = daemon.CursorScopeKey(serverURL, token)
-	}
-	st, err := daemon.Probe(c.Context(), sock, state, scopeKey)
-	if err != nil {
-		return nil, "", classifyDaemonError(err)
-	}
-	if st.State != "running" {
-		return st, fmt.Sprintf("通知守护进程未运行（socket=%s，cursor=%d）", st.SocketPath, st.Cursor), nil
-	}
-	msg := fmt.Sprintf("通知守护进程运行中（pid=%d，cursor=%d，socket=%s）", st.PID, st.Cursor, st.SocketPath)
-	if !st.LastPollAt.IsZero() {
-		msg += fmt.Sprintf("，上次轮询=%s", st.LastPollAt.UTC().Format(time.RFC3339))
-	}
-	if st.LastError != "" {
-		msg += fmt.Sprintf("，最近错误=%s", st.LastError)
-	}
-	return st, msg, nil
-}
-
-func (df *clientDaemonFlags) doTest(c *cobra.Command, args []string, title, body string) (any, string, error) {
-	if len(args) > 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon test 不接受位置参数")
-	}
-	sock, _, err := df.resolvePaths()
-	if err != nil {
-		return nil, "", err
-	}
-	res, err := daemon.SendTest(c.Context(), sock, daemon.TestRequest{Title: title, Body: body})
-	if err != nil {
-		return nil, "", classifyDaemonError(err)
-	}
-	return res, fmt.Sprintf("已通过守护进程发送测试通知：%s", res.Title), nil
-}
-
-func (df *clientDaemonFlags) doInstall(c *cobra.Command, f *clientFlags, args []string) (any, string, error) {
-	if len(args) > 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "daemon install 不接受位置参数")
-	}
-	if df.interval <= 0 {
-		return nil, "", errCLI(ExitUsage, "invalid_argument", "--interval 必须大于 0")
-	}
-	spec := daemon.AutostartSpec{
-		ConfigPath: effectiveConfigOverride(f.configPath), SocketPath: absIfSet(df.socketPath),
-		StatePath: absIfSet(df.statePath), Pipeline: df.pipeline, To: df.to, Interval: df.interval,
-	}
-	res, err := daemon.InstallAutostart(c.Context(), spec, daemonAutostartRunner)
-	if err != nil {
-		return nil, "", errCLI(ExitError, "install_failed", err.Error())
-	}
-	msg := fmt.Sprintf("已生成用户级开机自启配置（%s）：%s\n启用方式：%s", res.Kind, res.Path, res.Command)
-	if res.Registered {
-		msg = fmt.Sprintf("已安装并注册用户级开机自启任务（%s）：%s", res.Kind, res.Path)
-	}
-	return res, msg, nil
-}
-
-func classifyDaemonError(err error) error {
-	switch {
-	case errors.Is(err, localipc.ErrAlreadyRunning):
-		return errCLI(ExitError, "already_running", fmt.Sprintf("通知守护进程已在运行：%v", err))
-	case errors.Is(err, localipc.ErrNotRunning):
-		return errCLI(ExitUnreachable, "daemon_not_running", "通知守护进程未运行：请先执行 hbots client daemon start")
-	default:
-		return errCLI(ExitError, "daemon_error", err.Error())
-	}
-}
-
-func effectiveConfigOverride(explicit string) string {
-	if p := strings.TrimSpace(explicit); p != "" {
-		return absIfSet(p)
-	}
-	envPath := strings.TrimSpace(os.Getenv("HBOTS_CONFIG"))
-	if envPath == "" {
-		return ""
-	}
-	absEnv := absIfSet(envPath)
-	if home, err := os.UserHomeDir(); err == nil {
-		defPath := absIfSet(filepath.Join(home, ".hbots", "config.yaml"))
-		if filepath.Clean(absEnv) == filepath.Clean(defPath) {
-			return ""
-		}
-	}
-	return absEnv
-}
-
-func absIfSet(path string) string {
-	p := strings.TrimSpace(path)
-	if p == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
-	}
-	return p
 }

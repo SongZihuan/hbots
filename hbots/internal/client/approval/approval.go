@@ -1,6 +1,4 @@
-// Package gateway is the human-side BotGate HTTP client. It never opens server databases
-// and talks to the gateway only through the public HTTP API.
-package gateway
+package approval
 
 import (
 	"context"
@@ -10,6 +8,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	clientgw "github.com/SongZihuan/hbots/hbots/internal/client/gateway"
 )
 
 const (
@@ -17,30 +16,49 @@ const (
 	maxPages  = 40
 )
 
+// Ticket 描述通知收件箱中提取并经权威状态叠加后的 PR 审批工单视图。
 type Ticket struct {
 	MessageID, FlowID, Repo, Title, HTMLURL, LockedHeadSHA, MergeMethod, Status, ChecksSummary string
 	Requester, Approver, Mode                                                                  string
 	PRNumber, ChangedFiles, Additions, Deletions                                               int
 }
+
+// Flow 描述服务端 githubflow.* 查询或命令返回的权威审批流状态。
 type Flow struct {
 	FlowID, Status, Reason, HeadSHA, MergeMethod, Owner, Repo, Requester, Approver, Mode string
 	PRNumber                                                                             int
 }
+
+// Inbox 包含过滤并校验后的待办审批工单列表及可选告警信息。
 type Inbox struct {
 	Tickets []Ticket
 	Warning string
 }
+
+// Client 通过底层 client/gateway 协议客户端访问审批流与通知接口。
 type Client struct {
-	api   *httpClient
+	api   *clientgw.Client
 	token string
 	url   string
 }
 
+// New 构造面向指定服务端地址与用户令牌的审批客户端。
 func New(gatewayURL, token string) *Client {
-	return &Client{api: newHTTPClient(gatewayURL, token, 2*time.Minute), token: token, url: gatewayURL}
+	return &Client{
+		api: clientgw.New(clientgw.Config{
+			BaseURL: gatewayURL,
+			Token:   token,
+			Timeout: 2 * time.Minute,
+		}),
+		token: token,
+		url:   gatewayURL,
+	}
 }
+
+// GatewayURL 返回当前客户端绑定的服务端地址。
 func (c *Client) GatewayURL() string { return c.url }
 
+// Open 读取客户端配置文件并构造审批客户端；gatewayURL 非空时覆写配置文件地址。
 func Open(configPath, gatewayURL string) (*Client, error) {
 	path, err := config.ResolvePath(configPath)
 	if err != nil {
@@ -59,13 +77,16 @@ func Open(configPath, gatewayURL string) (*Client, error) {
 	return New(cfg.GatewayURL, cfg.AccessToken), nil
 }
 
+// Healthz 检查服务端 /healthz 连通性。
 func (c *Client) Healthz(ctx context.Context) error { _, err := c.api.Healthz(ctx); return err }
 
+// PullTickets 拉取并校验当前待办 PR 审批工单列表。
 func (c *Client) PullTickets(ctx context.Context) ([]Ticket, error) {
 	inbox, err := c.PullInbox(ctx)
 	return inbox.Tickets, err
 }
 
+// PullInbox 分页拉取通知并与权威 githubflow.get 状态交叉校验，返回可操作工单与告警。
 func (c *Client) PullInbox(ctx context.Context) (Inbox, error) {
 	raw, err := c.pullAll(ctx)
 	if err != nil {
@@ -147,12 +168,17 @@ func (c *Client) pullAll(ctx context.Context) ([]Ticket, error) {
 	return tickets, nil
 }
 
+// GetFlow 查询指定审批流的权威状态。
 func (c *Client) GetFlow(ctx context.Context, id string) (Flow, error) {
 	return c.flow(ctx, false, "githubflow.get", id, "")
 }
+
+// Approve 批准指定审批流。
 func (c *Client) Approve(ctx context.Context, id, reason string) (Flow, error) {
 	return c.flow(ctx, true, "githubflow.approve", id, reason)
 }
+
+// Reject 驳回指定审批流并记录驳回原因。
 func (c *Client) Reject(ctx context.Context, id, reason string) (Flow, error) {
 	return c.flow(ctx, true, "githubflow.reject", id, reason)
 }
@@ -166,7 +192,19 @@ func (c *Client) flow(ctx context.Context, command bool, pipeline, id, reason st
 	if err != nil {
 		return Flow{}, err
 	}
-	flow := Flow{FlowID: asString(out["flow_id"]), Status: asString(out["status"]), Reason: asString(out["reason"]), HeadSHA: asString(out["head_sha"]), MergeMethod: asString(out["merge_method"]), Owner: asString(out["owner"]), Repo: asString(out["repo"]), Requester: asString(out["requester"]), Approver: asString(out["approver"]), Mode: asString(out["mode"]), PRNumber: asInt(out["pr_number"])}
+	flow := Flow{
+		FlowID:      asString(out["flow_id"]),
+		Status:      asString(out["status"]),
+		Reason:      asString(out["reason"]),
+		HeadSHA:     asString(out["head_sha"]),
+		MergeMethod: asString(out["merge_method"]),
+		Owner:       asString(out["owner"]),
+		Repo:        asString(out["repo"]),
+		Requester:   asString(out["requester"]),
+		Approver:    asString(out["approver"]),
+		Mode:        asString(out["mode"]),
+		PRNumber:    asInt(out["pr_number"]),
+	}
 	if flow.FlowID == "" {
 		flow.FlowID = id
 	}
@@ -174,8 +212,10 @@ func (c *Client) flow(ctx context.Context, command bool, pipeline, id, reason st
 }
 
 func (c *Client) exec(ctx context.Context, command bool, pipeline string, inputs map[string]any) (map[string]any, error) {
-	var resp *httpResponse
-	var err error
+	var (
+		resp *clientgw.Response
+		err  error
+	)
 	if command {
 		resp, err = c.api.Command(ctx, pipeline, inputs)
 	} else {
@@ -184,8 +224,8 @@ func (c *Client) exec(ctx context.Context, command bool, pipeline string, inputs
 	if err != nil {
 		return nil, err
 	}
-	var res executeResult
-	if err := resp.Decode(&res); err != nil {
+	res, err := resp.DecodeExecute()
+	if err != nil {
 		return nil, err
 	}
 	if res.Output == nil {
@@ -204,7 +244,20 @@ func parseMessages(out map[string]any) []Ticket {
 	var tickets []Ticket
 	for _, msg := range msgs {
 		p := msg.Payload
-		t := Ticket{MessageID: msg.ID, FlowID: asString(p["flow_id"]), Repo: asString(p["repo"]), Title: asString(p["title"]), HTMLURL: asString(p["html_url"]), LockedHeadSHA: asString(p["locked_head_sha"]), MergeMethod: asString(p["merge_method"]), ChecksSummary: formatChecks(p["checks_summary"]), PRNumber: asInt(p["pr_number"]), ChangedFiles: asInt(p["changed_files"]), Additions: asInt(p["additions"]), Deletions: asInt(p["deletions"])}
+		t := Ticket{
+			MessageID:     msg.ID,
+			FlowID:        asString(p["flow_id"]),
+			Repo:          asString(p["repo"]),
+			Title:         asString(p["title"]),
+			HTMLURL:       asString(p["html_url"]),
+			LockedHeadSHA: asString(p["locked_head_sha"]),
+			MergeMethod:   asString(p["merge_method"]),
+			ChecksSummary: formatChecks(p["checks_summary"]),
+			PRNumber:      asInt(p["pr_number"]),
+			ChangedFiles:  asInt(p["changed_files"]),
+			Additions:     asInt(p["additions"]),
+			Deletions:     asInt(p["deletions"]),
+		}
 		if msg.Kind != "pr_release_approval" {
 			t.FlowID = ""
 		}
@@ -235,8 +288,7 @@ func ticketMatchesFlow(ticket Ticket, flow Flow) bool {
 	return true
 }
 
-// ApplyFlow overlays authoritative githubflow.get fields onto a notify ticket.
-// Locked snapshot fields always come from the flow, including empty values.
+// ApplyFlow 将权威 githubflow.get 字段覆盖到通知工单上；锁定快照字段始终以权威值为准。
 func ApplyFlow(ticket Ticket, flow Flow) Ticket {
 	ticket.FlowID = flow.FlowID
 	ticket.Status = flow.Status
@@ -258,6 +310,7 @@ func ApplyFlow(ticket Ticket, flow Flow) Ticket {
 	return ticket
 }
 
+// FullName 返回 owner/repo 形式的仓库全名；缺少 owner 时仅返回 repo。
 func (f Flow) FullName() string {
 	if f.Owner != "" && f.Repo != "" {
 		return f.Owner + "/" + f.Repo
@@ -308,6 +361,7 @@ func failureNames(v any) string {
 	}
 	return strings.Join(names, ",")
 }
+
 func asString(v any) string { s, _ := v.(string); return s }
 func asInt(v any) int {
 	switch n := v.(type) {
