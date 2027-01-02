@@ -125,6 +125,8 @@ func (h *Handler) post(w http.ResponseWriter, r *http.Request, user *auth.User) 
 	}
 	if _, err := h.gate.Query(r.Context(), botgate.ExecuteRequest{PipelineName: "auth.me", Secrets: meSecrets}); err != nil {
 		switch {
+		case errors.Is(err, botgate.ErrInvalidState):
+			httpError(w, http.StatusServiceUnavailable, "服务未就绪")
 		case isInvalidCredentialError(err):
 			w.Header().Set("WWW-Authenticate", oauth.WWWAuthenticate(oauth.RequestOrigin(r, h.publicURL), "invalid_token"))
 			httpError(w, http.StatusUnauthorized, err.Error())
@@ -208,6 +210,9 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User)
 	}
 	kinds, err := h.pipelineKinds(r, user)
 	if err != nil {
+		if errors.Is(err, botgate.ErrInvalidState) {
+			return toolErr("服务未就绪"), 0, ""
+		}
 		return toolErr(err.Error()), 0, ""
 	}
 	kind, ok := kinds[in.Arguments.Pipeline]
@@ -216,6 +221,9 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User)
 	}
 	secrets, err := h.signSecrets(user, in.Arguments.Pipeline, in.Arguments.Inputs)
 	if err != nil {
+		if errors.Is(err, botgate.ErrInvalidState) {
+			return toolErr("服务未就绪"), 0, ""
+		}
 		return toolErr(err.Error()), 0, ""
 	}
 	req := botgate.ExecuteRequest{PipelineName: in.Arguments.Pipeline, Inputs: in.Arguments.Inputs, Secrets: secrets}
@@ -235,6 +243,9 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User)
 		return nil, -32602, "unknown tool"
 	}
 	if err != nil {
+		if errors.Is(err, botgate.ErrInvalidState) {
+			return toolErr("服务未就绪"), 0, ""
+		}
 		return toolErr(err.Error()), 0, ""
 	}
 	raw, _ := json.Marshal(res)

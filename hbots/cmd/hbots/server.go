@@ -9,10 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
-func resolveServerHome(explicit string) (string, error) { return host.ResolveHome(explicit) }
+func resolveServerHome(explicit string) (string, error) { return app.ResolveHome(explicit) }
 
 func newServerCmd() *cobra.Command {
 	var home, configFile string
@@ -38,7 +38,7 @@ func newServerCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		res, err := host.InitWithOptions(dir, host.InitOptions{Template: initTemplate, Force: initForce})
+		res, err := app.InitWithOptions(dir, app.InitOptions{Template: initTemplate, Force: initForce})
 		if err != nil {
 			return err
 		}
@@ -58,15 +58,15 @@ func newServerCmd() *cobra.Command {
 	cmd.AddCommand(initCmd)
 	var foreground bool
 	start := &cobra.Command{Use: "start", Short: "启动装配层服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
-		host.SetVersion(version)
+		app.SetVersion(version)
 		dir, err := resolveServerHome(home)
 		if err != nil {
 			return err
 		}
 		if foreground {
-			return host.RunForeground(c.Context(), dir, configFile)
+			return app.RunForeground(c.Context(), dir, configFile)
 		}
-		if err := host.Spawn(c.Context(), dir, configFile); err != nil {
+		if err := app.Spawn(c.Context(), dir, configFile); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(c.OutOrStdout(), "started %s\n", dir)
@@ -75,14 +75,14 @@ func newServerCmd() *cobra.Command {
 	start.Flags().BoolVar(&foreground, "foreground", false, "在前台运行服务端进程")
 	cmd.AddCommand(start)
 	add("stop", "通过控制 Socket 优雅停止服务端", func(c *cobra.Command, dir string) error {
-		if err := host.Halt(c.Context(), dir); err != nil {
+		if err := app.Halt(c.Context(), dir); err != nil {
 			return err
 		}
 		_, err := fmt.Fprintln(c.OutOrStdout(), "stopped")
 		return err
 	})
 	add("status", "通过控制 Socket 查询服务端状态", func(c *cobra.Command, dir string) error {
-		st, err := host.Probe(c.Context(), dir)
+		st, err := app.Probe(c.Context(), dir)
 		if err != nil {
 			return err
 		}
@@ -99,7 +99,7 @@ func newServerCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		res, err := host.Pair(c.Context(), dir, host.PairRequest{Recover: target, RevokeOld: revokeOld})
+		res, err := app.Pair(c.Context(), dir, app.PairRequest{Recover: target, RevokeOld: revokeOld})
 		if err != nil {
 			return err
 		}
@@ -115,14 +115,14 @@ func newServerCmd() *cobra.Command {
 	pairCmd.Flags().BoolVar(&revokeOld, "revoke-old", false, "配合 --recover 使用，在恢复兑换成功后吊销该管理员的旧 Token")
 	cmd.AddCommand(pairCmd)
 	add("validate", "校验服务端配置与流水线", func(c *cobra.Command, dir string) error {
-		if err := host.Validate(dir, configFile); err != nil {
+		if err := app.Validate(dir, configFile); err != nil {
 			return err
 		}
 		_, err := fmt.Fprintln(c.OutOrStdout(), "校验通过：配置、密钥、工作区与流水线均合法。")
 		return err
 	})
 	add("config", "查看已解析的非敏感服务端配置", func(c *cobra.Command, dir string) error {
-		sum, err := host.ConfigSummary(dir, configFile)
+		sum, err := app.ConfigSummary(dir, configFile)
 		if err != nil {
 			return err
 		}
@@ -140,7 +140,7 @@ func newServerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			out, err := host.ControlService(dir, configFile, action)
+			out, err := app.ControlService(dir, configFile, action)
 			if err != nil {
 				return err
 			}

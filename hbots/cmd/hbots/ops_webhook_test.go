@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
 func TestOpsWebhookCLIEndToEnd(t *testing.T) {
@@ -22,7 +22,7 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
 	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
-	issued, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	issued, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

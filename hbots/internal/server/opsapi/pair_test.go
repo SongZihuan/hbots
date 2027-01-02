@@ -1,4 +1,4 @@
-package gateway
+package opsapi
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
 func newTestPairManager(t *testing.T) (*PairManager, *auth.Service, string, *time.Time) {
@@ -59,7 +60,7 @@ func TestPairBootstrapSingleUseAndDefaultRejectAfterAdminExists(t *testing.T) {
 	pm, authSvc, dir, now := newTestPairManager(t)
 
 	// Zero admins -> allowed.
-	issued, err := pm.Issue(PairIssueRequest{})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("Issue bootstrap: %v", err)
 	}
@@ -78,7 +79,7 @@ func TestPairBootstrapSingleUseAndDefaultRejectAfterAdminExists(t *testing.T) {
 	assertNoFileContains(t, dir, issued.Code)
 
 	// Issue a second bootstrap code before the first is redeemed; first redemption must invalidate both.
-	second, err := pm.Issue(PairIssueRequest{})
+	second, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("Issue second bootstrap: %v", err)
 	}
@@ -86,7 +87,7 @@ func TestPairBootstrapSingleUseAndDefaultRejectAfterAdminExists(t *testing.T) {
 		t.Fatal("two generated pairing codes must not collide")
 	}
 
-	redeemed, err := pm.Redeem(PairRedeemRequest{Code: issued.Code})
+	redeemed, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code})
 	if err != nil {
 		t.Fatalf("Redeem bootstrap: %v", err)
 	}
@@ -104,16 +105,16 @@ func TestPairBootstrapSingleUseAndDefaultRejectAfterAdminExists(t *testing.T) {
 	assertNoFileContains(t, dir, second.Code)
 
 	// Reusing the same code must fail.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
 		t.Fatalf("second redeem err = %v, want ErrPairInvalidCode", err)
 	}
 	// Earlier sibling bootstrap code must also be invalidated.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: second.Code}); !errors.Is(err, ErrPairInvalidCode) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: second.Code}); !errors.Is(err, ErrPairInvalidCode) {
 		t.Fatalf("sibling bootstrap code err = %v, want ErrPairInvalidCode", err)
 	}
 
 	// Default issue must be rejected once an active admin exists, with clear user-creation hint.
-	_, err = pm.Issue(PairIssueRequest{})
+	_, err = pm.Issue(commonopsapi.PairIssueRequest{})
 	if !errors.Is(err, ErrPairAdminExists) {
 		t.Fatalf("default issue with existing admin err = %v, want ErrPairAdminExists", err)
 	}
@@ -125,23 +126,23 @@ func TestPairBootstrapSingleUseAndDefaultRejectAfterAdminExists(t *testing.T) {
 func TestPairExpiration(t *testing.T) {
 	pm, _, _, now := newTestPairManager(t)
 
-	issued, err := pm.Issue(PairIssueRequest{})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Advance clock by full 10-minute TTL -> expired.
 	*now = now.Add(DefaultPairTTL)
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
 		t.Fatalf("expired redeem err = %v, want ErrPairInvalidCode", err)
 	}
 
 	// Issue fresh code and redeem just before expiration -> succeeds.
-	issued2, err := pm.Issue(PairIssueRequest{})
+	issued2, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(DefaultPairTTL - time.Second)
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued2.Code}); err != nil {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued2.Code}); err != nil {
 		t.Fatalf("redeem before expiry failed: %v", err)
 	}
 }
@@ -150,7 +151,7 @@ func TestPairRecoverAndRevokeOld(t *testing.T) {
 	pm, authSvc, dir, _ := newTestPairManager(t)
 
 	// --revoke-old without --recover must fail.
-	if _, err := pm.Issue(PairIssueRequest{RevokeOld: true}); !errors.Is(err, ErrPairRevokeRequiresRecover) {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{RevokeOld: true}); !errors.Is(err, ErrPairRevokeRequiresRecover) {
 		t.Fatalf("revoke-old without recover err = %v, want ErrPairRevokeRequiresRecover", err)
 	}
 
@@ -183,25 +184,25 @@ func TestPairRecoverAndRevokeOld(t *testing.T) {
 	}
 
 	// Target validation: unknown, non-admin, frozen admin.
-	if _, err := pm.Issue(PairIssueRequest{Recover: "no-such-user"}); err == nil {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: "no-such-user"}); err == nil {
 		t.Fatal("recover unknown user should fail")
 	}
-	if _, err := pm.Issue(PairIssueRequest{Recover: bot.Name}); err == nil {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: bot.Name}); err == nil {
 		t.Fatal("recover non-admin user should fail")
 	}
-	if _, err := pm.Issue(PairIssueRequest{Recover: admin2.Name}); err == nil {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: admin2.Name}); err == nil {
 		t.Fatal("recover frozen admin should fail")
 	}
 
 	// Recover without --revoke-old (by name): old tokens stay valid.
-	rec1, err := pm.Issue(PairIssueRequest{Recover: admin1.Name})
+	rec1, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: admin1.Name})
 	if err != nil {
 		t.Fatalf("Issue recover: %v", err)
 	}
 	if rec1.Mode != "recover" || rec1.UserID != admin1.ID || rec1.RevokeOld {
 		t.Fatalf("unexpected recover response: %+v", rec1)
 	}
-	res1, err := pm.Redeem(PairRedeemRequest{Code: rec1.Code})
+	res1, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: rec1.Code})
 	if err != nil {
 		t.Fatalf("Redeem recover: %v", err)
 	}
@@ -216,7 +217,7 @@ func TestPairRecoverAndRevokeOld(t *testing.T) {
 	}
 
 	// Recover WITH --revoke-old (by user ID): old tokens remain valid BEFORE redeem, revoked AFTER redeem.
-	rec2, err := pm.Issue(PairIssueRequest{Recover: admin1.ID, RevokeOld: true})
+	rec2, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: admin1.ID, RevokeOld: true})
 	if err != nil {
 		t.Fatalf("Issue recover --revoke-old: %v", err)
 	}
@@ -224,7 +225,7 @@ func TestPairRecoverAndRevokeOld(t *testing.T) {
 	if _, err := authSvc.VerifyToken(oldTok1); err != nil {
 		t.Fatalf("oldTok1 must not be revoked before redemption: %v", err)
 	}
-	res2, err := pm.Redeem(PairRedeemRequest{Code: rec2.Code})
+	res2, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: rec2.Code})
 	if err != nil {
 		t.Fatalf("Redeem recover --revoke-old: %v", err)
 	}
@@ -257,7 +258,7 @@ func TestPairHTTPHandlersAndNonLeakingErrors(t *testing.T) {
 	if got := ctlRec.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	var issued PairIssueResponse
+	var issued commonopsapi.PairIssueResponse
 	if err := json.Unmarshal(ctlRec.Body.Bytes(), &issued); err != nil {
 		t.Fatal(err)
 	}
@@ -335,10 +336,10 @@ func TestPairRecoverAmbiguousNameRequiresID(t *testing.T) {
 	if _, err := authSvc.CreateUser("dup", []string{"admin"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pm.Issue(PairIssueRequest{Recover: "dup"}); err == nil || !strings.Contains(err.Error(), "用户 ID") {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: "dup"}); err == nil || !strings.Contains(err.Error(), "用户 ID") {
 		t.Fatalf("ambiguous admin name err = %v", err)
 	}
-	rec, err := pm.Issue(PairIssueRequest{Recover: a1.ID})
+	rec, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: a1.ID})
 	if err != nil || rec.UserID != a1.ID {
 		t.Fatalf("recover by ID failed: res=%+v err=%v", rec, err)
 	}
@@ -351,8 +352,8 @@ type faultPairAuth struct {
 	revoke     func(id string, next func(string) error) error
 }
 
-func (f *faultPairAuth) ListUsers() ([]PairUser, error) { return f.base.ListUsers() }
-func (f *faultPairAuth) CreateUser(name string, roles []string) (PairUser, error) {
+func (f *faultPairAuth) ListUsers() ([]commonopsapi.User, error) { return f.base.ListUsers() }
+func (f *faultPairAuth) CreateUser(name string, roles []string) (commonopsapi.User, error) {
 	return f.base.CreateUser(name, roles)
 }
 func (f *faultPairAuth) IssueToken(userID string) (string, pairToken, error) {
@@ -376,7 +377,7 @@ func (f *faultPairAuth) RevokeToken(id string) error {
 
 func TestPairConcurrentRedeemSingleWinner(t *testing.T) {
 	pm, authSvc, _, _ := newTestPairManager(t)
-	issued, err := pm.Issue(PairIssueRequest{})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,19 +386,19 @@ func TestPairConcurrentRedeemSingleWinner(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
-	resps := make([]PairRedeemResponse, workers)
+	resps := make([]commonopsapi.PairRedeemResponse, workers)
 	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			resps[idx], errs[idx] = pm.Redeem(PairRedeemRequest{Code: issued.Code, Name: "concurrent-admin"})
+			resps[idx], errs[idx] = pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code, Name: "concurrent-admin"})
 		}(i)
 	}
 	close(start)
 	wg.Wait()
 
-	var winner PairRedeemResponse
+	var winner commonopsapi.PairRedeemResponse
 	wins := 0
 	for i := range workers {
 		if errs[i] == nil {
@@ -431,7 +432,7 @@ func TestPairConcurrentRedeemSingleWinner(t *testing.T) {
 
 func TestPairBootstrapIssueTokenFailureRetryAndSingleUse(t *testing.T) {
 	pm, authSvc, _, _ := newTestPairManager(t)
-	issued, err := pm.Issue(PairIssueRequest{})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,17 +451,17 @@ func TestPairBootstrapIssueTokenFailureRetryAndSingleUse(t *testing.T) {
 	}
 
 	// First redeem creates admin, then fails during IssueToken.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code, Name: "root"}); !errors.Is(err, injected) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code, Name: "root"}); !errors.Is(err, injected) {
 		t.Fatalf("first redeem err = %v, want %v", err, injected)
 	}
 
 	// Default bootstrap pairing must not be deadlocked while the created admin has no delivered token.
-	if _, err := pm.Issue(PairIssueRequest{}); err != nil {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{}); err != nil {
 		t.Fatalf("default issue after failed bootstrap token issuance should succeed, got: %v", err)
 	}
 
 	// Retry with the same code succeeds and reuses the already-created admin.
-	res, err := pm.Redeem(PairRedeemRequest{Code: issued.Code, Name: "root"})
+	res, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code, Name: "root"})
 	if err != nil {
 		t.Fatalf("retry redeem failed: %v", err)
 	}
@@ -484,17 +485,17 @@ func TestPairBootstrapIssueTokenFailureRetryAndSingleUse(t *testing.T) {
 	}
 
 	// Code is now consumed; reusing it must fail, and default pairing is now rejected.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
 		t.Fatalf("reuse after retry success err = %v, want ErrPairInvalidCode", err)
 	}
-	if _, err := pm.Issue(PairIssueRequest{}); !errors.Is(err, ErrPairAdminExists) {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{}); !errors.Is(err, ErrPairAdminExists) {
 		t.Fatalf("default issue after bootstrap completion err = %v, want ErrPairAdminExists", err)
 	}
 }
 
 func TestPairBootstrapRefusesReuseOncePendingAdminHasToken(t *testing.T) {
 	pm, authSvc, _, _ := newTestPairManager(t)
-	issued, err := pm.Issue(PairIssueRequest{})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +513,7 @@ func TestPairBootstrapRefusesReuseOncePendingAdminHasToken(t *testing.T) {
 		},
 	}
 
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code, Name: "root"}); !errors.Is(err, injected) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code, Name: "root"}); !errors.Is(err, injected) {
 		t.Fatalf("first redeem err = %v, want %v", err, injected)
 	}
 	users, err := authSvc.ListUsers()
@@ -523,10 +524,10 @@ func TestPairBootstrapRefusesReuseOncePendingAdminHasToken(t *testing.T) {
 	if _, _, err := authSvc.IssueToken(users[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairAdminExists) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairAdminExists) {
 		t.Fatalf("bootstrap retry after out-of-band token err = %v, want ErrPairAdminExists", err)
 	}
-	if _, err := pm.Issue(PairIssueRequest{}); !errors.Is(err, ErrPairAdminExists) {
+	if _, err := pm.Issue(commonopsapi.PairIssueRequest{}); !errors.Is(err, ErrPairAdminExists) {
 		t.Fatalf("default issue after out-of-band token err = %v, want ErrPairAdminExists", err)
 	}
 }
@@ -554,7 +555,7 @@ func TestPairRecoverRevokeOldFailureRollbackRetryAndSingleUse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	issued, err := pm.Issue(PairIssueRequest{Recover: admin.ID, RevokeOld: true})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: admin.ID, RevokeOld: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +592,7 @@ func TestPairRecoverRevokeOldFailureRollbackRetryAndSingleUse(t *testing.T) {
 	}
 
 	// Failure #1: ListTokens fails before any token is issued.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, injectedList) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, injectedList) {
 		t.Fatalf("list failure redeem err = %v, want %v", err, injectedList)
 	}
 	if undeliveredPlain != "" {
@@ -599,7 +600,7 @@ func TestPairRecoverRevokeOldFailureRollbackRetryAndSingleUse(t *testing.T) {
 	}
 
 	// Failure #2: IssueToken succeeds, first old token revoked, second revoke fails -> new token must be rolled back.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, injectedRevoke) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, injectedRevoke) {
 		t.Fatalf("revoke failure redeem err = %v, want %v", err, injectedRevoke)
 	}
 	if undeliveredPlain == "" {
@@ -623,7 +624,7 @@ func TestPairRecoverRevokeOldFailureRollbackRetryAndSingleUse(t *testing.T) {
 	}
 
 	// Retry #3: succeeds, revokes remaining old token, delivers a valid token, reports total 2 old tokens revoked.
-	res, err := pm.Redeem(PairRedeemRequest{Code: issued.Code})
+	res, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code})
 	if err != nil {
 		t.Fatalf("retry redeem failed: %v", err)
 	}
@@ -643,7 +644,7 @@ func TestPairRecoverRevokeOldFailureRollbackRetryAndSingleUse(t *testing.T) {
 	}
 
 	// Reusing the code after retry success must be rejected.
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
 		t.Fatalf("reuse after retry success err = %v, want ErrPairInvalidCode", err)
 	}
 }
@@ -662,7 +663,7 @@ func TestPairRecoverRevokeOldDoubleFailureCleansOrphanOnRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	issued, err := pm.Issue(PairIssueRequest{Recover: admin.ID, RevokeOld: true})
+	issued, err := pm.Issue(commonopsapi.PairIssueRequest{Recover: admin.ID, RevokeOld: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -689,12 +690,12 @@ func TestPairRecoverRevokeOldDoubleFailureCleansOrphanOnRetry(t *testing.T) {
 		},
 	}
 
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, injected) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, injected) {
 		t.Fatalf("double-failure redeem err = %v, want %v", err, injected)
 	}
 
 	// Retry must clean up both remaining oldTok2 AND the orphan token without miscounting RevokedOldTokens.
-	res, err := pm.Redeem(PairRedeemRequest{Code: issued.Code})
+	res, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code})
 	if err != nil {
 		t.Fatalf("retry redeem failed: %v", err)
 	}
@@ -709,7 +710,7 @@ func TestPairRecoverRevokeOldDoubleFailureCleansOrphanOnRetry(t *testing.T) {
 	if _, err := authSvc.VerifyToken(res.Token); err != nil {
 		t.Fatalf("delivered token invalid: %v", err)
 	}
-	if _, err := pm.Redeem(PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
+	if _, err := pm.Redeem(commonopsapi.PairRedeemRequest{Code: issued.Code}); !errors.Is(err, ErrPairInvalidCode) {
 		t.Fatalf("reuse after retry success err = %v, want ErrPairInvalidCode", err)
 	}
 }

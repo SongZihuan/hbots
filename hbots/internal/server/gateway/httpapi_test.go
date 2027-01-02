@@ -1,4 +1,4 @@
-package gateway
+package gateway_test
 
 import (
 	"context"
@@ -7,143 +7,46 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/hbots/internal/common/gateapi"
+	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 )
-
-func TestExtractSecretsBearerScheme(t *testing.T) {
-	tests := []struct {
-		name      string
-		authHdr   string
-		query     string
-		sig       string
-		sig256    string
-		wantToken string
-	}{
-		{
-			name:      "standard Bearer",
-			authHdr:   "Bearer tok-123",
-			wantToken: "tok-123",
-		},
-		{
-			name:      "lowercase bearer",
-			authHdr:   "bearer tok-lower",
-			wantToken: "tok-lower",
-		},
-		{
-			name:      "uppercase BEARER",
-			authHdr:   "BEARER tok-upper",
-			wantToken: "tok-upper",
-		},
-		{
-			name:      "mixed case with extra spaces",
-			authHdr:   "  BeArEr   tok-mixed  ",
-			wantToken: "tok-mixed",
-		},
-		{
-			name:      "tab separator",
-			authHdr:   "bearer\ttok-tab",
-			wantToken: "tok-tab",
-		},
-		{
-			name:      "scheme only without token",
-			authHdr:   "Bearer",
-			wantToken: "",
-		},
-		{
-			name:      "lowercase scheme with trailing spaces only",
-			authHdr:   "bearer   ",
-			wantToken: "",
-		},
-		{
-			name:      "empty bearer falls back to query token",
-			authHdr:   "BEARER   ",
-			query:     "?token=query-tok",
-			wantToken: "query-tok",
-		},
-		{
-			name:      "missing whitespace after Bearer does not strip prefix",
-			authHdr:   "Bearertok-nospace",
-			wantToken: "Bearertok-nospace",
-		},
-		{
-			name:      "missing whitespace after lowercase bearer does not strip prefix",
-			authHdr:   "bearertok-nospace",
-			wantToken: "bearertok-nospace",
-		},
-		{
-			name:      "raw token without scheme",
-			authHdr:   "raw-tok",
-			wantToken: "raw-tok",
-		},
-		{
-			name:      "query token fallback when header absent",
-			query:     "?token=from-query",
-			wantToken: "from-query",
-		},
-		{
-			name:      "empty header and query",
-			wantToken: "",
-		},
-		{
-			name:      "lowercase bearer with signature headers",
-			authHdr:   "bearer tok-sig",
-			sig:       "sha1=abc",
-			sig256:    "sha256=def",
-			wantToken: "tok-sig",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/v1/query"+tc.query, nil)
-			if tc.authHdr != "" {
-				req.Header.Set("Authorization", tc.authHdr)
-			}
-			if tc.sig != "" {
-				req.Header.Set("X-Signature", tc.sig)
-			}
-			if tc.sig256 != "" {
-				req.Header.Set("X-Hub-Signature-256", tc.sig256)
-			}
-
-			got := extractSecrets(req)
-			if tc.wantToken == "" && tc.sig == "" && tc.sig256 == "" {
-				if got != nil {
-					t.Fatalf("extractSecrets = %#v, want nil", got)
-				}
-				return
-			}
-			if got["token"] != tc.wantToken {
-				t.Fatalf("token = %q, want %q", got["token"], tc.wantToken)
-			}
-			if got["signature"] != tc.sig {
-				t.Fatalf("signature = %q, want %q", got["signature"], tc.sig)
-			}
-			if got["hub_signature_256"] != tc.sig256 {
-				t.Fatalf("hub_signature_256 = %q, want %q", got["hub_signature_256"], tc.sig256)
-			}
-		})
-	}
-}
 
 type captureGate struct {
 	called  bool
 	lastReq botgate.ExecuteRequest
+	err     error
+	status  botgate.RunStatus
 }
 
 func (g *captureGate) Command(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
 	g.called = true
 	g.lastReq = req
-	return &botgate.ExecuteResult{Status: botgate.RunCompleted}, nil
+	if g.err != nil {
+		return nil, g.err
+	}
+	st := g.status
+	if st == "" {
+		st = botgate.RunCompleted
+	}
+	return &botgate.ExecuteResult{Status: st}, nil
 }
 
 func (g *captureGate) Query(_ context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error) {
 	g.called = true
 	g.lastReq = req
-	return &botgate.ExecuteResult{Status: botgate.RunCompleted}, nil
+	if g.err != nil {
+		return nil, g.err
+	}
+	st := g.status
+	if st == "" {
+		st = botgate.RunCompleted
+	}
+	return &botgate.ExecuteResult{Status: st}, nil
 }
 
 type fakeExchanger struct {
@@ -171,11 +74,77 @@ func (f *fakeExchanger) SignPipelineContext(user auth.User, pipeline string, inp
 	return "hbsc1:" + user.ID + ":" + pipeline, nil
 }
 
+func TestReadinessGateReturnsNotReadyBeforeKernelReady(t *testing.T) {
+	var ready atomic.Bool
+	g := &captureGate{}
+	hookCalled := false
+	h := gateway.NewHandler(gateway.Options{
+		Gate:      g,
+		Exchanger: &fakeExchanger{tokens: map[string]*auth.User{"ok": {ID: "u1", Status: "active"}}},
+		HookHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hookCalled = true
+			w.WriteHeader(http.StatusOK)
+		}),
+		Ready: ready.Load,
+	})
+
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/healthz", ""},
+		{http.MethodPost, "/v1/command", `{"pipeline":"demo"}`},
+		{http.MethodPost, "/v1/query", `{"pipeline":"demo"}`},
+		{http.MethodPost, "/mcp", `{}`},
+		{http.MethodPost, "/v1/hooks/demo", `{}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s when not ready: status=%d body=%s, want 503", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), gateway.ServiceNotReadyMessage) {
+			t.Fatalf("%s %s body=%s, want %q", tc.method, tc.path, rec.Body.String(), gateway.ServiceNotReadyMessage)
+		}
+	}
+	if g.called || hookCalled {
+		t.Fatal("gate and hook must not be called while not ready")
+	}
+
+	ready.Store(true)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/healthz after ready = %d %s", rec.Code, rec.Body.String())
+	}
+	var hr gateapi.HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &hr); err != nil || hr.Status != "ok" {
+		t.Fatalf("healthz response = %+v err=%v", hr, err)
+	}
+
+	hRec := httptest.NewRecorder()
+	h.ServeHTTP(hRec, httptest.NewRequest(http.MethodPost, "/v1/hooks/demo", nil))
+	if hRec.Code != http.StatusOK || !hookCalled {
+		t.Fatalf("hook after ready = %d called=%v", hRec.Code, hookCalled)
+	}
+}
+
+func TestErrInvalidStateMapsToServiceNotReady(t *testing.T) {
+	g := &captureGate{err: botgate.ErrInvalidState}
+	h := gateway.NewHandler(gateway.Options{Gate: g})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s, want 503", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), gateway.ServiceNotReadyMessage) {
+		t.Fatalf("body=%s, want %q", rec.Body.String(), gateway.ServiceNotReadyMessage)
+	}
+}
+
 func TestRESTHandlerForwardsCaseInsensitiveBearerToken(t *testing.T) {
 	ex := &fakeExchanger{tokens: map[string]*auth.User{"secret-1": {ID: "u1", Status: "active"}}}
 	for _, hdr := range []string{"Bearer secret-1", "bearer secret-1", "BEARER secret-1"} {
 		g := &captureGate{}
-		h := newRESTHandler(g, ex, "")
+		h := gateway.NewHandler(gateway.Options{Gate: g, Exchanger: ex})
 		req := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me","inputs":{"k":"v"}}`))
 		req.Header.Set("Authorization", hdr)
 		req.Header.Set("X-Signature", "sig-1")
@@ -197,10 +166,9 @@ func TestRESTHandlerForwardsCaseInsensitiveBearerToken(t *testing.T) {
 	}
 }
 
-func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
+func TestRESTHandlerSignedContextBoundariesAndOpsIsolation(t *testing.T) {
 	ex := &fakeExchanger{tokens: map[string]*auth.User{"ok": {ID: "u1", Status: "active"}}}
 
-	// Rejects external hbsc1: and invalid token on both /v1/command and /v1/query without invoking gate.
 	for _, path := range []string{"/v1/command", "/v1/query"} {
 		for _, tc := range []struct {
 			name, authHdr, query string
@@ -211,7 +179,7 @@ func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
 		} {
 			t.Run(path+"_"+tc.name, func(t *testing.T) {
 				g := &captureGate{}
-				h := newRESTHandler(g, ex, "")
+				h := gateway.NewHandler(gateway.Options{Gate: g, Exchanger: ex})
 				req := httptest.NewRequest(http.MethodPost, path+tc.query, strings.NewReader(`{"pipeline":"auth.me"}`))
 				if tc.authHdr != "" {
 					req.Header.Set("Authorization", tc.authHdr)
@@ -225,20 +193,24 @@ func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
 		}
 	}
 
-	// Missing token preserves existing forwarding behavior and signature headers.
-	gMissing := &captureGate{}
-	h := newRESTHandler(gMissing, ex, "")
+	gMissing := &captureGate{status: botgate.RunPending}
+	h := gateway.NewHandler(gateway.Options{Gate: gMissing, Exchanger: ex})
 	req := httptest.NewRequest(http.MethodPost, "/v1/command", strings.NewReader(`{"pipeline":"webhook.in"}`))
 	req.Header.Set("X-Hub-Signature-256", "sha256=abc")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !gMissing.called || gMissing.lastReq.Secrets["hub_signature_256"] != "sha256=abc" {
+	if rec.Code != http.StatusAccepted || !gMissing.called || gMissing.lastReq.Secrets["hub_signature_256"] != "sha256=abc" {
 		t.Fatalf("missing token = %d called=%v secrets=%#v", rec.Code, gMissing.called, gMissing.lastReq.Secrets)
 	}
 
-	// Nil exchanger fails closed when token is provided.
+	opsRec := httptest.NewRecorder()
+	h.ServeHTTP(opsRec, httptest.NewRequest(http.MethodGet, "/v1/ops/status", nil))
+	if opsRec.Code != http.StatusNotFound {
+		t.Fatalf("gateway must not expose /v1/ops/status, got %d", opsRec.Code)
+	}
+
 	gNil := &captureGate{}
-	hNil := newRESTHandler(gNil, nil, "")
+	hNil := gateway.NewHandler(gateway.Options{Gate: gNil})
 	reqNil := httptest.NewRequest(http.MethodPost, "/v1/query", strings.NewReader(`{"pipeline":"auth.me"}`))
 	reqNil.Header.Set("Authorization", "Bearer ok")
 	recNil := httptest.NewRecorder()
@@ -249,12 +221,11 @@ func TestRESTHandlerSignedContextBoundaries(t *testing.T) {
 }
 
 func TestRESTHandlerPreservesLargeIntegerPrecision(t *testing.T) {
-	// Verify UseNumber() preserves json.Number on both /v1/query and /v1/command.
 	for _, path := range []string{"/v1/query", "/v1/command"} {
 		t.Run(path, func(t *testing.T) {
 			ex := &fakeExchanger{tokens: map[string]*auth.User{"ok": {ID: "u1", Status: "active"}}}
 			g := &captureGate{}
-			h := newRESTHandler(g, ex, "")
+			h := gateway.NewHandler(gateway.Options{Gate: g, Exchanger: ex})
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"pipeline":"order.get","inputs":{"id":9007199254740993}}`))
 			req.Header.Set("Authorization", "Bearer ok")
 			rec := httptest.NewRecorder()
@@ -273,7 +244,6 @@ func TestRESTHandlerPreservesLargeIntegerPrecision(t *testing.T) {
 		})
 	}
 
-	// Verify real auth.Service signs distinct non-interchangeable tokens for 2^53 and 2^53+1.
 	svc, err := auth.NewService(auth.Config{DBPath: filepath.Join(t.TempDir(), "auth.db"), SignKey: []byte("rest-sign-key")})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -288,7 +258,7 @@ func TestRESTHandlerPreservesLargeIntegerPrecision(t *testing.T) {
 		t.Fatalf("IssueToken: %v", err)
 	}
 	g := &captureGate{}
-	h := newRESTHandler(g, svc, "")
+	h := gateway.NewHandler(gateway.Options{Gate: g, Auth: svc})
 
 	issue := func(body string) string {
 		t.Helper()

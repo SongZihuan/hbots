@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"crypto/rand"
 	"encoding/json"
 	"io"
@@ -19,14 +20,16 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	servercfg "github.com/SongZihuan/hbots/hbots/internal/server/config"
+	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 )
 
 type remoteOpsServer struct {
 	execBase string
 	opsBase  string
 	home     string
-	pair     *gateway.PairManager
+	pair     *opsapi.PairManager
 }
 
 func startRemoteOpsServer(t *testing.T, splitOps bool) remoteOpsServer {
@@ -76,21 +79,21 @@ def run(ctx, inputs, env):
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := servercfg.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
-	pm := gateway.NewPairManager()
+	pm := opsapi.NewPairManager()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.ServeApp(ctx, cfg, pm) }()
+	go func() { done <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.ServeWithOptions(ctx, app.ServeOptions{Pair: pm}) }() }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("ServeApp: %v", err)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app Serve: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
@@ -121,7 +124,7 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 	}
 
 	// 1. Pair using one-time pairing code -> writes 0600 shared config without touching server data dir.
-	issuedPair, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	issuedPair, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
 	}
@@ -382,7 +385,7 @@ def run(ctx, inputs, env):
 	// Verify server-side recovery pairing code works into a brand-new ~/.hbots/config.yaml (0700 dir, 0600 file).
 	freshDir := filepath.Join(t.TempDir(), ".hbots")
 	freshCfg := filepath.Join(freshDir, "config.yaml")
-	recPair, err := srv.pair.Issue(gateway.PairIssueRequest{Recover: "rootadmin", RevokeOld: true})
+	recPair, err := srv.pair.Issue(commonopsapi.PairIssueRequest{Recover: "rootadmin", RevokeOld: true})
 	if err != nil {
 		t.Fatalf("pair.Issue recover: %v", err)
 	}
@@ -508,7 +511,7 @@ func TestOpsPairFailsFastOnUnwritableDirWithoutConsumingCode(t *testing.T) {
 	t.Setenv("HBOTS_CONFIG", "")
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
-	issued, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	issued, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
 	}
@@ -689,7 +692,7 @@ func TestOpsOAuthCLI(t *testing.T) {
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 
-	issued, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	issued, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

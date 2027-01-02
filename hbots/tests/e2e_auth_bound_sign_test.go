@@ -2,6 +2,7 @@ package tests_test
 
 import (
 	"context"
+	"errors"
 	"crypto/rand"
 	"database/sql"
 	"io"
@@ -15,7 +16,7 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 func TestE2EAuthSignBoundUser(t *testing.T) {
@@ -101,7 +102,7 @@ def run(ctx, inputs, env):
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,13 +132,13 @@ def run(ctx, inputs, env):
 	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.ServeApp(ctx, cfg) }()
+	go func() { done <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.Serve(ctx) }() }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("gateway ServeApp: %v", err)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app Serve: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("gateway did not stop")

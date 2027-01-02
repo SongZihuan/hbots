@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,29 +8,17 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/hbots/internal/common/gateapi"
 )
 
-// Gate is the consumer-defined inbound interface required by the REST handler.
-type Gate interface {
-	Command(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
-	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
-}
-
-// TokenExchanger authenticates external credentials and signs request-bound hbsc1: contexts.
-type TokenExchanger interface {
-	AuthenticateExternalToken(plain, oauthPublicURL string) (*auth.User, error)
-	SignPipelineContext(user auth.User, pipeline string, inputs map[string]any) (string, error)
-}
-
-type executePayload struct {
-	Pipeline string         `json:"pipeline"`
-	Inputs   map[string]any `json:"inputs"`
-}
-
-func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string) http.Handler {
+func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string, ready func() bool) http.Handler {
 	mux := http.NewServeMux()
-	handle := func(exec func(context.Context, botgate.ExecuteRequest) (*botgate.ExecuteResult, error), allowAccepted bool) http.HandlerFunc {
+	handle := func(isCommand bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if (ready != nil && !ready()) || g == nil {
+				writeJSON(w, http.StatusServiceUnavailable, gateapi.ErrorResponse{Error: ServiceNotReadyMessage})
+				return
+			}
 			secrets := extractSecrets(r)
 			var user *auth.User
 			if rawToken := secrets["token"]; rawToken != "" {
@@ -41,39 +28,52 @@ func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string) http.Handl
 					user, err = authSvc.AuthenticateExternalToken(rawToken, publicURL)
 				}
 				if err != nil || user == nil {
-					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+					writeJSON(w, http.StatusUnauthorized, gateapi.ErrorResponse{Error: "unauthorized"})
 					return
 				}
 			}
-			var body executePayload
+			var body gateapi.ExecuteRequest
 			dec := json.NewDecoder(r.Body)
 			dec.UseNumber()
 			if err := dec.Decode(&body); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+				writeJSON(w, http.StatusBadRequest, gateapi.ErrorResponse{Error: "invalid json body"})
 				return
 			}
 			if user != nil {
 				encoded, err := authSvc.SignPipelineContext(*user, body.Pipeline, body.Inputs)
 				if err != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					writeJSON(w, http.StatusBadRequest, gateapi.ErrorResponse{Error: err.Error()})
 					return
 				}
 				secrets["token"] = encoded
 			}
-			res, err := exec(r.Context(), botgate.ExecuteRequest{PipelineName: body.Pipeline, Inputs: body.Inputs, Secrets: secrets})
+			execReq := botgate.ExecuteRequest{PipelineName: body.Pipeline, Inputs: body.Inputs, Secrets: secrets}
+			var (
+				res *botgate.ExecuteResult
+				err error
+			)
+			if isCommand {
+				res, err = g.Command(r.Context(), execReq)
+			} else {
+				res, err = g.Query(r.Context(), execReq)
+			}
 			if err != nil {
 				writeError(w, err)
 				return
 			}
 			status := http.StatusOK
-			if allowAccepted && (res.Status == botgate.RunPending || res.Status == botgate.RunRunning || res.Status == botgate.RunWaiting) {
+			if isCommand && (res.Status == botgate.RunPending || res.Status == botgate.RunRunning || res.Status == botgate.RunWaiting) {
 				status = http.StatusAccepted
 			}
-			writeJSON(w, status, res)
+			writeJSON(w, status, gateapi.ExecuteResponse{
+				RunID:  res.RunID,
+				Status: string(res.Status),
+				Output: res.Output,
+			})
 		}
 	}
-	mux.HandleFunc("POST /v1/command", handle(g.Command, true))
-	mux.HandleFunc("POST /v1/query", handle(g.Query, false))
+	mux.HandleFunc("POST /v1/command", handle(true))
+	mux.HandleFunc("POST /v1/query", handle(false))
 	return mux
 }
 
@@ -123,6 +123,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, botgate.ErrInvalidState) {
+		writeJSON(w, http.StatusServiceUnavailable, gateapi.ErrorResponse{Error: ServiceNotReadyMessage})
+		return
+	}
 	status := http.StatusInternalServerError
 	switch {
 	case errors.Is(err, botgate.ErrUnauthorized):
@@ -133,10 +137,8 @@ func writeError(w http.ResponseWriter, err error) {
 		status = http.StatusTooManyRequests
 	case errors.Is(err, botgate.ErrNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, botgate.ErrInvalidState):
-		status = http.StatusConflict
 	case errors.Is(err, botgate.ErrInvalidKind):
 		status = http.StatusBadRequest
 	}
-	writeJSON(w, status, map[string]string{"error": err.Error()})
+	writeJSON(w, status, gateapi.ErrorResponse{Error: err.Error()})
 }

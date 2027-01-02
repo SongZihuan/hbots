@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
-	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 	"github.com/SongZihuan/hbots/secret"
 )
 
@@ -81,12 +81,12 @@ func ResolveConfigPath(explicit string) (string, error) {
 }
 
 // LoadConfig resolves the workspace config path and loads the assembly configuration.
-func LoadConfig(explicit string) (app.Config, error) {
+func LoadConfig(explicit string) (config.Config, error) {
 	cfgPath, err := ResolveConfigPath(explicit)
 	if err != nil {
-		return app.Config{}, err
+		return config.Config{}, err
 	}
-	return app.Load(cfgPath)
+	return config.LoadFile(cfgPath)
 }
 
 // DialAddr normalizes wildcard listen addresses (":port", "0.0.0.0:port", "[::]:port")
@@ -104,11 +104,11 @@ func DialAddr(addr string) string {
 
 // Service implements offline server control-plane operations against a loaded app.Config.
 type Service struct {
-	cfg app.Config
+	cfg config.Config
 }
 
-// New constructs a Service from an already-loaded app.Config.
-func New(cfg app.Config) *Service {
+// New constructs a Service from an already-loaded config.Config.
+func New(cfg config.Config) *Service {
 	return &Service{cfg: cfg}
 }
 
@@ -122,7 +122,7 @@ func Open(configPath string) (*Service, error) {
 }
 
 // Config returns a copy of the loaded assembly configuration.
-func (s *Service) Config() app.Config {
+func (s *Service) Config() config.Config {
 	return s.cfg
 }
 

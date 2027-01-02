@@ -1,4 +1,4 @@
-package gateway
+package opsapi
 
 import (
 	"crypto/rand"
@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
+// DefaultPairTTL 是一次性管理员配对码的默认有效时长。
 const DefaultPairTTL = 10 * time.Minute
 
 type pairError struct {
@@ -27,41 +29,16 @@ type pairError struct {
 func (e *pairError) Error() string { return e.msg }
 
 var (
-	ErrPairNotReady              = &pairError{http.StatusServiceUnavailable, "服务端尚未就绪，请稍后重试"}
-	ErrPairAdminExists           = &pairError{http.StatusConflict, "当前已存在活跃管理员，默认配对已拒绝；请改用管理员侧的用户创建流程，或使用 --recover <admin> 进行凭据恢复"}
-	ErrPairInvalidCode           = &pairError{http.StatusUnauthorized, "invalid or expired pairing code"}
+	// ErrPairNotReady 表示认证服务尚未绑定到配对管理器。
+	ErrPairNotReady = &pairError{http.StatusServiceUnavailable, ServiceNotReadyMessage}
+	// ErrPairAdminExists 表示已有活跃管理员，拒绝默认引导配对。
+	ErrPairAdminExists = &pairError{http.StatusConflict, "当前已存在活跃管理员，默认配对已拒绝；请改用管理员侧的用户创建流程，或使用 --recover <admin> 进行凭据恢复"}
+	// ErrPairInvalidCode 表示配对码无效或已过期。
+	ErrPairInvalidCode = &pairError{http.StatusUnauthorized, "invalid or expired pairing code"}
+	// ErrPairRevokeRequiresRecover 表示 --revoke-old 仅允许配合 --recover 使用。
 	ErrPairRevokeRequiresRecover = &pairError{http.StatusBadRequest, "--revoke-old 只能配合 --recover 使用"}
 )
 
-type PairIssueRequest struct {
-	Recover   string `json:"recover,omitempty"`
-	RevokeOld bool   `json:"revoke_old,omitempty"`
-}
-type PairIssueResponse struct {
-	Code      string    `json:"code"`
-	Mode      string    `json:"mode"`
-	ExpiresAt time.Time `json:"expires_at"`
-	UserID    string    `json:"user_id,omitempty"`
-	UserName  string    `json:"user_name,omitempty"`
-	RevokeOld bool      `json:"revoke_old,omitempty"`
-}
-type PairRedeemRequest struct {
-	Code string `json:"code"`
-	Name string `json:"name,omitempty"`
-}
-type PairUser struct {
-	ID     string   `json:"id"`
-	Name   string   `json:"name"`
-	Status string   `json:"status"`
-	Roles  []string `json:"roles"`
-}
-type PairRedeemResponse struct {
-	User             PairUser  `json:"user"`
-	Token            string    `json:"token"`
-	TokenID          string    `json:"token_id"`
-	CreatedAt        time.Time `json:"created_at"`
-	RevokedOldTokens int       `json:"revoked_old_tokens,omitempty"`
-}
 type pairEntry struct {
 	hash           [sha256.Size]byte
 	expiresAt      time.Time
@@ -78,14 +55,14 @@ type pairToken struct {
 }
 
 type pairAuth interface {
-	ListUsers() ([]PairUser, error)
-	CreateUser(name string, roles []string) (PairUser, error)
+	ListUsers() ([]commonopsapi.User, error)
+	CreateUser(name string, roles []string) (commonopsapi.User, error)
 	IssueToken(userID string) (string, pairToken, error)
 	ListTokens(userID string) ([]pairToken, error)
 	RevokeToken(id string) error
 }
 
-// PairManager holds one-time pairing code digests strictly in memory.
+// PairManager 仅在内存中保存一次性配对码摘要，负责签发与兑换管理员凭据。
 type PairManager struct {
 	mu                     sync.Mutex
 	auth                   pairAuth
@@ -95,10 +72,12 @@ type PairManager struct {
 	now                    func() time.Time
 }
 
+// NewPairManager 创建一个新的内存配对码管理器。
 func NewPairManager() *PairManager {
 	return &PairManager{ttl: DefaultPairTTL, now: func() time.Time { return time.Now().UTC() }}
 }
 
+// BindAuth 绑定或解绑底层 auth.Service；传 nil 时清空已签发的内存配对码。
 func (p *PairManager) BindAuth(svc *auth.Service) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -111,30 +90,31 @@ func (p *PairManager) BindAuth(svc *auth.Service) {
 	p.auth = authServiceAdapter{svc: svc}
 }
 
-func (p *PairManager) Issue(req PairIssueRequest) (PairIssueResponse, error) {
+// Issue 生成一个一次性配对码并在内存中保存其 SHA-256 摘要。
+func (p *PairManager) Issue(req commonopsapi.PairIssueRequest) (commonopsapi.PairIssueResponse, error) {
 	target := strings.TrimSpace(req.Recover)
 	if req.RevokeOld && target == "" {
-		return PairIssueResponse{}, ErrPairRevokeRequiresRecover
+		return commonopsapi.PairIssueResponse{}, ErrPairRevokeRequiresRecover
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	users, err := p.listUsersLocked()
 	if err != nil {
-		return PairIssueResponse{}, err
+		return commonopsapi.PairIssueResponse{}, err
 	}
-	res := PairIssueResponse{Mode: "bootstrap", RevokeOld: req.RevokeOld}
+	res := commonopsapi.PairIssueResponse{Mode: "bootstrap", RevokeOld: req.RevokeOld}
 	if target == "" {
 		if _, _, err := p.bootstrapTargetLocked(users); err != nil {
-			return PairIssueResponse{}, err
+			return commonopsapi.PairIssueResponse{}, err
 		}
 	} else if u, err := resolveActiveAdmin(users, target); err != nil {
-		return PairIssueResponse{}, err
+		return commonopsapi.PairIssueResponse{}, err
 	} else {
 		res.Mode, res.UserID, res.UserName = "recover", u.ID, u.Name
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
-		return PairIssueResponse{}, err
+		return commonopsapi.PairIssueResponse{}, err
 	}
 	now := p.now()
 	res.Code, res.ExpiresAt = hex.EncodeToString(raw), now.Add(p.ttl)
@@ -146,40 +126,41 @@ func (p *PairManager) Issue(req PairIssueRequest) (PairIssueResponse, error) {
 	return res, nil
 }
 
-func (p *PairManager) Redeem(req PairRedeemRequest) (PairRedeemResponse, error) {
+// Redeem 校验并消费一次性配对码，返回新签发的管理员令牌。
+func (p *PairManager) Redeem(req commonopsapi.PairRedeemRequest) (commonopsapi.PairRedeemResponse, error) {
 	code := strings.TrimSpace(req.Code)
 	if code == "" {
-		return PairRedeemResponse{}, ErrPairInvalidCode
+		return commonopsapi.PairRedeemResponse{}, ErrPairInvalidCode
 	}
 	digest := sha256.Sum256([]byte(code))
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.auth == nil {
-		return PairRedeemResponse{}, ErrPairNotReady
+		return commonopsapi.PairRedeemResponse{}, ErrPairNotReady
 	}
 	idx := p.lookupLocked(digest, p.now())
 	if idx < 0 {
-		return PairRedeemResponse{}, ErrPairInvalidCode
+		return commonopsapi.PairRedeemResponse{}, ErrPairInvalidCode
 	}
 	entry := &p.entries[idx]
 	users, err := p.listUsersLocked()
 	if err != nil {
-		return PairRedeemResponse{}, err
+		return commonopsapi.PairRedeemResponse{}, err
 	}
 	target, err := p.resolveRedeemTargetLocked(users, entry.recoverUserID, req.Name)
 	if err != nil {
-		return PairRedeemResponse{}, err
+		return commonopsapi.PairRedeemResponse{}, err
 	}
 	var oldTokens []pairToken
 	if entry.revokeOld {
 		oldTokens, err = p.auth.ListTokens(target.ID)
 		if err != nil {
-			return PairRedeemResponse{}, err
+			return commonopsapi.PairRedeemResponse{}, err
 		}
 	}
 	plain, info, err := p.auth.IssueToken(target.ID)
 	if err != nil {
-		return PairRedeemResponse{}, err
+		return commonopsapi.PairRedeemResponse{}, err
 	}
 	revoked := 0
 	if entry.revokeOld {
@@ -192,7 +173,7 @@ func (p *PairManager) Redeem(req PairRedeemRequest) (PairRedeemResponse, error) 
 				if rerr := p.auth.RevokeToken(info.ID); rerr != nil {
 					entry.orphanTokenIDs = append(entry.orphanTokenIDs, info.ID)
 				}
-				return PairRedeemResponse{}, err
+				return commonopsapi.PairRedeemResponse{}, err
 			}
 			if !slices.Contains(entry.orphanTokenIDs, tok.ID) {
 				revoked++
@@ -206,7 +187,7 @@ func (p *PairManager) Redeem(req PairRedeemRequest) (PairRedeemResponse, error) 
 	} else {
 		p.entries = slices.Delete(p.entries, idx, idx+1)
 	}
-	return PairRedeemResponse{User: target, Token: plain, TokenID: info.ID, CreatedAt: info.CreatedAt, RevokedOldTokens: totalRevoked}, nil
+	return commonopsapi.PairRedeemResponse{User: target, Token: plain, TokenID: info.ID, CreatedAt: info.CreatedAt, RevokedOldTokens: totalRevoked}, nil
 }
 
 func (p *PairManager) lookupLocked(digest [sha256.Size]byte, now time.Time) int {
@@ -223,7 +204,7 @@ func (p *PairManager) lookupLocked(digest [sha256.Size]byte, now time.Time) int 
 	return matched
 }
 
-func (p *PairManager) resolveRedeemTargetLocked(users []PairUser, recoverUserID, reqName string) (PairUser, error) {
+func (p *PairManager) resolveRedeemTargetLocked(users []commonopsapi.User, recoverUserID, reqName string) (commonopsapi.User, error) {
 	if recoverUserID != "" {
 		return resolveActiveAdmin(users, recoverUserID)
 	}
@@ -237,14 +218,14 @@ func (p *PairManager) resolveRedeemTargetLocked(users []PairUser, recoverUserID,
 	}
 	target, err = p.auth.CreateUser(name, []string{"admin"})
 	if err != nil {
-		return PairUser{}, err
+		return commonopsapi.User{}, err
 	}
 	p.pendingBootstrapUserID = target.ID
 	return target, nil
 }
 
-func (p *PairManager) bootstrapTargetLocked(users []PairUser) (PairUser, bool, error) {
-	var only PairUser
+func (p *PairManager) bootstrapTargetLocked(users []commonopsapi.User) (commonopsapi.User, bool, error) {
+	var only commonopsapi.User
 	activeCount := 0
 	for _, u := range users {
 		if isActiveAdmin(u) {
@@ -254,41 +235,43 @@ func (p *PairManager) bootstrapTargetLocked(users []PairUser) (PairUser, bool, e
 	}
 	if activeCount == 0 {
 		p.pendingBootstrapUserID = ""
-		return PairUser{}, false, nil
+		return commonopsapi.User{}, false, nil
 	}
 	if activeCount == 1 && p.pendingBootstrapUserID != "" && only.ID == p.pendingBootstrapUserID {
 		tokens, err := p.auth.ListTokens(only.ID)
 		if err != nil {
-			return PairUser{}, false, err
+			return commonopsapi.User{}, false, err
 		}
 		if len(tokens) == 0 {
 			return only, true, nil
 		}
 	}
 	p.pendingBootstrapUserID = ""
-	return PairUser{}, false, ErrPairAdminExists
+	return commonopsapi.User{}, false, ErrPairAdminExists
 }
 
+// HandleControlIssue 处理本机控制面 POST /pair 配对码签发请求。
 func (p *PairManager) HandleControlIssue(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	var req PairIssueRequest
+	var req commonopsapi.PairIssueRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		writeOpsErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
 	res, err := p.Issue(req)
 	writePairResponse(w, res, err, false)
 }
 
+// HandleOpsRedeem 处理远程 POST /v1/ops/pair 配对码兑换请求。
 func (p *PairManager) HandleOpsRedeem(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	var req PairRedeemRequest
+	var req commonopsapi.PairRedeemRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		writeOpsErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
 	if strings.TrimSpace(req.Code) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pairing code is required"})
+		writeOpsErr(w, http.StatusBadRequest, "pairing code is required")
 		return
 	}
 	res, err := p.Redeem(req)
@@ -302,17 +285,17 @@ func writePairResponse(w http.ResponseWriter, res any, err error, hideInternal b
 	}
 	var pe *pairError
 	if errors.As(err, &pe) {
-		writeJSON(w, pe.status, map[string]string{"error": pe.msg})
+		writeOpsErr(w, pe.status, pe.msg)
 		return
 	}
 	msg := err.Error()
 	if hideInternal {
 		msg = "pairing failed"
 	}
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": msg})
+	writeOpsErr(w, http.StatusInternalServerError, msg)
 }
 
-func (p *PairManager) listUsersLocked() ([]PairUser, error) {
+func (p *PairManager) listUsersLocked() ([]commonopsapi.User, error) {
 	if p.auth == nil {
 		return nil, ErrPairNotReady
 	}
@@ -321,24 +304,24 @@ func (p *PairManager) listUsersLocked() ([]PairUser, error) {
 
 type authServiceAdapter struct{ svc *auth.Service }
 
-func (a authServiceAdapter) ListUsers() ([]PairUser, error) {
+func (a authServiceAdapter) ListUsers() ([]commonopsapi.User, error) {
 	raw, err := a.svc.ListUsers()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]PairUser, len(raw))
+	out := make([]commonopsapi.User, len(raw))
 	for i, u := range raw {
-		out[i] = PairUser{ID: u.ID, Name: u.Name, Status: u.Status, Roles: append([]string(nil), u.Roles...)}
+		out[i] = toDTOUser(u)
 	}
 	return out, nil
 }
 
-func (a authServiceAdapter) CreateUser(name string, roles []string) (PairUser, error) {
+func (a authServiceAdapter) CreateUser(name string, roles []string) (commonopsapi.User, error) {
 	u, err := a.svc.CreateUser(name, roles)
 	if err != nil {
-		return PairUser{}, err
+		return commonopsapi.User{}, err
 	}
-	return PairUser{ID: u.ID, Name: u.Name, Status: u.Status, Roles: append([]string(nil), u.Roles...)}, nil
+	return toDTOUser(*u), nil
 }
 
 func (a authServiceAdapter) IssueToken(userID string) (string, pairToken, error) {
@@ -363,15 +346,17 @@ func (a authServiceAdapter) ListTokens(userID string) ([]pairToken, error) {
 
 func (a authServiceAdapter) RevokeToken(id string) error { return a.svc.RevokeToken(id) }
 
-func isActiveAdmin(u PairUser) bool { return u.Status == "active" && slices.Contains(u.Roles, "admin") }
+func isActiveAdmin(u commonopsapi.User) bool {
+	return u.Status == "active" && slices.Contains(u.Roles, "admin")
+}
 
-func resolveActiveAdmin(users []PairUser, target string) (PairUser, error) {
+func resolveActiveAdmin(users []commonopsapi.User, target string) (commonopsapi.User, error) {
 	var matched bool
-	var active []PairUser
+	var active []commonopsapi.User
 	for _, u := range users {
 		if u.ID == target {
 			if !isActiveAdmin(u) {
-				return PairUser{}, &pairError{http.StatusConflict, "目标用户不是活跃管理员"}
+				return commonopsapi.User{}, &pairError{http.StatusConflict, "目标用户不是活跃管理员"}
 			}
 			return u, nil
 		}
@@ -386,10 +371,10 @@ func resolveActiveAdmin(users []PairUser, target string) (PairUser, error) {
 	case len(active) == 1:
 		return active[0], nil
 	case len(active) > 1:
-		return PairUser{}, &pairError{http.StatusConflict, "存在多个同名活跃管理员，请使用用户 ID 指定 --recover"}
+		return commonopsapi.User{}, &pairError{http.StatusConflict, "存在多个同名活跃管理员，请使用用户 ID 指定 --recover"}
 	case matched:
-		return PairUser{}, &pairError{http.StatusConflict, "目标用户不是活跃管理员"}
+		return commonopsapi.User{}, &pairError{http.StatusConflict, "目标用户不是活跃管理员"}
 	default:
-		return PairUser{}, &pairError{http.StatusNotFound, "未找到指定的管理员"}
+		return commonopsapi.User{}, &pairError{http.StatusNotFound, "未找到指定的管理员"}
 	}
 }

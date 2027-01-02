@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
 var (
@@ -23,9 +23,9 @@ var (
 	updateServerServiceState = localServerServiceState
 	updateDaemonSupervisor   = localDaemonSupervisor
 	updateRestartSupervisor  = restartSupervisedDaemon
-	updateServerServiceCmd   = host.ControlService
+	updateServerServiceCmd   = app.ControlService
 	updateServerServiceMatch = serverProcessMatchesService
-	updateServerProbe        = host.Probe
+	updateServerProbe        = app.Probe
 	updateDaemonProbe        = daemon.Probe
 )
 
@@ -103,7 +103,7 @@ func applyRestart(out io.Writer, name string, err error) error {
 }
 
 func resolveUpdateProbePaths() (home, sock, state string, err error) {
-	home, err = host.ResolveHome(updateServerHome)
+	home, err = app.ResolveHome(updateServerHome)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -219,11 +219,11 @@ func restartLocalServer(ctx context.Context) error {
 	if configPath == "" {
 		configPath = processFlag(args, "-c")
 	}
-	if err := host.Halt(ctx, home); err != nil {
+	if err := app.Halt(ctx, home); err != nil {
 		return err
 	}
-	host.SetVersion(version)
-	return host.Spawn(ctx, home, configPath)
+	app.SetVersion(version)
+	return app.Spawn(ctx, home, configPath)
 }
 
 func restartLocalDaemon(ctx context.Context) error {
@@ -303,7 +303,7 @@ func restartLocalDaemon(ctx context.Context) error {
 }
 
 func localServerServiceState(home string) (string, error) {
-	return host.ControlService(home, "", "status")
+	return app.ControlService(home, "", "status")
 }
 
 func serviceQueryMeansUnmanaged(err error) bool {
@@ -311,7 +311,7 @@ func serviceQueryMeansUnmanaged(err error) bool {
 	return strings.Contains(msg, "not installed") || strings.Contains(msg, "does not exist") || strings.Contains(msg, "not found") || strings.Contains(msg, "could not find")
 }
 
-func serverProcessMatchesService(st host.Status) (bool, error) {
+func serverProcessMatchesService(st app.Status) (bool, error) {
 	pid, err := localServerServicePID()
 	if err != nil {
 		return false, err

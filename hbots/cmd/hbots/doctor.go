@@ -20,14 +20,14 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 	"github.com/SongZihuan/hbots/hbots/internal/server/control"
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
 const doctorHealthTimeout = 3 * time.Second
 
 var (
 	doctorGOOS        = runtime.GOOS
-	doctorProbeServer = host.Probe
+	doctorProbeServer = app.Probe
 	doctorProbeDaemon = daemon.Probe
 	doctorHTTPClient  = &http.Client{Timeout: doctorHealthTimeout}
 	doctorLookPath    = exec.LookPath
@@ -99,7 +99,7 @@ func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
 }
 
 func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
-	home, _ := host.ResolveHome(opts.home)
+	home, _ := app.ResolveHome(opts.home)
 	cfgPath, _ := config.ResolvePath(opts.config)
 	sock, state := strings.TrimSpace(opts.socket), strings.TrimSpace(opts.state)
 	if sock == "" {
@@ -179,7 +179,7 @@ func checkDoctorPerms(cfgPath, home, sock, state string) []doctorCheck {
 	}
 	out = append(out,
 		checkDoctorMode("perm.server_home", home, true),
-		checkDoctorMode("perm.server_config", host.ConfigPath(home, ""), false),
+		checkDoctorMode("perm.server_config", app.ConfigPath(home, ""), false),
 		checkDoctorMode("perm.server_keys", filepath.Join(home, "keys"), true),
 	)
 	if entries, err := os.ReadDir(filepath.Join(home, "keys")); err == nil {
@@ -216,7 +216,7 @@ func checkDoctorMode(id, path string, dir bool) doctorCheck {
 	return doctorCheck{ID: id, Status: "pass", Summary: path + " 权限合规"}
 }
 
-func checkDoctorLocalHealth(ctx context.Context, st host.Status, probeErr error) doctorCheck {
+func checkDoctorLocalHealth(ctx context.Context, st app.Status, probeErr error) doctorCheck {
 	if probeErr != nil {
 		return doctorCheck{ID: "health.local", Status: "fail", Summary: "本地 /healthz 跳过：server 探测失败（未视为未运行）", Detail: probeErr.Error()}
 	}

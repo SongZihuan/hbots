@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
 const testClientToken = "bg_user_secret_token_do_not_leak"
@@ -79,7 +79,7 @@ func TestClientEndToEndWithRealServer(t *testing.T) {
 	// Prepare shared ~/.hbots/config.yaml with admin ops credentials first.
 	clientDir := filepath.Join(t.TempDir(), ".hbots")
 	cfgPath := filepath.Join(clientDir, "config.yaml")
-	issuedPair, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	issuedPair, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
 	}

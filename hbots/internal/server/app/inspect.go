@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,16 +12,17 @@ import (
 	"go.starlark.net/syntax"
 
 	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
-// PipelineInfo is a loaded workspace pipeline definition.
+// PipelineInfo 描述从工作区流水线目录解析出的流水线声明信息。
 type PipelineInfo struct {
 	Name string
 	Kind string
 	Path string
 }
 
-// ListPipelines reads *.star files from the assembly pipelines directory.
+// ListPipelines 读取流水线目录下的所有 *.star 文件并解析其名称与类型。
 func ListPipelines(dir string) ([]PipelineInfo, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -82,10 +82,9 @@ func pipelineDecl(path, src string) (string, string, error) {
 	return name, kind, nil
 }
 
-// Check validates assembly config, key files, workspace paths, and Starlark pipelines
-// without opening a listen port.
+// Check 离线校验服务端配置、密钥、工作区路径与 Starlark 流水线，不打开监听端口。
 func Check(configPath string) error {
-	cfg, err := Load(configPath)
+	cfg, err := config.LoadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("配置或密钥校验失败: %w", err)
 	}
@@ -96,5 +95,5 @@ func Check(configPath string) error {
 	if err != nil {
 		return fmt.Errorf("流水线加载失败: %w", err)
 	}
-	return hosted.Stop(context.Background())
+	return hosted.Close()
 }

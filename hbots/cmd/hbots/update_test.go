@@ -19,7 +19,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
 func TestNormalizeAndCompareVersions(t *testing.T) {
@@ -288,13 +288,13 @@ func TestRestartLocalServerUsesServiceManager(t *testing.T) {
 	updateServerHome = home
 	t.Cleanup(func() { updateServerHome = "" })
 	origProbe := updateServerProbe
-	updateServerProbe = func(context.Context, string) (host.Status, error) {
-		return host.Status{State: "running", PID: 42, Home: home}, nil
+	updateServerProbe = func(context.Context, string) (app.Status, error) {
+		return app.Status{State: "running", PID: 42, Home: home}, nil
 	}
 	var actions []string
 	updateServerServiceState = func(string) (string, error) { return "running", nil }
 	origMatch := updateServerServiceMatch
-	updateServerServiceMatch = func(st host.Status) (bool, error) { return st.PID == 42, nil }
+	updateServerServiceMatch = func(st app.Status) (bool, error) { return st.PID == 42, nil }
 	origCmd := updateServerServiceCmd
 	updateServerServiceCmd = func(_, _, action string) (string, error) {
 		actions = append(actions, action)
@@ -319,12 +319,12 @@ func TestRestartLocalServerIgnoresUnrelatedService(t *testing.T) {
 	updateServerHome = home
 	t.Cleanup(func() { updateServerHome = "" })
 	origProbe := updateServerProbe
-	updateServerProbe = func(context.Context, string) (host.Status, error) {
-		return host.Status{State: "running", PID: 7, Home: home}, nil
+	updateServerProbe = func(context.Context, string) (app.Status, error) {
+		return app.Status{State: "running", PID: 7, Home: home}, nil
 	}
 	updateServerServiceState = func(string) (string, error) { return "running", nil }
 	origMatch := updateServerServiceMatch
-	updateServerServiceMatch = func(host.Status) (bool, error) { return false, nil }
+	updateServerServiceMatch = func(app.Status) (bool, error) { return false, nil }
 	called := false
 	origCmd := updateServerServiceCmd
 	updateServerServiceCmd = func(_, _, action string) (string, error) {
