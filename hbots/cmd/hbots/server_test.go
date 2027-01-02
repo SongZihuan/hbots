@@ -85,7 +85,7 @@ func TestServerInitAndForegroundLifecycle(t *testing.T) {
 		t.Fatalf("status = %+v err=%v", st, err)
 	}
 
-	haltCtx, haltCancel := context.WithTimeout(context.Background(), app.ShutdownBudgetForHome(home, "")+5*time.Second)
+	haltCtx, haltCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer haltCancel()
 	if err := app.Halt(haltCtx, home); err != nil {
 		t.Fatalf("halt: %v", err)
@@ -185,7 +185,7 @@ def run(ctx, inputs, env):
 	done := make(chan error, 1)
 	go func() { done <- root.ExecuteContext(ctx) }()
 	t.Cleanup(func() {
-		haltCtx, haltCancel := context.WithTimeout(context.Background(), app.ShutdownBudgetForHome(home, "")+5*time.Second)
+		haltCtx, haltCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer haltCancel()
 		_ = app.Halt(haltCtx, home)
 		cancel()

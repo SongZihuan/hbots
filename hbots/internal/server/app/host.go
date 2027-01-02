@@ -50,10 +50,7 @@ type InitResult struct {
 	RequiredSecrets []string
 }
 
-const (
-	defaultHaltPollInterval = 20 * time.Millisecond
-	serviceStopMargin       = 10 * time.Second
-)
+const defaultHaltPollInterval = 20 * time.Millisecond
 
 var (
 	executablePath   = os.Executable
@@ -70,24 +67,6 @@ func waitWithContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-// ShutdownBudgetForHome 读取指定数据目录与可选配置文件中的停止超时配置，
-// 并复用 [ShutdownBudget] 返回完整停止上限；配置文件不存在或读取失败时回退到默认配置。
-func ShutdownBudgetForHome(home, configPath string) time.Duration {
-	defaults := config.DefaultConfig()
-	if strings.TrimSpace(home) == "" && strings.TrimSpace(configPath) == "" {
-		return ShutdownBudget(defaults)
-	}
-	cfgPath := ConfigPath(home, configPath)
-	if info, err := os.Stat(cfgPath); err == nil && info.IsDir() {
-		cfgPath = filepath.Join(cfgPath, "config.yaml")
-	}
-	cfg, err := config.Load(defaults, config.WithFile(cfgPath), config.WithEnvPrefix(""))
-	if err != nil {
-		return ShutdownBudget(defaults)
-	}
-	return ShutdownBudget(cfg)
 }
 
 // ResolveHome 返回服务端数据目录绝对路径；explicit 为空时默认 ~/.hbots/server。

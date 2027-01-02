@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
@@ -146,10 +147,7 @@ func rawUnixRequest(t *testing.T, socketPath, method, path, body string) (status
 func TestHaltSucceedsPast30SecondsWithinBudget(t *testing.T) {
 	t.Run("within_budget_over_30s", func(t *testing.T) {
 		home, cfg := setupTestServerHome(t, "    shutdown_timeout: 40s\n")
-		budget := ShutdownBudgetForHome(home, "")
-		if budget != 60*time.Second {
-			t.Fatalf("ShutdownBudgetForHome = %v, want 60s", budget)
-		}
+		const budget = 60 * time.Second
 
 		storesClosing := make(chan struct{}, 1)
 		allowStoresClose := make(chan struct{})
@@ -222,10 +220,7 @@ func TestHaltSucceedsPast30SecondsWithinBudget(t *testing.T) {
 
 	t.Run("exceeds_budget", func(t *testing.T) {
 		home, cfg := setupTestServerHome(t, "    shutdown_timeout: 40s\n")
-		budget := ShutdownBudgetForHome(home, "")
-		if budget != 60*time.Second {
-			t.Fatalf("ShutdownBudgetForHome = %v, want 60s", budget)
-		}
+		const budget = 60 * time.Second
 
 		allowStoresClose := make(chan struct{})
 		var closeOnce sync.Once
@@ -575,6 +570,61 @@ def run(ctx, inputs, env):
 			case <-time.After(5 * time.Second):
 				t.Fatal("ServeWithOptions did not exit after releasing stores")
 			}
+		})
+	}
+}
+
+func TestSvcProgramStopWaitsForDonePastOldTimeout(t *testing.T) {
+	wantErr := errors.New("server close failed")
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{name: "nil_result"},
+		{name: "real_error", wantErr: wantErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				canceled := make(chan struct{})
+				done := make(chan error, 1)
+				prg := &svcProgram{
+					cancel: func() { close(canceled) },
+					done:   done,
+				}
+
+				stopErrCh := make(chan error, 1)
+				go func() {
+					stopErrCh <- prg.Stop(nil)
+				}()
+
+				synctest.Wait()
+				select {
+				case <-canceled:
+				default:
+					t.Fatal("expected Stop to call cancel")
+				}
+				prg.mu.Lock()
+				stopping := prg.stopping
+				prg.mu.Unlock()
+				if !stopping {
+					t.Fatal("expected Stop to mark stopping")
+				}
+
+				// 推进虚拟时钟超过旧的 20s 固定超时与默认停止预算余量（40s）。
+				time.Sleep(2 * time.Minute)
+				synctest.Wait()
+
+				select {
+				case err := <-stopErrCh:
+					t.Fatalf("Stop returned prematurely before server done: %v", err)
+				default:
+				}
+
+				done <- tc.wantErr
+				if got := <-stopErrCh; !errors.Is(got, tc.wantErr) {
+					t.Fatalf("Stop err = %v, want %v", got, tc.wantErr)
+				}
+			})
 		})
 	}
 }
