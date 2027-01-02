@@ -19,7 +19,9 @@ import (
 const (
 	// stateInit 表示实例已完成构造，尚未调用 Serve。
 	stateInit = iota
-	// stateStarting 表示实例正在 Serve 中打开资源并等待工作流 Worker 就绪。
+	// stateMounting 表示实例已进入 Serve 且正在挂载插件，此时仍接受 AddBackground 注册后台任务。
+	stateMounting
+	// stateStarting 表示实例已完成插件挂载，正在打开资源、组装 suture 托管树并等待工作流 Worker 就绪。
 	stateStarting
 	// stateRunning 表示实例已在 Serve 中就绪并对外提供服务。
 	stateRunning
@@ -102,7 +104,9 @@ func (s bgService) Serve(ctx context.Context) error {
 	return suture.ErrDoNotRestart
 }
 
-// AddBackground 注册一个受 suture 托管的后台循环任务；仅在 Serve 调用之前生效。
+// AddBackground 注册一个受 suture 托管的后台循环任务。
+// 仅在 Serve 调用之前及 Serve 插件挂载阶段（组装 suture 托管树之前）生效；
+// 组装 suture 托管树之后以及实例退出后的调用会被忽略。
 // 语义：
 //   - 任务返回普通错误或发生 panic 时，由 suture 按默认策略退避重启；
 //   - 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 托管树会终止并返回该错误；
@@ -113,7 +117,7 @@ func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.state != stateInit {
+	if i.state != stateInit && i.state != stateMounting {
 		return
 	}
 	i.backgrounds = append(i.backgrounds, backgroundTask{name: name, fn: fn})
@@ -134,7 +138,7 @@ func (i *Instance) Ready() <-chan struct{} {
 //   - 后台任务返回普通错误或 panic 时，由 suture 按默认策略重启并退避；
 //   - 后台任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 终止并返回该错误；
 //   - 后台任务返回 nil 或 suture.ErrDoNotRestart（或包装它）时，该任务正常完成且不再重启；
-//   - AddBackground 仅在 Serve 调用之前生效。
+//   - AddBackground 仅在 Serve 调用之前及插件挂载阶段（组装 suture 托管树之前）生效。
 func (i *Instance) Serve(ctx context.Context) (retErr error) {
 	if i == nil {
 		return fmt.Errorf("%w: botgate instance is nil", ErrInvalidState)
@@ -144,8 +148,7 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		i.mu.Unlock()
 		return fmt.Errorf("%w: botgate instance can only be served once", ErrInvalidState)
 	}
-	i.state = stateStarting
-	userBackgrounds := append([]backgroundTask(nil), i.backgrounds...)
+	i.state = stateMounting
 	plugins := append([]contract.Plugin(nil), i.plugins...)
 	i.mu.Unlock()
 
@@ -223,6 +226,10 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 	if err := reg.mount(plugins...); err != nil {
 		return err
 	}
+	i.mu.Lock()
+	i.state = stateStarting
+	userBackgrounds := append([]backgroundTask(nil), i.backgrounds...)
+	i.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
