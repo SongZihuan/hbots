@@ -206,3 +206,69 @@ func TestRepoReloadWithPipelineDirMissingVsEmpty(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after empty dir reload, got %v", err)
 	}
 }
+
+func TestLoadPropagatesSourceNotFoundAndRejectsInvalidOrDuplicate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	parser := &stubParser{
+		items: map[string]*commonpipeline.Pipeline{
+			"ping": {Name: "ping", Kind: commonpipeline.KindQuery, Mode: commonpipeline.ModeSync},
+			"dup":  {Name: "ping", Kind: commonpipeline.KindQuery, Mode: commonpipeline.ModeSync},
+			"bad":  {Name: "bad", Kind: commonpipeline.KindQuery, Mode: commonpipeline.ModeAsync},
+		},
+	}
+
+	if _, err := pipeline.Load(ctx, nil, parser); err == nil {
+		t.Fatal("expected error when source is nil")
+	}
+	if _, err := pipeline.Load(ctx, &stubSource{}, nil); err == nil {
+		t.Fatal("expected error when parser is nil")
+	}
+
+	missingSrc := &stubSource{err: fmt.Errorf("%w: missing dir", commonstore.ErrSourceNotFound)}
+	if _, err := pipeline.Load(ctx, missingSrc, parser); !errors.Is(err, commonstore.ErrSourceNotFound) {
+		t.Fatalf("Load missing source err = %v, want ErrSourceNotFound", err)
+	}
+
+	okSrc := &stubSource{
+		sources: []commonstore.PipelineSource{
+			{FileName: "ping.star", Source: "ping"},
+		},
+	}
+	loaded, err := pipeline.Load(ctx, okSrc, parser)
+	if err != nil {
+		t.Fatalf("Load valid source: %v", err)
+	}
+	if len(loaded) != 1 || loaded["ping"] == nil || loaded["ping"].FileName != "ping.star" {
+		t.Fatalf("Load valid source = %+v", loaded)
+	}
+
+	parseErrSrc := &stubSource{
+		sources: []commonstore.PipelineSource{
+			{FileName: "unknown.star", Source: "unknown"},
+		},
+	}
+	if _, err := pipeline.Load(ctx, parseErrSrc, parser); err == nil {
+		t.Fatal("expected error on parse failure")
+	}
+
+	invalidSrc := &stubSource{
+		sources: []commonstore.PipelineSource{
+			{FileName: "bad.star", Source: "bad"},
+		},
+	}
+	if _, err := pipeline.Load(ctx, invalidSrc, parser); err == nil {
+		t.Fatal("expected error on validation failure")
+	}
+
+	dupSrc := &stubSource{
+		sources: []commonstore.PipelineSource{
+			{FileName: "ping.star", Source: "ping"},
+			{FileName: "dup.star", Source: "dup"},
+		},
+	}
+	if _, err := pipeline.Load(ctx, dupSrc, parser); err == nil {
+		t.Fatal("expected error on duplicate pipeline")
+	}
+}

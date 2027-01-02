@@ -16,7 +16,7 @@
 // 再调用阻塞式的 [Instance.Serve] 打开数据库、加载流水线、启动持久化工作流 Worker 与后台任务，
 // 并关闭 [Instance.Ready] 通道；同一实例仅允许调用一次 [Instance.Serve]，退出前会自动释放全部资源。
 // 在 [Instance.Serve] 就绪前或返回后调用 [Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、
-// [Instance.GetPipeline]、[Instance.ReloadPipelines] 将返回 [ErrInvalidState]；[ValidatePipeline] 为纯函数，可随时调用。
+// [Instance.GetPipeline]、[Instance.ReloadPipelines] 将返回 [ErrInvalidState]；[ValidatePipeline] 与 [ValidatePipelineDir] 为纯函数，可随时调用。
 // 对外还暴露 [Instance.AddBackground]（仅在 Serve 前生效）。
 // 后台任务与异步编排引擎由 github.com/thejerf/suture/v4 托管：后台任务出错或 panic 时按 suture 默认策略重启并退避；
 // 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时整个 Serve 终止并返回该错误；
@@ -24,7 +24,7 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、三层依赖规则与阅读顺序
-//   - botgate.go：[Instance] 定义、[New] 纯构造、[Option]/[WithPlugin]、suture 服务适配器（[flowService]/[bgService]）、对外类型与哨兵错误导出、[ValidatePipeline]、Command/Query 与 Serve/Ready 生命周期
+//   - botgate.go：[Instance] 定义、[New] 纯构造、[Option]/[WithPlugin]、suture 服务适配器（[flowService]/[bgService]）、对外类型与哨兵错误导出、[ValidatePipeline]、[ValidatePipelineDir]、Command/Query 与 Serve/Ready 生命周期
 //   - config.go：[Config]、[CallLimits]、[Unlimited]、[DefaultMaxDepth]、[DefaultMaxCalls] 与 [Config.Validate]
 //   - plugin_mount.go：[registrar] 插件挂载器、[newBuiltinSteps] 与 [logExecutor]、[sysListPipelinesExecutor]、[sysEmitEventExecutor] 内置步骤
 package botgate

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -700,4 +701,88 @@ func TestBackgroundTaskTerminateSupervisorTreeStopsServe(t *testing.T) {
 		t.Fatal("expected sibling background task to stop before Serve returned")
 	}
 	assertInvalidStateBeforeAndAfter(t, inst, "after ErrTerminateSupervisorTree")
+}
+
+func TestValidatePipelineDir(t *testing.T) {
+	t.Parallel()
+
+	if err := botgate.ValidatePipelineDir(""); err == nil {
+		t.Fatal("expected empty dir to fail ValidatePipelineDir")
+	}
+
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := botgate.ValidatePipelineDir(missingDir); err == nil {
+		t.Fatal("expected missing dir to fail ValidatePipelineDir")
+	}
+
+	regularFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := botgate.ValidatePipelineDir(regularFile); err == nil {
+		t.Fatal("expected regular file path to fail ValidatePipelineDir")
+	}
+
+	emptyDir := t.TempDir()
+	if err := botgate.ValidatePipelineDir(emptyDir); err != nil {
+		t.Fatalf("expected empty dir to pass ValidatePipelineDir, got %v", err)
+	}
+
+	validDir := t.TempDir()
+	writeKernelPipelines(t, validDir)
+	if err := os.WriteFile(filepath.Join(validDir, "notes.txt"), []byte("ignore"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := botgate.ValidatePipelineDir(validDir); err != nil {
+		t.Fatalf("expected valid dir to pass ValidatePipelineDir, got %v", err)
+	}
+	entries, err := os.ReadDir(validDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".db") {
+			t.Fatalf("ValidatePipelineDir must not create database files, found %s", entry.Name())
+		}
+	}
+
+	syntaxDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(syntaxDir, "broken.star"), []byte("def broken(\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := botgate.ValidatePipelineDir(syntaxDir); err == nil {
+		t.Fatal("expected syntax error to fail ValidatePipelineDir")
+	}
+
+	invalidDeclDir := t.TempDir()
+	invalidDecl := `pipeline(name = "bad-cmd", kind = "command")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {}
+`
+	if err := os.WriteFile(filepath.Join(invalidDeclDir, "bad.star"), []byte(invalidDecl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := botgate.ValidatePipelineDir(invalidDeclDir); err == nil {
+		t.Fatal("expected invalid pipeline declaration to fail ValidatePipelineDir")
+	}
+
+	dupDir := t.TempDir()
+	dupBody := `pipeline(name = "same", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {}
+`
+	if err := os.WriteFile(filepath.Join(dupDir, "a.star"), []byte(dupBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dupDir, "b.star"), []byte(dupBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = botgate.ValidatePipelineDir(dupDir)
+	if err == nil || !strings.Contains(err.Error(), "duplicate pipeline") {
+		t.Fatalf("expected duplicate pipeline error, got %v", err)
+	}
 }

@@ -39,6 +39,37 @@ func NewRepo(source commonstore.PipelineSourceStore, parser commonscript.Parser)
 	return r, nil
 }
 
+// Load 从原文存储读取、解析并校验全部流水线，同时检测重名，返回按名称索引的流水线映射。
+// 任意文件读取、解析、校验失败、重名或原文存储不存在时均返回错误。
+func Load(ctx context.Context, source commonstore.PipelineSourceStore, parser commonscript.Parser) (map[string]*commonpipeline.Pipeline, error) {
+	if source == nil {
+		return nil, fmt.Errorf("pipeline source is required")
+	}
+	if parser == nil {
+		return nil, fmt.Errorf("pipeline parser is required")
+	}
+	sources, err := source.ListSources(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	next := make(map[string]*commonpipeline.Pipeline, len(sources))
+	for _, src := range sources {
+		p, err := parser.Parse(src.FileName, src.Source)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", src.FileName, err)
+		}
+		if err := p.Validate(); err != nil {
+			return nil, fmt.Errorf("validate %s: %w", src.FileName, err)
+		}
+		if prev, dup := next[p.Name]; dup {
+			return nil, fmt.Errorf("duplicate pipeline %q in %s and %s", p.Name, prev.FileName, src.FileName)
+		}
+		next[p.Name] = p
+	}
+	return next, nil
+}
+
 // Reload 从原文存储重新读取、解析并校验全部流水线，全部成功后原子替换内存缓存。
 // 当原文存储返回 common/store.ErrSourceNotFound 时保留原有快照并返回 nil；
 // 当原文存储存在但返回空列表时清空缓存；
@@ -47,27 +78,12 @@ func (r *Repo) Reload(ctx context.Context) error {
 	if r.source == nil {
 		return nil
 	}
-	sources, err := r.source.ListSources(ctx)
+	next, err := Load(ctx, r.source, r.parser)
 	if err != nil {
 		if errors.Is(err, commonstore.ErrSourceNotFound) {
 			return nil
 		}
 		return err
-	}
-
-	next := make(map[string]*commonpipeline.Pipeline, len(sources))
-	for _, src := range sources {
-		p, err := r.parser.Parse(src.FileName, src.Source)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", src.FileName, err)
-		}
-		if err := p.Validate(); err != nil {
-			return fmt.Errorf("validate %s: %w", src.FileName, err)
-		}
-		if prev, dup := next[p.Name]; dup {
-			return fmt.Errorf("duplicate pipeline %q in %s and %s", p.Name, prev.FileName, src.FileName)
-		}
-		next[p.Name] = p
 	}
 
 	r.mu.Lock()

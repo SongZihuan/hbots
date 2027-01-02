@@ -11,6 +11,8 @@ import (
 	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
+
+	"github.com/SongZihuan/hbots/botgate"
 )
 
 // PipelineInfo is a loaded workspace pipeline definition.
@@ -87,11 +89,8 @@ func Check(configPath string) error {
 	if err != nil {
 		return fmt.Errorf("配置或密钥校验失败: %w", err)
 	}
-	if _, err := os.Stat(cfg.Kernel.PipelinesDir); err != nil {
-		return fmt.Errorf("工作区流水线目录不可用: %w", err)
-	}
-	if _, err := ListPipelines(cfg.Kernel.PipelinesDir); err != nil {
-		return err
+	if err := botgate.ValidatePipelineDir(cfg.Kernel.PipelinesDir); err != nil {
+		return fmt.Errorf("流水线校验失败: %w", err)
 	}
 	hosted, err := New(cfg)
 	if err != nil {

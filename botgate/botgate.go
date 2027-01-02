@@ -260,6 +260,14 @@ func ValidatePipeline(fileName, source string) (*Pipeline, error) {
 	return script.ParseStarlark(fileName, source)
 }
 
+// ValidatePipelineDir 读取 dir 下全部 *.star 流水线脚本并逐个解析、校验与检测重名。
+// 该函数为纯校验入口，不打开数据库、不启动 goroutine，也不修改运行时状态；
+// 目录为空、不存在、不可读、任意脚本解析或校验失败，或存在重名流水线时均返回错误。
+func ValidatePipelineDir(dir string) error {
+	_, err := pipeline.Load(context.Background(), store.NewPipelineDir(dir), script.NewEngine())
+	return err
+}
+
 // beginOp 校验实例处于运行态并登记一个在途外部调用，返回当次调用可用的仓储与编排引擎。
 func (i *Instance) beginOp() (*pipeline.Repo, commonflow.Engine, func(), error) {
 	if i == nil {
