@@ -1,26 +1,28 @@
-package contract
+package contract_test
 
 import (
 	"context"
 	"errors"
 	"reflect"
 	"testing"
+
+	"github.com/SongZihuan/hbots/contract"
 )
 
 func TestSecretRefRedactedAndMarker(t *testing.T) {
 	t.Parallel()
 
-	plain := SecretRef{Key: "token"}
+	plain := contract.SecretRef{Key: "token"}
 	if got := plain.Redacted(); got != "<secret:token>" {
 		t.Fatalf("Redacted() = %q", got)
 	}
-	namespaced := SecretRef{Namespace: "vault", Key: "token"}
+	namespaced := contract.SecretRef{Namespace: "vault", Key: "token"}
 	if got := namespaced.Redacted(); got != "<secret:vault.token>" {
 		t.Fatalf("Redacted() = %q", got)
 	}
 
 	marker := namespaced.ToMarker()
-	inner, ok := marker[SecretMarkerKey].(map[string]any)
+	inner, ok := marker[contract.SecretMarkerKey].(map[string]any)
 	if !ok {
 		t.Fatalf("marker = %#v", marker)
 	}
@@ -32,9 +34,9 @@ func TestSecretRefRedactedAndMarker(t *testing.T) {
 func TestSecretTemplateRedactedAndMarker(t *testing.T) {
 	t.Parallel()
 
-	tpl := SecretTemplate{
+	tpl := contract.SecretTemplate{
 		Template: "Bearer {} / {}",
-		Refs: []SecretRef{
+		Refs: []contract.SecretRef{
 			{Namespace: "vault", Key: "api"},
 			{Key: "extra"},
 		},
@@ -44,7 +46,7 @@ func TestSecretTemplateRedactedAndMarker(t *testing.T) {
 	}
 
 	marker := tpl.ToMarker()
-	inner, ok := marker[SecretTplMarkerKey].(map[string]any)
+	inner, ok := marker[contract.SecretTplMarkerKey].(map[string]any)
 	if !ok {
 		t.Fatalf("marker = %#v", marker)
 	}
@@ -66,27 +68,27 @@ func TestResolveSecretsTypedAndMarkers(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	got, err := ResolveSecrets(ctx, SecretRef{Namespace: "vault", Key: "api"}, resolver)
+	got, err := contract.ResolveSecrets(ctx, contract.SecretRef{Namespace: "vault", Key: "api"}, resolver)
 	if err != nil || got != "plain-api" {
 		t.Fatalf("typed ref: got=%v err=%v", got, err)
 	}
 
-	got, err = ResolveSecrets(ctx, SecretTemplate{
+	got, err = contract.ResolveSecrets(ctx, contract.SecretTemplate{
 		Template: "tok={}",
-		Refs:     []SecretRef{{Namespace: "vault", Key: "api"}},
+		Refs:     []contract.SecretRef{{Namespace: "vault", Key: "api"}},
 	}, resolver)
 	if err != nil || got != "tok=plain-api" {
 		t.Fatalf("typed template: got=%v err=%v", got, err)
 	}
 
 	payload := map[string]any{
-		"auth": SecretRef{Namespace: "vault", Key: "api"}.ToMarker(),
+		"auth": contract.SecretRef{Namespace: "vault", Key: "api"}.ToMarker(),
 		"nested": []any{
-			SecretTemplate{Template: "x={}", Refs: []SecretRef{{Key: "extra"}}}.ToMarker(),
+			contract.SecretTemplate{Template: "x={}", Refs: []contract.SecretRef{{Key: "extra"}}}.ToMarker(),
 			"keep",
 		},
 	}
-	got, err = ResolveSecrets(ctx, payload, resolver)
+	got, err = contract.ResolveSecrets(ctx, payload, resolver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,18 +105,18 @@ func TestResolveSecretsErrors(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	if _, err := ResolveSecrets(ctx, SecretRef{Key: "token"}, nil); err == nil {
+	if _, err := contract.ResolveSecrets(ctx, contract.SecretRef{Key: "token"}, nil); err == nil {
 		t.Fatal("expected error for nil resolver")
 	}
-	if _, err := ResolveSecrets(ctx, map[string]any{SecretMarkerKey: "bad"}, mapResolver{}); err == nil {
+	if _, err := contract.ResolveSecrets(ctx, map[string]any{contract.SecretMarkerKey: "bad"}, mapResolver{}); err == nil {
 		t.Fatal("expected invalid marker error")
 	}
-	if _, err := ResolveSecrets(ctx, map[string]any{SecretMarkerKey: map[string]any{"ns": "vault"}}, mapResolver{}); err == nil {
+	if _, err := contract.ResolveSecrets(ctx, map[string]any{contract.SecretMarkerKey: map[string]any{"ns": "vault"}}, mapResolver{}); err == nil {
 		t.Fatal("expected missing key error")
 	}
 
 	resolver := errResolver{err: errors.New("missing")}
-	if _, err := ResolveSecrets(ctx, SecretRef{Key: "token"}, resolver); err == nil {
+	if _, err := contract.ResolveSecrets(ctx, contract.SecretRef{Key: "token"}, resolver); err == nil {
 		t.Fatal("expected resolver error")
 	}
 }
