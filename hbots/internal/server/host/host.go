@@ -16,7 +16,7 @@ import (
 
 	"github.com/kardianos/service"
 
-	"github.com/SongZihuan/hbots/hbots/internal/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/control"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"

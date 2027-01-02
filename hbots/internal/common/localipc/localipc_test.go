@@ -1,4 +1,4 @@
-package localipc
+package localipc_test
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 func TestServeStatusAndJSONRoundTrip(t *testing.T) {
@@ -25,7 +27,7 @@ func TestServeStatusAndJSONRoundTrip(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(in)
 	})
 
-	srv, err := Listen(Options{SocketPath: sock, Handler: mux})
+	srv, err := localipc.Listen(localipc.Options{SocketPath: sock, Handler: mux})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +36,7 @@ func TestServeStatusAndJSONRoundTrip(t *testing.T) {
 	errCh := serveAsync(srv, ctx)
 	waitReady(t, sock)
 
-	client := NewClient(sock, time.Second)
+	client := localipc.NewClient(sock, time.Second)
 	if err := client.Ping(context.Background()); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
@@ -71,7 +73,7 @@ func TestServeStatusAndJSONRoundTrip(t *testing.T) {
 
 func TestSecondInstanceRejectedAndLiveSocketKept(t *testing.T) {
 	sock := socketPath(t)
-	srv, err := Listen(Options{SocketPath: sock})
+	srv, err := localipc.Listen(localipc.Options{SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,14 +82,14 @@ func TestSecondInstanceRejectedAndLiveSocketKept(t *testing.T) {
 	errCh := serveAsync(srv, ctx)
 	waitReady(t, sock)
 
-	_, err = Listen(Options{SocketPath: sock})
-	if !errors.Is(err, ErrAlreadyRunning) {
+	_, err = localipc.Listen(localipc.Options{SocketPath: sock})
+	if !errors.Is(err, localipc.ErrAlreadyRunning) {
 		t.Fatalf("second listen err = %v, want ErrAlreadyRunning", err)
 	}
 	if _, err := os.Stat(sock); err != nil {
 		t.Fatalf("live socket removed: %v", err)
 	}
-	if err := NewClient(sock, time.Second).Ping(context.Background()); err != nil {
+	if err := localipc.NewClient(sock, time.Second).Ping(context.Background()); err != nil {
 		t.Fatalf("live instance ping: %v", err)
 	}
 
@@ -106,7 +108,7 @@ func TestStaleSocketRemovedAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := Listen(Options{SocketPath: sock})
+	srv, err := localipc.Listen(localipc.Options{SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +116,7 @@ func TestStaleSocketRemovedAfterLock(t *testing.T) {
 	defer cancel()
 	errCh := serveAsync(srv, ctx)
 	waitReady(t, sock)
-	if err := NewClient(sock, time.Second).Ping(context.Background()); err != nil {
+	if err := localipc.NewClient(sock, time.Second).Ping(context.Background()); err != nil {
 		t.Fatalf("ping after stale cleanup: %v", err)
 	}
 
@@ -126,7 +128,7 @@ func TestStaleSocketRemovedAfterLock(t *testing.T) {
 
 func TestCloseRemovesSocketAndReleasesLock(t *testing.T) {
 	sock := socketPath(t)
-	srv, err := Listen(Options{SocketPath: sock})
+	srv, err := localipc.Listen(localipc.Options{SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +147,7 @@ func TestCloseRemovesSocketAndReleasesLock(t *testing.T) {
 		t.Fatalf("socket still present after close: %v", err)
 	}
 
-	srv2, err := Listen(Options{SocketPath: sock})
+	srv2, err := localipc.Listen(localipc.Options{SocketPath: sock})
 	if err != nil {
 		t.Fatalf("relisten after close: %v", err)
 	}
@@ -156,7 +158,7 @@ func TestCloseRemovesSocketAndReleasesLock(t *testing.T) {
 
 func TestCustomStatusFuncOverridesDefaultStatus(t *testing.T) {
 	sock := socketPath(t)
-	srv, err := Listen(Options{
+	srv, err := localipc.Listen(localipc.Options{
 		SocketPath: sock,
 		StatusFunc: func() any {
 			return map[string]any{"ok": true, "state": "running", "home": "/tmp/hbots-server"}
@@ -171,7 +173,7 @@ func TestCustomStatusFuncOverridesDefaultStatus(t *testing.T) {
 	waitReady(t, sock)
 
 	var st map[string]any
-	if err := NewClient(sock, time.Second).DoJSON(context.Background(), http.MethodGet, "/status", nil, &st); err != nil {
+	if err := localipc.NewClient(sock, time.Second).DoJSON(context.Background(), http.MethodGet, "/status", nil, &st); err != nil {
 		t.Fatalf("status: %v", err)
 	}
 	if st["state"] != "running" || st["home"] != "/tmp/hbots-server" {
@@ -187,7 +189,7 @@ func TestCustomStatusFuncOverridesDefaultStatus(t *testing.T) {
 func TestStopRouteTriggersShutdown(t *testing.T) {
 	sock := socketPath(t)
 	stopped := make(chan struct{})
-	srv, err := Listen(Options{
+	srv, err := localipc.Listen(localipc.Options{
 		SocketPath: sock,
 		OnShutdown: func(context.Context) error {
 			close(stopped)
@@ -200,7 +202,7 @@ func TestStopRouteTriggersShutdown(t *testing.T) {
 	errCh := serveAsync(srv, context.Background())
 	waitReady(t, sock)
 
-	if err := NewClient(sock, time.Second).Stop(context.Background()); err != nil {
+	if err := localipc.NewClient(sock, time.Second).Stop(context.Background()); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	select {
@@ -223,8 +225,8 @@ func TestStopRouteTriggersShutdown(t *testing.T) {
 
 func TestClientMissingSocket(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "missing.sock")
-	err := NewClient(sock, 200*time.Millisecond).Ping(context.Background())
-	if !errors.Is(err, ErrNotRunning) {
+	err := localipc.NewClient(sock, 200*time.Millisecond).Ping(context.Background())
+	if !errors.Is(err, localipc.ErrNotRunning) {
 		t.Fatalf("missing socket err = %v, want ErrNotRunning", err)
 	}
 }
@@ -239,7 +241,7 @@ func TestClientCancelAndTimeoutNotNotRunning(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	srv, err := Listen(Options{SocketPath: sock, Handler: mux})
+	srv, err := localipc.Listen(localipc.Options{SocketPath: sock, Handler: mux})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,19 +252,19 @@ func TestClientCancelAndTimeoutNotNotRunning(t *testing.T) {
 
 	canceled, stop := context.WithCancel(context.Background())
 	stop()
-	err = NewClient(sock, time.Second).Ping(canceled)
+	err = localipc.NewClient(sock, time.Second).Ping(canceled)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ping err = %v, want context.Canceled", err)
 	}
-	if errors.Is(err, ErrNotRunning) {
+	if errors.Is(err, localipc.ErrNotRunning) {
 		t.Fatalf("canceled ping misreported as ErrNotRunning: %v", err)
 	}
 
-	err = NewClient(sock, 50*time.Millisecond).DoJSON(context.Background(), http.MethodGet, "/slow", nil, nil)
+	err = localipc.NewClient(sock, 50*time.Millisecond).DoJSON(context.Background(), http.MethodGet, "/slow", nil, nil)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
-	if errors.Is(err, ErrNotRunning) {
+	if errors.Is(err, localipc.ErrNotRunning) {
 		t.Fatalf("timeout misreported as ErrNotRunning: %v", err)
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -284,7 +286,7 @@ func TestUnixSocketPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(parent, "nested", "control.sock")
-	srv, err := Listen(Options{SocketPath: sock})
+	srv, err := localipc.Listen(localipc.Options{SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +320,7 @@ func socketPath(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "control.sock")
 }
 
-func serveAsync(srv *Server, ctx context.Context) <-chan error {
+func serveAsync(srv *localipc.Server, ctx context.Context) <-chan error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ctx) }()
 	return errCh
@@ -326,7 +328,7 @@ func serveAsync(srv *Server, ctx context.Context) <-chan error {
 
 func waitReady(t *testing.T, sock string) {
 	t.Helper()
-	client := NewClient(sock, 200*time.Millisecond)
+	client := localipc.NewClient(sock, 200*time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
 	var last error
 	for time.Now().Before(deadline) {
