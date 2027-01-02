@@ -114,6 +114,8 @@ func (s bgService) String() string {
 }
 
 // Serve 等待内核就绪或 ctx 取消，随后执行受 suture 托管的后台任务函数。
+// 若任务正常返回 nil，则向 suture 返回 suture.ErrDoNotRestart 表示任务已完成且不再重启；
+// 返回其它错误时原样透传给 suture，由其按默认退避策略重启或按哨兵错误终止。
 func (s bgService) Serve(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
@@ -123,14 +125,17 @@ func (s bgService) Serve(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.fn(ctx)
+	if err := s.fn(ctx); err != nil {
+		return err
+	}
+	return suture.ErrDoNotRestart
 }
 
 // AddBackground 注册一个受 suture 托管的后台循环任务；仅在 Serve 调用之前生效。
 // 语义：
 //   - 任务返回普通错误或发生 panic 时，由 suture 按默认策略退避重启；
 //   - 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 托管树会终止并返回该错误；
-//   - 任务返回 suture.ErrDoNotRestart（或包装它）时，该任务停止且不再重启。
+//   - 任务返回 nil 或 suture.ErrDoNotRestart（或包装它）时，该任务正常完成且不再重启。
 func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	if i == nil || fn == nil {
 		return
@@ -157,7 +162,7 @@ func (i *Instance) Ready() <-chan struct{} {
 // 后台托管语义：
 //   - 后台任务返回普通错误或 panic 时，由 suture 按默认策略重启并退避；
 //   - 后台任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 终止并返回该错误；
-//   - 后台任务返回 suture.ErrDoNotRestart（或包装它）时，该任务停止且不再重启；
+//   - 后台任务返回 nil 或 suture.ErrDoNotRestart（或包装它）时，该任务正常完成且不再重启；
 //   - AddBackground 仅在 Serve 调用之前生效。
 func (i *Instance) Serve(ctx context.Context) (retErr error) {
 	if i == nil {

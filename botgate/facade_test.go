@@ -754,6 +754,87 @@ func TestBackgroundTaskErrorIsRestartedBySuture(t *testing.T) {
 	stopInstance(t, cancel, done)
 }
 
+func TestBackgroundTaskReturningNilRunsOnce(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	var userRuns atomic.Int32
+	userDone := make(chan struct{})
+	var pluginRuns atomic.Int32
+	pluginDone := make(chan struct{})
+
+	inst, err := botgate.New(cfg, botgate.WithPlugin(oneShotPlugin{
+		onRun: func() {
+			if pluginRuns.Add(1) == 1 {
+				close(pluginDone)
+			}
+		},
+	}))
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+	inst.AddBackground("oneshot-user", func(context.Context) error {
+		if userRuns.Add(1) == 1 {
+			close(userDone)
+		}
+		return nil
+	})
+
+	cancel, done := startInstance(t, inst)
+
+	for name, ch := range map[string]chan struct{}{
+		"oneshot-user":   userDone,
+		"oneshot-plugin": pluginDone,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("%s did not run", name)
+		}
+	}
+
+	time.Sleep(200 * time.Millisecond)
+
+	res, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "ping"})
+	if err != nil || res.Output["ok"] != true {
+		cancel()
+		t.Fatalf("Query after nil background return = %+v, %v", res, err)
+	}
+	if got := userRuns.Load(); got != 1 {
+		cancel()
+		t.Fatalf("oneshot-user runs = %d, want 1", got)
+	}
+	if got := pluginRuns.Load(); got != 1 {
+		cancel()
+		t.Fatalf("oneshot-plugin runs = %d, want 1", got)
+	}
+
+	stopInstance(t, cancel, done)
+	if got := userRuns.Load(); got != 1 {
+		t.Fatalf("oneshot-user runs after stop = %d, want 1", got)
+	}
+	if got := pluginRuns.Load(); got != 1 {
+		t.Fatalf("oneshot-plugin runs after stop = %d, want 1", got)
+	}
+}
+
+type oneShotPlugin struct {
+	onRun func()
+}
+
+func (oneShotPlugin) Name() string { return "oneshot-plugin" }
+
+func (p oneShotPlugin) Register(r contract.Registrar) error {
+	r.AddBackground("oneshot-plugin", func(context.Context, contract.Host) error {
+		if p.onRun != nil {
+			p.onRun()
+		}
+		return nil
+	})
+	return nil
+}
+
 func TestBackgroundTaskTerminateSupervisorTreeStopsServe(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)

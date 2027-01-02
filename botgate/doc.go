@@ -20,7 +20,7 @@
 // 对外还暴露 [Instance.AddBackground]（仅在 Serve 前生效）。
 // 后台任务与异步编排引擎由 github.com/thejerf/suture/v4 托管：后台任务出错或 panic 时按 suture 默认策略重启并退避；
 // 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时整个 Serve 终止并返回该错误；
-// 任务返回 suture.ErrDoNotRestart（或包装它）时该任务停止且不再重启。
+// 任务返回 nil 或 suture.ErrDoNotRestart（或包装它）时该任务正常完成且不再重启。
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、三层依赖规则与阅读顺序
