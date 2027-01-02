@@ -4,12 +4,12 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	"github.com/SongZihuan/hbots/contract"
 )
 
 func TestExecStepInPreservesStepConfigIntegers(t *testing.T) {
 	in := execStepIn{
-		Step: core.StepSpec{
+		Step: contract.StepSpec{
 			ID:   "auth.sign",
 			Type: "auth.sign",
 			Config: map[string]any{

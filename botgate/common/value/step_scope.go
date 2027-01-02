@@ -1,4 +1,4 @@
-package core
+package value
 
 import (
 	"context"
@@ -7,47 +7,9 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-const (
-	RunNamespace = "runner"
-	SysNamespace = "sys"
-)
-
-// SysValues is the canonical read-only sys namespace shared by Starlark and Steps.
-func SysValues(runID, pipeline, stage, actorID string) map[string]string {
-	return map[string]string{"run_id": runID, "pipeline": pipeline, "stage": stage, "actor_id": actorID}
-}
-
-// LookupSys returns a read-only sys key or an error when the key is unknown.
-func LookupSys(sys map[string]string, key string) (string, error) {
-	if val, ok := sys[key]; ok {
-		return val, nil
-	}
-	return "", fmt.Errorf("sys %q not set", key)
-}
-
-type sysOverlay struct {
-	inner contract.ValueResolver
-	sys   map[string]string
-}
-
-func (s sysOverlay) Get(ctx context.Context, namespace, key string) (string, error) {
-	if namespace == SysNamespace {
-		return LookupSys(s.sys, key)
-	}
-	if s.inner == nil {
-		return "", fmt.Errorf("value provider not configured for namespace %q", namespace)
-	}
-	return s.inner.Get(ctx, namespace, key)
-}
-
-// AttachSys hangs a read-only sys namespace on vars without exposing a setter.
-func AttachSys(inner contract.ValueResolver, sys map[string]string) contract.ValueResolver {
-	return sysOverlay{inner: inner, sys: copySys(sys)}
-}
-
 type secretHandle struct{ ns, key string }
 
-// ScopedStepResolver enforces least-privilege namespace access for one Step.
+// ScopedStepResolver 对单个步骤执行最小权限的命名空间与密钥句柄访问控制。
 type ScopedStepResolver struct {
 	inner   contract.ValueResolver
 	sys     map[string]string
@@ -56,18 +18,20 @@ type ScopedStepResolver struct {
 	secrets bool
 }
 
-// ScopeStepState clips Vars/Secrets to sys, runner, BoundNamespaces, and config secret handles.
-func ScopeStepState(state *contract.StepState, exec contract.StepExecutor, step StepSpec, sys map[string]string) *contract.StepState {
+// ScopeStepState 将 StepState 的 Vars 与 Secrets 裁剪为仅允许访问 sys、runner、
+// 步骤声明的 BoundNamespaces 以及步骤配置中显式传入的密钥句柄。
+func ScopeStepState(state *contract.StepState, exec contract.StepExecutor, step contract.StepSpec, sys map[string]string) *contract.StepState {
 	if state == nil {
 		state = &contract.StepState{}
 	}
 	out := *state
 	bound := boundNamespaces(exec)
 	out.Vars = &ScopedStepResolver{inner: state.Vars, sys: copySys(sys), bound: bound}
-	out.Secrets = &ScopedStepResolver{inner: state.Secrets, bound: bound, handles: CollectSecretHandles(step.Config), secrets: true}
+	out.Secrets = &ScopedStepResolver{inner: state.Secrets, bound: bound, handles: collectSecretHandlesMap(step.Config), secrets: true}
 	return &out
 }
 
+// Get 在权限范围内读取命名空间键值；超出步骤绑定范围时返回拒绝错误。
 func (r *ScopedStepResolver) Get(ctx context.Context, namespace, key string) (string, error) {
 	if !r.secrets && namespace == SysNamespace {
 		return LookupSys(r.sys, key)
@@ -98,16 +62,7 @@ func boundNamespaces(exec contract.StepExecutor) map[string]struct{} {
 	return out
 }
 
-func copySys(sys map[string]string) map[string]string {
-	out := make(map[string]string, len(sys))
-	for k, v := range sys {
-		out[k] = v
-	}
-	return out
-}
-
-// CollectSecretHandles walks a value and returns explicit secret (namespace, key) pairs.
-func CollectSecretHandles(v any) map[secretHandle]struct{} {
+func collectSecretHandlesMap(v any) map[secretHandle]struct{} {
 	out := map[secretHandle]struct{}{}
 	collectSecretHandles(v, out)
 	return out
@@ -159,32 +114,4 @@ func markerRef(raw any) (contract.SecretRef, bool) {
 	ns, _ := m["ns"].(string)
 	key, _ := m["key"].(string)
 	return contract.SecretRef{Namespace: ns, Key: key}, key != ""
-}
-
-// ActorIDFromState returns the run actor id from Run metadata or vars.runner.
-func ActorIDFromState(ctx context.Context, state *contract.StepState) string {
-	if state == nil {
-		return ""
-	}
-	if state.Run != nil && state.Run.ActorID != "" {
-		return state.Run.ActorID
-	}
-	if state.Vars != nil {
-		if actor, err := state.Vars.Get(ctx, RunNamespace, "actor_id"); err == nil {
-			return actor
-		}
-	}
-	return ""
-}
-
-// SysFromState builds sys metadata from a StepState and pipeline/stage names.
-func SysFromState(ctx context.Context, state *contract.StepState, pipelineName, stage string) map[string]string {
-	runID := ""
-	if state != nil && state.Run != nil {
-		runID = state.Run.ID
-		if pipelineName == "" {
-			pipelineName = state.Run.PipelineName
-		}
-	}
-	return SysValues(runID, pipelineName, stage, ActorIDFromState(ctx, state))
 }

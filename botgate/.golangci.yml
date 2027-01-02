@@ -6,21 +6,7 @@ linters:
   settings:
     depguard:
       rules:
-        # 规则 1：internal/core 禁止反向依赖其他内部子系统
-        no_core_import_peer_internals:
-          files:
-            - "**/internal/core/**/*.go"
-          deny:
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/pipeline"
-              desc: "internal/core 必须处于底层，禁止依赖 internal/pipeline"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/store"
-              desc: "internal/core 必须处于底层，禁止依赖 internal/store"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/workflow"
-              desc: "internal/core 必须处于底层，禁止依赖 internal/workflow"
-            - pkg: "github.com/SongZihuan/hbots/botgate/internal/supervisor"
-              desc: "internal/core 必须处于底层，禁止依赖 internal/supervisor"
-
-        # 规则 2：禁止 botgate 导入平级子系统、hbots，以及配置加载与 CLI 解析库
+        # 禁止 botgate 导入平级子系统、hbots，以及配置加载与 CLI 解析库
         no_peer_or_assembly_imports:
           files:
             - "**/*.go"

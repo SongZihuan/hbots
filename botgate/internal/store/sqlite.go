@@ -13,15 +13,16 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/SongZihuan/hbots/botgate/internal/core"
+	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 )
 
-// SQLiteStore implements core.Store backed by a WAL-mode SQLite database.
-// Core owns ONLY 1 table: `runs`. Identities/auth belong to plugins/auth,
-// works to plugins/work, messages to plugins/channel, KV to plugins/kv, and cron to plugins/cron.
+// SQLiteStore implements commonstore.RunStore backed by a WAL-mode SQLite database.
 type SQLiteStore struct {
 	db *sql.DB
 }
+
+var _ commonstore.RunStore = (*SQLiteStore)(nil)
 
 // OpenSQLite opens (or creates) the SQLite database at path and initializes the schema.
 func OpenSQLite(path string) (*SQLiteStore, error) {
@@ -81,7 +82,7 @@ CREATE TABLE IF NOT EXISTS runs (
 	return nil
 }
 
-func (s *SQLiteStore) CreateRun(ctx context.Context, run *core.Run) error {
+func (s *SQLiteStore) CreateRun(ctx context.Context, run *commonpipeline.Run) error {
 	inputsJSON, err := json.Marshal(nonNilAnyMap(run.Inputs))
 	if err != nil {
 		return err
@@ -94,9 +95,9 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run *core.Run) error {
 	return err
 }
 
-func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*core.Run, error) {
+func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*commonpipeline.Run, error) {
 	var (
-		r          core.Run
+		r          commonpipeline.Run
 		inputsJSON string
 		statusStr  string
 		createdStr string
@@ -108,11 +109,11 @@ func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*core.Run, error) 
 		&r.ID, &r.PipelineName, &r.ActorID, &inputsJSON, &statusStr, &r.Error, &createdStr, &updatedStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, core.ErrNotFound
+			return nil, commonpipeline.ErrNotFound
 		}
 		return nil, err
 	}
-	r.Status = core.RunStatus(statusStr)
+	r.Status = commonpipeline.RunStatus(statusStr)
 	dec := json.NewDecoder(strings.NewReader(inputsJSON))
 	dec.UseNumber()
 	_ = dec.Decode(&r.Inputs)
@@ -121,7 +122,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*core.Run, error) 
 	return &r, nil
 }
 
-func (s *SQLiteStore) UpdateRunStatus(ctx context.Context, id string, status core.RunStatus, errMsg string) error {
+func (s *SQLiteStore) UpdateRunStatus(ctx context.Context, id string, status commonpipeline.RunStatus, errMsg string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE runs SET status = ?, error = ?, updated_at = ? WHERE id = ?
 	`, string(status), errMsg, time.Now().UTC().Format(time.RFC3339Nano), id)
