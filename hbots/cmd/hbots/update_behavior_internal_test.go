@@ -55,6 +55,9 @@ func TestUpdateChecksumFailureDoesNotReplace(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected checksum failure, output:\n%s", out)
 	}
+	if !strings.Contains(err.Error(), "SHA256 校验失败") {
+		t.Fatalf("expected SHA256 checksum failure, got %v\n%s", err, out)
+	}
 	after, err := os.ReadFile(env.exe)
 	if err != nil {
 		t.Fatal(err)
@@ -111,8 +114,6 @@ func newUpdateTestEnv(t *testing.T, current, latestTag string) *updateTestEnv {
 		t.Fatal(err)
 	}
 	env := &updateTestEnv{exe: exe, newBin: []byte("new-binary-payload"), tag: latestTag}
-	env.rebuild(t)
-
 	origVersion := version
 	origExe := updateExecutable
 	origAPI := updateAPIBase
@@ -120,10 +121,9 @@ func newUpdateTestEnv(t *testing.T, current, latestTag string) *updateTestEnv {
 	origGOOS, origGOARCH := updateGOOS, updateGOARCH
 	origProbeS, origProbeD := updateProbeServer, updateProbeDaemon
 	origHome, origSock, origState := updateServerHome, updateDaemonSocket, updateDaemonState
+	env.rebuild(t)
 	version = current
 	updateExecutable = func() (string, error) { return exe, nil }
-	updateAPIBase = env.server.URL
-	updateDownloadBase = env.server.URL
 	updateGOOS, updateGOARCH = runtime.GOOS, runtime.GOARCH
 	updateProbeServer = func() (bool, error) { return false, nil }
 	updateProbeDaemon = func() (bool, error) { return false, nil }
@@ -170,6 +170,8 @@ func (e *updateTestEnv) rebuild(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "%s  %s\n", checksum, archiveName)
 	})
 	e.server = httptest.NewServer(mux)
+	updateAPIBase = e.server.URL
+	updateDownloadBase = e.server.URL
 }
 
 func packUpdateArchive(t *testing.T, payload []byte) []byte {
