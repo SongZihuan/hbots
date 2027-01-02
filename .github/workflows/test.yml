@@ -74,7 +74,7 @@ jobs:
           working-directory: botgate
       - name: 运行 botgate 测试
         working-directory: botgate
-        run: go test ./...
+        run: go test -coverprofile="${RUNNER_TEMP}/cover-botgate.out" ./...
       - name: 测试 botgate 构建
         working-directory: botgate
         run: go build ./...
@@ -85,7 +85,7 @@ jobs:
           working-directory: hbots
       - name: 运行 hbots 测试
         working-directory: hbots
-        run: go test ./...
+        run: go test -coverprofile="${RUNNER_TEMP}/cover-hbots.out" ./...
       - name: 测试 hbots 构建
         working-directory: hbots
         run: go build ./...
@@ -96,7 +96,7 @@ jobs:
           working-directory: contract
       - name: 运行 contract 测试
         working-directory: contract
-        run: go test ./...
+        run: go test -coverprofile="${RUNNER_TEMP}/cover-contract.out" ./...
       - name: 测试 contract 构建
         working-directory: contract
         run: go build ./...
@@ -107,7 +107,7 @@ jobs:
           working-directory: templates
       - name: 运行 templates 测试
         working-directory: templates
-        run: go test ./...
+        run: go test -coverprofile="${RUNNER_TEMP}/cover-templates.out" ./...
       - name: 测试 templates 构建
         working-directory: templates
         run: go build ./...
@@ -149,7 +149,7 @@ jobs:
       - name: 运行平级子系统测试与构建
         run: |
           for module in auth secret httpclient notify ticket cron hook; do
-            (cd "$module" && go test ./... && go build ./...)
+            (cd "$module" && go test -coverprofile="${RUNNER_TEMP}/cover-${module}.out" ./... && go build ./...)
           done
       - name: 复查 Go 工作区同步
         run: |
@@ -175,6 +175,15 @@ jobs:
             git ls-files --others --exclude-standard -- go.work go.work.sum ':(glob)**/go.mod' ':(glob)**/go.sum'
             exit 1
           fi
+      - name: 汇总测试覆盖率
+        run: bash scripts/coverage-stats.sh "${RUNNER_TEMP}" "${RUNNER_TEMP}/coverage.md"
+      - name: 上传覆盖率统计结果
+        uses: actions/upload-artifact@v7
+        with:
+          name: stats-coverage
+          path: ${{ runner.temp }}/coverage.md
+          retention-days: 1
+          if-no-files-found: ignore
 
   line-stats:
     name: 代码变更统计
@@ -213,7 +222,7 @@ jobs:
             base="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
           fi
           set -o pipefail
-          bash scripts/line-stats.sh "${base}" | tee "${RUNNER_TEMP}/line-stats.md"
+          GITHUB_STEP_SUMMARY="" bash scripts/line-stats.sh "${base}" | tee "${RUNNER_TEMP}/line-stats.md"
       - name: 上传代码变更统计结果
         uses: actions/upload-artifact@v7
         with:
@@ -221,3 +230,58 @@ jobs:
           path: ${{ runner.temp }}/line-stats.md
           retention-days: 1
           if-no-files-found: ignore
+
+  stats-report:
+    name: 汇总统计与 PR 评论
+    needs: [test, line-stats]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 下载统计结果
+        uses: actions/download-artifact@v8
+        with:
+          pattern: stats-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/stats
+      - name: 汇总统计并写入运行摘要
+        env:
+          COMMENT_MARKER: "<!-- hbots-ci-stats -->"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          report="${RUNNER_TEMP}/stats-report.md"
+          {
+            printf '%s\n' "${COMMENT_MARKER}"
+            echo "# CI 代码变更与覆盖率统计"
+            echo ""
+            printf '提交：%s\n' "\`${HEAD_SHA:0:7}\`"
+            echo ""
+            if [ -f "${RUNNER_TEMP}/stats/line-stats.md" ]; then
+              cat "${RUNNER_TEMP}/stats/line-stats.md"
+              echo ""
+            fi
+            if [ -f "${RUNNER_TEMP}/stats/coverage.md" ]; then
+              cat "${RUNNER_TEMP}/stats/coverage.md"
+            fi
+          } > "${report}"
+          cat "${report}" >> "${GITHUB_STEP_SUMMARY}"
+      - name: 发布或更新 PR 评论
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_MARKER: "<!-- hbots-ci-stats -->"
+        run: |
+          comment_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" |
+            jq -rs --arg marker "${COMMENT_MARKER}" \
+              'add // [] | map(select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($marker)))) | first | .id // empty')"
+          if [ -n "${comment_id}" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
+              -F body=@"${RUNNER_TEMP}/stats-report.md" --silent
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              -F body=@"${RUNNER_TEMP}/stats-report.md" --silent
+          fi
