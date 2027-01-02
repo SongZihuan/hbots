@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/cron"
+	"github.com/SongZihuan/hbots/hook"
 )
 
 func TestStopWaitsForInFlightCronJobBeforeClearingGate(t *testing.T) {
@@ -207,4 +212,199 @@ func TestReadyAndRunningLifecycle(t *testing.T) {
 	if hosted.Ready() != nil {
 		t.Fatal("Ready must be nil after Stop")
 	}
+}
+
+func TestStopWaitsForInFlightHookBeforeStoppingKernel(t *testing.T) {
+	runCase := func(t *testing.T, cancelStartCtx bool) {
+		t.Helper()
+		dir := t.TempDir()
+		pipeDir := filepath.Join(dir, "pipelines")
+		if err := os.MkdirAll(pipeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const pingPipeline = `pipeline(name = "hook.ping", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"ok": True}
+`
+		const echoPipeline = `pipeline(name = "hook.echo", kind = "command", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"text": inputs.get("text", "")}
+`
+		if err := os.WriteFile(filepath.Join(pipeDir, "hook.ping.star"), []byte(pingPipeline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pipeDir, "hook.echo.star"), []byte(echoPipeline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := Config{
+			Kernel: KernelConfig{
+				DBPath:          filepath.Join(dir, "botgate.db"),
+				WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+				PipelinesDir:    pipeDir,
+			},
+			Auth:   AuthConfig{DBPath: filepath.Join(dir, "auth.db"), SignKey: bytes.Repeat([]byte("s"), 32)},
+			Secret: SecretConfig{DBPath: filepath.Join(dir, "secret.db"), Namespace: "secret", MasterKey: bytes.Repeat([]byte("m"), 32), PrivateKey: bytes.Repeat([]byte("p"), 32)},
+			Ticket: TicketConfig{DBPath: filepath.Join(dir, "ticket.db")},
+			Notify: NotifyConfig{DBPath: filepath.Join(dir, "notify.db")},
+			Cron:   CronConfig{DBPath: filepath.Join(dir, "cron.db")},
+			Hook: hook.Config{
+				DBPath: filepath.Join(dir, "hook.db"),
+				Endpoints: []hook.Endpoint{{
+					Name:         "demo",
+					SecretHeader: "X-Hook-Secret",
+					SecretName:   "hook_secret",
+					DedupPath:    "id",
+					Pipeline:     "hook.ping",
+				}},
+			},
+		}
+
+		hookCtxCh := make(chan context.Context, 1)
+		allowRunHook := make(chan struct{})
+		hookErrCh := make(chan error, 1)
+
+		origRunner := hookRunner
+		hookRunner = func(a *App, ctx context.Context, pipeline string, inputs map[string]any) error {
+			hookCtxCh <- ctx
+			<-allowRunHook
+			err := a.runHook(ctx, pipeline, inputs)
+			hookErrCh <- err
+			return err
+		}
+		t.Cleanup(func() { hookRunner = origRunner })
+
+		hosted, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := hosted.Secrets().Set("hook_secret", "top-secret"); err != nil {
+			t.Fatalf("Set hook_secret: %v", err)
+		}
+
+		startCtx, startCancel := context.WithCancel(context.Background())
+		defer startCancel()
+		startErrCh := make(chan error, 1)
+		go func() { startErrCh <- hosted.Start(startCtx) }()
+
+		select {
+		case <-hosted.Ready():
+		case err := <-startErrCh:
+			t.Fatalf("Start exited before Ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for app Ready")
+		}
+
+		postHook := func(id string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/v1/hooks/demo", strings.NewReader(`{"id":"`+id+`"}`))
+			req.Header.Set("X-Hook-Secret", "top-secret")
+			rec := httptest.NewRecorder()
+			hosted.HookHandler().ServeHTTP(rec, req)
+			return rec
+		}
+
+		if rec := postHook("evt-1"); rec.Code != http.StatusOK {
+			t.Fatalf("first hook status = %d, want 200", rec.Code)
+		}
+
+		var hookCtx context.Context
+		select {
+		case hookCtx = <-hookCtxCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for hook worker to start")
+		}
+
+		var stopErrCh chan error
+		if cancelStartCtx {
+			startCancel()
+		} else {
+			stopErrCh = make(chan error, 1)
+			go func() { stopErrCh <- hosted.Stop(context.Background()) }()
+		}
+
+		// 等待 hook 服务进入关闭排空阶段。
+		select {
+		case <-hookCtx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for hook worker context cancellation")
+		}
+
+		// 排空期间必须拒绝新的 hook 请求。
+		if rec := postHook("evt-2"); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("hook request during drain status = %d, want 503", rec.Code)
+		}
+
+		// 排空期间内核仍必须保持运行，Start/Stop 尚未返回。
+		select {
+		case err := <-startErrCh:
+			t.Fatalf("Start returned before in-flight hook finished: %v", err)
+		default:
+		}
+		if stopErrCh != nil {
+			select {
+			case err := <-stopErrCh:
+				t.Fatalf("Stop returned before in-flight hook finished: %v", err)
+			default:
+			}
+		}
+
+		res, err := hosted.Gate().Command(context.Background(), botgate.ExecuteRequest{
+			PipelineName: "hook.echo",
+			Inputs:       map[string]any{"text": "still-alive"},
+		})
+		if err != nil || res.Output["text"] != "still-alive" {
+			t.Fatalf("kernel Command during hook drain = %+v, %v", res, err)
+		}
+
+		close(allowRunHook)
+
+		select {
+		case err := <-hookErrCh:
+			if err != nil {
+				t.Fatalf("in-flight hook failed during drain: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for in-flight hook to finish")
+		}
+
+		if stopErrCh != nil {
+			select {
+			case err := <-stopErrCh:
+				if err != nil {
+					t.Fatalf("Stop: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Stop did not return after in-flight hook finished")
+			}
+		}
+
+		select {
+		case err := <-startErrCh:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return after hook drained")
+		}
+
+		if stopErrCh == nil {
+			if err := hosted.Stop(context.Background()); err != nil {
+				t.Fatalf("Stop after Start ctx cancel: %v", err)
+			}
+		}
+		if hosted.Gate() != nil || hosted.Kernel() != nil {
+			t.Fatal("Gate/Kernel must be nil after Stop completes")
+		}
+	}
+
+	t.Run("direct_stop", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("cancel_start_ctx_before_stop", func(t *testing.T) {
+		runCase(t, true)
+	})
 }

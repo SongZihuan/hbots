@@ -29,17 +29,23 @@ type App struct {
 	hook      *hook.Service
 	kernel    *botgate.Instance
 	ns        string
-	mu        sync.Mutex
-	started   bool
-	stopping  bool
-	stopped   bool
-	stopDone  chan struct{}
-	runCancel context.CancelFunc
-	runDone   chan struct{}
+	mu            sync.Mutex
+	started       bool
+	stopping      bool
+	stopped       bool
+	stopDone      chan struct{}
+	runCancel     context.CancelFunc
+	runDone       chan struct{}
+	hookCloseOnce sync.Once
+	hookCloseErr  error
 }
 
 var cronJobRunner = func(a *App, ctx context.Context, job cron.JobSpec) error {
 	return a.runJob(ctx, job)
+}
+
+var hookRunner = func(a *App, ctx context.Context, pipeline string, inputs map[string]any) error {
+	return a.runHook(ctx, pipeline, inputs)
 }
 
 // New opens the six subsystems and mounts their NewPlugin adapters on botgate.
@@ -95,7 +101,7 @@ func New(cfg Config) (*App, error) {
 		hookCfg := cfg.Hook
 		hookCfg.Secrets = a.secrets.Resolver()
 		hookCfg.Runner = func(ctx context.Context, pipeline string, inputs map[string]any) error {
-			return a.runHook(ctx, pipeline, inputs)
+			return hookRunner(a, ctx, pipeline, inputs)
 		}
 		if a.hook, err = hook.NewService(hookCfg); err != nil {
 			return nil, err
@@ -124,23 +130,61 @@ func (a *App) Start(ctx context.Context) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a.mu.Lock()
 	if a.stopped || a.stopping || a.started || a.kernel == nil {
 		a.mu.Unlock()
 		return fmt.Errorf("app is not startable")
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	// 内核上下文独立于外部 Start ctx，确保关闭时始终先排空 hook worker 再停止内核。
+	kernelCtx, kernelCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	a.started = true
-	a.runCancel = cancel
+	a.runCancel = kernelCancel
 	a.runDone = done
 	kernel := a.kernel
 	a.mu.Unlock()
 	defer func() {
-		cancel()
+		kernelCancel()
 		close(done)
 	}()
-	return kernel.Serve(runCtx)
+	if err := ctx.Err(); err != nil {
+		_ = a.closeHook()
+		return err
+	}
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			// 外部 Start ctx 取消时，先停止接收新 hook 并排空处理中的 hook worker，
+			// 再取消内核上下文，避免处理中的 hook 调用 Command/Query 得到 ErrInvalidState。
+			_ = a.closeHook()
+			kernelCancel()
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watchDone
+	}()
+	return kernel.Serve(kernelCtx)
+}
+
+// closeHook 停止接收新 hook 请求并排空处理中的 hook worker，可安全重复调用。
+func (a *App) closeHook() error {
+	a.hookCloseOnce.Do(func() {
+		a.mu.Lock()
+		hookSvc := a.hook
+		a.mu.Unlock()
+		if hookSvc != nil {
+			a.hookCloseErr = hookSvc.Close()
+		}
+	})
+	return a.hookCloseErr
 }
 
 func (a *App) Stop(context.Context) error {
@@ -165,17 +209,10 @@ func (a *App) Stop(context.Context) error {
 	a.mu.Unlock()
 	defer close(stopDone)
 
-	// Drain hook workers while Gate() is still running and accessible.
-	a.mu.Lock()
-	hookSvc := a.hook
-	a.mu.Unlock()
-	var err error
-	if hookSvc != nil {
-		err = hookSvc.Close()
-	}
+	// 先停止接收新 hook 请求并排空处理中的 hook worker，此时内核仍处于运行态。
+	err := a.closeHook()
 
-	// Stop supervised background loops (including cron) and wait for in-flight
-	// jobs and kernel.Serve to drain and release kernel resources.
+	// 再取消内核上下文并等待 kernel.Serve 返回及释放内核资源。
 	if runCancel != nil {
 		runCancel()
 	}
