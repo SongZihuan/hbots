@@ -3,11 +3,14 @@ package botgate_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thejerf/suture/v4"
 
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/contract"
@@ -591,4 +594,110 @@ func TestReloadPipelinesMissingDirPreservesCacheAndEmptyDirClearsCache(t *testin
 	if pipes, err := inst.ListPipelines(context.Background()); err != nil || len(pipes) != 0 {
 		t.Fatalf("expected empty cache after empty dir reload, got %+v, %v", pipes, err)
 	}
+}
+
+func TestBackgroundTaskErrorIsRestartedBySuture(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	inst, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+
+	var attempts atomic.Int32
+	healthy := make(chan struct{})
+	inst.AddBackground("flaky", func(ctx context.Context) error {
+		n := attempts.Add(1)
+		if n < 3 {
+			return fmt.Errorf("transient error #%d", n)
+		}
+		close(healthy)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	cancel, done := startInstance(t, inst)
+
+	select {
+	case <-healthy:
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatalf("expected suture to restart flaky task 3 times, got %d", attempts.Load())
+	}
+	if attempts.Load() != 3 {
+		cancel()
+		t.Fatalf("attempts = %d, want 3", attempts.Load())
+	}
+
+	res, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "ping"})
+	if err != nil || res.Output["ok"] != true {
+		cancel()
+		t.Fatalf("Query while restarting/recovering = %+v, %v", res, err)
+	}
+
+	stopInstance(t, cancel, done)
+}
+
+func TestBackgroundTaskTerminateSupervisorTreeStopsServe(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	inst, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+
+	var siblingStarted atomic.Bool
+	var siblingStopped atomic.Bool
+	inst.AddBackground("sibling", func(ctx context.Context) error {
+		siblingStarted.Store(true)
+		<-ctx.Done()
+		siblingStopped.Store(true)
+		return ctx.Err()
+	})
+
+	fatalCause := errors.New("unrecoverable background fault")
+	trigger := make(chan struct{})
+	inst.AddBackground("fatal", func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-trigger:
+			return fmt.Errorf("%w: %w", suture.ErrTerminateSupervisorTree, fatalCause)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- inst.Serve(ctx) }()
+
+	select {
+	case <-inst.Ready():
+	case err := <-done:
+		t.Fatalf("Serve exited before Ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not close Ready")
+	}
+
+	waitUntil(t, siblingStarted.Load, "sibling background task did not start")
+	close(trigger)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, suture.ErrTerminateSupervisorTree) {
+			t.Fatalf("Serve err = %v, want errors.Is(_, suture.ErrTerminateSupervisorTree)", err)
+		}
+		if !errors.Is(err, fatalCause) {
+			t.Fatalf("Serve err = %v, want errors.Is(_, fatalCause)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not terminate after ErrTerminateSupervisorTree")
+	}
+
+	if !siblingStopped.Load() {
+		t.Fatal("expected sibling background task to stop before Serve returned")
+	}
+	assertInvalidStateBeforeAndAfter(t, inst, "after ErrTerminateSupervisorTree")
 }

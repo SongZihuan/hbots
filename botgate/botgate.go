@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/thejerf/suture/v4"
+
 	"github.com/SongZihuan/hbots/botgate/common/callctx"
 	commonflow "github.com/SongZihuan/hbots/botgate/common/flow"
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
@@ -16,7 +18,6 @@ import (
 	"github.com/SongZihuan/hbots/botgate/runtime"
 	"github.com/SongZihuan/hbots/botgate/script"
 	"github.com/SongZihuan/hbots/botgate/store"
-	"github.com/SongZihuan/hbots/botgate/supervisor"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -82,6 +83,70 @@ const (
 type backgroundTask struct {
 	name string
 	fn   func(context.Context) error
+}
+
+// flowService 将 common/flow.Engine 适配为 suture.Service。
+// 当底层异步编排引擎在 ctx 未取消时启动失败或异常退出，将返回包装了
+// suture.ErrTerminateSupervisorTree 的错误以终止整个 Serve 托管树。
+type flowService struct {
+	engine  commonflow.Engine
+	onReady func()
+}
+
+// String 返回编排引擎服务的日志名称。
+func (s flowService) String() string { return "botgate.flow" }
+
+// Serve 监听底层编排引擎就绪信号并阻塞执行其 Serve 循环。
+func (s flowService) Serve(ctx context.Context) error {
+	done := make(chan struct{})
+	var readyWG sync.WaitGroup
+	readyWG.Add(1)
+	go func() {
+		defer readyWG.Done()
+		select {
+		case <-s.engine.Ready():
+			if ctx.Err() == nil && s.onReady != nil {
+				s.onReady()
+			}
+		case <-done:
+		}
+	}()
+	err := s.engine.Serve(ctx)
+	close(done)
+	readyWG.Wait()
+	if err != nil && ctx.Err() == nil {
+		return fmt.Errorf("%w: flow engine: %w", suture.ErrTerminateSupervisorTree, err)
+	}
+	return err
+}
+
+// bgService 将 func(ctx) error 后台任务适配为 suture.Service，
+// 并在实例就绪后再启动任务以避免任务初始化阶段触发 ErrInvalidState。
+type bgService struct {
+	name  string
+	ready <-chan struct{}
+	fn    func(context.Context) error
+}
+
+// String 返回后台任务的日志名称。
+func (s bgService) String() string {
+	if s.name == "" {
+		return "botgate.background"
+	}
+	return s.name
+}
+
+// Serve 等待内核就绪或 ctx 取消，随后执行受 suture 托管的后台任务函数。
+func (s bgService) Serve(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ready:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.fn(ctx)
 }
 
 // Option 用于在不暴露内部实现类型的情况下自定义内核装配。
@@ -310,7 +375,11 @@ func (i *Instance) prepareCallContext(ctx context.Context, pipe *Pipeline) conte
 	return callctx.WithBudget(ctx, budget)
 }
 
-// AddBackground 注册一个受托管的后台循环任务；仅在 Serve 调用之前生效。
+// AddBackground 注册一个受 suture 托管的后台循环任务；仅在 Serve 调用之前生效。
+// 语义：
+//   - 任务返回普通错误或发生 panic 时，由 suture 按默认策略退避重启；
+//   - 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 托管树会终止并返回该错误；
+//   - 任务返回 suture.ErrDoNotRestart（或包装它）时，该任务停止且不再重启。
 func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	if i == nil || fn == nil {
 		return
@@ -331,9 +400,14 @@ func (i *Instance) Ready() <-chan struct{} {
 	return i.ready
 }
 
-// Serve 打开数据库、加载流水线、启动异步编排引擎与后台任务并关闭 Ready 通道，
+// Serve 打开数据库、加载流水线、启动 suture.Supervisor 托管异步编排引擎与后台任务并关闭 Ready 通道，
 // 阻塞直至 ctx 被取消或发生致命错误；返回前会等待所有在途操作结束并释放全部资源。
 // 同一实例只能调用一次 Serve。
+// 后台托管语义：
+//   - 后台任务返回普通错误或 panic 时，由 suture 按默认策略重启并退避；
+//   - 后台任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 终止并返回该错误；
+//   - 后台任务返回 suture.ErrDoNotRestart（或包装它）时，该任务停止且不再重启；
+//   - AddBackground 仅在 Serve 调用之前生效。
 func (i *Instance) Serve(ctx context.Context) (retErr error) {
 	if i == nil {
 		return fmt.Errorf("%w: botgate instance is nil", ErrInvalidState)
@@ -436,42 +510,20 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		})
 	}
 
-	sup := supervisor.New()
-	sup.Add("flow", func(taskCtx context.Context) error {
-		done := make(chan struct{})
-		var readyWG sync.WaitGroup
-		readyWG.Add(1)
-		go func() {
-			defer readyWG.Done()
-			select {
-			case <-fl.Ready():
-				if taskCtx.Err() == nil {
-					markReady()
-				}
-			case <-done:
-			}
-		}()
-		serveErr := fl.Serve(taskCtx)
-		close(done)
-		readyWG.Wait()
-		return serveErr
+	sup := suture.NewSimple("botgate")
+	sup.Add(flowService{
+		engine:  fl,
+		onReady: markReady,
 	})
 	for _, bg := range backgrounds {
-		task := bg
-		sup.Add(task.name, func(taskCtx context.Context) error {
-			select {
-			case <-taskCtx.Done():
-				return taskCtx.Err()
-			case <-i.ready:
-			}
-			if err := taskCtx.Err(); err != nil {
-				return err
-			}
-			return task.fn(taskCtx)
+		sup.Add(bgService{
+			name:  bg.name,
+			ready: i.ready,
+			fn:    bg.fn,
 		})
 	}
 
-	serveErr := sup.Run(ctx)
+	serveErr := sup.Serve(ctx)
 	if serveErr == nil && ctx.Err() != nil {
 		serveErr = ctx.Err()
 	}

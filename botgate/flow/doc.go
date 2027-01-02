@@ -4,7 +4,7 @@
 // 本包属于中层领域包，仅依赖 common/callctx、common/flow、common/pipeline、common/runtime、
 // common/script、common/store、common/value 契约包、github.com/SongZihuan/hbots/contract、
 // github.com/cschleiden/go-workflows、modernc.org/sqlite 与 Go 标准库，
-// 不依赖其他领域包（如 pipeline、script、runtime、store、supervisor）或根包。
+// 不依赖其他领域包（如 pipeline、script、runtime、store）或根包。
 //
 // 对外入口为 [Deps]、[Engine] 与 [New]，统一通过 [Engine.Run] 执行任意已校验的流水线，
 // 并实现 common/flow.Engine 接口。
