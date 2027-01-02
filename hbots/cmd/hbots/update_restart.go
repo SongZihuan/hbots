@@ -253,8 +253,8 @@ func restartLocalDaemon(ctx context.Context) error {
 	if envErr != nil {
 		return fmt.Errorf("%w: 无法读取运行中 daemon 的环境变量，不能确认是否通过 HBOTS_TOKEN 启动。请按原参数手动重启。原因：%v", errRestartSkipped, envErr)
 	}
-	origToken := firstNonEmpty(envValueFold(env, "HBOTS_TOKEN"), envValueFold(env, "BOTGATE_TOKEN"))
-	updaterToken := firstNonEmpty(os.Getenv("HBOTS_TOKEN"), os.Getenv("BOTGATE_TOKEN"))
+	origToken := strings.TrimSpace(envValueFold(env, "HBOTS_TOKEN"))
+	updaterToken := strings.TrimSpace(os.Getenv("HBOTS_TOKEN"))
 	if origToken != "" || updaterToken != "" {
 		return fmt.Errorf("%w: 原 daemon 或当前 update 进程环境中带有 Token，无法在不改变凭据的前提下自动重启。请按原参数手动重启", errRestartSkipped)
 	}

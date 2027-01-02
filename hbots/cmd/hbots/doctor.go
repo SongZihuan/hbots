@@ -280,7 +280,7 @@ func doctorResolvedRemoteURLs(cfgPath string) (gatewayURL, opsURL string) {
 	if err != nil {
 		cfg = config.Config{}
 	}
-	gatewayURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL"), cfg.GatewayURL), "/")
+	gatewayURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_URL"), cfg.GatewayURL), "/")
 	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL, cfg.GatewayURL), "/")
 	if doctorLoopbackURL(gatewayURL) {
 		gatewayURL = ""

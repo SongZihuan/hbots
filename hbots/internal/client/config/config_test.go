@@ -11,7 +11,7 @@ import (
 func TestSaveEnforcesDirectoryAndFilePermissions(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), ".hbots")
 	path := filepath.Join(dir, "config.yaml")
-	if err := Save(path, Config{AccessToken: "bg_human", Subject: "human-approver"}); err != nil {
+	if err := Save(path, Config{AccessToken: "bg_human"}); err != nil {
 		t.Fatal(err)
 	}
 	dinfo, err := os.Stat(dir)
@@ -126,8 +126,6 @@ func TestSaveOpsPreservesClientFieldsAndPermissions(t *testing.T) {
 	if err := Save(path, Config{
 		GatewayURL:  "http://10.0.0.1:8080",
 		AccessToken: "human_tok",
-		Profile:     "prod",
-		Subject:     "alice",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +142,7 @@ func TestSaveOpsPreservesClientFieldsAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GatewayURL != "http://10.0.0.1:8080" || cfg.AccessToken != "human_tok" || cfg.Profile != "prod" || cfg.Subject != "alice" {
+	if cfg.GatewayURL != "http://10.0.0.1:8080" || cfg.AccessToken != "human_tok" {
 		t.Fatalf("existing client fields clobbered: %+v", cfg)
 	}
 	if cfg.OpsURL != "http://10.0.0.1:9090" || cfg.OpsToken != "ops_admin_tok" {
@@ -472,8 +470,6 @@ func TestResolveClientPrecedence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
 	t.Setenv("HBOTS_URL", "")
 	t.Setenv("HBOTS_TOKEN", "")
-	t.Setenv("BOTGATE_URL", "")
-	t.Setenv("BOTGATE_TOKEN", "")
 
 	_, u, tok, err := ResolveClient(path, "", "")
 	if err != nil || u != DefaultGatewayURL || tok != "" {
@@ -486,13 +482,6 @@ func TestResolveClientPrecedence(t *testing.T) {
 	_, u, tok, err = ResolveClient(path, "", "")
 	if err != nil || u != "http://cfg:8080" || tok != "tok-cfg" {
 		t.Fatalf("config = (%q, %q, %v)", u, tok, err)
-	}
-
-	t.Setenv("BOTGATE_URL", "http://bg:8080/")
-	t.Setenv("BOTGATE_TOKEN", "tok-bg")
-	_, u, tok, err = ResolveClient(path, "", "")
-	if err != nil || u != "http://bg:8080" || tok != "tok-bg" {
-		t.Fatalf("BOTGATE env = (%q, %q, %v)", u, tok, err)
 	}
 
 	t.Setenv("HBOTS_URL", "http://hbots:8080/")

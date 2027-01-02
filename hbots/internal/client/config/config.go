@@ -26,8 +26,6 @@ type Config struct {
 	AccessToken string `yaml:"access_token,omitempty"`
 	OpsURL      string `yaml:"ops_url,omitempty"`
 	OpsToken    string `yaml:"ops_token,omitempty"`
-	Profile     string `yaml:"profile,omitempty"`
-	Subject     string `yaml:"subject,omitempty"`
 }
 
 // ResolveOps resolves config path, Ops URL, and Ops Token with priority: flag > env > config file.
@@ -46,8 +44,8 @@ func ResolveClient(configFlag, urlFlag, tokenFlag string) (string, string, strin
 	if err != nil {
 		return "", "", "", err
 	}
-	serverURL := strings.TrimRight(firstNonEmpty(urlFlag, os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL"), cfg.GatewayURL, DefaultGatewayURL), "/")
-	return path, serverURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_TOKEN"), os.Getenv("BOTGATE_TOKEN"), cfg.AccessToken), nil
+	serverURL := strings.TrimRight(firstNonEmpty(urlFlag, os.Getenv("HBOTS_URL"), cfg.GatewayURL, DefaultGatewayURL), "/")
+	return path, serverURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_TOKEN"), cfg.AccessToken), nil
 }
 
 func resolveAndLoadOptional(configFlag string) (string, Config, error) {

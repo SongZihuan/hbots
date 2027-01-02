@@ -1091,7 +1091,7 @@ func TestServiceShutdownCancelsStuckCursorLockWait(t *testing.T) {
 
 func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 	// Not parallel because config.ResolveClient reads process env vars cleared via t.Setenv.
-	for _, k := range []string{"HBOTS_CONFIG", "HBOTS_URL", "BOTGATE_URL", "HBOTS_TOKEN", "BOTGATE_TOKEN"} {
+	for _, k := range []string{"HBOTS_CONFIG", "HBOTS_URL", "HBOTS_TOKEN"} {
 		t.Setenv(k, "")
 	}
 
@@ -1248,7 +1248,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 }
 
 func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
-	for _, k := range []string{"HBOTS_CONFIG", "HBOTS_URL", "BOTGATE_URL", "HBOTS_TOKEN", "BOTGATE_TOKEN"} {
+	for _, k := range []string{"HBOTS_CONFIG", "HBOTS_URL", "HBOTS_TOKEN"} {
 		t.Setenv(k, "")
 	}
 

@@ -93,8 +93,8 @@ func newClientCmd() *cobra.Command {
 		},
 	}
 	cmd.PersistentFlags().StringVarP(&f.configPath, "config", "c", "", "共享客户端配置路径（默认 ~/.hbots/config.yaml，可用 HBOTS_CONFIG 覆盖）")
-	cmd.PersistentFlags().StringVar(&f.url, "url", "", "服务端地址（优先级高于 HBOTS_URL / BOTGATE_URL 与配置文件）")
-	cmd.PersistentFlags().StringVar(&f.token, "token", "", "普通用户 Token（优先级高于 HBOTS_TOKEN / BOTGATE_TOKEN 与配置文件）")
+	cmd.PersistentFlags().StringVar(&f.url, "url", "", "服务端地址（优先级高于 HBOTS_URL 与配置文件）")
+	cmd.PersistentFlags().StringVar(&f.token, "token", "", "普通用户 Token（优先级高于 HBOTS_TOKEN 与配置文件）")
 	cmd.PersistentFlags().DurationVar(&f.timeout, "timeout", f.timeout, "HTTP 请求超时时间")
 	cmd.PersistentFlags().BoolVar(&f.jsonOut, "json", false, "以结构稳定的 JSON 格式输出结果与错误")
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
@@ -113,13 +113,13 @@ func newClientCmd() *cobra.Command {
 }
 
 func newClientExecCmd(f *clientFlags, isQuery bool) *cobra.Command {
-	name, short, aliases := "cmd", "调用 /v1/command 发送命令流水线", []string{"command"}
+	name, short := "cmd", "调用 /v1/command 发送命令流水线"
 	if isQuery {
-		name, short, aliases = "query", "调用 /v1/query 发起查询流水线", nil
+		name, short = "query", "调用 /v1/query 发起查询流水线"
 	}
 	var input, inputFile string
 	cmd := &cobra.Command{
-		Use: name + " <pipeline>", Aliases: aliases, Short: short, Args: cobra.ArbitraryArgs,
+		Use: name + " <pipeline>", Short: short, Args: cobra.ArbitraryArgs,
 		DisableFlagParsing: true,
 		RunE: f.run(name, func(c *cobra.Command, args []string) (any, string, error) {
 			return f.doExec(c, args, name, isQuery, input, inputFile)
@@ -329,7 +329,7 @@ func (f *clientFlags) doExec(c *cobra.Command, args []string, name string, isQue
 
 func (f *clientFlags) resolveLoginInput(c *cobra.Command, defaultURL string) (string, string, error) {
 	urlSet, tokSet := flagChanged(c, "url"), flagChanged(c, "token")
-	serverURL, token := defaultURL, firstNonEmpty(os.Getenv("HBOTS_TOKEN"), os.Getenv("BOTGATE_TOKEN"))
+	serverURL, token := defaultURL, strings.TrimSpace(os.Getenv("HBOTS_TOKEN"))
 	if urlSet {
 		serverURL = strings.TrimSpace(f.url)
 	}
@@ -337,7 +337,7 @@ func (f *clientFlags) resolveLoginInput(c *cobra.Command, defaultURL string) (st
 		token = strings.TrimSpace(f.token)
 	} else if token == "" {
 		if inFile, ok := c.InOrStdin().(*os.File); ok && isTerminal(inFile.Fd()) {
-			if !urlSet && firstNonEmpty(os.Getenv("HBOTS_URL"), os.Getenv("BOTGATE_URL")) == "" {
+			if !urlSet && strings.TrimSpace(os.Getenv("HBOTS_URL")) == "" {
 				_, _ = fmt.Fprintf(c.ErrOrStderr(), "服务端地址 [%s]: ", defaultURL)
 				if line, err := readLineUnbuffered(inFile, 4<<10); err == nil && strings.TrimSpace(line) != "" {
 					serverURL = strings.TrimSpace(line)
@@ -523,13 +523,4 @@ func redactSecret(s, secret string) string {
 
 func flagChanged(c *cobra.Command, name string) bool {
 	return c != nil && c.Flag(name) != nil && c.Flag(name).Changed
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
 }

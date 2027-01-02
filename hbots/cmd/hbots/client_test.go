@@ -39,8 +39,6 @@ func clearClientEnv(t *testing.T) {
 	t.Setenv("HBOTS_CONFIG", filepath.Join(t.TempDir(), "isolated-config.yaml"))
 	t.Setenv("HBOTS_URL", "")
 	t.Setenv("HBOTS_TOKEN", "")
-	t.Setenv("BOTGATE_URL", "")
-	t.Setenv("BOTGATE_TOKEN", "")
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 }
@@ -193,7 +191,7 @@ def run(ctx, inputs, env):
 		t.Fatalf("unexpected query data: %+v", queryData)
 	}
 
-	// 4. Cmd demo.note with ordinary user token & --input (--json + command alias).
+	// 4. Cmd demo.note with ordinary user token & --input (--json).
 	cmdJSON, err := execute(t, "client", "cmd", "demo.note", "--config", cfgPath, "--input", `{"note":"hello-96"}`, "--json")
 	mustExitCode(t, err, ExitOK)
 	cmdEnv := decodeEnvelope(t, cmdJSON)
@@ -207,11 +205,6 @@ def run(ctx, inputs, env):
 	}
 	if err := json.Unmarshal(cmdEnv.Data, &cmdData); err != nil || cmdData.Pipeline != "demo.note" || cmdData.Output["actor"] != "bob" || cmdData.Output["note"] != "hello-96" {
 		t.Fatalf("unexpected cmd data: %+v err=%v", cmdData, err)
-	}
-	aliasOut, err := execute(t, "client", "command", "demo.note", "--config", cfgPath, "--input", `{"note":"alias"}`)
-	mustExitCode(t, err, ExitOK)
-	if !strings.Contains(aliasOut, `"alias"`) {
-		t.Fatalf("command alias output = %q", aliasOut)
 	}
 
 	// 5. Failure scenarios against real server:
@@ -316,7 +309,7 @@ func TestClientBinaryExitCodesAndStreams(t *testing.T) {
 	runBin := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
 		cmd := exec.Command(bin, args...)
-		cmd.Env = append(os.Environ(), "HBOTS_CONFIG="+cfgPath, "HBOTS_URL=", "HBOTS_TOKEN=", "BOTGATE_URL=", "BOTGATE_TOKEN=")
+		cmd.Env = append(os.Environ(), "HBOTS_CONFIG="+cfgPath, "HBOTS_URL=", "HBOTS_TOKEN=")
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		err := cmd.Run()
@@ -754,14 +747,10 @@ func TestClientInputFilesAsyncRedactionAndPrecedence(t *testing.T) {
 		mustExitCode(t, err, ExitUsage)
 	}
 
-	// Precedence: flag > HBOTS_* > BOTGATE_* > config, and blank --token fails closed.
+	// Precedence: flag > HBOTS_* > config, and blank --token fails closed.
 	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
 	if err := config.SaveClient(cfgPath, srv.URL, "cfg-bad"); err != nil {
 		t.Fatal(err)
-	}
-	t.Setenv("BOTGATE_TOKEN", testClientToken)
-	if _, err := execute(t, "client", "query", "auth.me", "--config", cfgPath); err != nil {
-		t.Fatalf("BOTGATE_TOKEN should override config: %v", err)
 	}
 	t.Setenv("HBOTS_TOKEN", "hbots-bad")
 	_, err = execute(t, "client", "query", "auth.me", "--config", cfgPath)
@@ -797,7 +786,6 @@ func TestClientInputFilesAsyncRedactionAndPrecedence(t *testing.T) {
 func TestClientHelpIndependentAndNoTokenLeak(t *testing.T) {
 	clearClientEnv(t)
 	t.Setenv("HBOTS_TOKEN", testClientToken)
-	t.Setenv("BOTGATE_TOKEN", testClientToken)
 
 	out, err := execute(t, "client", "--help")
 	if err != nil {

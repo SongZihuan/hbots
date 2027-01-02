@@ -54,9 +54,6 @@ func inspectPipeline(path string) (PipelineInfo, error) {
 	if err != nil {
 		return PipelineInfo{}, fmt.Errorf("%s: %w", path, err)
 	}
-	if kind == "command" {
-		kind = "cmd"
-	}
 	return PipelineInfo{Name: name, Kind: kind, Path: path}, nil
 }
 
