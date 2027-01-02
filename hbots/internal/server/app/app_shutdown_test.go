@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -134,7 +135,7 @@ def run(ctx, inputs, env):
 
 	select {
 	case err := <-serveErrCh:
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -195,7 +196,7 @@ func TestReadyAndRunningLifecycle(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -401,15 +402,8 @@ def run(ctx, inputs, env):
 
 		select {
 		case err := <-serveErrCh:
-			if useDeadline {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("Serve err = %v, want context.DeadlineExceeded", err)
-				}
-				if errors.Is(err, context.Canceled) {
-					t.Fatalf("Serve err = %v, must not be context.Canceled", err)
-				}
-			} else if !errors.Is(err, context.Canceled) {
-				t.Fatalf("Serve err = %v, want context.Canceled", err)
+			if err != nil {
+				t.Fatalf("Serve err = %v, want nil on clean cancel/deadline", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("Serve did not return after hook drained")
@@ -636,5 +630,134 @@ def run(ctx, inputs, env):
 	}
 	if _, err := os.Stat(SocketPath(home)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("control.sock still present after ServeWithOptions returned: %v", err)
+	}
+}
+
+func TestRunCancelReturnsShutdownErrorAndCleanExitReturnsNil(t *testing.T) {
+	setupHome := func(t *testing.T) string {
+		t.Helper()
+		home := t.TempDir()
+		if err := Init(home); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		cfgYAML := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + addr + "\"\n"
+		if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+
+	waitServerRunning := func(t *testing.T, home string, errCh <-chan error) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case err := <-errCh:
+				t.Fatalf("Run exited before running: %v", err)
+			default:
+			}
+			st, err := Probe(context.Background(), home)
+			if err == nil && st.State == "running" {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for server running")
+	}
+
+	cases := []struct {
+		name        string
+		useDeadline bool
+		closeErr    error
+	}{
+		{name: "cancel_clean"},
+		{name: "deadline_clean", useDeadline: true},
+		{name: "cancel_with_close_error", closeErr: errors.New("store close failed")},
+		{name: "deadline_with_close_error", useDeadline: true, closeErr: errors.New("store close failed")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupHome(t)
+			if tc.closeErr != nil {
+				origCloseOpened := closeOpenedStores
+				closeOpenedStores = func(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.Service, store *secret.Service, users *auth.Service) error {
+					return errors.Join(origCloseOpened(cronSvc, tickets, inbox, store, users), tc.closeErr)
+				}
+				t.Cleanup(func() { closeOpenedStores = origCloseOpened })
+			}
+
+			var (
+				ctx         context.Context
+				trigger     func()
+				deadlineCtx *deadlineTriggerContext
+			)
+			if tc.useDeadline {
+				deadlineCtx = newDeadlineTriggerContext(context.Background())
+				ctx = deadlineCtx
+				trigger = deadlineCtx.expire
+			} else {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(context.Background())
+				defer cancel()
+				trigger = cancel
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- Run(ctx, home, "")
+			}()
+
+			waitServerRunning(t, home, errCh)
+			trigger()
+
+			var err error
+			select {
+			case err = <-errCh:
+			case <-time.After(8 * time.Second):
+				t.Fatal("Run did not exit after ctx cancellation")
+			}
+
+			if tc.closeErr == nil {
+				if err != nil {
+					t.Fatalf("Run err = %v, want nil on clean cancel", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.closeErr) {
+				t.Fatalf("Run err = %v, want error wrapping %v", err, tc.closeErr)
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Run err = %v, must not include context cancellation error", err)
+			}
+		})
+	}
+}
+
+func TestStripCancelErr(t *testing.T) {
+	realErr := errors.New("plugin close failed")
+	wrappedCancel := fmt.Errorf("custom timeout: %w", context.Canceled)
+
+	if got := stripCancelErr(nil, context.Canceled); got != nil {
+		t.Fatalf("nil => %v, want nil", got)
+	}
+	if got := stripCancelErr(context.Canceled, context.Canceled); got != nil {
+		t.Fatalf("exact cancel => %v, want nil", got)
+	}
+	if got := stripCancelErr(errors.Join(context.Canceled, realErr), context.Canceled); !errors.Is(got, realErr) || errors.Is(got, context.Canceled) {
+		t.Fatalf("join(cancel, real) => %v, want only realErr", got)
+	}
+	nested := errors.Join(context.Canceled, errors.Join(context.DeadlineExceeded, realErr))
+	if got := stripCancelErr(nested, context.Canceled, context.DeadlineExceeded); !errors.Is(got, realErr) || errors.Is(got, context.Canceled) || errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("nested => %v, want only realErr", got)
+	}
+	if got := stripCancelErr(wrappedCancel, context.Canceled); !errors.Is(got, wrappedCancel) {
+		t.Fatalf("wrappedCancel should be retained, got %v", got)
 	}
 }
