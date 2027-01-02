@@ -3,6 +3,8 @@ version: "2"
 linters:
   enable:
     - depguard
+    - godoclint
+    - revive
   settings:
     depguard:
       rules:
@@ -14,5 +16,32 @@ linters:
           allow:
             - $gostd
             - github.com/SongZihuan/hbots/templates
+    godoclint:
+      default: none
+      enable:
+        - require-pkg-doc
+        - require-doc
+        - start-with-name
+      options:
+        require-doc:
+          ignore-exported: false
+          ignore-unexported: false
+    revive:
+      rules:
+        - name: flag-parameter
+        - name: argument-limit
+          arguments: [4]
+        - name: function-result-limit
+          arguments: [3]
   exclusions:
     generated: disable
+    rules:
+      - path: _test\.go
+        linters:
+          - godoclint
+          - revive
+      # 存量例外（本 PR 不重构逻辑，留待后续处理）：Template.preflightExport 含布尔参数 force
+      - path: ^embed\.go$
+        linters:
+          - revive
+        text: "flag-parameter:"

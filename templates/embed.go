@@ -1,4 +1,3 @@
-// Package templates embeds official HBots pipeline templates into the binary.
 package templates
 
 import (
@@ -12,23 +11,12 @@ import (
 	"strings"
 )
 
+// embeddedFS 保存随二进制打包的官方流水线模板脚本文件。
+//
 //go:embed github-pr-triage/pipelines/*.star
 var embeddedFS embed.FS
 
-// File represents an embedded pipeline script file.
-type File struct {
-	Name    string
-	Content []byte
-}
-
-// Template describes an embedded official pipeline template.
-type Template struct {
-	Name            string
-	Description     string
-	RequiredSecrets []string
-	embedDir        string
-}
-
+// registry 注册全部内置官方流水线模板的元数据。
 var registry = []Template{
 	{
 		Name:            "github-pr-triage",
@@ -38,41 +26,13 @@ var registry = []Template{
 	},
 }
 
+// cloneTemplate 复制模板元数据并克隆必需密钥切片，防止调用方修改全局注册表。
 func cloneTemplate(t Template) Template {
 	t.RequiredSecrets = slices.Clone(t.RequiredSecrets)
 	return t
 }
 
-// List returns metadata for all built-in templates.
-func List() []Template {
-	out := make([]Template, len(registry))
-	for i, t := range registry {
-		out[i] = cloneTemplate(t)
-	}
-	return out
-}
-
-// Names returns the names of all built-in templates.
-func Names() []string {
-	out := make([]string, len(registry))
-	for i, t := range registry {
-		out[i] = t.Name
-	}
-	return out
-}
-
-// Get looks up a built-in template by name.
-func Get(name string) (Template, error) {
-	trimmed := strings.TrimSpace(name)
-	for _, t := range registry {
-		if t.Name == trimmed {
-			return cloneTemplate(t), nil
-		}
-	}
-	return Template{}, fmt.Errorf("未知模板 %q，可用模板：%s", trimmed, strings.Join(Names(), ", "))
-}
-
-// Files returns all embedded .star files belonging to the template in sorted order.
+// Files 按排序顺序返回该模板包含的全部内嵌 .star 脚本文件。
 func (t Template) Files() ([]File, error) {
 	entries, err := fs.ReadDir(embeddedFS, t.embedDir)
 	if err != nil {
@@ -92,6 +52,7 @@ func (t Template) Files() ([]File, error) {
 	return files, nil
 }
 
+// preflightExport 校验目标目录与同名文件冲突，不执行任何写入操作。
 func (t Template) preflightExport(dir string, force bool) (string, []File, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -134,13 +95,13 @@ func (t Template) preflightExport(dir string, force bool) (string, []File, error
 	return dir, files, nil
 }
 
-// CheckExport validates that exporting the template into dir will succeed without writing anything.
+// CheckExport 校验将模板导出到 dir 是否会成功，不写入任何文件。
 func (t Template) CheckExport(dir string, force bool) error {
 	_, _, err := t.preflightExport(dir, force)
 	return err
 }
 
-// Export writes all embedded .star files into dir after full conflict preflight.
+// Export 在完成完整冲突预检后，将全部内嵌 .star 文件写入 dir。
 func (t Template) Export(dir string, force bool) ([]string, error) {
 	dir, files, err := t.preflightExport(dir, force)
 	if err != nil {
