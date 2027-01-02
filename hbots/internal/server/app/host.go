@@ -50,7 +50,45 @@ type InitResult struct {
 	RequiredSecrets []string
 }
 
-var executablePath = os.Executable
+const (
+	defaultHaltPollInterval = 20 * time.Millisecond
+	serviceStopMargin       = 10 * time.Second
+)
+
+var (
+	executablePath   = os.Executable
+	haltPollInterval = defaultHaltPollInterval
+	haltWait         = waitWithContext
+)
+
+func waitWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// ShutdownBudgetForHome 读取指定数据目录与可选配置文件中的停止超时配置，
+// 并复用 [ShutdownBudget] 返回完整停止上限；配置文件不存在或读取失败时回退到默认配置。
+func ShutdownBudgetForHome(home, configPath string) time.Duration {
+	defaults := config.DefaultConfig()
+	if strings.TrimSpace(home) == "" && strings.TrimSpace(configPath) == "" {
+		return ShutdownBudget(defaults)
+	}
+	cfgPath := ConfigPath(home, configPath)
+	if info, err := os.Stat(cfgPath); err == nil && info.IsDir() {
+		cfgPath = filepath.Join(cfgPath, "config.yaml")
+	}
+	cfg, err := config.Load(defaults, config.WithFile(cfgPath), config.WithEnvPrefix(""))
+	if err != nil {
+		return ShutdownBudget(defaults)
+	}
+	return ShutdownBudget(cfg)
+}
 
 // ResolveHome 返回服务端数据目录绝对路径；explicit 为空时默认 ~/.hbots/server。
 func ResolveHome(explicit string) (string, error) { return config.ResolveHome(explicit) }
@@ -154,7 +192,8 @@ func Probe(ctx context.Context, home string) (Status, error) {
 	return st, err
 }
 
-// Halt 通过本机 control.sock 请求运行中的服务端优雅停止并等待退出。
+// Halt 通过本机 control.sock 请求运行中的服务端优雅停止，并严格按调用方传入的 ctx 等待退出。
+// 当 ctx 结束时返回包装了 ctx.Err() 的错误。
 func Halt(ctx context.Context, home string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -162,15 +201,18 @@ func Halt(ctx context.Context, home string) error {
 	if err := ipcClient(home).Stop(ctx); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
 		st, err := Probe(ctx, home)
 		if err == nil && st.State == "stopped" {
 			return nil
 		}
-		time.Sleep(20 * time.Millisecond)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("server did not stop: %w", ctxErr)
+		}
+		if err := haltWait(ctx, haltPollInterval); err != nil {
+			return fmt.Errorf("server did not stop: %w", err)
+		}
 	}
-	return fmt.Errorf("server did not stop")
 }
 
 // Pair 通过本机 control.sock 向运行中的服务端申请一次性管理员配对码。
