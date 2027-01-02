@@ -16,6 +16,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate/common/callctx"
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
 	"github.com/SongZihuan/hbots/botgate/common/script"
 	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 	"github.com/SongZihuan/hbots/contract"
@@ -41,7 +42,7 @@ type RunnerDeps struct {
 	Vars            contract.ValueResolver
 	Secrets         contract.ValueResolver
 	Scripts         script.Engine
-	Registry        script.StepRegistry
+	Registry        commonruntime.StepRegistry
 }
 
 // Runner 是基于 go-workflows 与独立 SQLite 数据库（workflows.db）的持久化工作流执行器。
@@ -54,7 +55,7 @@ type Runner struct {
 	vars     contract.ValueResolver
 	secrets  contract.ValueResolver
 	scripts  script.Engine
-	registry script.StepRegistry
+	registry commonruntime.StepRegistry
 	gate     commonpipeline.Gate
 
 	workerCancel  context.CancelFunc

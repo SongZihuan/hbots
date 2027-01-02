@@ -1,4 +1,4 @@
-package script
+package runtime
 
 import (
 	"fmt"
@@ -6,11 +6,11 @@ import (
 	"sync"
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
-	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
+	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
 	"github.com/SongZihuan/hbots/contract"
 )
 
-var _ commonscript.StepRegistry = (*Registry)(nil)
+var _ commonruntime.StepRegistry = (*Registry)(nil)
 
 // Registry 按步骤类型维护已注册的 StepExecutor（包含内置步骤与已挂载插件步骤）。
 type Registry struct {
