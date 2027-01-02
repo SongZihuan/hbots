@@ -39,12 +39,15 @@ type ServeOptions struct {
 }
 
 // Serve 使用 suture/v4 托管内核与各 HTTP 监听端口，阻塞直至 ctx 取消或出现致命错误。
+// 外部 ctx 正常取消且所有关闭步骤成功时返回 nil；关闭步骤出错时保留并返回真实错误。
 func (a *App) Serve(ctx context.Context) error {
 	return a.ServeWithOptions(ctx, ServeOptions{})
 }
 
 // ServeWithOptions 使用两层 suture/v4 托管树运行 HTTP 接入层与 BotGate 内核，
 // 并将本机 IPC 作为控制通道置于托管树之外，在全部资源关闭完成后最后退出。
+//
+// 外部 ctx 正常取消且所有关闭步骤成功时返回 nil；若运行或关闭步骤出错，仅返回真实错误而不混入 ctx.Err()。
 //
 // 关闭顺序：
 //  1. 停止接入层各 HTTP Server，按 shutdown_timeout 排空在途 HTTP 请求；
@@ -87,13 +90,12 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 	defer cancelRun()
 
 	var (
-		ipc           *localipc.Server
-		ipcDone       chan struct{}
-		ipcErrMu      sync.Mutex
-		ipcErr        error
-		stopping      atomic.Bool
-		stopRequested atomic.Bool
-		err           error
+		ipc      *localipc.Server
+		ipcDone  chan struct{}
+		ipcErrMu sync.Mutex
+		ipcErr   error
+		stopping atomic.Bool
+		err      error
 	)
 
 	// 启动前先抢占本机控制套接字单实例锁，避免重复实例触碰数据库或端口。
@@ -104,7 +106,6 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 			SocketPath: opts.SocketPath,
 			Handler:    controlMux,
 			OnStop: func() {
-				stopRequested.Store(true)
 				stopping.Store(true)
 				cancelRun()
 			},
@@ -203,6 +204,7 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 
 	a.active.Store(true)
 	serveErr := rootSup.Serve(runCtx)
+	rootCanceled := runCtx.Err() != nil
 	stopping.Store(true)
 	a.active.Store(false)
 	markDrained()
@@ -227,22 +229,64 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 	kErr := kernelErr
 	kernelErrMu.Unlock()
 
-	if stopRequested.Load() {
-		return errors.Join(iErr, closeErr, ipcCloseErr)
+	var shutdownErrs []error
+	if iErr != nil {
+		shutdownErrs = append(shutdownErrs, iErr)
 	}
 	if kErr != nil {
-		if ctx.Err() != nil && errors.Is(kErr, context.Canceled) {
-			return errors.Join(ctx.Err(), iErr, closeErr, ipcCloseErr)
+		if rootCanceled {
+			kErr = stripCancelErr(kErr, context.Canceled)
 		}
-		return errors.Join(kErr, iErr, closeErr, ipcCloseErr)
+		if kErr != nil {
+			shutdownErrs = append(shutdownErrs, kErr)
+		}
 	}
-	if ctx.Err() != nil && (serveErr == nil || errors.Is(serveErr, context.Canceled)) {
-		return errors.Join(ctx.Err(), iErr, closeErr, ipcCloseErr)
+	if serveErr != nil {
+		if rootCanceled {
+			if ctx.Err() == context.DeadlineExceeded {
+				serveErr = stripCancelErr(serveErr, context.Canceled, context.DeadlineExceeded)
+			} else {
+				serveErr = stripCancelErr(serveErr, context.Canceled)
+			}
+		}
+		if serveErr != nil && (kErr == nil || !errors.Is(serveErr, kErr)) {
+			shutdownErrs = append(shutdownErrs, serveErr)
+		}
 	}
-	if errors.Is(serveErr, context.Canceled) {
-		serveErr = nil
+	if closeErr != nil {
+		shutdownErrs = append(shutdownErrs, closeErr)
 	}
-	return errors.Join(serveErr, iErr, closeErr, ipcCloseErr)
+	if ipcCloseErr != nil {
+		shutdownErrs = append(shutdownErrs, ipcCloseErr)
+	}
+	return errors.Join(shutdownErrs...)
+}
+
+// stripCancelErr 从单错误或 errors.Join 多错误树中剔除与 cancelErrs 精确匹配的标准上下文取消错误，
+// 保留其他真实运行或关闭错误（包括包装了取消错误的业务错误）。
+func stripCancelErr(err error, cancelErrs ...error) error {
+	if err == nil {
+		return nil
+	}
+	for _, target := range cancelErrs {
+		if err == target {
+			return nil
+		}
+	}
+	type multiUnwrapper interface {
+		Unwrap() []error
+	}
+	if multi, ok := err.(multiUnwrapper); ok {
+		parts := multi.Unwrap()
+		kept := make([]error, 0, len(parts))
+		for _, part := range parts {
+			if rem := stripCancelErr(part, cancelErrs...); rem != nil {
+				kept = append(kept, rem)
+			}
+		}
+		return errors.Join(kept...)
+	}
+	return err
 }
 
 func buildHTTPServices(
@@ -448,11 +492,13 @@ func (s *kernelService) Serve(ctx context.Context) error {
 	wg.Wait()
 
 	if err != nil {
-		if ctx.Err() == nil || !errors.Is(err, context.Canceled) {
-			s.recordErr(err)
-		}
 		if ctx.Err() == nil {
+			s.recordErr(err)
 			return fmt.Errorf("%w: kernel: %w", suture.ErrTerminateSupervisorTree, err)
+		}
+		if realErr := stripCancelErr(err, context.Canceled); realErr != nil {
+			s.recordErr(realErr)
+			return realErr
 		}
 		return err
 	}

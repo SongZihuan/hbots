@@ -182,7 +182,8 @@ func Pair(ctx context.Context, home string, req PairRequest) (PairResult, error)
 	return res, ipcClient(home).DoJSON(ctx, http.MethodPost, "/pair", req, &res)
 }
 
-// Run 加载配置、装配服务端并通过 suture/v4 托管本机 IPC、HTTP 端口与内核直至停止。
+// Run 加载配置、装配服务端并通过 suture/v4 托管 HTTP 端口与内核（本机 IPC 最后关闭）直至停止。
+// 外部 ctx 正常取消且所有关闭步骤成功时返回 nil；关闭失败时保留并返回真实错误。
 func Run(ctx context.Context, home, configPath string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -196,13 +197,9 @@ func Run(ctx context.Context, home, configPath string) error {
 		return err
 	}
 	defer func() { _ = hosted.Close() }()
-	err = hosted.ServeWithOptions(ctx, ServeOptions{
+	return hosted.ServeWithOptions(ctx, ServeOptions{
 		SocketPath: SocketPath(home),
 		Home:       home,
 		Version:    config.Version(),
 	})
-	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		return nil
-	}
-	return err
 }
