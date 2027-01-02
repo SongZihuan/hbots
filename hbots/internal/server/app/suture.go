@@ -27,12 +27,15 @@ import (
 )
 
 var (
+	// bindPairAuth 为配对管理器绑定或解绑认证服务，测试可替换以观察调用顺序。
 	bindPairAuth = func(pm *opsapi.PairManager, svc *auth.Service) {
 		pm.BindAuth(svc)
 	}
+	// startControlIPC 开始服务本机控制套接字，测试可替换以观察调用顺序。
 	startControlIPC = func(ipc *localipc.Server) <-chan error {
 		return ipc.Start()
 	}
+	// handleControlPair 处理本机控制面 POST /pair，测试可替换以确认停止期间未被调用。
 	handleControlPair = func(pm *opsapi.PairManager, w http.ResponseWriter, r *http.Request) {
 		pm.HandleControlIssue(w, r)
 	}
@@ -44,6 +47,7 @@ func supervisorStopTimeout(cfg config.Config) time.Duration {
 	return max(30*time.Second, resolveHTTPShutdownTimeout(cfg)+20*time.Second)
 }
 
+// resolveHTTPShutdownTimeout 返回配置中的 HTTP 优雅停止超时，未配置时取默认值。
 func resolveHTTPShutdownTimeout(cfg config.Config) time.Duration {
 	if cfg.Server.HTTP.ShutdownTimeout > 0 {
 		return cfg.Server.HTTP.ShutdownTimeout
