@@ -1,4 +1,4 @@
-package pipeline
+package script
 
 import (
 	"bytes"
@@ -1149,40 +1149,47 @@ func allASCIIDigits(s string) bool {
 
 // --- Inline Sync ScriptRunner ---
 
-// SyncScriptRunner executes sync Starlark pipelines (kind="query" or mode="sync") inline.
-type SyncScriptRunner struct {
+// Engine 实现 common/script.Engine，负责 Starlark 脚本解析、整段/分段执行、同步内联执行与前置门禁预检。
+type Engine struct {
 	Registry *Registry
 	Gate     commonpipeline.Gate
 }
 
+var _ commonscript.Engine = (*Engine)(nil)
+
+// NewEngine 创建绑定指定步骤注册表的 Starlark 脚本引擎。
+func NewEngine(registry *Registry) *Engine {
+	return &Engine{Registry: registry}
+}
+
 // SetGate wires the Gate used by ctx.query and ctx.command inside sync pipelines.
-func (r *SyncScriptRunner) SetGate(g commonpipeline.Gate) {
+func (r *Engine) SetGate(g commonpipeline.Gate) {
 	r.Gate = g
 }
 
 // Parse parses and validates a Starlark pipeline definition.
-func (r *SyncScriptRunner) Parse(fileName, source string) (*commonpipeline.Pipeline, error) {
+func (r *Engine) Parse(fileName, source string) (*commonpipeline.Pipeline, error) {
 	return ParseStarlark(fileName, source)
 }
 
 // Run executes all stages of a parsed Starlark pipeline using bridge.
-func (r *SyncScriptRunner) Run(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge) (map[string]any, error) {
+func (r *Engine) Run(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge) (map[string]any, error) {
 	return RunStarlark(p, inputs, bridge)
 }
 
 // RunStages executes stages [startIdx, endIdx) of p using bridge.
-func (r *SyncScriptRunner) RunStages(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge, startIdx, endIdx int) (map[string]any, error) {
+func (r *Engine) RunStages(p *commonpipeline.Pipeline, inputs map[string]any, bridge commonscript.HostBridge, startIdx, endIdx int) (map[string]any, error) {
 	return RunStarlarkStages(p, inputs, bridge, startIdx, endIdx)
 }
 
-func (r *SyncScriptRunner) RunSync(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error) {
+func (r *Engine) RunSync(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error) {
 	return RunStarlark(p, state.Inputs, r.newBridge(ctx, p, state, initialSecrets))
 }
 
 // RunPreFlightGuards executes the leading guard_* stage synchronously before
 // launching an async pipeline, returning the next stage index along with any
 // vars.runner / secrets.runner populated during pre-flight verification.
-func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (*commonscript.PreFlightResult, error) {
+func (r *Engine) RunPreFlightGuards(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (*commonscript.PreFlightResult, error) {
 	guardCount := LeadingGuardCount(p)
 	if guardCount == 0 {
 		return &commonscript.PreFlightResult{
@@ -1201,7 +1208,7 @@ func (r *SyncScriptRunner) RunPreFlightGuards(ctx context.Context, p *commonpipe
 	}, nil
 }
 
-func (r *SyncScriptRunner) newBridge(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) *syncBridge {
+func (r *Engine) newBridge(ctx context.Context, p *commonpipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) *syncBridge {
 	runVars := value.NewRunScoped(state.Vars, nil)
 	runSecrets := value.NewRunScoped(state.Secrets, initialSecrets)
 	scopedState := *state

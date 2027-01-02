@@ -22,7 +22,7 @@ import (
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 	"github.com/SongZihuan/hbots/botgate/common/value"
-	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
+	"github.com/SongZihuan/hbots/botgate/common/script"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -51,6 +51,17 @@ type StartRunRequest struct {
 // Runner is the durable commonpipeline.WorkflowRunner implementation backed by
 // cschleiden/go-workflows and a dedicated SQLite database (workflows.db).
 // Every async Starlark workflow executes deterministically inside go-workflows and survives restarts seamlessly.
+// RunnerDeps 汇总构造 Runner 所需的外部依赖与契约接口。
+type RunnerDeps struct {
+	WorkflowsDBPath string
+	WorkerName      string
+	Store           commonstore.RunStore
+	Vars            contract.ValueResolver
+	Secrets         contract.ValueResolver
+	Scripts         script.Engine
+	Registry        script.StepRegistry
+}
+
 type Runner struct {
 	db       *sql.DB
 	backend  backend.Backend
@@ -59,26 +70,31 @@ type Runner struct {
 	store    commonstore.RunStore
 	vars     contract.ValueResolver
 	secrets  contract.ValueResolver
-	registry *pipeline.Registry
+	scripts  script.Engine
+	registry script.StepRegistry
 	gate     commonpipeline.Gate
 
 	workerCancel  context.CancelFunc
 	workerStarted bool
 }
 
-// NewRunner opens (or creates) workflows.db and prepares the go-workflows client and worker.
-// It also owns the internal `event_watches` table inside workflows.db for restart-safe wait_event routing.
-func NewRunner(workflowsDBPath string, workerName string, st commonstore.RunStore, vars, secrets contract.ValueResolver, registry *pipeline.Registry) (*Runner, error) {
+// NewRunner 打开（或创建）workflows.db 并初始化 go-workflows 客户端与 Worker，
+// 同时维护用于重启安全 wait_event 路由的 event_watches 表。
+func NewRunner(deps RunnerDeps) (*Runner, error) {
+	if deps.Scripts == nil {
+		return nil, fmt.Errorf("workflow script engine is required")
+	}
+	workerName := deps.WorkerName
 	if workerName == "" {
 		workerName = "botgate-main"
 	}
-	if workflowsDBPath != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(workflowsDBPath), 0o755); err != nil {
+	if deps.WorkflowsDBPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(deps.WorkflowsDBPath), 0o755); err != nil {
 			return nil, fmt.Errorf("create workflows db dir: %w", err)
 		}
 	}
 
-	db, err := sql.Open("sqlite", workflowsDBPath)
+	db, err := sql.Open("sqlite", deps.WorkflowsDBPath)
 	if err != nil {
 		return nil, fmt.Errorf("open workflows sqlite: %w", err)
 	}
@@ -118,10 +134,11 @@ func NewRunner(workflowsDBPath string, workerName string, st commonstore.RunStor
 		backend:  b,
 		client:   c,
 		worker:   w,
-		store:    st,
-		vars:     vars,
-		secrets:  secrets,
-		registry: registry,
+		store:    deps.Store,
+		vars:     deps.Vars,
+		secrets:  deps.Secrets,
+		scripts:  deps.Scripts,
+		registry: deps.Registry,
 	}
 
 	if err := rt.registerAll(); err != nil {
@@ -343,7 +360,7 @@ func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) err
 	if endStage == 0 {
 		endStage = 2
 	}
-	_, err := pipeline.RunStarlarkStages(pipe, map[string]any(in.Inputs), bridge, in.StartStage, endStage)
+	_, err := r.scripts.RunStages(pipe, map[string]any(in.Inputs), bridge, in.StartStage, endStage)
 	if err != nil {
 		_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
 			RunID: in.RunID, Status: commonpipeline.RunFailed, ErrMsg: err.Error(),

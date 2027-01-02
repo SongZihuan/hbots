@@ -1,14 +1,16 @@
-package supervisor
+package supervisor_test
 
 import (
 	"context"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/SongZihuan/hbots/botgate/supervisor"
 )
 
 func TestAddDuringSnapshotDoesNotRace(t *testing.T) {
-	sup := New()
+	sup := supervisor.New()
 	sup.Add("base", func(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
@@ -29,7 +31,7 @@ func TestAddDuringSnapshotDoesNotRace(t *testing.T) {
 }
 
 func TestStartAsyncWaitReturnsAfterCancel(t *testing.T) {
-	sup := New()
+	sup := supervisor.New()
 	var stopped atomic.Bool
 	sup.Add("lifecycle", func(ctx context.Context) error {
 		<-ctx.Done()

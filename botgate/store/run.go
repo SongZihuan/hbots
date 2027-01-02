@@ -5,83 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
-	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 )
 
-// SQLiteStore implements commonstore.RunStore backed by a WAL-mode SQLite database.
-type SQLiteStore struct {
-	db *sql.DB
-}
-
-var _ commonstore.RunStore = (*SQLiteStore)(nil)
-
-// OpenSQLite opens (or creates) the SQLite database at path and initializes the schema.
-func OpenSQLite(path string) (*SQLiteStore, error) {
-	if path != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return nil, fmt.Errorf("create db dir: %w", err)
-		}
-	}
-
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("exec %s: %w", p, err)
-		}
-	}
-
-	s := &SQLiteStore{db: db}
-	if err := s.migrate(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-// Close closes the underlying database connection.
-func (s *SQLiteStore) Close() error {
-	return s.db.Close()
-}
-
-func (s *SQLiteStore) migrate() error {
-	const schema = `
-CREATE TABLE IF NOT EXISTS runs (
-	id            TEXT PRIMARY KEY,
-	pipeline_name TEXT NOT NULL,
-	actor_id      TEXT NOT NULL DEFAULT '',
-	inputs        TEXT NOT NULL DEFAULT '{}',
-	status        TEXT NOT NULL,
-	error         TEXT NOT NULL DEFAULT '',
-	created_at    TEXT NOT NULL,
-	updated_at    TEXT NOT NULL
-);
-`
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("migrate sqlite schema: %w", err)
-	}
-	return nil
-}
-
+// CreateRun 向 runs 表插入一条新的运行记录。
 func (s *SQLiteStore) CreateRun(ctx context.Context, run *commonpipeline.Run) error {
 	inputsJSON, err := json.Marshal(nonNilAnyMap(run.Inputs))
 	if err != nil {
@@ -95,6 +25,7 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run *commonpipeline.Run) er
 	return err
 }
 
+// GetRun 按主键 ID 查询运行记录；不存在时返回 common/pipeline.ErrNotFound。
 func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*commonpipeline.Run, error) {
 	var (
 		r          commonpipeline.Run
@@ -122,6 +53,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*commonpipeline.Ru
 	return &r, nil
 }
 
+// UpdateRunStatus 更新指定运行记录的状态、错误信息与更新时间。
 func (s *SQLiteStore) UpdateRunStatus(ctx context.Context, id string, status commonpipeline.RunStatus, errMsg string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE runs SET status = ?, error = ?, updated_at = ? WHERE id = ?

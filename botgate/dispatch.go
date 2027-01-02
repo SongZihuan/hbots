@@ -11,7 +11,7 @@ import (
 	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
 	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 	"github.com/SongZihuan/hbots/botgate/common/value"
-	"github.com/SongZihuan/hbots/botgate/internal/workflow"
+	"github.com/SongZihuan/hbots/botgate/workflow"
 	"github.com/SongZihuan/hbots/contract"
 )
 
