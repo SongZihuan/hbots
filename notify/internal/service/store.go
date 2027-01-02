@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// List 按游标与用户/角色过滤条件查询收件箱消息。
 func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -45,6 +46,7 @@ func (s *Service) List(ctx context.Context, q ListQuery) ([]Item, error) {
 	return out, rows.Err()
 }
 
+// buildListQuery 构造收件箱列表查询 SQL 与绑定参数。
 func buildListQuery(q ListQuery) (string, []any) {
 	roles := cleanRoles(q.Roles)
 	if len(roles) == 0 {
@@ -71,6 +73,7 @@ func buildListQuery(q ListQuery) (string, []any) {
 	return `SELECT seq, recipient, user_id, role, kind, payload, read, actions FROM inbox WHERE seq > ?` + where + ` ORDER BY seq`, args
 }
 
+// cleanRoles 去除空白并去重角色名切片。
 func cleanRoles(roles []string) []string {
 	if len(roles) == 0 {
 		return nil
@@ -91,6 +94,7 @@ func cleanRoles(roles []string) []string {
 	return out
 }
 
+// MarkRead 将目标用户或角色收件箱内指定序号的消息标记为已读。
 func (s *Service) MarkRead(ctx context.Context, to string, seqs ...int64) error {
 	to = strings.TrimSpace(to)
 	if len(seqs) == 0 || to == "" {
@@ -117,6 +121,7 @@ func (s *Service) MarkRead(ctx context.Context, to string, seqs ...int64) error 
 	return err
 }
 
+// insert 在单个事务内为所有目标收件人批量写入收件箱记录。
 func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox bool, users []string, payload map[string]any, actions []Action) ([]Item, error) {
 	raw, err := json.Marshal(payload)
 	rawActions, actionErr := encodeActions(actions)
@@ -151,6 +156,7 @@ func (s *Service) insert(ctx context.Context, to, kind, role string, roleInbox b
 	return stored, tx.Commit()
 }
 
+// openDB 打开或创建 SQLite 数据库并初始化 inbox 与 webhooks 表。
 func openDB(path string) (*sql.DB, error) {
 	err := os.MkdirAll(filepath.Dir(path), 0o700)
 	if err == nil {
@@ -172,6 +178,7 @@ func openDB(path string) (*sql.DB, error) {
 	return db, err
 }
 
+// chmodStore 确保数据库文件存在、非目录且权限收紧为 0600。
 func chmodStore(path string) error {
 	if f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600); err == nil {
 		_ = f.Close()

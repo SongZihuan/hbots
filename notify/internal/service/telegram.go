@@ -6,6 +6,7 @@ import (
 	"strings"
 )
 
+// normalizeWebhookFormat 归一化并校验 Webhook 输出格式（空/json 或 telegram）。
 func normalizeWebhookFormat(format string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "", "json":
@@ -17,6 +18,7 @@ func normalizeWebhookFormat(format string) (string, error) {
 	}
 }
 
+// parseTelegramKeyboard 解析并校验 Telegram 内联键盘 JSON 布局。
 func parseTelegramKeyboard(raw json.RawMessage) ([][]map[string]any, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
@@ -39,6 +41,7 @@ func parseTelegramKeyboard(raw json.RawMessage) ([][]map[string]any, error) {
 	return rows, nil
 }
 
+// webhookBody 根据 Webhook 格式构造待投递的 JSON 请求体。
 func webhookBody(hook WebhookConfig, item Item) ([]byte, error) {
 	if hook.Format != "telegram" {
 		return json.Marshal(item)
@@ -53,6 +56,7 @@ func webhookBody(hook WebhookConfig, item Item) ([]byte, error) {
 	return json.Marshal(body)
 }
 
+// telegramText 提取并截断符合 Telegram 长度上限的消息文本。
 func telegramText(item Item) string {
 	text := item.Kind
 	if item.Payload != nil {
@@ -72,6 +76,7 @@ func telegramText(item Item) string {
 	return string(r)
 }
 
+// telegramKeyboard 选择本次消息使用的内联键盘，优先采用载荷内覆盖配置。
 func telegramKeyboard(hook WebhookConfig, item Item) any {
 	if item.Payload != nil {
 		if kb, ok := item.Payload["inline_keyboard"]; ok && kb != nil {

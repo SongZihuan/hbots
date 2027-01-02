@@ -13,6 +13,7 @@ import (
 	"time"
 )
 
+// Service 提供带角色展开路由的收件箱持久化与出站 Webhook 异步投递服务。
 type Service struct {
 	db           *sql.DB
 	client       *http.Client
@@ -29,6 +30,7 @@ type Service struct {
 	wake         chan struct{}
 }
 
+// Open 校验配置并打开 SQLite 通知与收件箱服务。
 func Open(cfg Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -60,6 +62,7 @@ func Open(cfg Config) (*Service, error) {
 	return &Service{db: db, key: key, headersKey: headersKey, client: client, timeout: timeout, maxRetries: uint(cmp.Or(cfg.WebhookMaxRetries, 3)), retryInitial: cmp.Or(cfg.WebhookRetryInitialInterval, 200*time.Millisecond), hooks: hooks, resolve: cfg.RoleResolver, onFail: cfg.OnWebhookError, wake: make(chan struct{}, 1)}, nil
 }
 
+// Close 关闭底层 SQLite 连接。
 func (s *Service) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,10 +74,12 @@ func (s *Service) Close() error {
 	return db.Close()
 }
 
+// Notify 向目标发送不带可执行按钮的通知消息。
 func (s *Service) Notify(ctx context.Context, to, kind string, payload map[string]any) error {
 	return s.Send(ctx, Message{To: to, Kind: kind, Payload: payload})
 }
 
+// Send 路由并持久化一条通知消息，在存在匹配 Webhook 时入队唤醒后台投递。
 func (s *Service) Send(ctx context.Context, msg Message) error {
 	to, kind := strings.TrimSpace(msg.To), strings.TrimSpace(msg.Kind)
 	if to == "" || kind == "" {
@@ -114,6 +119,7 @@ func (s *Service) Send(ctx context.Context, msg Message) error {
 	return nil
 }
 
+// route 解析目标地址为用户列表或共享角色收件箱。
 func (s *Service) route(ctx context.Context, to string) ([]string, string, bool, error) {
 	if id, ok := strings.CutPrefix(to, "user:"); ok {
 		if id = strings.TrimSpace(id); id == "" {
@@ -135,6 +141,7 @@ func (s *Service) route(ctx context.Context, to string) ([]string, string, bool,
 	return uniqueIDs(ids), role, false, err
 }
 
+// uniqueIDs 去除空白并保持原始顺序地对 ID 列表去重。
 func uniqueIDs(ids []string) []string {
 	if len(ids) == 0 {
 		return nil

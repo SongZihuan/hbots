@@ -1,5 +1,3 @@
-// Package service implements the routed notification and inbox service without
-// any contract, plugin, botgate, hbots, or sibling subsystem dependencies.
 package service
 
 import (
@@ -11,6 +9,7 @@ import (
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
 
+// Config 配置通知与收件箱服务及出站 Webhook 参数。
 type Config struct {
 	DBPath                      string
 	Webhooks                    []WebhookConfig
@@ -19,10 +18,11 @@ type Config struct {
 	WebhookMaxRetries           int
 	WebhookRetryInitialInterval time.Duration
 	RoleResolver                RoleResolver
-	WebhookKey                  []byte // optional 32-byte master key encrypting stored webhook secrets and headers
+	WebhookKey                  []byte // 可选的 32 字节主密钥，用于加密持久化 Webhook 的签名密钥与请求头
 	OnWebhookError              func(WebhookFailure)
 }
 
+// WebhookConfig 描述单个静态或已解密的出站 Webhook 投递目标。
 type WebhookConfig struct {
 	URL              string
 	Secret           string
@@ -32,6 +32,7 @@ type WebhookConfig struct {
 	TelegramKeyboard [][]map[string]any
 }
 
+// Validate 校验通知服务数据库路径、重试参数、加密密钥长度与静态 Webhook 配置。
 func (c Config) Validate() error {
 	path := strings.TrimSpace(c.DBPath)
 	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") || strings.Contains(path, "?") {
