@@ -268,9 +268,9 @@ func TestServeEarlyFailureReleasesMountedPlugins(t *testing.T) {
 		if err := inst.Serve(context.Background()); err == nil {
 			t.Fatal("expected Serve to fail when a plugin Register fails")
 		}
-		if !plugA.opened.Load() || !plugA.released.Load() {
-			t.Fatalf("expected plugA mounted and released, opened=%v released=%v",
-				plugA.opened.Load(), plugA.released.Load())
+		if !plugA.opened.Load() || plugA.started.Load() || plugA.released.Load() {
+			t.Fatalf("expected plugA mounted without running unstarted background, opened=%v started=%v released=%v",
+				plugA.opened.Load(), plugA.started.Load(), plugA.released.Load())
 		}
 		if !closerA.opened.Load() || !closerA.closed.Load() {
 			t.Fatalf("expected closerA mounted and closed, opened=%v closed=%v",
@@ -300,9 +300,9 @@ func TestServeEarlyFailureReleasesMountedPlugins(t *testing.T) {
 		if err := inst.Serve(context.Background()); err == nil {
 			t.Fatal("expected Serve to fail when pipeline repo init fails")
 		}
-		if !plugA.opened.Load() || !plugA.released.Load() {
-			t.Fatalf("expected plugA mounted and released, opened=%v released=%v",
-				plugA.opened.Load(), plugA.released.Load())
+		if !plugA.opened.Load() || plugA.started.Load() || plugA.released.Load() {
+			t.Fatalf("expected plugA mounted without running unstarted background, opened=%v started=%v released=%v",
+				plugA.opened.Load(), plugA.started.Load(), plugA.released.Load())
 		}
 		if !closerA.opened.Load() || !closerA.closed.Load() {
 			t.Fatalf("expected closerA mounted and closed, opened=%v closed=%v",
