@@ -418,6 +418,7 @@ func TestSSRFBlocksNonPublicAddresses(t *testing.T) {
 		"https://127.0.0.1/",
 		"https://localhost/",
 		"https://[::1]/",
+		"https://[::ffff:127.0.0.1]/",
 		"https://10.0.0.1/",
 		"https://192.168.1.1/",
 		"https://169.254.169.254/",
