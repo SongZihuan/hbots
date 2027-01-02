@@ -8,10 +8,13 @@ import (
 	cronv3 "github.com/robfig/cron/v3"
 )
 
+// intervalSchedule 将固定时间间隔实现为 cronv3.Schedule。
 type intervalSchedule time.Duration
 
+// Next 返回 t 加上固定间隔后的下一次触发时间。
 func (d intervalSchedule) Next(t time.Time) time.Time { return t.Add(time.Duration(d)) }
 
+// parseJobSchedule 解析任务的 cron 表达式或固定间隔调度器。
 func parseJobSchedule(job JobSpec, loc *time.Location) (cronv3.Schedule, error) {
 	name := strings.TrimSpace(job.Name)
 	spec := strings.TrimSpace(job.Schedule)
@@ -37,10 +40,12 @@ func parseJobSchedule(job JobSpec, loc *time.Location) (cronv3.Schedule, error) 
 	return sched, nil
 }
 
+// hasExplicitTZ 报告调度表达式是否显式携带 TZ= 或 CRON_TZ= 前缀。
 func hasExplicitTZ(spec string) bool {
 	return strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=")
 }
 
+// checkEvery 校验 @every 表达式的时间间隔合法且大于零。
 func checkEvery(spec string) error {
 	body := spec
 	if hasExplicitTZ(spec) {

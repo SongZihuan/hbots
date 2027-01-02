@@ -1,0 +1,9 @@
+version: 3
+allow: { depOnAnyVendor: true, deepScan: false }
+excludeFiles: ["^.*_test\\.go$"]
+components:
+  root: { in: . }
+  service: { in: internal/service }
+  plugin: { in: internal/plugin }
+deps:
+  root: { mayDependOn: [service, plugin] }

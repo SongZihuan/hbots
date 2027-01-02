@@ -2,10 +2,7 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
-	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,6 +12,7 @@ import (
 	cronv3 "github.com/robfig/cron/v3"
 )
 
+// jobRuntime 保存单个定时任务在运行期的规格、调度器、条目 ID 与状态。
 type jobRuntime struct {
 	spec     JobSpec
 	schedule cronv3.Schedule
@@ -24,67 +22,7 @@ type jobRuntime struct {
 	removed  bool
 }
 
-type Service struct {
-	db           *sql.DB
-	syncEvery    time.Duration
-	loc          *time.Location
-	run          Runner
-	onError      func(JobSpec, error)
-	triggerToken string
-	mu           sync.Mutex
-	jobs         []*jobRuntime
-	engine       *cronv3.Cron
-	runCtx       context.Context
-	wg           sync.WaitGroup
-	started      bool
-}
-
-// New constructs a Service and reloads persisted job status when present.
-func New(cfg Config) (*Service, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	if len(cfg.Jobs) > 0 && cfg.Runner == nil {
-		return nil, fmt.Errorf("runner is required")
-	}
-	db, err := openDB(cfg.DBPath)
-	if err != nil {
-		return nil, err
-	}
-	loc := cfg.Location
-	if loc == nil {
-		loc = time.Local
-	}
-	tokBuf := make([]byte, 16)
-	if _, err := rand.Read(tokBuf); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	s := &Service{db: db, syncEvery: cfg.SyncInterval, loc: loc, run: cfg.Runner, onError: cfg.OnError, triggerToken: hex.EncodeToString(tokBuf)}
-	if err := s.syncJobs(cfg.Jobs); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if len(s.jobs) > 0 && s.run == nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("runner is required")
-	}
-	return s, nil
-}
-
-// Close releases the SQLite handle.
-func (s *Service) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	err := s.db.Close()
-	s.db = nil
-	return err
-}
-
-// Status returns a snapshot of every configured job.
+// Status 返回当前全部已配置任务的运行状态快照。
 func (s *Service) Status() []JobStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -97,7 +35,7 @@ func (s *Service) Status() []JobStatus {
 	return out
 }
 
-// TriggerToken returns the process-local token attached to cron-initiated executions.
+// TriggerToken 返回附加到由 cron 发起执行上的进程内令牌。
 func (s *Service) TriggerToken() string {
 	if s == nil {
 		return ""
@@ -105,7 +43,7 @@ func (s *Service) TriggerToken() string {
 	return s.triggerToken
 }
 
-// VerifyTriggerToken verifies a token against this service's process-local trigger token.
+// VerifyTriggerToken 使用常量时间比对校验给定的进程内触发令牌。
 func (s *Service) VerifyTriggerToken(token string) bool {
 	if s == nil || s.triggerToken == "" || token == "" {
 		return false
@@ -113,7 +51,7 @@ func (s *Service) VerifyTriggerToken(token string) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(s.triggerToken)) == 1
 }
 
-// Register adds or updates a cron job at runtime and persists it in SQLite.
+// Register 在运行期新增或更新定时任务并持久化至 SQLite。
 func (s *Service) Register(spec JobSpec) error {
 	spec = cloneJob(spec)
 	if spec.Name == "" {
@@ -164,7 +102,7 @@ func (s *Service) Register(spec JobSpec) error {
 	return nil
 }
 
-// Unregister stops scheduling and deletes a job by name.
+// Unregister 停止调度并从 SQLite 删除指定名称的任务。
 func (s *Service) Unregister(name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -190,7 +128,7 @@ func (s *Service) Unregister(name string) error {
 	return err
 }
 
-// Run starts the cron engine until ctx is cancelled, then waits for in-flight jobs and returns nil.
+// Run 启动 cron 调度引擎直到 ctx 被取消，随后等待全部在途任务完成并返回 nil。
 func (s *Service) Run(ctx context.Context) error {
 	s.mu.Lock()
 	if s.started {
@@ -201,8 +139,8 @@ func (s *Service) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
-	// Evaluate unspecified and CRON_TZ=Local schedules in the process local zone.
-	// Config.Location is applied only to schedules that do not name a timezone.
+	// 未指定时区及 CRON_TZ=Local 的表达式使用进程本地时区；
+	// Config.Location 仅作用于未声明时区的表达式。
 	engine := cronv3.New(cronv3.WithLocation(time.Local), cronv3.WithLogger(cronv3.DiscardLogger))
 	s.started = true
 	s.engine = engine
@@ -255,6 +193,7 @@ func (s *Service) Run(ctx context.Context) error {
 	return nil
 }
 
+// syncLoop 按 SyncInterval 周期性将内存任务状态持久化至 SQLite。
 func (s *Service) syncLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.syncEvery)
 	defer ticker.Stop()
@@ -268,6 +207,7 @@ func (s *Service) syncLoop(ctx context.Context) {
 	}
 }
 
+// tryStart 防重入地启动一次任务触发；若上次触发仍在运行则累加 SkipCount。
 func (s *Service) tryStart(ctx context.Context, job *jobRuntime) {
 	s.mu.Lock()
 	if ctx.Err() != nil || job.removed || s.engine == nil {
@@ -297,6 +237,7 @@ func (s *Service) tryStart(ctx context.Context, job *jobRuntime) {
 	go s.invoke(ctx, job, spec)
 }
 
+// invoke 执行单次任务回调、记录完成时间与错误摘要并释放运行态标志。
 func (s *Service) invoke(ctx context.Context, job *jobRuntime, spec JobSpec) {
 	defer s.wg.Done()
 	err := s.call(ctx, spec)
@@ -322,6 +263,7 @@ func (s *Service) invoke(ctx context.Context, job *jobRuntime, spec JobSpec) {
 	s.mu.Unlock()
 }
 
+// call 调用 Runner 并将回调内发生的 panic 转换为错误。
 func (s *Service) call(ctx context.Context, spec JobSpec) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -331,6 +273,7 @@ func (s *Service) call(ctx context.Context, spec JobSpec) (err error) {
 	return s.run(ctx, cloneJob(spec))
 }
 
+// cloneJob 规范化名称与调度表达式并浅拷贝载荷映射。
 func cloneJob(job JobSpec) JobSpec {
 	job.Name = strings.TrimSpace(job.Name)
 	job.Schedule = strings.TrimSpace(job.Schedule)
@@ -344,5 +287,3 @@ func cloneJob(job JobSpec) JobSpec {
 	job.Payload = payload
 	return job
 }
-
-

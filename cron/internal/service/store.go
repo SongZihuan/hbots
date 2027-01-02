@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// persist 在事务内将全部任务的运行状态回写至 SQLite。
 func (s *Service) persist() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -33,6 +34,7 @@ func (s *Service) persist() error {
 	return tx.Commit()
 }
 
+// summarize 截断错误文案使其不超过 maxErrorLen。
 func summarize(err error) string {
 	if msg := err.Error(); len(msg) > maxErrorLen {
 		return msg[:maxErrorLen]
@@ -41,6 +43,7 @@ func summarize(err error) string {
 	}
 }
 
+// openDB 创建或打开 SQLite 调度数据库并初始化 jobs 表。
 func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -75,6 +78,7 @@ func openDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+// chmodStore 收紧 SQLite 主文件与 WAL/SHM 附属文件权限。
 func chmodStore(path string) error {
 	for _, p := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(p, storeFileMode); err != nil && !os.IsNotExist(err) {
@@ -84,6 +88,7 @@ func chmodStore(path string) error {
 	return nil
 }
 
+// syncJobs 将静态配置任务同步入库并加载历史动态任务。
 func (s *Service) syncJobs(jobs []JobSpec) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -178,6 +183,7 @@ func (s *Service) syncJobs(jobs []JobSpec) error {
 	return tx.Commit()
 }
 
+// upsertJobLocked 在持有锁的情况下将动态任务写入或更新至 jobs 表。
 func (s *Service) upsertJobLocked(rt *jobRuntime) error {
 	payload, err := json.Marshal(rt.spec.Payload)
 	if err != nil {
@@ -193,6 +199,7 @@ func (s *Service) upsertJobLocked(rt *jobRuntime) error {
 	return err
 }
 
+// nextRun 计算任务下一次预期触发时间的 RFC 3339 字符串。
 func nextRun(job *jobRuntime) string {
 	if job.schedule == nil {
 		return ""
@@ -200,6 +207,7 @@ func nextRun(job *jobRuntime) string {
 	return fmtTime(job.schedule.Next(time.Now()))
 }
 
+// fmtTime 将非零时间格式化为 UTC RFC 3339 Nano 字符串。
 func fmtTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -207,6 +215,7 @@ func fmtTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+// parseTime 解析持久化时间字符串，失败时返回零值时间。
 func parseTime(v string) time.Time {
 	t, _ := time.Parse(time.RFC3339Nano, v)
 	return t

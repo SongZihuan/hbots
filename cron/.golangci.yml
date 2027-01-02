@@ -4,6 +4,8 @@ linters:
   enable:
     - depguard
     - forbidigo
+    - godoclint
+    - revive
   settings:
     depguard:
       rules:
@@ -68,9 +70,33 @@ linters:
           msg: "平级子系统禁止通过 os.LookupEnv 读取环境变量"
         - pattern: ^os\.Environ$
           msg: "平级子系统禁止通过 os.Environ 读取环境变量"
+    godoclint:
+      default: none
+      enable:
+        - require-pkg-doc
+        - require-doc
+        - start-with-name
+      options:
+        require-doc:
+          ignore-exported: false
+          ignore-unexported: false
+    revive:
+      rules:
+        - name: flag-parameter
+        - name: argument-limit
+          arguments: [4]
+        - name: function-result-limit
+          arguments: [3]
   exclusions:
     generated: disable
     rules:
       - path: _test\.go
         linters:
           - forbidigo
+          - godoclint
+          - revive
+      # 存量例外（本 PR 不重构逻辑，留待后续处理）
+      - path: ^cron\.go$
+        linters:
+          - revive
+        text: "argument-limit:"

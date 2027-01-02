@@ -1,4 +1,3 @@
-// Package plugin adapts a Provider as a BotGate cron background and status plugin.
 package plugin
 
 import (
@@ -10,7 +9,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// Provider runs the scheduled loop, reports job status snapshots, and manages dynamic jobs.
+// Provider 运行定时调度循环、返回任务状态快照并管理动态任务。
 type Provider interface {
 	Run(ctx context.Context) error
 	Status() any
@@ -19,13 +18,16 @@ type Provider interface {
 	VerifyTriggerToken(token string) bool
 }
 
+// plugin 实现注册后台调度循环与 cron.* 步骤的 [contract.Plugin]。
 type plugin struct{ provider Provider }
 
-// New adapts Provider as a contract.Plugin that runs the scheduler in the background.
+// New 将 [Provider] 适配为在后台运行调度器的 [contract.Plugin]。
 func New(p Provider) contract.Plugin { return &plugin{provider: p} }
 
+// Name 返回插件名称。
 func (p *plugin) Name() string { return "cron" }
 
+// Register 向宿主注册后台调度循环与 cron.status、cron.verify、cron.register、cron.unregister 步骤。
 func (p *plugin) Register(r contract.Registrar) error {
 	if p.provider == nil {
 		return fmt.Errorf("cron provider is required")
@@ -37,16 +39,21 @@ func (p *plugin) Register(r contract.Registrar) error {
 	return nil
 }
 
+// step 实现 cron.* 各类调度步骤执行器。
 type step struct {
 	provider Provider
 	typ      string
 }
 
+// Type 返回步骤类型名。
 func (s step) Type() string { return s.typ }
+
+// Capabilities 声明状态查询与令牌校验为只读、注册与注销为可写，均支持双模式。
 func (s step) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: s.typ == "cron.status" || s.typ == "cron.verify", Modes: contract.StepBoth}
 }
 
+// Execute 执行对应的定时任务状态查询、令牌校验、动态注册或注销逻辑。
 func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contract.StepState) (map[string]any, error) {
 	switch s.typ {
 	case "cron.status":
