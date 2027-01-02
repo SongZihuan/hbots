@@ -6,10 +6,13 @@ import (
 	"strings"
 )
 
+// secretPlaceholder 表示 Webhook URL 中用于嵌入签名密钥的占位符。
 const secretPlaceholder = "{secret}"
 
+// webhookUsesSecretPlaceholder 报告 URL 是否包含 {secret} 占位符。
 func webhookUsesSecretPlaceholder(raw string) bool { return strings.Contains(raw, secretPlaceholder) }
 
+// storeWebhookURL 校验并规范化待存储的 HTTP/HTTPS Webhook URL（保留占位符）。
 func storeWebhookURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(strings.ReplaceAll(raw, secretPlaceholder, "secret"))
@@ -22,6 +25,7 @@ func storeWebhookURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+// resolveWebhookURL 在发起投递时将 URL 中的 {secret} 占位符替换为实际密钥。
 func resolveWebhookURL(hook WebhookConfig) (string, error) {
 	if !webhookUsesSecretPlaceholder(hook.URL) {
 		return hook.URL, nil
@@ -32,14 +36,19 @@ func resolveWebhookURL(hook WebhookConfig) (string, error) {
 	return strings.ReplaceAll(hook.URL, secretPlaceholder, hook.Secret), nil
 }
 
+// redactedError 包装已脱敏的 Webhook 错误文案并保留原始错误链。
 type redactedError struct {
 	msg string
 	err error
 }
 
+// Error 返回脱敏后的错误文本。
 func (e *redactedError) Error() string { return e.msg }
+
+// Unwrap 返回被包装的原始错误。
 func (e *redactedError) Unwrap() error { return e.err }
 
+// redactWebhookError 将错误文本中泄漏的完整 URL 与密钥明文替换为占位符。
 func redactWebhookError(err error, hook WebhookConfig) error {
 	if err == nil {
 		return nil
