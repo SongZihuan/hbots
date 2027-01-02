@@ -30,19 +30,25 @@ func bootInstance(t *testing.T, cfg botgate.Config, plugins ...contract.Plugin) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
+	go func() { done <- inst.Serve(ctx) }()
+	select {
+	case <-inst.Ready():
+	case err := <-done:
+		cancel()
+		t.Fatalf("inst.Serve exited before Ready: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for inst.Ready")
+	}
 	return inst, func() {
 		cancel()
 		select {
 		case err := <-done:
 			if err != nil && !errors.Is(err, context.Canceled) {
-				t.Errorf("inst.Run returned unexpected error: %v", err)
+				t.Errorf("inst.Serve returned unexpected error: %v", err)
 			}
 		case <-time.After(5 * time.Second):
-			t.Errorf("inst.Run did not exit after cancel")
-		}
-		if err := inst.Close(); err != nil {
-			t.Errorf("inst.Close failed: %v", err)
+			t.Errorf("inst.Serve did not exit after cancel")
 		}
 	}
 }
@@ -424,7 +430,7 @@ func TestSupervisorRunsBackgroundTask(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
+	go func() { done <- inst.Serve(ctx) }()
 
 	deadline := time.Now().Add(3 * time.Second)
 	for !started.Load() {
@@ -436,10 +442,7 @@ func TestSupervisorRunsBackgroundTask(t *testing.T) {
 	}
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run: %v", err)
-	}
-	if err := inst.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+		t.Fatalf("Serve: %v", err)
 	}
 }
 

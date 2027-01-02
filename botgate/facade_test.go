@@ -35,7 +35,92 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
+func startInstance(t *testing.T, inst *botgate.Instance) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- inst.Serve(ctx) }()
+	select {
+	case <-inst.Ready():
+	case err := <-done:
+		cancel()
+		t.Fatalf("Serve exited before Ready: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("Serve did not close Ready")
+	}
+	return cancel, done
+}
+
+func stopInstance(t *testing.T, cancel context.CancelFunc, done <-chan error) {
+	t.Helper()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after context cancel")
+	}
+}
+
+func assertInvalidStateBeforeAndAfter(t *testing.T, inst *botgate.Instance, phase string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := inst.Query(ctx, botgate.ExecuteRequest{PipelineName: "ping"}); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("%s: Query err = %v, want ErrInvalidState", phase, err)
+	}
+	if _, err := inst.Command(ctx, botgate.ExecuteRequest{PipelineName: "echo"}); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("%s: Command err = %v, want ErrInvalidState", phase, err)
+	}
+	if _, err := inst.ListPipelines(ctx); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("%s: ListPipelines err = %v, want ErrInvalidState", phase, err)
+	}
+	if _, err := inst.GetPipeline(ctx, "ping"); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("%s: GetPipeline err = %v, want ErrInvalidState", phase, err)
+	}
+	if err := inst.ReloadPipelines(); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("%s: ReloadPipelines err = %v, want ErrInvalidState", phase, err)
+	}
+}
+
+func TestNewHasNoSideEffectsAndInvalidStateBeforeServe(t *testing.T) {
+	dir := t.TempDir()
+	cfg := botgate.Config{
+		DBPath:          filepath.Join(dir, "botgate.db"),
+		WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+		PipelinesDir:    filepath.Join(dir, "does-not-exist"),
+	}
+	plug := &lifecyclePlugin{name: "life-pure"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := os.Stat(cfg.DBPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("New must not create botgate.db, stat err = %v", err)
+	}
+	if _, err := os.Stat(cfg.WorkflowsDBPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("New must not create workflows.db, stat err = %v", err)
+	}
+	if plug.started.Load() {
+		t.Fatal("New must not start plugin background tasks")
+	}
+
+	assertInvalidStateBeforeAndAfter(t, inst, "before Serve")
+
+	parsed, err := botgate.ValidatePipeline("pure.star", `pipeline(name = "pure", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    return {"ok": True}
+`)
+	if err != nil || parsed.Name != "pure" {
+		t.Fatalf("ValidatePipeline before Serve = %+v, %v", parsed, err)
+	}
+}
+
+func TestServeOnceAndInvalidStateAfterReturn(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
@@ -43,6 +128,39 @@ func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+
+	cancel, done := startInstance(t, inst)
+	if err := inst.Serve(context.Background()); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("second Serve while running = %v, want ErrInvalidState", err)
+	}
+	stopInstance(t, cancel, done)
+
+	if err := inst.Serve(context.Background()); !errors.Is(err, botgate.ErrInvalidState) {
+		t.Fatalf("second Serve after stop = %v, want ErrInvalidState", err)
+	}
+	assertInvalidStateBeforeAndAfter(t, inst, "after Serve")
+}
+
+func TestFacadeLifecycleQueryCommandBackgroundServe(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	inst, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var started atomic.Bool
+	var released atomic.Bool
+	inst.AddBackground("probe", func(ctx context.Context) error {
+		started.Store(true)
+		<-ctx.Done()
+		released.Store(true)
+		return nil
+	})
+
+	cancel, done := startInstance(t, inst)
+	waitUntil(t, started.Load, "background task did not start")
 
 	q, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "ping"})
 	if err != nil {
@@ -63,38 +181,26 @@ func TestFacadeLifecycleQueryCommandBackgroundRunClose(t *testing.T) {
 		t.Fatalf("unexpected command output: %#v", c.Output)
 	}
 
-	var started atomic.Bool
-	inst.AddBackground("probe", func(ctx context.Context) error {
-		started.Store(true)
-		<-ctx.Done()
-		return nil
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
-
-	waitUntil(t, started.Load, "background task did not start")
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after context cancel")
+	stopInstance(t, cancel, done)
+	if !released.Load() {
+		t.Fatal("expected background task to finish before Serve returned")
 	}
+	assertInvalidStateBeforeAndAfter(t, inst, "after cancel")
 
-	if err := inst.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	// 取消返回后资源已释放，同路径可重新启动新实例。
+	inst2, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("second New: %v", err)
 	}
-	if err := inst.Close(); err != nil {
-		t.Fatalf("idempotent Close: %v", err)
+	cancel2, done2 := startInstance(t, inst2)
+	q2, err := inst2.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "ping"})
+	if err != nil || q2.Output["ok"] != true {
+		t.Fatalf("restarted Query = %+v, %v", q2, err)
 	}
+	stopInstance(t, cancel2, done2)
 }
 
-func TestCloseDuringRunStopsBackgroundBeforeEngineShutdown(t *testing.T) {
+func TestCancelDuringServeStopsPluginBackground(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
@@ -104,57 +210,16 @@ func TestCloseDuringRunStopsBackgroundBeforeEngineShutdown(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
-
+	cancel, done := startInstance(t, inst)
 	waitUntil(t, plug.started.Load, "plugin background did not start")
 
-	if err := inst.Close(); err != nil {
-		t.Fatalf("Close during Run: %v", err)
-	}
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after Close")
-	}
+	stopInstance(t, cancel, done)
 	if !plug.released.Load() {
-		t.Fatal("expected plugin resource to be released after Close during Run")
-	}
-	if err := inst.Close(); err != nil {
-		t.Fatalf("idempotent Close: %v", err)
+		t.Fatal("expected plugin resource to be released before Serve returned")
 	}
 }
 
-func TestCloseWithoutRunReleasesPluginResources(t *testing.T) {
-	cfg := validConfig(t)
-	writeKernelPipelines(t, cfg.PipelinesDir)
-
-	plug := &lifecyclePlugin{name: "life-idle"}
-	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if !plug.opened.Load() {
-		t.Fatal("expected plugin to open resources during Register")
-	}
-	if plug.released.Load() {
-		t.Fatal("plugin resource released before Close")
-	}
-
-	if err := inst.Close(); err != nil {
-		t.Fatalf("Close without Run: %v", err)
-	}
-	if !plug.released.Load() {
-		t.Fatal("expected Close without Run to release plugin resources")
-	}
-}
-
-func TestAdaptBackgroundNilDoesNotPanicOnRun(t *testing.T) {
+func TestAdaptBackgroundNilDoesNotPanicOnServe(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
@@ -163,26 +228,12 @@ func TestAdaptBackgroundNilDoesNotPanicOnRun(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
-
+	cancel, done := startInstance(t, inst)
 	time.Sleep(50 * time.Millisecond)
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after cancel")
-	}
-	if err := inst.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	stopInstance(t, cancel, done)
 }
 
-func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
+func TestAddBackgroundRejectedAfterServe(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)
 
@@ -192,33 +243,25 @@ func TestAddBackgroundRejectedAfterRunAndCloseStillCleansPlugins(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
+	cancel, done := startInstance(t, inst)
 	waitUntil(t, plug.started.Load, "plugin background did not start")
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after cancel")
-	}
 
 	var lateRan atomic.Bool
-	inst.AddBackground("late", func(context.Context) error {
+	inst.AddBackground("late-during-serve", func(context.Context) error {
 		lateRan.Store(true)
 		return nil
 	})
-	if err := inst.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	stopInstance(t, cancel, done)
+
+	inst.AddBackground("late-after-serve", func(context.Context) error {
+		lateRan.Store(true)
+		return nil
+	})
 	if lateRan.Load() {
-		t.Fatal("late AddBackground after Run must be ignored")
+		t.Fatal("late AddBackground after Serve must be ignored")
 	}
 	if !plug.released.Load() {
-		t.Fatal("expected plugin resource released after Close")
+		t.Fatal("expected plugin resource released after Serve")
 	}
 }
 
@@ -238,7 +281,8 @@ def run(ctx, inputs, env):
 	if err != nil {
 		t.Fatalf("New with contract.Plugin: %v", err)
 	}
-	defer func() { _ = inst.Close() }()
+	cancel, done := startInstance(t, inst)
+	defer stopInstance(t, cancel, done)
 
 	got, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "contract-step"})
 	if err != nil {
@@ -295,9 +339,9 @@ func TestStdlibTypesSatisfyPublicOptionsWithoutInternal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New with stdlib providers: %v", err)
 	}
-	defer func() { _ = inst.Close() }()
-
 	inst.AddBackground("stdlib-loop", loop)
+	cancel, done := startInstance(t, inst)
+	defer stopInstance(t, cancel, done)
 
 	got, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "secret-ref"})
 	if err != nil {
@@ -425,7 +469,8 @@ func TestPipelineFacadeInspectValidateAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("botgate.New: %v", err)
 	}
-	defer func() { _ = inst.Close() }()
+	cancel, done := startInstance(t, inst)
+	defer stopInstance(t, cancel, done)
 
 	pipes, err := inst.ListPipelines(context.Background())
 	if err != nil || len(pipes) != 3 || pipes[0].Name != "echo" || pipes[1].Name != "ping" || pipes[2].Name != "secret-ref" {
@@ -490,24 +535,14 @@ def run(ctx, inputs, env):
 	if err != nil {
 		t.Fatalf("botgate.New: %v", err)
 	}
-	t.Cleanup(func() { _ = inst.Close() })
-
-	// Run 之前 Ready 通道必须保持未关闭状态
+	// Serve 之前 Ready 通道必须保持未关闭状态
 	select {
 	case <-inst.Ready():
-		t.Fatal("Ready must not be closed before Run")
+		t.Fatal("Ready must not be closed before Serve")
 	default:
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- inst.Run(ctx) }()
-
-	select {
-	case <-inst.Ready():
-	case <-time.After(3 * time.Second):
-		t.Fatal("Ready did not close after Run started")
-	}
+	cancel, done := startInstance(t, inst)
 
 	res, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "builtins"})
 	if err != nil {
@@ -517,15 +552,7 @@ def run(ctx, inputs, env):
 		t.Fatalf("unexpected builtin step output: %#v", res.Output)
 	}
 
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run did not exit after cancel")
-	}
+	stopInstance(t, cancel, done)
 }
 
 func TestReloadPipelinesMissingDirPreservesCacheAndEmptyDirClearsCache(t *testing.T) {
@@ -536,7 +563,8 @@ func TestReloadPipelinesMissingDirPreservesCacheAndEmptyDirClearsCache(t *testin
 	if err != nil {
 		t.Fatalf("botgate.New: %v", err)
 	}
-	t.Cleanup(func() { _ = inst.Close() })
+	cancel, done := startInstance(t, inst)
+	t.Cleanup(func() { stopInstance(t, cancel, done) })
 
 	if _, err := inst.GetPipeline(context.Background(), "ping"); err != nil {
 		t.Fatalf("GetPipeline(ping) before reload: %v", err)

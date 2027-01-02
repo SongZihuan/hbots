@@ -58,7 +58,29 @@ def run(ctx, inputs, env):
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = kernel.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- kernel.Serve(ctx) }()
+	select {
+	case <-kernel.Ready():
+	case err := <-done:
+		cancel()
+		t.Fatalf("kernel.Serve exited before Ready: %v", err)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for kernel Ready")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("kernel.Serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("kernel.Serve did not exit after cancel")
+		}
+	})
 
 	handler := newOpsHandler(authSvc, nil, kernel, pipesDir, "test", "127.0.0.1:0", "", time.Now().UTC())
 	return handler, kernel, pipesDir, token

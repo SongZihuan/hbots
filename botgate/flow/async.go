@@ -81,31 +81,44 @@ func (e *Engine) initAsync(workflowsDBPath, workerName string) error {
 	return nil
 }
 
-// Start 启动持久化工作流与 Activity Worker。
-func (e *Engine) Start(ctx context.Context) error {
-	if e.worker == nil {
-		return nil
-	}
-	wCtx, cancel := context.WithCancel(ctx)
-	e.workerCancel = cancel
-	if err := e.worker.Start(wCtx); err != nil {
-		cancel()
-		return err
-	}
-	e.workerStarted = true
-	return nil
+// markReady 以幂等方式关闭 ready 通道，通知调用方工作流 Worker 已就绪。
+func (e *Engine) markReady() {
+	e.readyOnce.Do(func() {
+		if e.ready != nil {
+			close(e.ready)
+		}
+	})
 }
 
-// Close 优雅停止 Worker 并关闭 workflows.db。
-// 仅在 Start 成功后才可调用 WaitForCompletion，否则未启动的调度器会永久阻塞。
+// Ready 返回在持久化工作流 Worker 启动完成后关闭的通道。
+func (e *Engine) Ready() <-chan struct{} {
+	if e == nil {
+		return nil
+	}
+	return e.ready
+}
+
+// Serve 启动持久化工作流与 Activity Worker，关闭 Ready 通道并阻塞至 ctx 取消，
+// 返回前等待在途工作流与 Activity 排空。
+func (e *Engine) Serve(ctx context.Context) error {
+	if e.worker == nil {
+		e.markReady()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := e.worker.Start(ctx); err != nil {
+		return err
+	}
+	e.markReady()
+	<-ctx.Done()
+	if err := e.worker.WaitForCompletion(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// Close 释放底层 backend 与 workflows.db 资源。
 func (e *Engine) Close() error {
-	if e.workerCancel != nil {
-		e.workerCancel()
-	}
-	if e.workerStarted && e.worker != nil {
-		_ = e.worker.WaitForCompletion()
-		e.workerStarted = false
-	}
 	if e.backend != nil {
 		return e.backend.Close()
 	}
