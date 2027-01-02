@@ -234,6 +234,7 @@ jobs:
   stats-report:
     name: 汇总统计与 PR 评论
     needs: [test, line-stats]
+    if: ${{ !cancelled() && needs.line-stats.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
