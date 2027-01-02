@@ -12,18 +12,29 @@ import (
 
 // --- Starlark env 对象（已挂载插件命名空间） ---
 
+// starEnv 向 Starlark 阶段函数暴露 env.call 及已挂载插件的命名空间入口。
 type starEnv struct {
 	bridge commonscript.HostBridge
 }
 
 var _ starlark.HasAttrs = (*starEnv)(nil)
 
-func (e *starEnv) String() string        { return "<botgate.env>" }
-func (e *starEnv) Type() string          { return "botgate.env" }
-func (e *starEnv) Freeze()               {}
-func (e *starEnv) Truth() starlark.Bool  { return starlark.True }
+// String 返回 env 对象的可读标识。
+func (e *starEnv) String() string { return "<botgate.env>" }
+
+// Type 返回 Starlark 类型名 "botgate.env"。
+func (e *starEnv) Type() string { return "botgate.env" }
+
+// Freeze 实现 starlark.Value 接口。
+func (e *starEnv) Freeze() {}
+
+// Truth 始终返回 starlark.True。
+func (e *starEnv) Truth() starlark.Bool { return starlark.True }
+
+// Hash 拒绝将 env 对象用作哈希键。
 func (e *starEnv) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable type: botgate.env") }
 
+// AttrNames 返回 "call" 及当前模式下可用的插件命名空间列表。
 func (e *starEnv) AttrNames() []string {
 	names := map[string]struct{}{
 		"call": {},
@@ -41,6 +52,7 @@ func (e *starEnv) AttrNames() []string {
 	return out
 }
 
+// Attr 按名称返回 env.call 内置函数或对应插件命名空间代理对象。
 func (e *starEnv) Attr(name string) (starlark.Value, error) {
 	if name == "call" {
 		return starlark.NewBuiltin("env.call", e.fnCall), nil
@@ -54,6 +66,7 @@ func (e *starEnv) Attr(name string) (starlark.Value, error) {
 	return nil, nil
 }
 
+// fnCall 实现 env.call(action, **kwargs)，直接按动作名调用步骤执行器。
 func (e *starEnv) fnCall(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if len(args) != 1 {
 		return nil, fmt.Errorf("env.call: expected action name as first positional argument")
@@ -72,6 +85,7 @@ func (e *starEnv) fnCall(_ *starlark.Thread, _ *starlark.Builtin, args starlark.
 
 // --- 动态插件命名空间（如 env.http.get、env.kv.set） ---
 
+// starNamespace 表示 env 下单个插件命名空间代理（如 env.http、env.kv）。
 type starNamespace struct {
 	name   string
 	bridge commonscript.HostBridge
@@ -79,12 +93,22 @@ type starNamespace struct {
 
 var _ starlark.HasAttrs = (*starNamespace)(nil)
 
-func (n *starNamespace) String() string        { return fmt.Sprintf("<binding:%s>", n.name) }
-func (n *starNamespace) Type() string          { return "binding." + n.name }
-func (n *starNamespace) Freeze()               {}
-func (n *starNamespace) Truth() starlark.Bool  { return starlark.True }
+// String 返回命名空间代理的可读标识。
+func (n *starNamespace) String() string { return fmt.Sprintf("<binding:%s>", n.name) }
+
+// Type 返回 Starlark 类型名 "binding.<name>"。
+func (n *starNamespace) Type() string { return "binding." + n.name }
+
+// Freeze 实现 starlark.Value 接口。
+func (n *starNamespace) Freeze() {}
+
+// Truth 始终返回 starlark.True。
+func (n *starNamespace) Truth() starlark.Bool { return starlark.True }
+
+// Hash 拒绝将命名空间代理用作哈希键。
 func (n *starNamespace) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable type: %s", n.Type()) }
 
+// AttrNames 返回该命名空间下当前模式下可用的操作名列表。
 func (n *starNamespace) AttrNames() []string {
 	prefix := n.name + "."
 	var out []string
@@ -97,6 +121,7 @@ func (n *starNamespace) AttrNames() []string {
 	return out
 }
 
+// Attr 返回指定操作名对应的关键字参数调用函数。
 func (n *starNamespace) Attr(op string) (starlark.Value, error) {
 	fullType := n.name + "." + op
 	for _, t := range n.bridge.ListBindingTypes(n.bridge.PipelineKind(), n.bridge.ExecutionMode()) {

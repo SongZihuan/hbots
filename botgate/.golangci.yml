@@ -3,6 +3,7 @@ version: "2"
 linters:
   enable:
     - depguard
+    - godoclint
   settings:
     depguard:
       rules:
@@ -41,5 +42,19 @@ linters:
               desc: "botgate 禁止导入配置加载或 CLI 解析库"
             - pkg: "github.com/ilyakaznacheev/cleanenv"
               desc: "botgate 禁止导入配置加载或 CLI 解析库"
+    godoclint:
+      default: none
+      enable:
+        - require-pkg-doc
+        - require-doc
+        - start-with-name
+      options:
+        require-doc:
+          ignore-exported: false
+          ignore-unexported: false
   exclusions:
     generated: disable
+    rules:
+      - path: _test\.go
+        linters:
+          - godoclint

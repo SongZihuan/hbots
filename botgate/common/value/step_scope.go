@@ -7,6 +7,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
+// secretHandle 标识一个命名空间与键组成的密钥句柄。
 type secretHandle struct{ ns, key string }
 
 // ScopedStepResolver 对单个步骤执行最小权限的命名空间与密钥句柄访问控制。
@@ -50,6 +51,7 @@ func (r *ScopedStepResolver) Get(ctx context.Context, namespace, key string) (st
 	return "", fmt.Errorf("namespace %q is not bound to this step", namespace)
 }
 
+// boundNamespaces 提取步骤通过 StepNamespaceBinder 声明的可访问命名空间集合（排除保留命名空间）。
 func boundNamespaces(exec contract.StepExecutor) map[string]struct{} {
 	out := map[string]struct{}{}
 	if binder, ok := exec.(contract.StepNamespaceBinder); ok {
@@ -62,12 +64,14 @@ func boundNamespaces(exec contract.StepExecutor) map[string]struct{} {
 	return out
 }
 
+// collectSecretHandlesMap 遍历步骤配置并收集所有显式引用的密钥句柄集合。
 func collectSecretHandlesMap(v any) map[secretHandle]struct{} {
 	out := map[secretHandle]struct{}{}
 	collectSecretHandles(v, out)
 	return out
 }
 
+// collectSecretHandles 递归遍历值树并将发现的密钥句柄写入 out。
 func collectSecretHandles(v any, out map[secretHandle]struct{}) {
 	switch val := v.(type) {
 	case contract.SecretRef:
@@ -106,6 +110,7 @@ func collectSecretHandles(v any, out map[secretHandle]struct{}) {
 	}
 }
 
+// markerRef 从密钥标记映射中解析出 SecretRef 及其是否有效。
 func markerRef(raw any) (contract.SecretRef, bool) {
 	m, ok := raw.(map[string]any)
 	if !ok {

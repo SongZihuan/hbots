@@ -16,14 +16,18 @@ import (
 )
 
 const (
+	// stateInit 表示实例已完成初始化，尚未调用 Run。
 	stateInit = iota
+	// stateRunning 表示实例正在运行 Run。
 	stateRunning
+	// stateClosed 表示实例已关闭，不可再运行。
 	stateClosed
 )
 
 // Option 用于在不暴露内部实现类型的情况下自定义内核装配。
 type Option func(*options)
 
+// options 保存构造 Instance 时传入的可选配置项。
 type options struct {
 	plugins []contract.Plugin
 }

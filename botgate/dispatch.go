@@ -62,8 +62,10 @@ var (
 	ErrGuardDenied = commonpipeline.ErrGuardDenied
 )
 
+// idGenerator 用于生成新的运行记录 ID。
 type idGenerator func() string
 
+// workflowStarter 定义调度器启动持久化异步工作流所需的最小接口。
 type workflowStarter interface {
 	StartRun(ctx context.Context, req workflow.StartRunRequest) error
 }
@@ -83,6 +85,7 @@ type dispatcher struct {
 	callLimits CallLimits
 }
 
+// dispatcherDeps 汇总构造 dispatcher 所需的全部依赖。
 type dispatcherDeps struct {
 	Store      commonstore.RunStore
 	Pipelines  commonpipeline.Repository
@@ -97,6 +100,7 @@ type dispatcherDeps struct {
 
 var _ commonpipeline.Gate = (*dispatcher)(nil)
 
+// newDispatcher 根据依赖创建命令与查询调度器。
 func newDispatcher(deps dispatcherDeps) *dispatcher {
 	execMap := make(map[string]contract.StepExecutor, len(deps.Executors))
 	for _, ex := range deps.Executors {
@@ -121,6 +125,7 @@ func newDispatcher(deps dispatcherDeps) *dispatcher {
 	}
 }
 
+// prepareCallContext 为本次调用挂载或收紧调用预算。
 func (d *dispatcher) prepareCallContext(ctx context.Context, pipe *Pipeline) context.Context {
 	budget := callctx.FromContext(ctx)
 	if budget == nil {
@@ -130,12 +135,14 @@ func (d *dispatcher) prepareCallContext(ctx context.Context, pipe *Pipeline) con
 	return callctx.WithBudget(ctx, budget)
 }
 
+// registerStep 向调度器注册一个步骤执行器。
 func (d *dispatcher) registerStep(exec contract.StepExecutor) {
 	d.mu.Lock()
 	d.executors[exec.Type()] = exec
 	d.mu.Unlock()
 }
 
+// Command 校验并调度执行命令型流水线（同步快路径或持久化异步执行）。
 func (d *dispatcher) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
 	pipe, err := d.resolvePipeline(ctx, req.PipelineName, commonpipeline.KindCommand)
 	if err != nil {
@@ -203,6 +210,7 @@ func (d *dispatcher) Command(ctx context.Context, req ExecuteRequest) (*ExecuteR
 	}, nil
 }
 
+// Query 校验并同步执行只读查询型流水线。
 func (d *dispatcher) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
 	pipe, err := d.resolvePipeline(ctx, req.PipelineName, commonpipeline.KindQuery)
 	if err != nil {
@@ -227,6 +235,7 @@ func (d *dispatcher) Query(ctx context.Context, req ExecuteRequest) (*ExecuteRes
 	}, nil
 }
 
+// resolvePipeline 按名称加载流水线并校验其声明及与期望类型是否匹配。
 func (d *dispatcher) resolvePipeline(ctx context.Context, name string, expectedKind commonpipeline.PipelineKind) (*Pipeline, error) {
 	pipe, err := d.pipelines.Get(ctx, name)
 	if err != nil {
@@ -242,6 +251,7 @@ func (d *dispatcher) resolvePipeline(ctx context.Context, name string, expectedK
 	return pipe, nil
 }
 
+// executeSyncCommand 内联执行同步命令型流水线并回写运行状态。
 func (d *dispatcher) executeSyncCommand(ctx context.Context, pipe *Pipeline, run *commonpipeline.Run, secrets map[string]string) (*ExecuteResult, error) {
 	if err := d.store.UpdateRunStatus(ctx, run.ID, RunRunning, ""); err != nil {
 		return nil, err
@@ -272,6 +282,7 @@ func (d *dispatcher) executeSyncCommand(ctx context.Context, pipe *Pipeline, run
 	}, nil
 }
 
+// runInline 在当前 goroutine 内联执行 Starlark 脚本或内置步骤型流水线。
 func (d *dispatcher) runInline(ctx context.Context, pipe *Pipeline, state *contract.StepState, secrets map[string]string) (map[string]any, error) {
 	if pipe.Script != "" {
 		if d.scripts == nil {
@@ -311,11 +322,13 @@ func (d *dispatcher) runInline(ctx context.Context, pipe *Pipeline, state *contr
 	return lastOut, nil
 }
 
+// inlineSecretResolver 为内联步骤流水线提供 runner 作用域密钥覆盖与回退查询。
 type inlineSecretResolver struct {
 	local    map[string]string
 	fallback contract.ValueResolver
 }
 
+// Get 对 runner 命名空间从本地映射取值，其余命名空间委托给 fallback。
 func (r *inlineSecretResolver) Get(ctx context.Context, namespace, key string) (string, error) {
 	if namespace == value.RunNamespace {
 		if v, ok := r.local[key]; ok {
@@ -329,6 +342,7 @@ func (r *inlineSecretResolver) Get(ctx context.Context, namespace, key string) (
 	return r.fallback.Get(ctx, namespace, key)
 }
 
+// runMeta 将持久化运行记录转换为契约层的只读运行元数据。
 func runMeta(r *commonpipeline.Run) *contract.RunMeta {
 	if r == nil {
 		return nil
@@ -341,6 +355,7 @@ func runMeta(r *commonpipeline.Run) *contract.RunMeta {
 	}
 }
 
+// copySecrets 返回密钥映射的浅拷贝；输入为空时返回 nil。
 func copySecrets(m map[string]string) map[string]string {
 	if len(m) == 0 {
 		return nil

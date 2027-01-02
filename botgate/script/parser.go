@@ -134,6 +134,7 @@ func ParseStarlark(fileName string, source string) (*commonpipeline.Pipeline, er
 	return parsed, nil
 }
 
+// extractStagesFromAST 从 Starlark 语法树中按顺序提取并校验顶层 guard*/run*/helper_* 函数声明。
 func extractStagesFromAST(fileName, source string) ([]commonpipeline.PipelineStage, error) {
 	file, err := (&syntax.FileOptions{}).Parse(fileName, source, 0)
 	if err != nil {
@@ -181,6 +182,7 @@ func extractStagesFromAST(fileName, source string) ([]commonpipeline.PipelineSta
 	return stages, nil
 }
 
+// resolveStages 返回流水线的阶段列表；若尚未缓存则尝试从源码解析，失败时退回默认单 run 阶段。
 func resolveStages(p *commonpipeline.Pipeline) []commonpipeline.PipelineStage {
 	if len(p.Stages) > 0 {
 		return p.Stages
