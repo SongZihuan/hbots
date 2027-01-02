@@ -471,3 +471,59 @@ def run(ctx, inputs, env):
 		t.Fatalf("existing snapshot broken after failed reload: %v", err)
 	}
 }
+
+func TestReadyLifecycleAndBuiltinSteps(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+	if err := os.WriteFile(filepath.Join(cfg.PipelinesDir, "builtins.star"), []byte(`pipeline(name = "builtins", kind = "query", mode = "sync")
+def guard(ctx, inputs, env):
+    return True
+def run(ctx, inputs, env):
+    logged = env.call("log", message = "hello")
+    listed = env.sys.list_pipelines()
+    return {"logged": logged["message"], "count": len(listed["pipelines"])}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+
+	// Run 之前 Ready 通道必须保持未关闭状态
+	select {
+	case <-inst.Ready():
+		t.Fatal("Ready must not be closed before Run")
+	default:
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- inst.Run(ctx) }()
+
+	select {
+	case <-inst.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("Ready did not close after Run started")
+	}
+
+	res, err := inst.Query(context.Background(), botgate.ExecuteRequest{PipelineName: "builtins"})
+	if err != nil {
+		t.Fatalf("Query builtins: %v", err)
+	}
+	if res.Output["logged"] != "hello" || res.Output["count"] != int64(4) {
+		t.Fatalf("unexpected builtin step output: %#v", res.Output)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not exit after cancel")
+	}
+}

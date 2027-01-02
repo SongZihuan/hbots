@@ -239,12 +239,16 @@ type mockAsyncBridge struct {
 	reg *script.Registry
 }
 
-func (m *mockAsyncBridge) RunID() string                     { return "run-1" }
-func (m *mockAsyncBridge) PipelineName() string              { return "c-async" }
-func (m *mockAsyncBridge) StageName() string                 { return "" }
-func (m *mockAsyncBridge) PipelineKind() commonpipeline.PipelineKind   { return commonpipeline.KindCommand }
-func (m *mockAsyncBridge) ExecutionMode() commonpipeline.ExecutionMode { return commonpipeline.ModeAsync }
-func (m *mockAsyncBridge) Log(string) error                  { return nil }
+func (m *mockAsyncBridge) RunID() string        { return "run-1" }
+func (m *mockAsyncBridge) PipelineName() string { return "c-async" }
+func (m *mockAsyncBridge) StageName() string    { return "" }
+func (m *mockAsyncBridge) PipelineKind() commonpipeline.PipelineKind {
+	return commonpipeline.KindCommand
+}
+func (m *mockAsyncBridge) ExecutionMode() commonpipeline.ExecutionMode {
+	return commonpipeline.ModeAsync
+}
+func (m *mockAsyncBridge) Log(string) error { return nil }
 func (m *mockAsyncBridge) GetVar(string, string) (string, error) {
 	return "", nil
 }
