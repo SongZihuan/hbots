@@ -32,7 +32,11 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           COMMENT_MARKER: "<!-- hbots-ci-stats -->"
         run: |
-          if [ -n "${PR_BASE_SHA}" ] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+          # pull_request 事件下检出的是合并提交（目标分支与 PR 合并的结果），
+          # 第一父提交才是合并时的目标分支；非合并提交时保留原有回退逻辑。
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            base="HEAD^1"
+          elif [ -n "${PR_BASE_SHA}" ] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
             base="$(git merge-base "${PR_BASE_SHA}" HEAD 2>/dev/null || printf '%s' "${PR_BASE_SHA}")"
           elif [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}^{commit}" >/dev/null 2>&1; then
             base="$(git merge-base "origin/${BASE_REF}" HEAD 2>/dev/null || printf 'origin/%s' "${BASE_REF}")"
