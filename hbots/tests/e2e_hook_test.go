@@ -2,6 +2,7 @@ package tests_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,7 +13,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 func TestHookDedicatedListenerDoesNotExposeOpsOrCommand(t *testing.T) {
@@ -48,7 +49,7 @@ def run(ctx, inputs, env):
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,17 +62,17 @@ def run(ctx, inputs, env):
 	if err := hosted.Secrets().Set("demo_hook_secret", "demo-secret"); err != nil {
 		t.Fatal(err)
 	}
-	_ = hosted.Stop(context.Background())
+	_ = hosted.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.ServeAppWithOptions(ctx, cfg, gateway.ServeOptions{}) }()
+	go func() { done <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.Serve(ctx) }() }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("gateway stopped: %v", err)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app Serve: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("gateway did not stop")
@@ -158,7 +159,7 @@ def run(ctx, inputs, env):
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,17 +172,17 @@ def run(ctx, inputs, env):
 	if err := hosted.Secrets().Set("demo_hook_secret", "demo-secret"); err != nil {
 		t.Fatal(err)
 	}
-	_ = hosted.Stop(context.Background())
+	_ = hosted.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.ServeApp(ctx, cfg) }()
+	go func() { done <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.Serve(ctx) }() }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("gateway stopped: %v", err)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app Serve: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("gateway did not stop")

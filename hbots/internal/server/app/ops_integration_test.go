@@ -1,8 +1,9 @@
-package gateway_test
+package app_test
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
@@ -19,7 +20,9 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
+	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 	"github.com/SongZihuan/hbots/secret"
 )
 
@@ -55,8 +58,8 @@ type startedGateway struct {
 	adminToken string
 	botID      string
 	botToken   string
-	cfg        app.Config
-	pair       *gateway.PairManager
+	cfg        config.Config
+	pair       *opsapi.PairManager
 }
 
 func startGatewayWithOptions(t *testing.T, splitOps bool) startedGateway {
@@ -125,7 +128,7 @@ def run(ctx, inputs, env):
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,16 +158,16 @@ def run(ctx, inputs, env):
 	}
 
 	cfg.Server.HTTP.ShutdownTimeout = 2 * time.Second
-	pm := gateway.NewPairManager()
+	pm := opsapi.NewPairManager()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- gateway.ServeApp(ctx, cfg, pm) }()
+	go func() { done <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.ServeWithOptions(ctx, app.ServeOptions{Pair: pm}) }() }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Errorf("gateway ServeApp: %v", err)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app Serve: %v", err)
 			}
 		case <-time.After(5 * time.Second):
 			t.Error("gateway did not stop")
@@ -269,7 +272,7 @@ func TestOpsAuthEnforcementAndStatus(t *testing.T) {
 	if rawResp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", rawResp.Header.Get("Cache-Control"))
 	}
-	var st gateway.OpsStatusResponse
+	var st commonopsapi.StatusResponse
 	if err := json.NewDecoder(rawResp.Body).Decode(&st); err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +441,7 @@ func TestOpsSecretsSealedWriteOnlyNoPlaintextReadback(t *testing.T) {
 		t.Fatal(err)
 	}
 	statusResp := doOpsReq(t, http.MethodGet, gw.opsBase+"/v1/ops/status", gw.adminToken, "")
-	var st gateway.OpsStatusResponse
+	var st commonopsapi.StatusResponse
 	if err := json.Unmarshal([]byte(statusResp.body), &st); err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +641,7 @@ func TestOpsPortIsolationWithOpsAddr(t *testing.T) {
 	if stResp.status != http.StatusOK {
 		t.Fatalf("ops port admin status = %d %s", stResp.status, stResp.body)
 	}
-	var st gateway.OpsStatusResponse
+	var st commonopsapi.StatusResponse
 	if err := json.Unmarshal([]byte(stResp.body), &st); err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +650,7 @@ func TestOpsPortIsolationWithOpsAddr(t *testing.T) {
 	}
 
 	// Pairing redemption works on ops port without admin token.
-	pairIssued, err := gw.pair.Issue(gateway.PairIssueRequest{Recover: gw.adminID})
+	pairIssued, err := gw.pair.Issue(commonopsapi.PairIssueRequest{Recover: gw.adminID})
 	if err != nil {
 		t.Fatalf("pair.Issue recover: %v", err)
 	}

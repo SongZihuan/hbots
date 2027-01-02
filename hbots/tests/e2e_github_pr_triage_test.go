@@ -3,6 +3,7 @@ package tests_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
@@ -28,8 +29,9 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
 	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
+	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 )
 
 func templateRoot(t *testing.T) string {
@@ -93,11 +95,11 @@ func TestTemplateGitHubPRTriageStaticValidate(t *testing.T) {
 	}
 
 	// host.Init generates required 32-byte key files without overwriting config.yaml.
-	if err := host.Init(home); err != nil {
+	if err := app.Init(home); err != nil {
 		t.Fatalf("host.Init: %v", err)
 	}
-	if err := host.Validate(home, ""); err != nil {
-		t.Fatalf("host.Validate(templates/github-pr-triage): %v", err)
+	if err := app.Validate(home, ""); err != nil {
+		t.Fatalf("app.Validate(templates/github-pr-triage): %v", err)
 	}
 }
 
@@ -147,22 +149,22 @@ server:
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatalf("app.Load: %v", err)
 	}
 	cfg.HTTP.Transport = gh.server.Client().Transport
 
-	pm := gateway.NewPairManager()
+	pm := opsapi.NewPairManager()
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	srvDone := make(chan error, 1)
-	go func() { srvDone <- gateway.ServeApp(srvCtx, cfg, pm) }()
+	go func() { srvDone <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.ServeWithOptions(srvCtx, app.ServeOptions{Pair: pm}) }() }()
 	t.Cleanup(func() {
 		srvCancel()
 		select {
 		case err := <-srvDone:
-			if err != nil {
-				t.Errorf("ServeApp: %v", err)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("app Serve: %v", err)
 			}
 		case <-time.After(8 * time.Second):
 			t.Error("ServeApp did not exit on shutdown")
@@ -2588,7 +2590,7 @@ func runTeaCmds(t *testing.T, model tui.WorkbenchModel, cmd tea.Cmd) tui.Workben
 	return model
 }
 
-func issuePairingCode(t *testing.T, pm *gateway.PairManager) string {
+func issuePairingCode(t *testing.T, pm *opsapi.PairManager) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/pair", strings.NewReader(`{}`))
@@ -2596,7 +2598,7 @@ func issuePairingCode(t *testing.T, pm *gateway.PairManager) string {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("HandleControlIssue = %d %s", rec.Code, rec.Body.String())
 	}
-	var out gateway.PairIssueResponse
+	var out commonopsapi.PairIssueResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode pair response: %v", err)
 	}

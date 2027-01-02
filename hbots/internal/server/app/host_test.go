@@ -1,4 +1,4 @@
-package host
+package app_test
 
 import (
 	"bytes"
@@ -15,27 +15,28 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
 func TestDefaultHomeAndOverride(t *testing.T) {
-	got, err := ResolveHome("")
+	got, err := app.ResolveHome("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := DefaultHome()
+	want, err := app.DefaultHome()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != want {
-		t.Fatalf("ResolveHome(\"\") = %q, want %q", got, want)
+		t.Fatalf("app.ResolveHome(\"\") = %q, want %q", got, want)
 	}
 	if !strings.HasSuffix(filepath.ToSlash(got), "/.hbots/server") {
 		t.Fatalf("default home = %q, want suffix /.hbots/server", got)
 	}
 
 	override := filepath.Join(t.TempDir(), "custom-home")
-	got, err = ResolveHome(override)
+	got, err = app.ResolveHome(override)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,42 +45,42 @@ func TestDefaultHomeAndOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got != abs {
-		t.Fatalf("ResolveHome(override) = %q, want %q", got, abs)
+		t.Fatalf("app.ResolveHome(override) = %q, want %q", got, abs)
 	}
 }
 
 func TestInitValidateAndConfig(t *testing.T) {
 	home := t.TempDir()
-	if err := Init(home); err != nil {
+	if err := app.Init(home); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home, "config.yaml")); err != nil {
 		t.Fatalf("config.yaml: %v", err)
 	}
-	if err := Validate(home, ""); err != nil {
+	if err := app.Validate(home, ""); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	sum, err := ConfigSummary(home, "")
+	sum, err := app.ConfigSummary(home, "")
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
 	if sum.Workspace == "" || sum.Addr == "" || sum.PipelinesDir == "" {
 		t.Fatalf("incomplete config summary: %+v", sum)
 	}
-	if err := Init(home); err != nil {
+	if err := app.Init(home); err != nil {
 		t.Fatalf("second init should be idempotent: %v", err)
 	}
 }
 
 func TestInitWithTemplateFailClosedAndForce(t *testing.T) {
 	// --force without --template fails.
-	if _, err := InitWithOptions(t.TempDir(), InitOptions{Force: true}); err == nil {
+	if _, err := app.InitWithOptions(t.TempDir(), app.InitOptions{Force: true}); err == nil {
 		t.Fatal("expected error for --force without --template")
 	}
 
 	// Unknown template fails without creating home directory.
 	unknownHome := filepath.Join(t.TempDir(), "unknown-home")
-	if _, err := InitWithOptions(unknownHome, InitOptions{Template: "no-such-tpl"}); err == nil || !strings.Contains(err.Error(), "github-pr-triage") {
+	if _, err := app.InitWithOptions(unknownHome, app.InitOptions{Template: "no-such-tpl"}); err == nil || !strings.Contains(err.Error(), "github-pr-triage") {
 		t.Fatalf("unknown template err = %v", err)
 	}
 	if _, err := os.Stat(unknownHome); !os.IsNotExist(err) {
@@ -97,7 +98,7 @@ func TestInitWithTemplateFailClosedAndForce(t *testing.T) {
 	if err := os.WriteFile(conflictFile, sentinel, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InitWithOptions(conflictHome, InitOptions{Template: "github-pr-triage"}); err == nil || !strings.Contains(err.Error(), "auth.me.star") {
+	if _, err := app.InitWithOptions(conflictHome, app.InitOptions{Template: "github-pr-triage"}); err == nil || !strings.Contains(err.Error(), "auth.me.star") {
 		t.Fatalf("expected conflict error, got: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(conflictHome, "config.yaml")); !os.IsNotExist(err) {
@@ -112,14 +113,14 @@ func TestInitWithTemplateFailClosedAndForce(t *testing.T) {
 
 	// Fresh init with template succeeds and passes Validate.
 	freshHome := filepath.Join(t.TempDir(), "fresh")
-	res, err := InitWithOptions(freshHome, InitOptions{Template: "github-pr-triage"})
+	res, err := app.InitWithOptions(freshHome, app.InitOptions{Template: "github-pr-triage"})
 	if err != nil {
 		t.Fatalf("InitWithOptions fresh: %v", err)
 	}
 	if res.Template != "github-pr-triage" || len(res.Files) == 0 {
 		t.Fatalf("unexpected InitResult: %+v", res)
 	}
-	if err := Validate(freshHome, ""); err != nil {
+	if err := app.Validate(freshHome, ""); err != nil {
 		t.Fatalf("Validate after template init: %v", err)
 	}
 
@@ -128,10 +129,10 @@ func TestInitWithTemplateFailClosedAndForce(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(freshHome, "config.yaml"), customCfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InitWithOptions(freshHome, InitOptions{Template: "github-pr-triage"}); err == nil {
+	if _, err := app.InitWithOptions(freshHome, app.InitOptions{Template: "github-pr-triage"}); err == nil {
 		t.Fatal("expected second init with template to reject conflicts")
 	}
-	if _, err := InitWithOptions(freshHome, InitOptions{Template: "github-pr-triage", Force: true}); err != nil {
+	if _, err := app.InitWithOptions(freshHome, app.InitOptions{Template: "github-pr-triage", Force: true}); err != nil {
 		t.Fatalf("InitWithOptions --force: %v", err)
 	}
 	gotCfg, err := os.ReadFile(filepath.Join(freshHome, "config.yaml"))
@@ -145,21 +146,21 @@ func TestControlSocketStatusStopAndStaleCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- Run(ctx, home, "") }()
+	go func() { errCh <- app.Run(ctx, home, "") }()
 
 	st := waitRunning(t, home)
 	if st.State != "running" || st.PID == 0 || st.Home != home || st.StartedAt.IsZero() {
 		t.Fatalf("status = %+v", st)
 	}
-	if _, err := os.Stat(SocketPath(home)); err != nil {
+	if _, err := os.Stat(app.SocketPath(home)); err != nil {
 		t.Fatalf("control.sock: %v", err)
 	}
 
-	if err := Run(context.Background(), home, ""); !errors.Is(err, localipc.ErrAlreadyRunning) {
+	if err := app.Run(context.Background(), home, ""); !errors.Is(err, localipc.ErrAlreadyRunning) {
 		t.Fatalf("second run err = %v, want ErrAlreadyRunning", err)
 	}
 
-	if err := Halt(context.Background(), home); err != nil {
+	if err := app.Halt(context.Background(), home); err != nil {
 		t.Fatalf("halt: %v", err)
 	}
 	select {
@@ -170,17 +171,17 @@ func TestControlSocketStatusStopAndStaleCleanup(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("server did not stop after /stop")
 	}
-	if _, err := os.Stat(SocketPath(home)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(app.SocketPath(home)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket still present: %v", err)
 	}
 
-	if err := os.WriteFile(SocketPath(home), []byte("stale"), 0o600); err != nil {
+	if err := os.WriteFile(app.SocketPath(home), []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	errCh2 := make(chan error, 1)
-	go func() { errCh2 <- Run(ctx2, home, "") }()
+	go func() { errCh2 <- app.Run(ctx2, home, "") }()
 	waitRunning(t, home)
 	cancel2()
 	select {
@@ -195,7 +196,7 @@ func TestControlSocketStatusStopAndStaleCleanup(t *testing.T) {
 
 func TestProbeStoppedWhenSocketMissing(t *testing.T) {
 	home := t.TempDir()
-	st, err := Probe(context.Background(), home)
+	st, err := app.Probe(context.Background(), home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +208,7 @@ func TestProbeStoppedWhenSocketMissing(t *testing.T) {
 func startHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	if err := Init(home); err != nil {
+	if err := app.Init(home); err != nil {
 		t.Fatal(err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -223,12 +224,12 @@ func startHome(t *testing.T) string {
 	return home
 }
 
-func waitRunning(t *testing.T, home string) Status {
+func waitRunning(t *testing.T, home string) app.Status {
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
 	var last error
 	for time.Now().Before(deadline) {
-		st, err := Probe(context.Background(), home)
+		st, err := app.Probe(context.Background(), home)
 		if err == nil && st.State == "running" {
 			return st
 		}
@@ -236,11 +237,11 @@ func waitRunning(t *testing.T, home string) Status {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("server not running: %v", last)
-	return Status{}
+	return app.Status{}
 }
 
 func TestStatusJSONShape(t *testing.T) {
-	raw, err := json.Marshal(Status{OK: true, State: "running", PID: 7, Home: "/tmp/h"})
+	raw, err := json.Marshal(app.Status{OK: true, State: "running", PID: 7, Home: "/tmp/h"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,18 +257,18 @@ func TestPairOverControlSocketAndOpsHTTP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- Run(ctx, home, "") }()
+	go func() { errCh <- app.Run(ctx, home, "") }()
 
 	st := waitRunning(t, home)
 	baseURL := "http://" + st.Addr
 
 	// --revoke-old without --recover fails immediately.
-	if _, err := Pair(context.Background(), home, PairRequest{RevokeOld: true}); err == nil {
+	if _, err := app.Pair(context.Background(), home, app.PairRequest{RevokeOld: true}); err == nil {
 		t.Fatal("expected error for --revoke-old without --recover")
 	}
 
 	// Bootstrap pairing via control.sock.
-	issued, err := Pair(context.Background(), home, PairRequest{})
+	issued, err := app.Pair(context.Background(), home, app.PairRequest{})
 	if err != nil {
 		t.Fatalf("Pair bootstrap: %v", err)
 	}
@@ -291,12 +292,12 @@ func TestPairOverControlSocketAndOpsHTTP(t *testing.T) {
 	}
 
 	// Default Pair is now rejected.
-	if _, err := Pair(context.Background(), home, PairRequest{}); err == nil || !strings.Contains(err.Error(), "管理员侧的用户创建流程") {
+	if _, err := app.Pair(context.Background(), home, app.PairRequest{}); err == nil || !strings.Contains(err.Error(), "管理员侧的用户创建流程") {
 		t.Fatalf("default pair after admin exists err = %v", err)
 	}
 
 	// Recover with --revoke-old via control.sock and redeem.
-	rec, err := Pair(context.Background(), home, PairRequest{Recover: "admin", RevokeOld: true})
+	rec, err := app.Pair(context.Background(), home, app.PairRequest{Recover: "admin", RevokeOld: true})
 	if err != nil {
 		t.Fatalf("Pair recover: %v", err)
 	}
@@ -308,11 +309,11 @@ func TestPairOverControlSocketAndOpsHTTP(t *testing.T) {
 	assertNoDiskLeak(t, home, rec.Code)
 
 	// Issue another recovery code, stop/restart server, verify in-memory code did not survive restart.
-	recBeforeRestart, err := Pair(context.Background(), home, PairRequest{Recover: "admin"})
+	recBeforeRestart, err := app.Pair(context.Background(), home, app.PairRequest{Recover: "admin"})
 	if err != nil {
 		t.Fatalf("Pair before restart: %v", err)
 	}
-	if err := Halt(context.Background(), home); err != nil {
+	if err := app.Halt(context.Background(), home); err != nil {
 		t.Fatalf("halt: %v", err)
 	}
 	if err := <-errCh; err != nil {
@@ -322,7 +323,7 @@ func TestPairOverControlSocketAndOpsHTTP(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	errCh2 := make(chan error, 1)
-	go func() { errCh2 <- Run(ctx2, home, "") }()
+	go func() { errCh2 <- app.Run(ctx2, home, "") }()
 	st2 := waitRunning(t, home)
 	if _, status := postPair(t, "http://"+st2.Addr, map[string]any{"code": recBeforeRestart.Code}); status != http.StatusUnauthorized {
 		t.Fatalf("code from previous run should not survive restart: status=%d", status)
@@ -333,7 +334,7 @@ func TestPairOverControlSocketAndOpsHTTP(t *testing.T) {
 	}
 }
 
-func postPair(t *testing.T, baseURL string, payload map[string]any) (gateway.PairRedeemResponse, int) {
+func postPair(t *testing.T, baseURL string, payload map[string]any) (commonopsapi.PairRedeemResponse, int) {
 	t.Helper()
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -348,7 +349,7 @@ func postPair(t *testing.T, baseURL string, payload map[string]any) (gateway.Pai
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out gateway.PairRedeemResponse
+	var out commonopsapi.PairRedeemResponse
 	_ = json.Unmarshal(body, &out)
 	return out, resp.StatusCode
 }
@@ -377,7 +378,7 @@ func TestControlNoOAuthGrant(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
-	go func() { errCh <- Run(ctx, home, "") }()
+	go func() { errCh <- app.Run(ctx, home, "") }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-errCh; err != nil {
@@ -387,8 +388,35 @@ func TestControlNoOAuthGrant(t *testing.T) {
 
 	waitRunning(t, home)
 	var res map[string]any
-	err := client(home).DoJSON(context.Background(), http.MethodPost, "/oauth/grant", map[string]string{"user": "alice"}, &res)
+	err := localipc.NewClient(app.SocketPath(home), 0).DoJSON(context.Background(), http.MethodPost, "/oauth/grant", map[string]string{"user": "alice"}, &res)
 	if err == nil {
 		t.Fatalf("expected /oauth/grant on control.sock to fail, got %+v", res)
+	}
+}
+
+func TestRunReturnsErrorWhenPortInUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	home := t.TempDir()
+	if err := app.Init(home); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    addr: \"" + ln.Addr().String() + "\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = app.Run(ctx, home, "")
+	if err == nil {
+		t.Fatal("expected app.Run to return error when listen port is already in use")
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected bind error, got context error: %v", err)
 	}
 }

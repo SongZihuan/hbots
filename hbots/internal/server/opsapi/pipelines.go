@@ -1,7 +1,6 @@
-package gateway
+package opsapi
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,37 +13,15 @@ import (
 	"go.starlark.net/syntax"
 
 	"github.com/SongZihuan/hbots/botgate"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
-type opsPipelineStore interface {
-	ListPipelines(ctx context.Context) ([]*botgate.Pipeline, error)
-	GetPipeline(ctx context.Context, name string) (*botgate.Pipeline, error)
-	ReloadPipelines() error
-}
-
 var (
-	reloadPipelines     = func(s opsPipelineStore) error { return s.ReloadPipelines() }
+	reloadPipelines     = func(s PipelineStore) error { return s.ReloadPipelines() }
 	writePipelineFile   = writeFileAtomic
 	removePipelineFile  = os.Remove
 	validPipelineNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
-
-type pipelineErrorResponse struct {
-	Valid  *bool  `json:"valid,omitempty"`
-	Error  string `json:"error"`
-	Reason string `json:"reason,omitempty"`
-	File   string `json:"file,omitempty"`
-	Line   int    `json:"line,omitempty"`
-	Column int    `json:"column,omitempty"`
-}
-
-type pipelineReloadErrorResponse struct {
-	Error          string `json:"error"`
-	RolledBack     bool   `json:"rolled_back"`
-	RollbackStatus string `json:"rollback_status"`
-	ReloadError    string `json:"reload_error"`
-	RollbackError  string `json:"rollback_error,omitempty"`
-}
 
 type pipelineReloadError struct {
 	ReloadErr         error
@@ -83,8 +60,24 @@ func (e *pipelineReloadError) Unwrap() []error {
 	return errs
 }
 
-func newPipeErr(file, msg string) *pipelineErrorResponse {
-	return &pipelineErrorResponse{Error: msg, Reason: msg, File: file}
+func newPipeErr(file, msg string) *commonopsapi.PipelineErrorResponse {
+	return &commonopsapi.PipelineErrorResponse{Error: msg, Reason: msg, File: file}
+}
+
+func toDTOPipeline(p *botgate.Pipeline, includeContent bool) commonopsapi.Pipeline {
+	if p == nil {
+		return commonopsapi.Pipeline{}
+	}
+	dto := commonopsapi.Pipeline{
+		Name:     p.Name,
+		Kind:     string(p.Kind),
+		Mode:     string(p.Mode),
+		FileName: p.FileName,
+	}
+	if includeContent {
+		dto.Content = p.Script
+	}
+	return dto
 }
 
 func (h *opsHandler) withPipelines(next http.HandlerFunc) http.HandlerFunc {
@@ -97,31 +90,43 @@ func (h *opsHandler) withPipelines(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (h *opsHandler) handleListPipelines(w http.ResponseWriter, r *http.Request) {
+	pipes, err := h.pipelines.ListPipelines(r.Context())
+	if errors.Is(err, botgate.ErrInvalidState) {
+		writeOpsErr(w, http.StatusServiceUnavailable, ServiceNotReadyMessage)
+		return
+	}
+	if err != nil {
+		writeOpsErr(w, http.StatusInternalServerError, "failed to list pipelines")
+		return
+	}
+	out := make([]commonopsapi.Pipeline, len(pipes))
+	for i, p := range pipes {
+		out[i] = toDTOPipeline(p, false)
+	}
+	writeJSON(w, http.StatusOK, commonopsapi.PipelineListResponse{Pipelines: out})
+}
+
 func (h *opsHandler) handleGetPipeline(w http.ResponseWriter, r *http.Request) {
 	if name := r.PathValue("name"); validatePipelineName(name) != nil {
 		writeOpsErr(w, http.StatusBadRequest, fmt.Sprintf("invalid pipeline name %q", name))
-	} else if p, err := h.pipelines.GetPipeline(r.Context(), name); errors.Is(err, botgate.ErrNotFound) {
+	} else if p, err := h.pipelines.GetPipeline(r.Context(), name); errors.Is(err, botgate.ErrInvalidState) {
+		writeOpsErr(w, http.StatusServiceUnavailable, ServiceNotReadyMessage)
+	} else if errors.Is(err, botgate.ErrNotFound) {
 		writeOpsErr(w, http.StatusNotFound, "pipeline not found")
 	} else if err != nil {
 		writeOpsErr(w, http.StatusInternalServerError, "failed to get pipeline")
 	} else {
-		writeJSON(w, http.StatusOK, struct {
-			*botgate.Pipeline
-			Content string `json:"content"`
-		}{Pipeline: p, Content: p.Script})
+		writeJSON(w, http.StatusOK, toDTOPipeline(p, true))
 	}
 }
 
 func (h *opsHandler) handleCheckPipeline(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name     string `json:"name"`
-		FileName string `json:"file_name"`
-		Content  string `json:"content"`
-	}
+	var req commonopsapi.CheckPipelineRequest
 	if !decodeOpsJSON(w, r, &req) {
 		return
 	}
-	fileName, errResp := "pipeline.star", (*pipelineErrorResponse)(nil)
+	fileName, errResp := "pipeline.star", (*commonopsapi.PipelineErrorResponse)(nil)
 	if req.Name != "" {
 		if err := validatePipelineName(req.Name); err != nil {
 			errResp = newPipeErr("", err.Error())
@@ -137,7 +142,10 @@ func (h *opsHandler) handleCheckPipeline(w http.ResponseWriter, r *http.Request)
 	if errResp == nil {
 		var parsed *botgate.Pipeline
 		if parsed, errResp = validatePipelineSource(fileName, req.Name, req.Content); errResp == nil {
-			writeJSON(w, http.StatusOK, map[string]any{"valid": true, "pipeline": parsed})
+			writeJSON(w, http.StatusOK, commonopsapi.CheckPipelineResponse{
+				Valid:    true,
+				Pipeline: toDTOPipeline(parsed, false),
+			})
 			return
 		}
 	}
@@ -148,9 +156,7 @@ func (h *opsHandler) handleCheckPipeline(w http.ResponseWriter, r *http.Request)
 
 func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	var req struct {
-		Content string `json:"content"`
-	}
+	var req commonopsapi.PushPipelineRequest
 	if err := validatePipelineName(name); err != nil {
 		writeOpsErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -174,8 +180,10 @@ func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) 
 		if existing.FileName != "" {
 			fileName = existing.FileName
 		}
+	case errors.Is(err, botgate.ErrInvalidState):
+		writeOpsErr(w, http.StatusServiceUnavailable, ServiceNotReadyMessage)
+		return
 	case errors.Is(err, botgate.ErrNotFound):
-		// Creating a new pipeline: use the strict <name>.star filename and reject collisions on disk.
 	default:
 		writeOpsErr(w, http.StatusInternalServerError, "failed to get pipeline")
 		return
@@ -226,7 +234,7 @@ func (h *opsHandler) handlePushPipeline(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	parsed.FileName = fileName
-	writeJSON(w, http.StatusOK, parsed)
+	writeJSON(w, http.StatusOK, toDTOPipeline(parsed, false))
 }
 
 func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request) {
@@ -238,7 +246,10 @@ func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request
 	h.pipelineMu.Lock()
 	defer h.pipelineMu.Unlock()
 	existing, err := h.pipelines.GetPipeline(r.Context(), name)
-	if errors.Is(err, botgate.ErrNotFound) {
+	if errors.Is(err, botgate.ErrInvalidState) {
+		writeOpsErr(w, http.StatusServiceUnavailable, ServiceNotReadyMessage)
+		return
+	} else if errors.Is(err, botgate.ErrNotFound) {
 		writeOpsErr(w, http.StatusNotFound, "pipeline not found")
 		return
 	} else if err != nil {
@@ -271,7 +282,7 @@ func (h *opsHandler) handleDeletePipeline(w http.ResponseWriter, r *http.Request
 		writePipelineReloadError(w, "failed to reload pipelines after delete", "restored previous configuration", false, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
+	writeJSON(w, http.StatusOK, commonopsapi.DeletePipelineResponse{Name: name, Deleted: true})
 }
 
 func snapshotFile(targetPath string) ([]byte, os.FileMode, bool, error) {
@@ -316,7 +327,7 @@ func writePipelineReloadError(w http.ResponseWriter, prefix, successNotice strin
 		return
 	}
 	status := http.StatusInternalServerError
-	resp := pipelineReloadErrorResponse{
+	resp := commonopsapi.PipelineReloadErrorResponse{
 		ReloadError: rbErr.ReloadErr.Error(),
 	}
 	switch {
@@ -341,7 +352,7 @@ func writePipelineReloadError(w http.ResponseWriter, prefix, successNotice strin
 	writeJSON(w, status, resp)
 }
 
-func validatePipelineSource(fileName, expectedName, content string) (*botgate.Pipeline, *pipelineErrorResponse) {
+func validatePipelineSource(fileName, expectedName, content string) (*botgate.Pipeline, *commonopsapi.PipelineErrorResponse) {
 	if strings.TrimSpace(content) == "" {
 		return nil, newPipeErr(fileName, "pipeline content is required")
 	}
@@ -396,7 +407,7 @@ func safeExistingPipelinePath(dir, fileName string) (string, error) {
 	return target, nil
 }
 
-func parsePipelineError(fileName string, err error) *pipelineErrorResponse {
+func parsePipelineError(fileName string, err error) *commonopsapi.PipelineErrorResponse {
 	resp := newPipeErr(fileName, err.Error())
 	setPos := func(pos syntax.Position) {
 		if pos.Line > 0 {

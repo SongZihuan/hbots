@@ -7,11 +7,15 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/contract"
 	"github.com/SongZihuan/hbots/cron"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
+	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 	"github.com/SongZihuan/hbots/hook"
 	"github.com/SongZihuan/hbots/httpclient"
 	"github.com/SongZihuan/hbots/notify"
@@ -19,23 +23,23 @@ import (
 	"github.com/SongZihuan/hbots/ticket"
 )
 
-// App assembles the six peer subsystems onto the BotGate facade.
+// App 持有已打开的 7 个平级业务子系统、BotGate 内核与内存配对管理器。
 type App struct {
-	auth      *auth.Service
-	secrets   *secret.Service
-	notify    *notify.Service
-	ticket    *ticket.Service
-	cron      *cron.Service
-	hook      *hook.Service
-	kernel    *botgate.Instance
-	ns        string
+	cfg           config.Config
+	auth          *auth.Service
+	secrets       *secret.Service
+	notify        *notify.Service
+	ticket        *ticket.Service
+	cron          *cron.Service
+	hook          *hook.Service
+	kernel        *botgate.Instance
+	pair          *opsapi.PairManager
+	ns            string
+	startedAt     time.Time
 	mu            sync.Mutex
 	started       bool
-	stopping      bool
 	stopped       bool
-	stopDone      chan struct{}
-	runCancel     context.CancelFunc
-	runDone       chan struct{}
+	active        atomic.Bool
 	hookCloseOnce sync.Once
 	hookCloseErr  error
 }
@@ -48,15 +52,19 @@ var hookRunner = func(a *App, ctx context.Context, pipeline string, inputs map[s
 	return a.runHook(ctx, pipeline, inputs)
 }
 
-// New opens the six subsystems and mounts their NewPlugin adapters on botgate.
-func New(cfg Config) (*App, error) {
-	if err := cfg.resolve("."); err != nil {
+// New 打开 7 个业务子系统并将各自插件挂载到 BotGate 内核实例上。
+func New(cfg config.Config) (*App, error) {
+	if err := cfg.Resolve("."); err != nil {
 		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	a := &App{ns: cfg.Secret.Namespace}
+	a := &App{
+		cfg:  cfg,
+		ns:   cfg.Secret.Namespace,
+		pair: opsapi.NewPairManager(),
+	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -126,64 +134,41 @@ func New(cfg Config) (*App, error) {
 	return a, nil
 }
 
-// Start 启动应用并阻塞直到内核退出。
-// 关闭时先停止接收新 hook 请求并排空处理中的 hook worker，再取消独立内核上下文；
-// 若外部 ctx 已结束且内核仅因内部取消返回 context.Canceled，则原样返回 ctx.Err() 以保留结束原因。
-func (a *App) Start(ctx context.Context) error {
+// Config 返回装配实例使用的配置副本。
+func (a *App) Config() config.Config {
 	if a == nil {
-		return fmt.Errorf("app is nil")
+		return config.Config{}
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	a.mu.Lock()
-	if a.stopped || a.stopping || a.started || a.kernel == nil {
-		a.mu.Unlock()
-		return fmt.Errorf("app is not startable")
-	}
-	// 内核上下文独立于外部 Start ctx，确保关闭时始终先排空 hook worker 再停止内核。
-	kernelCtx, kernelCancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	a.started = true
-	a.runCancel = kernelCancel
-	a.runDone = done
-	kernel := a.kernel
-	a.mu.Unlock()
-	defer func() {
-		kernelCancel()
-		close(done)
-	}()
-	if err := ctx.Err(); err != nil {
-		_ = a.closeHook()
-		return err
-	}
-	stopWatch := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-ctx.Done():
-			// 外部 Start ctx 取消时，先停止接收新 hook 并排空处理中的 hook worker，
-			// 再取消内核上下文，避免处理中的 hook 调用 Command/Query 得到 ErrInvalidState。
-			_ = a.closeHook()
-			kernelCancel()
-		case <-stopWatch:
-		}
-	}()
-	defer func() {
-		close(stopWatch)
-		<-watchDone
-	}()
-	err := kernel.Serve(kernelCtx)
-	// kernel.Serve 跑在独立的 kernelCtx 上；若外部 ctx 已结束且内核仅因内部取消退出，
-	// 返回外部 ctx.Err() 以保留 context.DeadlineExceeded 等原始结束原因，同时不吞掉关闭阶段拼接的其它错误。
-	if ctx.Err() != nil && err == context.Canceled {
-		return ctx.Err()
-	}
-	return err
+	return a.cfg
 }
 
-// closeHook 停止接收新 hook 请求并排空处理中的 hook worker，可安全重复调用。
+// Close 幂等地关闭未运行或已退出的 [*App] 所持有的子系统资源。
+func (a *App) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return nil
+	}
+	a.stopped = true
+	a.active.Store(false)
+	hookSvc, cronSvc, tickets, inbox, store, users := a.hook, a.cron, a.ticket, a.notify, a.secrets, a.auth
+	a.kernel, a.hook, a.cron, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil, nil
+	a.mu.Unlock()
+
+	var hookErr error
+	if hookSvc != nil {
+		a.hookCloseOnce.Do(func() {
+			a.hookCloseErr = hookSvc.Close()
+		})
+		hookErr = a.hookCloseErr
+	}
+	return errors.Join(hookErr, closeOpened(cronSvc, tickets, inbox, store, users))
+}
+
+// closeHook 停止接收新的 hook 请求并排空处理中的 hook worker，可安全重复调用。
 func (a *App) closeHook() error {
 	a.hookCloseOnce.Do(func() {
 		a.mu.Lock()
@@ -196,52 +181,13 @@ func (a *App) closeHook() error {
 	return a.hookCloseErr
 }
 
-func (a *App) Stop(context.Context) error {
-	if a == nil {
-		return nil
-	}
-	a.mu.Lock()
-	if a.stopped {
-		a.mu.Unlock()
-		return nil
-	}
-	if a.stopping {
-		done := a.stopDone
-		a.mu.Unlock()
-		<-done
-		return nil
-	}
-	a.stopping = true
-	stopDone := make(chan struct{})
-	a.stopDone = stopDone
-	runCancel, runDone := a.runCancel, a.runDone
-	a.mu.Unlock()
-	defer close(stopDone)
-
-	// 先停止接收新 hook 请求并排空处理中的 hook worker，此时内核仍处于运行态。
-	err := a.closeHook()
-
-	// 再取消内核上下文并等待 kernel.Serve 返回及释放内核资源。
-	if runCancel != nil {
-		runCancel()
-	}
-	if runDone != nil {
-		<-runDone
-	}
-
-	a.mu.Lock()
-	a.stopped = true
-	cronSvc, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
-	a.kernel, a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil, nil
-	a.mu.Unlock()
-
-	return errors.Join(err, closeOpened(cronSvc, tickets, inbox, store, users))
-}
-
 func (a *App) closeStores() error {
 	var err error
 	if a.hook != nil {
-		err = a.hook.Close()
+		a.hookCloseOnce.Do(func() {
+			a.hookCloseErr = a.hook.Close()
+		})
+		err = a.hookCloseErr
 	}
 	return errors.Join(err, closeOpened(a.cron, a.ticket, a.notify, a.secrets, a.auth))
 }
@@ -266,7 +212,7 @@ func closeOpened(cronSvc *cron.Service, tickets *ticket.Service, inbox *notify.S
 	return errors.Join(errs...)
 }
 
-// Ready returns a channel that is closed once the kernel workflow worker has started.
+// Ready 返回内核持久化工作流 Worker 启动完成后关闭的通道。
 func (a *App) Ready() <-chan struct{} {
 	if a == nil {
 		return nil
@@ -280,23 +226,16 @@ func (a *App) Ready() <-chan struct{} {
 	return kernel.Ready()
 }
 
-// Running reports whether the kernel workflow worker has started and the app is still running.
+// Running 报告内核是否已就绪且当前实例仍在运行。
 func (a *App) Running() bool {
-	if a == nil {
+	if a == nil || !a.active.Load() {
 		return false
 	}
 	a.mu.Lock()
-	started, stopping, stopped, kernel, runDone := a.started, a.stopping, a.stopped, a.kernel, a.runDone
+	stopped, kernel := a.stopped, a.kernel
 	a.mu.Unlock()
-	if !started || stopping || stopped || kernel == nil {
+	if stopped || kernel == nil {
 		return false
-	}
-	if runDone != nil {
-		select {
-		case <-runDone:
-			return false
-		default:
-		}
 	}
 	select {
 	case <-kernel.Ready():
@@ -306,22 +245,44 @@ func (a *App) Running() bool {
 	}
 }
 
+// Gate 返回底层 BotGate 实例。
 func (a *App) Gate() *botgate.Instance {
 	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }
 
+// Kernel 返回底层 BotGate 实例。
+func (a *App) Kernel() *botgate.Instance {
+	return lockGet(a, func() *botgate.Instance { return a.kernel })
+}
+
+// Auth 返回身份认证子系统服务。
 func (a *App) Auth() *auth.Service { return lockGet(a, func() *auth.Service { return a.auth }) }
+
+// Secrets 返回密文密钥子系统服务。
 func (a *App) Secrets() *secret.Service {
 	return lockGet(a, func() *secret.Service { return a.secrets })
 }
+
+// Notify 返回通知子系统服务。
 func (a *App) Notify() *notify.Service { return lockGet(a, func() *notify.Service { return a.notify }) }
+
+// Tickets 返回审批工单子系统服务。
 func (a *App) Tickets() *ticket.Service {
 	return lockGet(a, func() *ticket.Service { return a.ticket })
 }
+
+// Cron 返回定时任务子系统服务。
 func (a *App) Cron() *cron.Service { return lockGet(a, func() *cron.Service { return a.cron }) }
+
+// Hook 返回入站 Webhook 子系统服务；未配置端点时返回 nil。
 func (a *App) Hook() *hook.Service { return lockGet(a, func() *hook.Service { return a.hook }) }
 
-// HookHandler returns the HTTP handler assembled from the hook module.
+// Pair 返回实例默认的内存配对管理器。
+func (a *App) Pair() *opsapi.PairManager {
+	return lockGet(a, func() *opsapi.PairManager { return a.pair })
+}
+
+// HookHandler 返回由 hook 模块装配的 HTTP 处理器；未配置端点时返回 nil。
 func (a *App) HookHandler() http.Handler {
 	svc := a.Hook()
 	if svc == nil {
@@ -330,15 +291,11 @@ func (a *App) HookHandler() http.Handler {
 	return hook.Handler(svc)
 }
 
-// ReplayHooks reprocesses hook events that were persisted but not finished.
+// ReplayHooks 触发已持久化但尚未完成的 hook 事件重放。
 func (a *App) ReplayHooks() {
 	if svc := a.Hook(); svc != nil {
 		svc.Replay()
 	}
-}
-
-func (a *App) Kernel() *botgate.Instance {
-	return lockGet(a, func() *botgate.Instance { return a.kernel })
 }
 
 func lockGet[T any](a *App, get func() T) T {
@@ -396,8 +353,6 @@ func (a *App) runJob(ctx context.Context, job cron.JobSpec) error {
 	return err
 }
 
-// namespacedSecrets adapts secret.Resolver (a single-namespace ValueProvider)
-// to the contract.ValueResolver required by httpclient.
 type namespacedSecrets struct {
 	ns    string
 	inner secret.Resolver
@@ -433,15 +388,15 @@ func roleMembers(authSvc *auth.Service, role string) ([]string, error) {
 	return ids, nil
 }
 
-func notifyHooks(in []NotifyWebhook) []notify.WebhookConfig {
+func notifyHooks(in []config.NotifyWebhook) []notify.WebhookConfig {
 	out := make([]notify.WebhookConfig, len(in))
-	for i, hook := range in {
-		out[i] = notify.WebhookConfig{URL: hook.URL, Secret: hook.Secret, Headers: hook.Headers}
+	for i, h := range in {
+		out[i] = notify.WebhookConfig{URL: h.URL, Secret: h.Secret, Headers: h.Headers}
 	}
 	return out
 }
 
-func cronJobs(in []CronJob) []cron.JobSpec {
+func cronJobs(in []config.CronJob) []cron.JobSpec {
 	out := make([]cron.JobSpec, len(in))
 	for i, job := range in {
 		out[i] = cron.JobSpec{Name: job.Name, Schedule: job.Schedule, Interval: job.Interval, Immediate: job.Immediate, Payload: job.Payload}

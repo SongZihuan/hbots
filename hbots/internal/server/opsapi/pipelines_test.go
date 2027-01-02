@@ -1,4 +1,4 @@
-package gateway
+package opsapi
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
 func setupOpsPipelineHarness(t *testing.T) (http.Handler, *botgate.Instance, string, string) {
@@ -82,7 +83,7 @@ def run(ctx, inputs, env):
 		}
 	})
 
-	handler := newOpsHandler(authSvc, nil, kernel, pipesDir, "test", "127.0.0.1:0", "", time.Now().UTC())
+	handler := NewHandler(Options{Auth: authSvc, Pipelines: kernel, PipelinesDir: pipesDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 	return handler, kernel, pipesDir, token
 }
 
@@ -115,7 +116,7 @@ func TestOpsPipelinesReloadFailureRollback(t *testing.T) {
 	origReload := reloadPipelines
 	t.Cleanup(func() { reloadPipelines = origReload })
 	failFirst := true
-	reloadPipelines = func(s opsPipelineStore) error {
+	reloadPipelines = func(s PipelineStore) error {
 		if failFirst {
 			failFirst = false
 			return errors.New("simulated reload failure")
@@ -182,7 +183,7 @@ def run(ctx, inputs, env):
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("PUT with real reload failure = %d %s, want 500", rec.Code, rec.Body.String())
 	}
-	var partialResp pipelineReloadErrorResponse
+	var partialResp commonopsapi.PipelineReloadErrorResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &partialResp); err != nil {
 		t.Fatalf("decode real reload failure body: %v (%s)", err, rec.Body.String())
 	}
@@ -434,7 +435,7 @@ def run(ctx, inputs, env):
 			"demo.escape": {Name: "demo.escape", FileName: "../escape.star"},
 		},
 	}
-	escapeHandler := newOpsHandler(authSvc, nil, badStore, escapeDir, "test", "127.0.0.1:0", "", time.Now().UTC())
+	escapeHandler := NewHandler(Options{Auth: authSvc, Pipelines: badStore, PipelinesDir: escapeDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 
 	raw, _ := json.Marshal(map[string]string{"content": makeScript("demo.escape", "v2")})
 	putEscReq := httptest.NewRequest(http.MethodPut, "/v1/ops/pipelines/demo.escape", strings.NewReader(string(raw)))
@@ -498,7 +499,7 @@ func TestOpsPipelinesRollbackFailureReported(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("status = %d %s, want 500", rec.Code, rec.Body.String())
 		}
-		var resp pipelineReloadErrorResponse
+		var resp commonopsapi.PipelineReloadErrorResponse
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("unmarshal response: %v (%s)", err, rec.Body.String())
 		}
@@ -526,7 +527,7 @@ func TestOpsPipelinesRollbackFailureReported(t *testing.T) {
 	errRollbackReload := errors.New("rollback reload boom")
 
 	reloadCalls := 0
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		reloadCalls++
 		return errReload
 	}
@@ -543,7 +544,7 @@ func TestOpsPipelinesRollbackFailureReported(t *testing.T) {
 	}
 
 	reloadCalls = 0
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		reloadCalls++
 		if reloadCalls == 1 {
 			return errReload
@@ -570,7 +571,7 @@ func TestOpsPipelinesRollbackFailureReported(t *testing.T) {
 		}
 		return origWrite(dir, target, content, perm)
 	}
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		return errors.New("update reload failed")
 	}
 	rec := doReq(http.MethodPut, "/v1/ops/pipelines/demo.echo", v2)
@@ -585,7 +586,7 @@ func TestOpsPipelinesRollbackFailureReported(t *testing.T) {
 	removePipelineFile = func(_ string) error {
 		return errors.New("remove temp-created file denied")
 	}
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		return errors.New("create reload failed")
 	}
 	newPipe := `pipeline(name = "demo.fresh", kind = "query", mode = "sync")
@@ -601,7 +602,7 @@ def run(ctx, inputs, env):
 	// 4. PUT update with "duplicate pipeline" reload error + rollback reload fails -> 500 (never 409) & rollback_status="partial".
 	removePipelineFile = origRemove
 	reloadCalls = 0
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		reloadCalls++
 		if reloadCalls == 1 {
 			return errors.New("duplicate pipeline demo.echo")
@@ -615,7 +616,7 @@ def run(ctx, inputs, env):
 	writePipelineFile = func(_, _ string, _ []byte, _ os.FileMode) error {
 		return errors.New("delete restore write failed")
 	}
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		return errors.New("delete reload failed")
 	}
 	rec = doReq(http.MethodDelete, "/v1/ops/pipelines/demo.echo", "")
@@ -627,7 +628,7 @@ def run(ctx, inputs, env):
 	// 6. DELETE: initial reload fails + disk restore succeeds + rollback reload fails -> 500 with rollback_status="partial".
 	writePipelineFile = origWrite
 	reloadCalls = 0
-	reloadPipelines = func(_ opsPipelineStore) error {
+	reloadPipelines = func(_ PipelineStore) error {
 		reloadCalls++
 		if reloadCalls == 1 {
 			return errors.New("delete reload failed")

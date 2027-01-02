@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/server/host"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
 type doctorTestEnv struct {
@@ -59,10 +59,10 @@ func (e doctorTestEnv) args(extra ...string) []string {
 	return append(args, extra...)
 }
 
-func stubDoctorProbes(t *testing.T, server host.Status, serverErr error, dmn daemon.ServiceStatus, daemonErr error) {
+func stubDoctorProbes(t *testing.T, server app.Status, serverErr error, dmn daemon.ServiceStatus, daemonErr error) {
 	t.Helper()
 	origS, origD := doctorProbeServer, doctorProbeDaemon
-	doctorProbeServer = func(context.Context, string) (host.Status, error) { return server, serverErr }
+	doctorProbeServer = func(context.Context, string) (app.Status, error) { return server, serverErr }
 	doctorProbeDaemon = func(context.Context, string, string, string) (daemon.ServiceStatus, error) {
 		return dmn, daemonErr
 	}
@@ -113,7 +113,7 @@ func TestDoctorVersionMatchPasses(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	stubDoctorProbes(t,
-		host.Status{OK: true, State: "running", Version: version, Addr: strings.TrimPrefix(srv.URL, "http://")},
+		app.Status{OK: true, State: "running", Version: version, Addr: strings.TrimPrefix(srv.URL, "http://")},
 		nil,
 		daemon.ServiceStatus{OK: true, State: "running", Version: version},
 		nil,
@@ -134,7 +134,7 @@ func TestDoctorVersionMismatchFailsWithRestartHint(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t,
-		host.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
+		app.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
 		nil,
 		daemon.ServiceStatus{OK: true, State: "running", Version: "0.0.1-old"},
 		nil,
@@ -153,7 +153,7 @@ func TestDoctorNotRunningIsWarnNotFail(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t,
-		host.Status{State: "stopped", Home: env.home},
+		app.Status{State: "stopped", Home: env.home},
 		nil,
 		daemon.ServiceStatus{State: "stopped"},
 		nil,
@@ -173,7 +173,7 @@ func TestDoctorNotRunningIsWarnNotFail(t *testing.T) {
 func TestDoctorProbeErrorFailsAndIsNotTreatedAsStopped(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{}, errors.New("socket boom"), daemon.ServiceStatus{}, errors.New("daemon boom"))
+	stubDoctorProbes(t, app.Status{}, errors.New("socket boom"), daemon.ServiceStatus{}, errors.New("daemon boom"))
 	out, err := execute(t, env.args()...)
 	if err == nil {
 		t.Fatalf("expected probe error to fail:\n%s", out)
@@ -190,7 +190,7 @@ func TestDoctorPermissionOKAndTooOpen(t *testing.T) {
 	}
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 
 	out, err := execute(t, env.args()...)
 	if err != nil {
@@ -213,7 +213,7 @@ func TestDoctorPermissionOKAndTooOpen(t *testing.T) {
 func TestDoctorWindowsSkipsPOSIXPerms(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	orig := doctorGOOS
 	doctorGOOS = "windows"
 	t.Cleanup(func() { doctorGOOS = orig })
@@ -240,7 +240,7 @@ func TestDoctorLocalHealthzSuccessAndFailure(t *testing.T) {
 	}))
 	t.Cleanup(okSrv.Close)
 	stubDoctorProbes(t,
-		host.Status{OK: true, State: "running", Version: version, Addr: strings.TrimPrefix(okSrv.URL, "http://")},
+		app.Status{OK: true, State: "running", Version: version, Addr: strings.TrimPrefix(okSrv.URL, "http://")},
 		nil,
 		daemon.ServiceStatus{State: "stopped"},
 		nil,
@@ -258,7 +258,7 @@ func TestDoctorLocalHealthzSuccessAndFailure(t *testing.T) {
 	}))
 	t.Cleanup(badSrv.Close)
 	stubDoctorProbes(t,
-		host.Status{OK: true, State: "running", Version: version, Addr: strings.TrimPrefix(badSrv.URL, "http://")},
+		app.Status{OK: true, State: "running", Version: version, Addr: strings.TrimPrefix(badSrv.URL, "http://")},
 		nil,
 		daemon.ServiceStatus{State: "stopped"},
 		nil,
@@ -273,7 +273,7 @@ func TestDoctorLocalHealthzSuccessAndFailure(t *testing.T) {
 func TestDoctorRemoteHealthzSuccessFailureAndUnconfigured(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 
 	out, err := execute(t, env.args()...)
 	if err != nil {
@@ -317,7 +317,7 @@ func TestDoctorJSONOutput(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t,
-		host.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
+		app.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
 		nil,
 		daemon.ServiceStatus{State: "stopped"},
 		nil,
@@ -354,7 +354,7 @@ func TestDoctorCustomConfigParentPermNotRequired(t *testing.T) {
 	}
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	if err := os.Chmod(filepath.Dir(env.config), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +367,7 @@ func TestDoctorCustomConfigParentPermNotRequired(t *testing.T) {
 func TestDoctorInvalidConfigFails(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	if err := os.WriteFile(env.config, []byte("gateway_url: [\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestDoctorInvalidConfigFails(t *testing.T) {
 func TestDoctorEnvURLOverride(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	t.Setenv("HBOTS_URL", "http://hbots.example.test")
 	origClient := doctorHTTPClient
 	doctorHTTPClient = &http.Client{Transport: doctorRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -406,7 +406,7 @@ func TestDoctorEnvURLOverride(t *testing.T) {
 func TestDoctorIsolatedOpsURLDoesNotRequireHealthz(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	if err := os.WriteFile(env.config, []byte("gateway_url: http://gw.example.test\nops_url: http://ops.example.test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +434,7 @@ func TestDoctorRestartHintUsesSupervisedService(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t,
-		host.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
+		app.Status{OK: true, State: "running", Version: "0.0.1-old", Addr: "127.0.0.1:1"},
 		nil,
 		daemon.ServiceStatus{State: "stopped"},
 		nil,
@@ -454,7 +454,7 @@ func TestDoctorRestartHintUsesSupervisedService(t *testing.T) {
 func TestDoctorOpsFallsBackToGatewayURL(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	if err := os.WriteFile(env.config, []byte("gateway_url: http://ops-fallback.example.test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +482,7 @@ func TestDoctorOpsFallsBackToGatewayURL(t *testing.T) {
 func TestDoctorWindowsStillRejectsForbiddenConfigKeys(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
-	stubDoctorProbes(t, host.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
+	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
 	orig := doctorGOOS
 	doctorGOOS = "windows"
 	t.Cleanup(func() { doctorGOOS = orig })
@@ -500,7 +500,7 @@ func TestDoctorCustomDaemonHintIgnoresSupervisor(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t,
-		host.Status{State: "stopped"},
+		app.Status{State: "stopped"},
 		nil,
 		daemon.ServiceStatus{OK: true, State: "running", Version: "0.0.1-old", PID: 42},
 		nil,

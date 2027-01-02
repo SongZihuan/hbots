@@ -1,13 +1,14 @@
-package app_test
+package config_test
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 func TestPublicURLValidationAndNormalization(t *testing.T) {
@@ -58,7 +59,7 @@ func TestPublicURLValidationAndNormalization(t *testing.T) {
 			if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			_, err := app.Load(cfgPath)
+			_, err := config.LoadFile(cfgPath)
 			if err == nil {
 				t.Fatalf("expected error for public_url=%q", tc.raw)
 			}
@@ -76,7 +77,7 @@ func TestPublicURLValidationAndNormalization(t *testing.T) {
 	}
 }
 
-func loadWithPublicURL(t *testing.T, raw string) app.Config {
+func loadWithPublicURL(t *testing.T, raw string) config.Config {
 	t.Helper()
 	dir := t.TempDir()
 	writeKeys(t, dir)
@@ -85,9 +86,9 @@ func loadWithPublicURL(t *testing.T, raw string) app.Config {
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
-		t.Fatalf("Load(public_url=%q): %v", raw, err)
+		t.Fatalf("LoadFile(public_url=%q): %v", raw, err)
 	}
 	return cfg
 }
@@ -112,9 +113,9 @@ server:
 	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("LoadFile: %v", err)
 	}
 	if cfg.Hook.DBPath != filepath.Join(dir, "data", "hook.db") {
 		t.Fatalf("hook db_path = %q", cfg.Hook.DBPath)
@@ -136,5 +137,37 @@ func TestHookAddrRequiresEndpoints(t *testing.T) {
 	cfg.Server.HTTP.HookAddr = "127.0.0.1:8081"
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "hook") {
 		t.Fatalf("Validate = %v, want hook error", err)
+	}
+}
+
+func testConfig(t *testing.T) config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pipelines"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return config.Config{
+		Kernel: config.KernelConfig{
+			DBPath:          filepath.Join(dir, "botgate.db"),
+			WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
+			PipelinesDir:    filepath.Join(dir, "pipelines"),
+		},
+		Auth:   config.AuthConfig{DBPath: filepath.Join(dir, "auth.db"), SignKey: bytes.Repeat([]byte("s"), 32)},
+		Secret: config.SecretConfig{DBPath: filepath.Join(dir, "secret.db"), Namespace: "secret", MasterKey: bytes.Repeat([]byte("m"), 32), PrivateKey: bytes.Repeat([]byte("p"), 32)},
+		Ticket: config.TicketConfig{DBPath: filepath.Join(dir, "ticket.db")},
+		Notify: config.NotifyConfig{DBPath: filepath.Join(dir, "notify.db")},
+		Cron:   config.CronConfig{DBPath: filepath.Join(dir, "cron.db")},
+	}
+}
+
+func writeKeys(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, fill := range map[string]byte{"auth.sign": 's', "secret.master": 'm', "secret.private": 'p'} {
+		if err := os.WriteFile(filepath.Join(dir, "keys", name), bytes.Repeat([]byte{fill}, 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

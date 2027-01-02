@@ -13,7 +13,7 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
-	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
 func stubClientTUI(t *testing.T, tty bool, runFn func(context.Context, tui.WorkbenchOptions) error) *int {
@@ -313,7 +313,7 @@ func TestClientTUIEndToEndWithRealServerTicketsAndNotify(t *testing.T) {
 
 	// Pair admin and push real ticket + notify pipelines.
 	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
-	pairResp, err := srv.pair.Issue(gateway.PairIssueRequest{})
+	pairResp, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
 	}

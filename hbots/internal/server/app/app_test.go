@@ -11,6 +11,7 @@ import (
 
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 	"github.com/SongZihuan/hbots/notify"
 )
 
@@ -21,7 +22,7 @@ func TestLoadResolvesPathsAndInjectsKeys(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte("workspace: .\nkernel:\n  pipelines_dir: ./pipelines\nserver:\n  http:\n    ops_addr: \" 127.0.0.1:9090 \"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.Load(cfgPath)
+	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -44,13 +45,13 @@ func TestNewResolvesRelativeWorkspaceOnce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(site, "pipelines"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfg := app.DefaultConfig()
+	cfg := config.DefaultConfig()
 	cfg.Workspace = "site"
 	hosted, err := app.New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	t.Cleanup(func() { _ = hosted.Close() })
 	if _, err := os.Stat(filepath.Join(site, "data", "auth.db")); err != nil {
 		t.Fatalf("expected store under workspace once: %v", err)
 	}
@@ -70,7 +71,7 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- hosted.Start(ctx) }()
+	go func() { done <- hosted.ServeWithOptions(ctx, app.ServeOptions{DisableHTTP: true}) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -81,7 +82,7 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Error("Start did not return after cancel")
 		}
-		if err := hosted.Stop(context.Background()); err != nil {
+		if err := hosted.Close(); err != nil {
 			t.Errorf("Stop: %v", err)
 		}
 	})
@@ -111,7 +112,7 @@ func TestNotifyRoleFanOutUsesAuthMembers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	t.Cleanup(func() { _ = hosted.Close() })
 	admin, err := hosted.Auth().InitFirstAdmin("admin")
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +162,7 @@ func TestTicketDecisionDoesNotNotifyTicketID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	t.Cleanup(func() { _ = hosted.Close() })
 	admin, err := hosted.Auth().InitFirstAdmin("admin")
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +205,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- hosted.Start(ctx) }()
+	go func() { done <- hosted.ServeWithOptions(ctx, app.ServeOptions{DisableHTTP: true}) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -215,7 +216,7 @@ func TestAssembleSixPluginsResolveSecretsAndClose(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Error("Start did not return after cancel")
 		}
-		if err := hosted.Stop(context.Background()); err != nil {
+		if err := hosted.Close(); err != nil {
 			t.Errorf("Stop: %v", err)
 		}
 		if hosted.Gate() != nil || hosted.Kernel() != nil {
@@ -295,23 +296,23 @@ func waitQuery(t *testing.T, hosted *app.App, name string, inputs map[string]any
 	t.Fatalf("query %s: %v", name, last)
 }
 
-func testConfig(t *testing.T) app.Config {
+func testConfig(t *testing.T) config.Config {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "pipelines"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return app.Config{
-		Kernel: app.KernelConfig{
+	return config.Config{
+		Kernel: config.KernelConfig{
 			DBPath:          filepath.Join(dir, "botgate.db"),
 			WorkflowsDBPath: filepath.Join(dir, "workflows.db"),
 			PipelinesDir:    filepath.Join(dir, "pipelines"),
 		},
-		Auth:   app.AuthConfig{DBPath: filepath.Join(dir, "auth.db"), SignKey: bytes.Repeat([]byte("s"), 32)},
-		Secret: app.SecretConfig{DBPath: filepath.Join(dir, "secret.db"), Namespace: "secret", MasterKey: bytes.Repeat([]byte("m"), 32), PrivateKey: bytes.Repeat([]byte("p"), 32)},
-		Ticket: app.TicketConfig{DBPath: filepath.Join(dir, "ticket.db")},
-		Notify: app.NotifyConfig{DBPath: filepath.Join(dir, "notify.db")},
-		Cron:   app.CronConfig{DBPath: filepath.Join(dir, "cron.db")},
+		Auth:   config.AuthConfig{DBPath: filepath.Join(dir, "auth.db"), SignKey: bytes.Repeat([]byte("s"), 32)},
+		Secret: config.SecretConfig{DBPath: filepath.Join(dir, "secret.db"), Namespace: "secret", MasterKey: bytes.Repeat([]byte("m"), 32), PrivateKey: bytes.Repeat([]byte("p"), 32)},
+		Ticket: config.TicketConfig{DBPath: filepath.Join(dir, "ticket.db")},
+		Notify: config.NotifyConfig{DBPath: filepath.Join(dir, "notify.db")},
+		Cron:   config.CronConfig{DBPath: filepath.Join(dir, "cron.db")},
 	}
 }
 

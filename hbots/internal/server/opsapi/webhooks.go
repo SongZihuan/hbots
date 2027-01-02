@@ -1,37 +1,35 @@
-package gateway
+package opsapi
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	"github.com/SongZihuan/hbots/notify"
 )
 
-type opsWebhookDTO struct {
-	ID               string          `json:"id"`
-	Target           string          `json:"target"`
-	URL              string          `json:"url"`
-	HasSecret        bool            `json:"has_secret"`
-	Enabled          bool            `json:"enabled"`
-	HeaderNames      []string        `json:"header_names"`
-	Format           string          `json:"format,omitempty"`
-	TelegramChatID   string          `json:"telegram_chat_id,omitempty"`
-	TelegramKeyboard json.RawMessage `json:"telegram_keyboard,omitempty"`
-	CreatedAt        time.Time       `json:"created_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
-}
-
-func toWebhookDTO(info notify.WebhookInfo) opsWebhookDTO {
-	if info.HeaderNames == nil {
-		info.HeaderNames = []string{}
+func toWebhookDTO(info notify.WebhookInfo) commonopsapi.Webhook {
+	headerNames := info.HeaderNames
+	if headerNames == nil {
+		headerNames = []string{}
 	}
-	return opsWebhookDTO{info.ID, info.Target, info.URL, info.HasSecret, info.Enabled, info.HeaderNames, info.Format, info.TelegramChatID, info.TelegramKeyboard, info.CreatedAt, info.UpdatedAt}
+	return commonopsapi.Webhook{
+		ID:               info.ID,
+		Target:           info.Target,
+		URL:              info.URL,
+		HasSecret:        info.HasSecret,
+		Enabled:          info.Enabled,
+		HeaderNames:      headerNames,
+		Format:           info.Format,
+		TelegramChatID:   info.TelegramChatID,
+		TelegramKeyboard: info.TelegramKeyboard,
+		CreatedAt:        info.CreatedAt,
+		UpdatedAt:        info.UpdatedAt,
+	}
 }
 
 func (h *opsHandler) withNotify(next http.HandlerFunc) http.HandlerFunc {
@@ -50,22 +48,15 @@ func (h *opsHandler) handleListWebhooks(w http.ResponseWriter, r *http.Request) 
 		writeOpsErr(w, http.StatusInternalServerError, "failed to list webhooks")
 		return
 	}
-	out := make([]opsWebhookDTO, len(items))
+	out := make([]commonopsapi.Webhook, len(items))
 	for i, item := range items {
 		out[i] = toWebhookDTO(item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"webhooks": out})
+	writeJSON(w, http.StatusOK, commonopsapi.WebhookListResponse{Webhooks: out})
 }
 
 func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ID, Target, URL, Secret, Format string
-		TelegramChatID                  string            `json:"telegram_chat_id"`
-		ClearSecret                     bool              `json:"clear_secret"`
-		Headers                         map[string]string `json:"headers"`
-		TelegramKeyboard                json.RawMessage   `json:"telegram_keyboard"`
-		Enabled                         *bool             `json:"enabled"`
-	}
+	var req commonopsapi.WebhookUpsertRequest
 	if !decodeOpsJSON(w, r, &req) {
 		return
 	}
@@ -110,14 +101,21 @@ func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, status, toWebhookDTO(info))
 }
 
-func (h *opsHandler) handleWebhookByID(w http.ResponseWriter, r *http.Request, op string, fn func(context.Context, string) error, okKey string) {
-	if id := strings.TrimSpace(r.PathValue("id")); id == "" {
+func (h *opsHandler) handleWebhookByID(w http.ResponseWriter, r *http.Request, op string, fn func(context.Context, string) error, isTest bool) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
 		writeOpsErr(w, http.StatusBadRequest, "webhook id is required")
-	} else if err := fn(r.Context(), id); err != nil {
-		writeWebhookErr(w, err, op)
-	} else {
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, okKey: true})
+		return
 	}
+	if err := fn(r.Context(), id); err != nil {
+		writeWebhookErr(w, err, op)
+		return
+	}
+	if isTest {
+		writeJSON(w, http.StatusOK, commonopsapi.WebhookTestResponse{ID: id, OK: true})
+		return
+	}
+	writeJSON(w, http.StatusOK, commonopsapi.WebhookDeleteResponse{ID: id, Deleted: true})
 }
 
 func writeWebhookErr(w http.ResponseWriter, err error, op string) {

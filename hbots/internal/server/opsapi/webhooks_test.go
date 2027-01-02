@@ -1,4 +1,4 @@
-package gateway
+package opsapi
 
 import (
 	"crypto/rand"
@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	"github.com/SongZihuan/hbots/notify"
 )
 
@@ -54,7 +55,7 @@ func setupOpsWebhookHarness(t *testing.T, withKey bool) (http.Handler, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = notifySvc.Close() })
-	handler := newOpsHandler(authSvc, nil, nil, "", "test", "127.0.0.1:0", "", time.Now().UTC(), notifySvc)
+	handler := NewHandler(Options{Auth: authSvc, Notify: notifySvc, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 	return handler, token
 }
 
@@ -117,7 +118,7 @@ func TestOpsWebhooksLifecycleAndSecurity(t *testing.T) {
 	if strings.Contains(createRec.Body.String(), secretVal) || strings.Contains(createRec.Body.String(), hdrVal) {
 		t.Fatalf("create response leaked secret/header value: %s", createRec.Body.String())
 	}
-	var created opsWebhookDTO
+	var created commonopsapi.Webhook
 	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +154,7 @@ func TestOpsWebhooksLifecycleAndSecurity(t *testing.T) {
 	if putRec.Code != http.StatusOK {
 		t.Fatalf("put disable = %d %s", putRec.Code, putRec.Body.String())
 	}
-	var updated opsWebhookDTO
+	var updated commonopsapi.Webhook
 	if err := json.Unmarshal(putRec.Body.Bytes(), &updated); err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +330,7 @@ func TestOpsWebhooksValidationAndKeyRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nilNotify := newOpsHandler(authSvc, nil, nil, "", "test", "127.0.0.1:0", "", time.Now().UTC())
+	nilNotify := NewHandler(Options{Auth: authSvc, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 	rec503 := doOpsHandlerReq(t, nilNotify, http.MethodGet, "/v1/ops/webhooks", admTok, "")
 	if rec503.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil notify = %d %s, want 503", rec503.Code, rec503.Body.String())
@@ -360,7 +361,7 @@ func TestOpsWebhooksPUTMissingReturns404AndPOSTExplicitID(t *testing.T) {
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("POST explicit create = %d %s, want 201", createRec.Code, createRec.Body.String())
 	}
-	var dto opsWebhookDTO
+	var dto commonopsapi.Webhook
 	if err := json.Unmarshal(createRec.Body.Bytes(), &dto); err != nil {
 		t.Fatal(err)
 	}
@@ -420,12 +421,12 @@ func TestOpsWebhooksConcurrentUpdatesPreserveFields(t *testing.T) {
 
 		listRec := doOpsHandlerReq(t, handler, http.MethodGet, "/v1/ops/webhooks", token, "")
 		var list struct {
-			Webhooks []opsWebhookDTO `json:"webhooks"`
+			Webhooks []commonopsapi.Webhook `json:"webhooks"`
 		}
 		if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
 			t.Fatal(err)
 		}
-		var found *opsWebhookDTO
+		var found *commonopsapi.Webhook
 		for idx := range list.Webhooks {
 			if list.Webhooks[idx].ID == id {
 				found = &list.Webhooks[idx]
