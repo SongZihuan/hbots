@@ -9,7 +9,7 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - pipeline.go：[Pipeline]、[PipelineKind]、[ExecutionMode]、[StageKind]、[PipelineStage]、[StepSpec] 与 [Repository] 接口
+//   - pipeline.go：[Pipeline]、[PipelineKind]、[ExecutionMode]、[StageKind]、[PipelineStage]、[StepSpec]、[Pipeline.EffectiveStages]、[Pipeline.LeadingGuardCount] 与 [Repository] 接口
 //   - run.go：[Run]、[RunStatus]、[ExecuteRequest]、[ExecuteResult] 与 [Gate] 接口
 //   - limits.go：[CallLimits]、[Unlimited]、[DefaultMaxDepth]、[DefaultMaxCalls] 与 [CallLimits.Normalize]
 //   - errors.go：[ErrUnauthorized]、[ErrForbidden]、[ErrNotFound]、[ErrInvalidState]、[ErrInvalidKind]、[ErrNotImplemented]、[ErrCallLimitExceeded] 与 [ErrGuardDenied]

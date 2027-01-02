@@ -2,12 +2,14 @@ package botgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/SongZihuan/hbots/botgate/common/callctx"
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
 	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
 	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 	"github.com/SongZihuan/hbots/botgate/common/value"
@@ -76,6 +78,7 @@ type dispatcher struct {
 	store      commonstore.RunStore
 	pipelines  commonpipeline.Repository
 	runtime    workflowStarter
+	rtFactory  commonruntime.Factory
 	scripts    commonscript.Engine
 	vars       contract.ValueResolver
 	secrets    contract.ValueResolver
@@ -90,6 +93,7 @@ type dispatcherDeps struct {
 	Store      commonstore.RunStore
 	Pipelines  commonpipeline.Repository
 	Workflow   workflowStarter
+	Runtime    commonruntime.Factory
 	Scripts    commonscript.Engine
 	Vars       contract.ValueResolver
 	Secrets    contract.ValueResolver
@@ -116,6 +120,7 @@ func newDispatcher(deps dispatcherDeps) *dispatcher {
 		store:      deps.Store,
 		pipelines:  deps.Pipelines,
 		runtime:    deps.Workflow,
+		rtFactory:  deps.Runtime,
 		scripts:    deps.Scripts,
 		vars:       deps.Vars,
 		secrets:    deps.Secrets,
@@ -163,13 +168,13 @@ func (d *dispatcher) Command(ctx context.Context, req ExecuteRequest) (*ExecuteR
 			Vars:    value.AttachSys(d.vars, value.SysValues("", pipe.Name, "", "")),
 			Secrets: d.secrets,
 		}
-		preRes, err := d.scripts.RunPreFlightGuards(ctx, pipe, preState, req.Secrets)
+		preRes, err := d.runPreFlightGuards(ctx, pipe, preState, req.Secrets)
 		if err != nil {
 			return nil, err
 		}
-		startStage = preRes.NextStage
-		runVars = preRes.RunVars
-		runSecrets = preRes.RunSecrets
+		startStage = preRes.nextStage
+		runVars = preRes.runVars
+		runSecrets = preRes.runSecrets
 	}
 
 	now := time.Now().UTC()
@@ -285,10 +290,11 @@ func (d *dispatcher) executeSyncCommand(ctx context.Context, pipe *Pipeline, run
 // runInline 在当前 goroutine 内联执行 Starlark 脚本或内置步骤型流水线。
 func (d *dispatcher) runInline(ctx context.Context, pipe *Pipeline, state *contract.StepState, secrets map[string]string) (map[string]any, error) {
 	if pipe.Script != "" {
-		if d.scripts == nil {
+		if d.scripts == nil || d.rtFactory == nil {
 			return nil, fmt.Errorf("starlark script runner not configured")
 		}
-		return d.scripts.RunSync(ctx, pipe, state, secrets)
+		sess := d.newSyncSession(ctx, pipe, state, secrets)
+		return d.runStages(pipe, state.Inputs, sess, 0, len(pipe.EffectiveStages()))
 	}
 
 	// 内置步骤型流水线同样通过 runner 命名空间接收传入的密钥。
@@ -318,6 +324,100 @@ func (d *dispatcher) runInline(ctx context.Context, pipe *Pipeline, state *contr
 		}
 		state.StepOut[step.ID] = out
 		lastOut = out
+	}
+	return lastOut, nil
+}
+
+// preFlightResult 保存异步启动前同步执行前置 guard_* 阶段的结果。
+type preFlightResult struct {
+	nextStage  int
+	runVars    map[string]string
+	runSecrets map[string]string
+}
+
+// newSyncSession 为同步执行或前置预检创建注入了拒绝等待钩子的运行时会话。
+func (d *dispatcher) newSyncSession(ctx context.Context, pipe *Pipeline, state *contract.StepState, initialSecrets map[string]string) commonruntime.Session {
+	var runID string
+	if state != nil && state.Run != nil {
+		runID = state.Run.ID
+	}
+	return d.rtFactory.NewSession(ctx, commonruntime.SessionOptions{
+		RunID:          runID,
+		Pipeline:       pipe,
+		Mode:           commonpipeline.ModeSync,
+		ActorID:        value.ActorIDFromState(ctx, state),
+		Inputs:         state.Inputs,
+		InitialSecrets: initialSecrets,
+		Hooks: commonruntime.Hooks{
+			Sleep: func(_ time.Duration) error {
+				return fmt.Errorf("ctx.sleep is only available in async pipelines")
+			},
+			WaitEvent: func(_, _ string, _ time.Duration) (map[string]any, bool, error) {
+				return nil, false, fmt.Errorf("ctx.wait_event is only available in async pipelines")
+			},
+		},
+	})
+}
+
+// runPreFlightGuards 在启动异步流水线前同步执行开头连续的 guard_* 阶段。
+func (d *dispatcher) runPreFlightGuards(ctx context.Context, pipe *Pipeline, state *contract.StepState, initialSecrets map[string]string) (*preFlightResult, error) {
+	guardCount := pipe.LeadingGuardCount()
+	if guardCount == 0 {
+		return &preFlightResult{
+			nextStage:  0,
+			runSecrets: copySecrets(initialSecrets),
+		}, nil
+	}
+	sess := d.newSyncSession(ctx, pipe, state, initialSecrets)
+	if _, err := d.runStages(pipe, state.Inputs, sess, 0, guardCount); err != nil {
+		return nil, err
+	}
+	return &preFlightResult{
+		nextStage:  guardCount,
+		runVars:    sess.RunVarsSnapshot(),
+		runSecrets: sess.RunSecretsSnapshot(),
+	}, nil
+}
+
+// runStages 按顺序执行流水线的 [startIdx, endIdx) 阶段区间，并实施 Fail-Closed 门禁与审计日志。
+func (d *dispatcher) runStages(pipe *Pipeline, inputs map[string]any, rt commonruntime.Runtime, startIdx, endIdx int) (map[string]any, error) {
+	stages := pipe.EffectiveStages()
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if endIdx > len(stages) {
+		endIdx = len(stages)
+	}
+	var lastOut map[string]any
+	for i := startIdx; i < endIdx; i++ {
+		st := stages[i]
+		isGuard := st.Kind == commonpipeline.StageGuard
+		stageRT := d.rtFactory.ForStage(rt, st.Name, isGuard)
+		res, err := d.scripts.RunStage(pipe, st, inputs, stageRT)
+		if isGuard {
+			actor, _ := rt.GetVar(value.RunNamespace, "actor_id")
+			if err != nil {
+				_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%v", st.Name, actor, err))
+				if !errors.Is(err, commonpipeline.ErrGuardDenied) {
+					return nil, fmt.Errorf("%w: stage %q: %w", commonpipeline.ErrGuardDenied, st.Name, err)
+				}
+				return nil, err
+			}
+			if !res.Allowed {
+				reason := fmt.Sprintf("stage %q must explicitly return True (got %s)", st.Name, res.ReturnType)
+				_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%s", st.Name, actor, reason))
+				return nil, fmt.Errorf("%w: %s", commonpipeline.ErrGuardDenied, reason)
+			}
+			_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=allow", st.Name, actor))
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		lastOut = res.Output
+	}
+	if lastOut == nil {
+		return map[string]any{}, nil
 	}
 	return lastOut, nil
 }

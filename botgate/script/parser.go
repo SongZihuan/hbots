@@ -181,29 +181,3 @@ func extractStagesFromAST(fileName, source string) ([]commonpipeline.PipelineSta
 	}
 	return stages, nil
 }
-
-// resolveStages 返回流水线的阶段列表；若尚未缓存则尝试从源码解析，失败时退回默认单 run 阶段。
-func resolveStages(p *commonpipeline.Pipeline) []commonpipeline.PipelineStage {
-	if len(p.Stages) > 0 {
-		return p.Stages
-	}
-	if p.Script != "" {
-		if parsed, err := extractStagesFromAST(p.FileName, p.Script); err == nil && len(parsed) > 0 {
-			return parsed
-		}
-	}
-	return []commonpipeline.PipelineStage{{Name: "run", Kind: commonpipeline.StageRun}}
-}
-
-// LeadingGuardCount 返回流水线开头连续 guard 阶段的数量。
-func LeadingGuardCount(p *commonpipeline.Pipeline) int {
-	stages := resolveStages(p)
-	n := 0
-	for _, st := range stages {
-		if st.Kind != commonpipeline.StageGuard {
-			break
-		}
-		n++
-	}
-	return n
-}

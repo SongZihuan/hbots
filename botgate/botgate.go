@@ -86,7 +86,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		Secrets:  secrets,
 		Registry: registry,
 	})
-	scriptEngine := script.NewEngine(rtFactory)
+	scriptEngine := script.NewEngine()
 
 	srcStore := store.NewPipelineDir(cfg.PipelinesDir)
 	repo, err := pipeline.NewRepo(srcStore, scriptEngine)
@@ -107,6 +107,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		Vars:            vars,
 		Secrets:         secrets,
 		Scripts:         scriptEngine,
+		Runtime:         rtFactory,
 		Registry:        registry,
 	})
 	if err != nil {
@@ -119,6 +120,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		Store:      st,
 		Pipelines:  repo,
 		Workflow:   wf,
+		Runtime:    rtFactory,
 		Scripts:    scriptEngine,
 		Vars:       vars,
 		Secrets:    secrets,

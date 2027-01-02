@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,6 +43,7 @@ type RunnerDeps struct {
 	Vars            contract.ValueResolver
 	Secrets         contract.ValueResolver
 	Scripts         script.Engine
+	Runtime         commonruntime.Factory
 	Registry        commonruntime.StepRegistry
 }
 
@@ -55,6 +57,7 @@ type Runner struct {
 	vars     contract.ValueResolver
 	secrets  contract.ValueResolver
 	scripts  script.Engine
+	runtime  commonruntime.Factory
 	registry commonruntime.StepRegistry
 	gate     commonpipeline.Gate
 
@@ -122,6 +125,7 @@ func NewRunner(deps RunnerDeps) (*Runner, error) {
 		vars:     deps.Vars,
 		secrets:  deps.Secrets,
 		scripts:  deps.Scripts,
+		runtime:  deps.Runtime,
 		registry: deps.Registry,
 	}
 
@@ -260,9 +264,9 @@ func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) err
 
 	endStage := len(in.Stages)
 	if endStage == 0 {
-		endStage = 2
+		endStage = len(pipe.EffectiveStages())
 	}
-	_, err := r.scripts.RunStages(pipe, map[string]any(in.Inputs), bridge, in.StartStage, endStage)
+	_, err := r.runStages(pipe, map[string]any(in.Inputs), bridge, in.StartStage, endStage)
 	if err != nil {
 		_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
 			RunID: in.RunID, Status: commonpipeline.RunFailed, ErrMsg: err.Error(),
@@ -274,4 +278,47 @@ func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) err
 		RunID: in.RunID, Status: commonpipeline.RunCompleted,
 	}).Get(ctx)
 	return nil
+}
+
+// runStages 按顺序执行流水线的 [startIdx, endIdx) 阶段区间，并实施 Fail-Closed 门禁与审计日志。
+func (r *Runner) runStages(pipe *commonpipeline.Pipeline, inputs map[string]any, rt commonruntime.Runtime, startIdx, endIdx int) (map[string]any, error) {
+	stages := pipe.EffectiveStages()
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if endIdx > len(stages) {
+		endIdx = len(stages)
+	}
+	var lastOut map[string]any
+	for i := startIdx; i < endIdx; i++ {
+		st := stages[i]
+		isGuard := st.Kind == commonpipeline.StageGuard
+		stageRT := r.runtime.ForStage(rt, st.Name, isGuard)
+		res, err := r.scripts.RunStage(pipe, st, inputs, stageRT)
+		if isGuard {
+			actor, _ := rt.GetVar("runner", "actor_id")
+			if err != nil {
+				_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%v", st.Name, actor, err))
+				if !errors.Is(err, commonpipeline.ErrGuardDenied) {
+					return nil, fmt.Errorf("%w: stage %q: %w", commonpipeline.ErrGuardDenied, st.Name, err)
+				}
+				return nil, err
+			}
+			if !res.Allowed {
+				reason := fmt.Sprintf("stage %q must explicitly return True (got %s)", st.Name, res.ReturnType)
+				_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%s", st.Name, actor, reason))
+				return nil, fmt.Errorf("%w: %s", commonpipeline.ErrGuardDenied, reason)
+			}
+			_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=allow", st.Name, actor))
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		lastOut = res.Output
+	}
+	if lastOut == nil {
+		return map[string]any{}, nil
+	}
+	return lastOut, nil
 }
