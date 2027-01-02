@@ -2,11 +2,17 @@ package main_test
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
+	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
+	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
 type doctorTestEnv struct {
@@ -53,6 +59,35 @@ func (e doctorTestEnv) args(extra ...string) []string {
 	return append(args, extra...)
 }
 
+func startDoctorIPC(t *testing.T, socketPath string, status any) {
+	t.Helper()
+	srv, err := localipc.Listen(localipc.Options{
+		SocketPath: socketPath,
+		StatusFunc: func() any { return status },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveErr := srv.Start()
+	t.Cleanup(func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("close doctor IPC: %v", err)
+		}
+		if err := <-serveErr; err != nil {
+			t.Errorf("serve doctor IPC: %v", err)
+		}
+	})
+}
+
+func doctorCLIVersion(t *testing.T) string {
+	t.Helper()
+	out, err := execute(t, "version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(out)
+}
+
 func TestDoctorHelpListed(t *testing.T) {
 	out, err := execute(t, "--help")
 	if err != nil {
@@ -70,6 +105,85 @@ func TestDoctorHelpListed(t *testing.T) {
 			t.Errorf("doctor --help missing %q:\n%s", want, help)
 		}
 	}
+}
+
+func TestDoctorVersionMismatchFailsWithRestartHint(t *testing.T) {
+	env := newDoctorTestEnv(t)
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	t.Cleanup(health.Close)
+	startDoctorIPC(t, app.SocketPath(env.home), app.Status{
+		OK:      true,
+		State:   "running",
+		Version: "0.0.1-old",
+		Addr:    strings.TrimPrefix(health.URL, "http://"),
+	})
+	startDoctorIPC(t, env.socket, daemon.ServiceStatus{OK: true, State: "running", Version: "0.0.1-old"})
+
+	out, err := execute(t, env.args()...)
+	if err == nil {
+		t.Fatalf("expected non-zero exit on version mismatch:\n%s", out)
+	}
+	mustExitCode(t, err, ExitError)
+	for _, want := range []string{"0.0.1-old", "hbots server start", "hbots client daemon stop"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mismatch output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDoctorLocalHealthzSuccessAndFailure(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		env := newDoctorTestEnv(t)
+		health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/healthz" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		t.Cleanup(health.Close)
+		startDoctorIPC(t, app.SocketPath(env.home), app.Status{
+			OK:      true,
+			State:   "running",
+			Version: doctorCLIVersion(t),
+			Addr:    strings.TrimPrefix(health.URL, "http://"),
+		})
+
+		out, err := execute(t, env.args()...)
+		if err != nil {
+			t.Fatalf("local healthz ok: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "/healthz") {
+			t.Fatalf("expected local healthz mention:\n%s", out)
+		}
+	})
+
+	t.Run("failure", func(t *testing.T) {
+		env := newDoctorTestEnv(t)
+		health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(health.Close)
+		startDoctorIPC(t, app.SocketPath(env.home), app.Status{
+			OK:      true,
+			State:   "running",
+			Version: doctorCLIVersion(t),
+			Addr:    strings.TrimPrefix(health.URL, "http://"),
+		})
+
+		out, err := execute(t, env.args()...)
+		if err == nil {
+			t.Fatalf("expected local healthz failure:\n%s", out)
+		}
+		mustExitCode(t, err, ExitError)
+		if !strings.Contains(out, "/healthz") || !strings.Contains(out, "503") {
+			t.Fatalf("health failure output:\n%s", out)
+		}
+	})
 }
 
 func TestDoctorPermissionOKAndTooOpen(t *testing.T) {
