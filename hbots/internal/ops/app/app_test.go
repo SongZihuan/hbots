@@ -66,3 +66,52 @@ func TestResolvePushTargets(t *testing.T) {
 		t.Fatal("expected error for --name with batch push")
 	}
 }
+
+func TestConfigHelpersAndClientInterface(t *testing.T) {
+	t.Setenv(opsconfig.EnvConfigPath, "")
+	t.Setenv(opsconfig.EnvOpsURL, "")
+	t.Setenv(opsconfig.EnvOpsToken, "")
+
+	explicit := filepath.Join(t.TempDir(), "custom-ops.yaml")
+	if got, err := opsapp.ResolveConfigPath(explicit); err != nil || got != explicit {
+		t.Fatalf("ResolveConfigPath = (%q, %v), want (%q, nil)", got, err, explicit)
+	}
+	if err := opsapp.CheckConfig(explicit); err == nil {
+		t.Fatal("expected error for missing ops config")
+	}
+	if got := opsapp.ResolveConfiguredURL(explicit); got != "" {
+		t.Fatalf("ResolveConfiguredURL(missing) = %q, want empty", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/ops/status" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(commonopsapi.StatusResponse{Status: "running"})
+	}))
+	defer srv.Close()
+
+	if err := opsconfig.SaveOps(explicit, srv.URL+"/", "tok-ops"); err != nil {
+		t.Fatal(err)
+	}
+	if err := opsapp.CheckConfig(explicit); err != nil {
+		t.Fatalf("CheckConfig valid: %v", err)
+	}
+	if got := opsapp.ResolveConfiguredURL(explicit); got != srv.URL {
+		t.Fatalf("ResolveConfiguredURL(file) = %q, want %q", got, srv.URL)
+	}
+	t.Setenv(opsconfig.EnvOpsURL, "https://env-ops.example.test/")
+	if got := opsapp.ResolveConfiguredURL(explicit); got != "https://env-ops.example.test" {
+		t.Fatalf("ResolveConfiguredURL(env) = %q, want https://env-ops.example.test", got)
+	}
+
+	cl, _, _, err := opsapp.Connect(opsapp.Options{ConfigPath: explicit, OpsURL: srv.URL, OpsToken: "tok-ops"}, true)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	st, err := cl.Status(context.Background())
+	if err != nil || st.Status != "running" {
+		t.Fatalf("cl.Status = (%+v, %v)", st, err)
+	}
+}

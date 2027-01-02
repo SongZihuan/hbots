@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
+	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
@@ -26,7 +26,7 @@ var (
 	updateServerServiceCmd   = app.ControlService
 	updateServerServiceMatch = serverProcessMatchesService
 	updateServerProbe        = app.Probe
-	updateDaemonProbe        = daemon.Probe
+	updateDaemonProbe        = clientapp.ProbeDaemon
 )
 
 func handleUpdatedProcesses(ctx context.Context, out io.Writer, restart bool) error {
@@ -107,19 +107,9 @@ func resolveUpdateProbePaths() (home, sock, state string, err error) {
 	if err != nil {
 		return "", "", "", err
 	}
-	sock = strings.TrimSpace(updateDaemonSocket)
-	if sock == "" {
-		sock, err = daemon.DefaultSocketPath()
-		if err != nil {
-			return "", "", "", err
-		}
-	}
-	state = strings.TrimSpace(updateDaemonState)
-	if state == "" {
-		state, err = daemon.DefaultStatePath()
-		if err != nil {
-			return "", "", "", err
-		}
+	sock, state, err = clientapp.ResolveDaemonPaths(updateDaemonSocket, updateDaemonState)
+	if err != nil {
+		return "", "", "", err
 	}
 	return home, sock, state, nil
 }
@@ -165,9 +155,9 @@ func daemonRestartHint() string {
 	if owned, err := updateDaemonSupervisor(0); err == nil && owned {
 		switch runtime.GOOS {
 		case "linux":
-			return "systemctl --user restart " + daemon.SystemdUnitName
+			return "systemctl --user restart " + clientapp.DaemonSystemdUnitName
 		case "darwin":
-			return "launchctl kickstart -k gui/$(id -u)/" + daemon.LaunchAgentLabel
+			return "launchctl kickstart -k gui/$(id -u)/" + clientapp.DaemonLaunchAgentLabel
 		}
 	}
 	_, sock, state, err := resolveUpdateProbePaths()
@@ -241,7 +231,7 @@ func restartLocalDaemon(ctx context.Context) error {
 	if origToken != "" || updaterToken != "" {
 		return fmt.Errorf("%w: 原 daemon 或当前 update 进程环境中带有 Token，无法在不改变凭据的前提下自动重启。请按原参数手动重启", errRestartSkipped)
 	}
-	opts := daemon.SpawnOptions{SocketPath: sock, StatePath: state, ConfigPath: processFlag(args, "--config")}
+	opts := clientapp.DaemonSpawnOptions{SocketPath: sock, StatePath: state, ConfigPath: processFlag(args, "--config")}
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = processFlag(args, "-c")
 	}
@@ -278,10 +268,7 @@ func restartLocalDaemon(ctx context.Context) error {
 		}
 		opts.Timeout = d
 	}
-	if err := daemon.Stop(ctx, opts.SocketPath); err != nil {
-		return err
-	}
-	_, err = daemon.Spawn(ctx, opts)
+	_, err = clientapp.RestartDaemon(ctx, opts)
 	return err
 }
 
@@ -305,7 +292,7 @@ func serverProcessMatchesService(st app.Status) (bool, error) {
 func localDaemonSupervisor(pid int) (bool, error) {
 	switch runtime.GOOS {
 	case "linux":
-		out, err := exec.Command("systemctl", "--user", "show", "-p", "MainPID", "-p", "ActiveState", "-p", "LoadState", daemon.SystemdUnitName).Output()
+		out, err := exec.Command("systemctl", "--user", "show", "-p", "MainPID", "-p", "ActiveState", "-p", "LoadState", clientapp.DaemonSystemdUnitName).Output()
 		if err != nil {
 			return false, err
 		}
@@ -324,7 +311,7 @@ func localDaemonSupervisor(pid int) (bool, error) {
 		}
 		return mainPID > 0, nil
 	case "darwin":
-		out, err := exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/"+daemon.LaunchAgentLabel).Output()
+		out, err := exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/"+clientapp.DaemonLaunchAgentLabel).Output()
 		if err != nil {
 			if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() != 0 {
 				msg := strings.ToLower(string(ee.Stderr) + err.Error())
@@ -346,9 +333,9 @@ func localDaemonSupervisor(pid int) (bool, error) {
 func restartSupervisedDaemon(ctx context.Context) error {
 	switch runtime.GOOS {
 	case "linux":
-		return exec.CommandContext(ctx, "systemctl", "--user", "restart", daemon.SystemdUnitName).Run()
+		return exec.CommandContext(ctx, "systemctl", "--user", "restart", clientapp.DaemonSystemdUnitName).Run()
 	case "darwin":
-		return exec.CommandContext(ctx, "launchctl", "kickstart", "-k", "gui/"+strconv.Itoa(os.Getuid())+"/"+daemon.LaunchAgentLabel).Run()
+		return exec.CommandContext(ctx, "launchctl", "kickstart", "-k", "gui/"+strconv.Itoa(os.Getuid())+"/"+clientapp.DaemonLaunchAgentLabel).Run()
 	default:
 		return fmt.Errorf("%w: 当前平台的 daemon 监管进程无法自动重启，请按原监管方式手动重启", errRestartSkipped)
 	}

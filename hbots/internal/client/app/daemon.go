@@ -14,6 +14,34 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
+// 通知守护进程的默认参数与系统托管单元标识。
+const (
+	DefaultDaemonPipeline  = daemon.DefaultPipeline
+	DefaultDaemonInterval  = daemon.DefaultInterval
+	DaemonSystemdUnitName  = daemon.SystemdUnitName
+	DaemonLaunchAgentLabel = daemon.LaunchAgentLabel
+)
+
+// Notifier 发送一条原生桌面通知。
+type Notifier interface {
+	Notify(ctx context.Context, title, body string) error
+}
+
+// CommandRunner 执行用户级开机自启注册所需的外部命令。
+type CommandRunner func(ctx context.Context, name string, args ...string) error
+
+// DaemonServiceStatus 描述本机通知守护进程的运行状态。
+type DaemonServiceStatus = daemon.ServiceStatus
+
+// DaemonSpawnOptions 保存直接拉起后台通知守护进程的参数。
+type DaemonSpawnOptions = daemon.SpawnOptions
+
+// DaemonTestResult 描述发送测试桌面通知的结果。
+type DaemonTestResult = daemon.TestResult
+
+// DaemonAutostartResult 描述生成或安装用户级开机自启配置的结果。
+type DaemonAutostartResult = daemon.AutostartResult
+
 // DaemonOptions 保存通知守护进程子命令所需的组装参数。
 type DaemonOptions struct {
 	Runtime    RuntimeOptions
@@ -25,8 +53,8 @@ type DaemonOptions struct {
 	Foreground bool
 	Version    string
 	Stderr     io.Writer
-	Notifier   daemon.Notifier
-	Runner     daemon.CommandRunner
+	Notifier   Notifier
+	Runner     CommandRunner
 }
 
 // ResolveDaemonPaths 解析 daemon 控制套接字与游标状态文件的有效路径。
@@ -47,19 +75,19 @@ func ResolveDaemonPaths(socketFlag, stateFlag string) (sock, state string, err e
 }
 
 // DaemonStart 在前台运行或后台拉起通知守护进程。
-func DaemonStart(ctx context.Context, opts DaemonOptions) (daemon.ServiceStatus, string, error) {
+func DaemonStart(ctx context.Context, opts DaemonOptions) (DaemonServiceStatus, string, error) {
 	if opts.Interval <= 0 {
-		return daemon.ServiceStatus{}, "", NewError(ExitUsage, "invalid_argument", "--interval 必须大于 0")
+		return DaemonServiceStatus{}, "", NewError(ExitUsage, "invalid_argument", "--interval 必须大于 0")
 	}
 	rt := opts.Runtime
 	rt.RequireToken = !opts.Foreground || opts.Runtime.TokenSet
 	serverURL, token, err := ResolveRuntime(rt)
 	if err != nil {
-		return daemon.ServiceStatus{}, "", err
+		return DaemonServiceStatus{}, "", err
 	}
 	sock, state, err := ResolveDaemonPaths(opts.SocketPath, opts.StatePath)
 	if err != nil {
-		return daemon.ServiceStatus{}, "", err
+		return DaemonServiceStatus{}, "", err
 	}
 	daemon.SetVersion(opts.Version)
 	if opts.Foreground {
@@ -90,9 +118,9 @@ func DaemonStart(ctx context.Context, opts DaemonOptions) (daemon.ServiceStatus,
 			Interval:           opts.Interval,
 			Stderr:             opts.Stderr,
 		}); err != nil {
-			return daemon.ServiceStatus{}, "", ClassifyDaemonError(err)
+			return DaemonServiceStatus{}, "", ClassifyDaemonError(err)
 		}
-		return daemon.ServiceStatus{State: "stopped", SocketPath: sock}, sock, nil
+		return DaemonServiceStatus{State: "stopped", SocketPath: sock}, sock, nil
 	}
 	spawnURL := ""
 	if opts.Runtime.URLSet {
@@ -111,7 +139,7 @@ func DaemonStart(ctx context.Context, opts DaemonOptions) (daemon.ServiceStatus,
 		Timeout:    opts.Runtime.Timeout,
 	})
 	if err != nil {
-		return daemon.ServiceStatus{}, "", ClassifyDaemonError(err)
+		return DaemonServiceStatus{}, "", ClassifyDaemonError(err)
 	}
 	return st, sock, nil
 }
@@ -129,10 +157,10 @@ func DaemonStop(ctx context.Context, socketFlag, stateFlag string) (string, erro
 }
 
 // DaemonStatus 查询后台通知守护进程状态与当前凭据作用域下的游标位置。
-func DaemonStatus(ctx context.Context, opts DaemonOptions) (daemon.ServiceStatus, error) {
+func DaemonStatus(ctx context.Context, opts DaemonOptions) (DaemonServiceStatus, error) {
 	sock, state, err := ResolveDaemonPaths(opts.SocketPath, opts.StatePath)
 	if err != nil {
-		return daemon.ServiceStatus{}, err
+		return DaemonServiceStatus{}, err
 	}
 	scopeKey := ""
 	rt := opts.Runtime
@@ -142,28 +170,41 @@ func DaemonStatus(ctx context.Context, opts DaemonOptions) (daemon.ServiceStatus
 	}
 	st, err := daemon.Probe(ctx, sock, state, scopeKey)
 	if err != nil {
-		return daemon.ServiceStatus{}, ClassifyDaemonError(err)
+		return DaemonServiceStatus{}, ClassifyDaemonError(err)
 	}
 	return st, nil
 }
 
+// ProbeDaemon 探测本机通知守护进程状态（供 doctor 与 update 使用）。
+func ProbeDaemon(ctx context.Context, socketPath, statePath, scopeKey string) (DaemonServiceStatus, error) {
+	return daemon.Probe(ctx, socketPath, statePath, scopeKey)
+}
+
+// RestartDaemon 停止并按指定参数重新拉起后台通知守护进程。
+func RestartDaemon(ctx context.Context, opts DaemonSpawnOptions) (DaemonServiceStatus, error) {
+	if err := daemon.Stop(ctx, opts.SocketPath); err != nil {
+		return DaemonServiceStatus{}, err
+	}
+	return daemon.Spawn(ctx, opts)
+}
+
 // DaemonTest 通过运行中的通知守护进程发送一条测试桌面通知。
-func DaemonTest(ctx context.Context, socketFlag, stateFlag, title, body string) (daemon.TestResult, error) {
+func DaemonTest(ctx context.Context, socketFlag, stateFlag, title, body string) (DaemonTestResult, error) {
 	sock, _, err := ResolveDaemonPaths(socketFlag, stateFlag)
 	if err != nil {
-		return daemon.TestResult{}, err
+		return DaemonTestResult{}, err
 	}
 	res, err := daemon.SendTest(ctx, sock, daemon.TestRequest{Title: title, Body: body})
 	if err != nil {
-		return daemon.TestResult{}, ClassifyDaemonError(err)
+		return DaemonTestResult{}, ClassifyDaemonError(err)
 	}
 	return res, nil
 }
 
 // DaemonInstall 生成并安装用户级开机自启配置。
-func DaemonInstall(ctx context.Context, opts DaemonOptions) (daemon.AutostartResult, error) {
+func DaemonInstall(ctx context.Context, opts DaemonOptions) (DaemonAutostartResult, error) {
 	if opts.Interval <= 0 {
-		return daemon.AutostartResult{}, NewError(ExitUsage, "invalid_argument", "--interval 必须大于 0")
+		return DaemonAutostartResult{}, NewError(ExitUsage, "invalid_argument", "--interval 必须大于 0")
 	}
 	spec := daemon.AutostartSpec{
 		ConfigPath: EffectiveConfigOverride(opts.Runtime.ConfigPath),
@@ -173,9 +214,13 @@ func DaemonInstall(ctx context.Context, opts DaemonOptions) (daemon.AutostartRes
 		To:         opts.To,
 		Interval:   opts.Interval,
 	}
-	res, err := daemon.InstallAutostart(ctx, spec, opts.Runner)
+	var runner daemon.CommandRunner
+	if opts.Runner != nil {
+		runner = daemon.CommandRunner(opts.Runner)
+	}
+	res, err := daemon.InstallAutostart(ctx, spec, runner)
 	if err != nil {
-		return daemon.AutostartResult{}, NewError(ExitError, "install_failed", err.Error())
+		return DaemonAutostartResult{}, NewError(ExitError, "install_failed", err.Error())
 	}
 	return res, nil
 }

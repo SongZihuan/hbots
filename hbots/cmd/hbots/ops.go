@@ -12,7 +12,6 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	opsapp "github.com/SongZihuan/hbots/hbots/internal/ops/app"
-	opsclient "github.com/SongZihuan/hbots/hbots/internal/ops/client"
 )
 
 type opsFlags struct {
@@ -20,7 +19,7 @@ type opsFlags struct {
 	timeout                      time.Duration
 }
 
-func (f *opsFlags) withClient(requireToken bool, fn func(*cobra.Command, []string, *opsclient.Client, string, string) error) func(*cobra.Command, []string) error {
+func (f *opsFlags) withClient(requireToken bool, fn func(*cobra.Command, []string, opsapp.Client, string, string) error) func(*cobra.Command, []string) error {
 	return func(c *cobra.Command, args []string) error {
 		cl, cfgPath, opsURL, err := opsapp.Connect(opsapp.Options{
 			ConfigPath: f.configPath,
@@ -35,13 +34,13 @@ func (f *opsFlags) withClient(requireToken bool, fn func(*cobra.Command, []strin
 	}
 }
 
-func (f *opsFlags) run(fn func(*cobra.Command, []string, *opsclient.Client) error) func(*cobra.Command, []string) error {
-	return f.withClient(true, func(c *cobra.Command, args []string, cl *opsclient.Client, _, _ string) error { return fn(c, args, cl) })
+func (f *opsFlags) run(fn func(*cobra.Command, []string, opsapp.Client) error) func(*cobra.Command, []string) error {
+	return f.withClient(true, func(c *cobra.Command, args []string, cl opsapp.Client, _, _ string) error { return fn(c, args, cl) })
 }
 
-func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn func(*cobra.Command, *opsclient.Client, string) error) *cobra.Command {
+func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn func(*cobra.Command, opsapp.Client, string) error) *cobra.Command {
 	var val string
-	sub := &cobra.Command{Use: use, Short: short, Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl *opsclient.Client) error {
+	sub := &cobra.Command{Use: use, Short: short, Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl opsapp.Client) error {
 		v, err := pickArg(args, val, missing)
 		if err != nil {
 			return err
@@ -53,7 +52,7 @@ func (f *opsFlags) oneArg(use, short, flagName, flagUsage, missing string, fn fu
 }
 
 func newOpsCmd() *cobra.Command {
-	f := &opsFlags{timeout: opsclient.DefaultTimeout}
+	f := &opsFlags{timeout: opsapp.DefaultTimeout}
 	cmd := &cobra.Command{Use: "ops", Short: "远程运维与管理服务端", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	cmd.PersistentFlags().StringVarP(&f.configPath, "config", "c", "", "管理员独立配置路径（默认 ~/.hbots/ops.yaml，可用 HBOTS_OPS_CONFIG 覆盖）")
 	cmd.PersistentFlags().StringVar(&f.opsURL, "ops-url", "", "服务端 Ops 地址（优先级高于 HBOTS_OPS_URL 与配置文件）")
@@ -85,7 +84,7 @@ func newOpsCmd() *cobra.Command {
 	pair.Flags().StringVar(&pairCode, "code", "", "一次性配对码")
 	pair.Flags().StringVar(&pairName, "name", "", "首次配对管理员名称（可选）")
 
-	status := &cobra.Command{Use: "status", Short: "查看远端服务端状态", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
+	status := &cobra.Command{Use: "status", Short: "查看远端服务端状态", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl opsapp.Client) error {
 		st, err := cl.Status(c.Context())
 		if err != nil {
 			return err
@@ -118,7 +117,7 @@ func newOpsNotifyCmd(f *opsFlags) *cobra.Command {
 
 func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "oauth", Short: "远程管理 OAuth 授权与活跃会话", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
-	grant := f.oneArg("grant [user_id_or_name]", "为指定用户签发一次性 OAuth 授权码", "user", "目标用户名或用户 ID", "目标用户（请传入位置参数或 --user）", func(c *cobra.Command, cl *opsclient.Client, target string) error {
+	grant := f.oneArg("grant [user_id_or_name]", "为指定用户签发一次性 OAuth 授权码", "user", "目标用户名或用户 ID", "目标用户（请传入位置参数或 --user）", func(c *cobra.Command, cl opsapp.Client, target string) error {
 		res, err := cl.IssueOAuthGrant(c.Context(), target)
 		if err != nil {
 			return err
@@ -126,7 +125,7 @@ func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
 		_, err = fmt.Fprintf(c.OutOrStdout(), "一次性 OAuth 授权码（绑定用户：%s [%s]，有效期至 %s）：\n%s\n", res.Username, res.UserID, res.ExpiresAt.UTC().Format(time.RFC3339), res.Code)
 		return err
 	})
-	listSessions := f.oneArg("list-sessions [user_id]", "列出用户的活跃 OAuth 会话（不含明文）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, id string) error {
+	listSessions := f.oneArg("list-sessions [user_id]", "列出用户的活跃 OAuth 会话（不含明文）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl opsapp.Client, id string) error {
 		items, err := cl.ListOAuthSessions(c.Context(), id)
 		for _, it := range items {
 			_, _ = fmt.Fprintf(c.OutOrStdout(), "family_id=%s client_id=%s user_id=%s scope=%s expires_at=%s\n", it.FamilyID, it.ClientID, it.UserID, it.Scope, it.ExpiresAt.UTC().Format(time.RFC3339))
@@ -134,7 +133,7 @@ func newOpsOAuthCmd(f *opsFlags) *cobra.Command {
 		return err
 	})
 	var revokeUID, revokeFID string
-	revokeSession := &cobra.Command{Use: "revoke-session [user_id] [family_id]", Short: "吊销指定用户的 OAuth 会话", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl *opsclient.Client) error {
+	revokeSession := &cobra.Command{Use: "revoke-session [user_id] [family_id]", Short: "吊销指定用户的 OAuth 会话", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl opsapp.Client) error {
 		uid, fid := strings.TrimSpace(revokeUID), strings.TrimSpace(revokeFID)
 		for _, a := range args {
 			if uid == "" {
@@ -168,7 +167,7 @@ func newOpsUserCmd(f *opsFlags) *cobra.Command {
 	}
 	var createName, revokeUID, revokeTID string
 	var createRoles, setRolesList []string
-	create := &cobra.Command{Use: "create", Short: "创建用户", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
+	create := &cobra.Command{Use: "create", Short: "创建用户", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl opsapp.Client) error {
 		roles := cleanRoles(createRoles)
 		if strings.TrimSpace(createName) == "" || len(roles) == 0 {
 			return fmt.Errorf("创建用户必须指定 --name 和至少一个 --role")
@@ -179,14 +178,14 @@ func newOpsUserCmd(f *opsFlags) *cobra.Command {
 	create.Flags().StringVar(&createName, "name", "", "用户名")
 	create.Flags().StringSliceVar(&createRoles, "role", nil, "角色（可重复）")
 
-	list := &cobra.Command{Use: "list", Short: "列出用户", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
+	list := &cobra.Command{Use: "list", Short: "列出用户", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl opsapp.Client) error {
 		users, err := cl.ListUsers(c.Context())
 		for _, u := range users {
 			_ = printUser(c.OutOrStdout(), u, nil)
 		}
 		return err
 	})}
-	setRoles := f.oneArg("set-roles [user_id]", "设置用户角色", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, id string) error {
+	setRoles := f.oneArg("set-roles [user_id]", "设置用户角色", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl opsapp.Client, id string) error {
 		roles := cleanRoles(setRolesList)
 		if len(roles) == 0 {
 			return fmt.Errorf("设置角色必须指定至少一个 --role")
@@ -196,7 +195,7 @@ func newOpsUserCmd(f *opsFlags) *cobra.Command {
 	})
 	setRoles.Flags().StringSliceVar(&setRolesList, "role", nil, "角色（可重复）")
 
-	revoke := &cobra.Command{Use: "revoke-token [user_id] [token_id]", Short: "吊销指定用户的 Token", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl *opsclient.Client) error {
+	revoke := &cobra.Command{Use: "revoke-token [user_id] [token_id]", Short: "吊销指定用户的 Token", Args: cobra.MaximumNArgs(2), RunE: f.run(func(c *cobra.Command, args []string, cl opsapp.Client) error {
 		uid, tid := strings.TrimSpace(revokeUID), strings.TrimSpace(revokeTID)
 		for _, a := range args {
 			if uid == "" {
@@ -218,22 +217,22 @@ func newOpsUserCmd(f *opsFlags) *cobra.Command {
 	revoke.Flags().StringVar(&revokeTID, "token-id", "", "Token ID")
 
 	cmd.AddCommand(create, list, setRoles,
-		f.oneArg("freeze [user_id]", "冻结用户", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, id string) error {
+		f.oneArg("freeze [user_id]", "冻结用户", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl opsapp.Client, id string) error {
 			u, err := cl.FreezeUser(c.Context(), id)
 			return printUser(c.OutOrStdout(), u, err)
 		}),
-		f.oneArg("unfreeze [user_id]", "解冻用户", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, id string) error {
+		f.oneArg("unfreeze [user_id]", "解冻用户", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl opsapp.Client, id string) error {
 			u, err := cl.UnfreezeUser(c.Context(), id)
 			return printUser(c.OutOrStdout(), u, err)
 		}),
-		f.oneArg("issue-token [user_id]", "为用户签发 Token（明文仅显示一次）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, id string) error {
+		f.oneArg("issue-token [user_id]", "为用户签发 Token（明文仅显示一次）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl opsapp.Client, id string) error {
 			tok, err := cl.IssueToken(c.Context(), id)
 			if err == nil {
 				_, _ = fmt.Fprintf(c.OutOrStdout(), "已签发 Token（仅显示一次，请立即保存）：\n  id=%s user_id=%s\n%s\n", tok.ID, tok.UserID, tok.Token)
 			}
 			return err
 		}),
-		f.oneArg("list-tokens [user_id]", "列出用户 Token 元信息（不含明文）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, id string) error {
+		f.oneArg("list-tokens [user_id]", "列出用户 Token 元信息（不含明文）", "id", "用户 ID", "用户 ID（请传入位置参数或 --id）", func(c *cobra.Command, cl opsapp.Client, id string) error {
 			items, err := cl.ListTokens(c.Context(), id)
 			for _, it := range items {
 				_, _ = fmt.Fprintf(c.OutOrStdout(), "id=%s user_id=%s created_at=%s revoked=%t\n", it.ID, it.UserID, it.CreatedAt.UTC().Format(time.RFC3339), it.Revoked)
@@ -248,7 +247,7 @@ func newOpsUserCmd(f *opsFlags) *cobra.Command {
 func newOpsSecretCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "secret", Short: "远程管理密钥（客户端公钥密封上传，不回显明文）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	var valueFile string
-	set := f.oneArg("set [name]", "用服务端公钥密封并写入密钥（值来自 stdin 或 --value-file）", "name", "密钥名", "密钥名（请传入位置参数或 --name）", func(c *cobra.Command, cl *opsclient.Client, name string) error {
+	set := f.oneArg("set [name]", "用服务端公钥密封并写入密钥（值来自 stdin 或 --value-file）", "name", "密钥名", "密钥名（请传入位置参数或 --name）", func(c *cobra.Command, cl opsapp.Client, name string) error {
 		val, err := readSecretValue(c, valueFile)
 		if err != nil {
 			return err
@@ -260,14 +259,14 @@ func newOpsSecretCmd(f *opsFlags) *cobra.Command {
 		return nil
 	})
 	set.Flags().StringVar(&valueFile, "value-file", "", "从文件读取密钥值")
-	list := &cobra.Command{Use: "list", Short: "列出密钥名", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
+	list := &cobra.Command{Use: "list", Short: "列出密钥名", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl opsapp.Client) error {
 		names, err := cl.ListSecrets(c.Context())
 		for _, item := range names {
 			_, _ = fmt.Fprintln(c.OutOrStdout(), item)
 		}
 		return err
 	})}
-	del := f.oneArg("delete [name]", "删除密钥", "name", "密钥名", "密钥名（请传入位置参数或 --name）", func(c *cobra.Command, cl *opsclient.Client, name string) error {
+	del := f.oneArg("delete [name]", "删除密钥", "name", "密钥名", "密钥名（请传入位置参数或 --name）", func(c *cobra.Command, cl opsapp.Client, name string) error {
 		if err := cl.DeleteSecret(c.Context(), name); err != nil {
 			return err
 		}
@@ -280,7 +279,7 @@ func newOpsSecretCmd(f *opsFlags) *cobra.Command {
 
 func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "pipeline", Short: "管理与推送流水线（list/check/push/get/delete/template）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
-	list := &cobra.Command{Use: "list", Short: "列出远端已加载流水线", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
+	list := &cobra.Command{Use: "list", Short: "列出远端已加载流水线", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl opsapp.Client) error {
 		items, err := cl.ListPipelines(c.Context())
 		for _, p := range items {
 			_, _ = fmt.Fprintf(c.OutOrStdout(), "name=%s kind=%s mode=%s file=%s\n", p.Name, p.Kind, p.Mode, p.FileName)
@@ -288,7 +287,7 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 		return err
 	})}
 	var chkName, chkFile, pushName, pushFile, getOut string
-	check := &cobra.Command{Use: "check [file]", Short: "远端校验流水线脚本（不落盘、不热加载）", Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl *opsclient.Client) error {
+	check := &cobra.Command{Use: "check [file]", Short: "远端校验流水线脚本（不落盘、不热加载）", Args: cobra.MaximumNArgs(1), RunE: f.run(func(c *cobra.Command, args []string, cl opsapp.Client) error {
 		filePath := strings.TrimSpace(chkFile)
 		if filePath == "" && len(args) == 1 {
 			filePath = strings.TrimSpace(args[0])
@@ -309,7 +308,7 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	check.Flags().StringVar(&chkName, "name", "", "期望的流水线名称（可选）")
 	check.Flags().StringVarP(&chkFile, "file", "f", "", "本地 Starlark 流水线文件路径（默认为 stdin）")
 
-	push := &cobra.Command{Use: "push [file.star ... | name [file]]", Short: "推送并热加载一个或多个流水线脚本", Args: cobra.ArbitraryArgs, RunE: f.run(func(c *cobra.Command, args []string, cl *opsclient.Client) error {
+	push := &cobra.Command{Use: "push [file.star ... | name [file]]", Short: "推送并热加载一个或多个流水线脚本", Args: cobra.ArbitraryArgs, RunE: f.run(func(c *cobra.Command, args []string, cl opsapp.Client) error {
 		targets, err := opsapp.ResolvePushTargets(pushName, pushFile, args)
 		if err != nil {
 			return err
@@ -353,7 +352,7 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	push.Flags().StringVar(&pushName, "name", "", "流水线名称")
 	push.Flags().StringVarP(&pushFile, "file", "f", "", "本地 Starlark 流水线文件路径（默认为 stdin）")
 
-	get := f.oneArg("get [name]", "获取远端流水线脚本内容", "name", "流水线名称", "流水线名称（请传入位置参数或 --name）", func(c *cobra.Command, cl *opsclient.Client, name string) error {
+	get := f.oneArg("get [name]", "获取远端流水线脚本内容", "name", "流水线名称", "流水线名称（请传入位置参数或 --name）", func(c *cobra.Command, cl opsapp.Client, name string) error {
 		p, err := cl.GetPipeline(c.Context(), name)
 		if err != nil {
 			return err
@@ -369,7 +368,7 @@ func newOpsPipelineCmd(f *opsFlags) *cobra.Command {
 	})
 	get.Flags().StringVarP(&getOut, "output", "o", "", "输出到指定本地文件")
 
-	del := f.oneArg("delete [name]", "删除远端流水线并热卸载", "name", "流水线名称", "流水线名称（请传入位置参数或 --name）", func(c *cobra.Command, cl *opsclient.Client, name string) error {
+	del := f.oneArg("delete [name]", "删除远端流水线并热卸载", "name", "流水线名称", "流水线名称（请传入位置参数或 --name）", func(c *cobra.Command, cl opsapp.Client, name string) error {
 		if err := cl.DeletePipeline(c.Context(), name); err != nil {
 			return err
 		}

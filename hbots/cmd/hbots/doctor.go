@@ -17,9 +17,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/config"
-	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
+	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
+	opsapp "github.com/SongZihuan/hbots/hbots/internal/ops/app"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
@@ -28,7 +27,7 @@ const doctorHealthTimeout = 3 * time.Second
 var (
 	doctorGOOS        = runtime.GOOS
 	doctorProbeServer = app.Probe
-	doctorProbeDaemon = daemon.Probe
+	doctorProbeDaemon = clientapp.ProbeDaemon
 	doctorHTTPClient  = &http.Client{Timeout: doctorHealthTimeout}
 	doctorLookPath    = exec.LookPath
 	doctorExecutable  = os.Executable
@@ -101,15 +100,9 @@ func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
 
 func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 	home, _ := app.ResolveHome(opts.home)
-	cfgPath, _ := config.ResolvePath(opts.config)
-	opsCfgPath, _ := opsconfig.ResolvePath(opts.opsConfig)
-	sock, state := strings.TrimSpace(opts.socket), strings.TrimSpace(opts.state)
-	if sock == "" {
-		sock, _ = daemon.DefaultSocketPath()
-	}
-	if state == "" {
-		state, _ = daemon.DefaultStatePath()
-	}
+	cfgPath, _ := clientapp.ResolveConfigPath(opts.config)
+	opsCfgPath, _ := opsapp.ResolveConfigPath(opts.opsConfig)
+	sock, state, _ := clientapp.ResolveDaemonPaths(opts.socket, opts.state)
 	prevHome, prevSock, prevState := updateServerHome, updateDaemonSocket, updateDaemonState
 	updateServerHome, updateDaemonSocket, updateDaemonState = opts.home, opts.socket, opts.state
 	defer func() {
@@ -235,7 +228,7 @@ func checkDoctorLocalHealth(ctx context.Context, st app.Status, probeErr error) 
 }
 
 func checkDoctorClientConfig(cfgPath string) doctorCheck {
-	_, err := loadDoctorClientConfig(cfgPath)
+	err := clientapp.CheckConfig(cfgPath)
 	if err == nil {
 		return doctorCheck{ID: "config.client", Status: "pass", Summary: "客户端配置可读取：" + cfgPath}
 	}
@@ -245,12 +238,8 @@ func checkDoctorClientConfig(cfgPath string) doctorCheck {
 	return doctorCheck{ID: "config.client", Status: "fail", Summary: "客户端配置无法读取或解析：" + cfgPath, Detail: err.Error()}
 }
 
-func loadDoctorClientConfig(cfgPath string) (config.Config, error) {
-	return config.Load(cfgPath)
-}
-
 func checkDoctorOpsConfig(opsCfgPath string) doctorCheck {
-	_, err := opsconfig.Load(opsCfgPath)
+	err := opsapp.CheckConfig(opsCfgPath)
 	if err == nil {
 		return doctorCheck{ID: "config.ops", Status: "pass", Summary: "管理员配置可读取：" + opsCfgPath}
 	}
@@ -292,16 +281,8 @@ func checkDoctorRemoteHealth(ctx context.Context, cfgPath, opsCfgPath string) do
 }
 
 func doctorResolvedRemoteURLs(cfgPath, opsCfgPath string) (gatewayURL, opsURL string) {
-	cfg, err := loadDoctorClientConfig(cfgPath)
-	if err != nil {
-		cfg = config.Config{}
-	}
-	opsCfg, err := opsconfig.Load(opsCfgPath)
-	if err != nil {
-		opsCfg = opsconfig.Config{}
-	}
-	gatewayURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_URL"), cfg.GatewayURL), "/")
-	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv(opsconfig.EnvOpsURL), opsCfg.OpsURL), "/")
+	gatewayURL = clientapp.ResolveConfiguredURL(cfgPath)
+	opsURL = opsapp.ResolveConfiguredURL(opsCfgPath)
 	if doctorLoopbackURL(gatewayURL) {
 		gatewayURL = ""
 	}
@@ -309,15 +290,6 @@ func doctorResolvedRemoteURLs(cfgPath, opsCfgPath string) (gatewayURL, opsURL st
 		opsURL = ""
 	}
 	return gatewayURL, opsURL
-}
-
-func firstNonEmptyDoctor(values ...string) string {
-	for _, v := range values {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
 }
 
 func probeDoctorOps(ctx context.Context, base string) doctorCheck {
@@ -382,16 +354,16 @@ func doctorLoopbackAddr(addr string) bool {
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
-func doctorDaemonRestartHint(st daemon.ServiceStatus, opts doctorOpts, sock, state string) string {
+func doctorDaemonRestartHint(st clientapp.DaemonServiceStatus, opts doctorOpts, sock, state string) string {
 	if strings.TrimSpace(opts.socket) != "" || strings.TrimSpace(opts.state) != "" {
 		return fmt.Sprintf("hbots client daemon stop --socket %s && hbots client daemon start --socket %s --state-file %s", sock, sock, state)
 	}
 	if owned, err := updateDaemonSupervisor(st.PID); err == nil && owned {
 		switch runtime.GOOS {
 		case "linux":
-			return "systemctl --user restart " + daemon.SystemdUnitName
+			return "systemctl --user restart " + clientapp.DaemonSystemdUnitName
 		case "darwin":
-			return "launchctl kickstart -k gui/$(id -u)/" + daemon.LaunchAgentLabel
+			return "launchctl kickstart -k gui/$(id -u)/" + clientapp.DaemonLaunchAgentLabel
 		}
 	}
 	return "hbots client daemon stop && hbots client daemon start"

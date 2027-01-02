@@ -6,18 +6,16 @@ import (
 	"github.com/spf13/cobra"
 
 	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
-	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
 )
 
 // Package-level test seams for `hbots client tui` and bare `hbots` quick entry.
 var (
 	isTTY        = func() bool { return isTerminal(os.Stdin.Fd()) && isTerminal(os.Stdout.Fd()) }
-	runClientTUI = tui.RunWorkbench
+	runClientTUI clientapp.WorkbenchRunner
 )
 
 func newClientTUICmd(f *clientFlags) *cobra.Command {
-	df := &clientDaemonFlags{pipeline: daemon.DefaultPipeline, interval: daemon.DefaultInterval}
+	df := &clientDaemonFlags{pipeline: clientapp.DefaultDaemonPipeline, interval: clientapp.DefaultDaemonInterval}
 	cmd := &cobra.Command{
 		Use:                "tui",
 		Short:              "启动审批工作台 TUI（待审工单、通知收件箱与 daemon 操控）",

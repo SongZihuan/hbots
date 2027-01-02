@@ -7,13 +7,12 @@ import (
 	"github.com/spf13/cobra"
 
 	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
-	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 )
 
 // Package-level test seams for `hbots client daemon`.
 var (
-	newClientDaemonNotifier = func() daemon.Notifier { return daemon.BeeepNotifier{} }
-	daemonAutostartRunner   daemon.CommandRunner
+	newClientDaemonNotifier func() clientapp.Notifier
+	daemonAutostartRunner   clientapp.CommandRunner
 )
 
 type clientDaemonFlags struct {
@@ -25,6 +24,10 @@ type clientDaemonFlags struct {
 }
 
 func (df *clientDaemonFlags) options(c *cobra.Command, f *clientFlags, foreground bool) clientapp.DaemonOptions {
+	var notifier clientapp.Notifier
+	if newClientDaemonNotifier != nil {
+		notifier = newClientDaemonNotifier()
+	}
 	return clientapp.DaemonOptions{
 		Runtime:    f.runtimeOpts(c, false),
 		SocketPath: df.socketPath,
@@ -35,13 +38,13 @@ func (df *clientDaemonFlags) options(c *cobra.Command, f *clientFlags, foregroun
 		Foreground: foreground,
 		Version:    version,
 		Stderr:     c.ErrOrStderr(),
-		Notifier:   newClientDaemonNotifier(),
+		Notifier:   notifier,
 		Runner:     daemonAutostartRunner,
 	}
 }
 
 func newClientDaemonCmd(f *clientFlags) *cobra.Command {
-	df := &clientDaemonFlags{pipeline: daemon.DefaultPipeline, interval: daemon.DefaultInterval}
+	df := &clientDaemonFlags{pipeline: clientapp.DefaultDaemonPipeline, interval: clientapp.DefaultDaemonInterval}
 	cmd := &cobra.Command{
 		Use:                "daemon",
 		Short:              "管理独立后台通知守护进程（start / stop / status / test / install）",

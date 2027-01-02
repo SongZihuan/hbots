@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -12,6 +13,40 @@ import (
 	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	"github.com/SongZihuan/hbots/templates"
 )
+
+// DefaultTimeout 是未显式指定超时时间时默认的 Ops HTTP 请求超时。
+const DefaultTimeout = opsclient.DefaultTimeout
+
+// Client 定义管理员客户端向服务端 /v1/ops/* 发起管理操作的接口。
+type Client interface {
+	Pair(ctx context.Context, code, name string) (commonopsapi.PairRedeemResponse, error)
+	Status(ctx context.Context) (commonopsapi.StatusResponse, error)
+	ListUsers(ctx context.Context) ([]commonopsapi.User, error)
+	CreateUser(ctx context.Context, name string, roles []string) (commonopsapi.User, error)
+	SetUserRoles(ctx context.Context, id string, roles []string) (commonopsapi.User, error)
+	FreezeUser(ctx context.Context, id string) (commonopsapi.User, error)
+	UnfreezeUser(ctx context.Context, id string) (commonopsapi.User, error)
+	IssueToken(ctx context.Context, userID string) (commonopsapi.IssuedTokenResponse, error)
+	ListTokens(ctx context.Context, userID string) ([]commonopsapi.TokenInfo, error)
+	RevokeToken(ctx context.Context, userID, tokenID string) error
+	IssueOAuthGrant(ctx context.Context, user string) (commonopsapi.OAuthGrant, error)
+	ListOAuthSessions(ctx context.Context, userID string) ([]commonopsapi.OAuthSession, error)
+	RevokeOAuthSession(ctx context.Context, userID, familyID string) error
+	ListSecrets(ctx context.Context) ([]string, error)
+	DeleteSecret(ctx context.Context, name string) error
+	SetSecret(ctx context.Context, name, plaintext string) error
+	ListPipelines(ctx context.Context) ([]commonopsapi.Pipeline, error)
+	CheckPipeline(ctx context.Context, name, fileName, content string) (commonopsapi.Pipeline, error)
+	GetPipeline(ctx context.Context, name string) (commonopsapi.Pipeline, error)
+	PushPipeline(ctx context.Context, name, content string) (commonopsapi.Pipeline, error)
+	DeletePipeline(ctx context.Context, name string) error
+	ListWebhooks(ctx context.Context) ([]commonopsapi.Webhook, error)
+	UpsertWebhook(ctx context.Context, req commonopsapi.WebhookUpsertRequest) (commonopsapi.Webhook, error)
+	DeleteWebhook(ctx context.Context, id string) error
+	TestWebhook(ctx context.Context, id string) error
+}
+
+var _ Client = (*opsclient.Client)(nil)
 
 // Options 保存管理员命令行的连接覆写参数。
 type Options struct {
@@ -38,9 +73,9 @@ type PushTarget struct {
 	FilePath string
 }
 
-// Connect 按“参数 > 环境变量 > ops.yaml”解析连接信息并构造 [*opsclient.Client]。
+// Connect 按“参数 > 环境变量 > ops.yaml”解析连接信息并构造 [Client]。
 // requireToken 为 true 时，若解析出的管理员令牌为空则直接返回错误。
-func Connect(opts Options, requireToken bool) (*opsclient.Client, string, string, error) {
+func Connect(opts Options, requireToken bool) (Client, string, string, error) {
 	cfgPath, opsURL, opsToken, err := opsconfig.Resolve(opts.ConfigPath, opts.OpsURL, opts.OpsToken)
 	if err != nil {
 		return nil, "", "", err
@@ -157,4 +192,33 @@ func ExportTemplate(name, destDir string, force bool) (templates.Template, strin
 func isStarFile(s string) bool {
 	ext := filepath.Ext(s)
 	return strings.EqualFold(ext, ".star") && strings.TrimSuffix(filepath.Base(s), ext) != ""
+}
+
+// ResolveConfigPath 按 --config > HBOTS_OPS_CONFIG > ~/.hbots/ops.yaml 解析管理员配置文件路径。
+func ResolveConfigPath(explicit string) (string, error) {
+	return opsconfig.ResolvePath(explicit)
+}
+
+// CheckConfig 读取并校验管理员配置文件（保留 os.IsNotExist 等原始错误）。
+func CheckConfig(path string) error {
+	_, err := opsconfig.Load(path)
+	return err
+}
+
+// ResolveConfiguredURL 按“HBOTS_OPS_URL > ops.yaml”返回显式配置的 Ops 地址（不回落到默认地址）。
+func ResolveConfiguredURL(cfgPath string) string {
+	cfg, err := opsconfig.Load(cfgPath)
+	if err != nil {
+		cfg = opsconfig.Config{}
+	}
+	return strings.TrimRight(firstNonEmpty(os.Getenv(opsconfig.EnvOpsURL), cfg.OpsURL), "/")
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
