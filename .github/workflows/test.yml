@@ -175,3 +175,49 @@ jobs:
             git ls-files --others --exclude-standard -- go.work go.work.sum ':(glob)**/go.mod' ':(glob)**/go.sum'
             exit 1
           fi
+
+  line-stats:
+    name: 代码变更统计
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: 检出代码仓库
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 统计代码变更行数
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if [ -n "${PR_BASE_SHA}" ] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+              base="$(git merge-base "${PR_BASE_SHA}" HEAD 2>/dev/null || printf '%s' "${PR_BASE_SHA}")"
+            elif [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}^{commit}" >/dev/null 2>&1; then
+              base="$(git merge-base "origin/${BASE_REF}" HEAD 2>/dev/null || printf 'origin/%s' "${BASE_REF}")"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              base="HEAD~1"
+            else
+              base="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            fi
+          elif [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+            base="${PUSH_BEFORE_SHA}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            base="HEAD~1"
+          else
+            base="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+          fi
+          set -o pipefail
+          bash scripts/line-stats.sh "${base}" | tee "${RUNNER_TEMP}/line-stats.md"
+      - name: 上传代码变更统计结果
+        uses: actions/upload-artifact@v7
+        with:
+          name: stats-line-stats
+          path: ${{ runner.temp }}/line-stats.md
+          retention-days: 1
+          if-no-files-found: ignore
