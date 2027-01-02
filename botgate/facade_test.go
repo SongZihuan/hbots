@@ -527,3 +527,40 @@ def run(ctx, inputs, env):
 		t.Fatal("Run did not exit after cancel")
 	}
 }
+
+func TestReloadPipelinesMissingDirPreservesCacheAndEmptyDirClearsCache(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	inst, err := botgate.New(cfg)
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+
+	if _, err := inst.GetPipeline(context.Background(), "ping"); err != nil {
+		t.Fatalf("GetPipeline(ping) before reload: %v", err)
+	}
+
+	// 删除目录后 ReloadPipelines 返回 nil 且保留已加载缓存
+	if err := os.RemoveAll(cfg.PipelinesDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.ReloadPipelines(); err != nil {
+		t.Fatalf("ReloadPipelines with missing dir: %v", err)
+	}
+	if pipes, err := inst.ListPipelines(context.Background()); err != nil || len(pipes) != 3 {
+		t.Fatalf("expected 3 cached pipelines preserved, got %+v, %v", pipes, err)
+	}
+
+	// 重建不含 .star 的空目录后 ReloadPipelines 返回 nil 且清空缓存
+	if err := os.MkdirAll(cfg.PipelinesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.ReloadPipelines(); err != nil {
+		t.Fatalf("ReloadPipelines with empty dir: %v", err)
+	}
+	if pipes, err := inst.ListPipelines(context.Background()); err != nil || len(pipes) != 0 {
+		t.Fatalf("expected empty cache after empty dir reload, got %+v, %v", pipes, err)
+	}
+}

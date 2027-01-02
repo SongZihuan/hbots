@@ -9,6 +9,7 @@ import (
 	"time"
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonstore "github.com/SongZihuan/hbots/botgate/common/store"
 	"github.com/SongZihuan/hbots/botgate/store"
 )
 
@@ -64,10 +65,26 @@ func TestPipelineDirListsOnlyStarFiles(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// 不存在的目录应返回空结果
+	// 空路径或不存在的目录应返回包装了 ErrSourceNotFound 的错误
+	emptyPath := store.NewPipelineDir("")
+	if sources, err := emptyPath.ListSources(ctx); !errors.Is(err, commonstore.ErrSourceNotFound) || len(sources) != 0 {
+		t.Fatalf("empty path: sources=%+v err=%v, want ErrSourceNotFound", sources, err)
+	}
 	missing := store.NewPipelineDir(filepath.Join(t.TempDir(), "not-exist"))
-	if sources, err := missing.ListSources(ctx); err != nil || len(sources) != 0 {
-		t.Fatalf("missing dir: sources=%+v err=%v", sources, err)
+	if sources, err := missing.ListSources(ctx); !errors.Is(err, commonstore.ErrSourceNotFound) || len(sources) != 0 {
+		t.Fatalf("missing dir: sources=%+v err=%v, want ErrSourceNotFound", sources, err)
+	}
+
+	// 存在但为空（或仅含非 .star 文件）的目录应返回空切片与 nil 错误
+	emptyDir := t.TempDir()
+	if sources, err := store.NewPipelineDir(emptyDir).ListSources(ctx); err != nil || len(sources) != 0 {
+		t.Fatalf("empty dir: sources=%+v err=%v, want empty nil", sources, err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyDir, "only.txt"), []byte("ignored"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if sources, err := store.NewPipelineDir(emptyDir).ListSources(ctx); err != nil || len(sources) != 0 {
+		t.Fatalf("dir with non-star file: sources=%+v err=%v, want empty nil", sources, err)
 	}
 
 	dir := t.TempDir()

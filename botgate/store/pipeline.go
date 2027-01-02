@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,15 +25,16 @@ func NewPipelineDir(dir string) *PipelineDir {
 }
 
 // ListSources 列出 dir 下全部顶层 *.star 文件并读取其原文内容。
-// dir 为空或目录不存在时返回空切片和 nil 错误。
+// dir 为空或目录不存在时返回包装了 common/store.ErrSourceNotFound 的错误；
+// 目录存在但没有 *.star 文件时返回空切片和 nil 错误。
 func (d *PipelineDir) ListSources(_ context.Context) ([]commonstore.PipelineSource, error) {
 	if d.dir == "" {
-		return nil, nil
+		return nil, fmt.Errorf("%w: empty pipelines dir", commonstore.ErrSourceNotFound)
 	}
 	entries, err := os.ReadDir(d.dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", commonstore.ErrSourceNotFound, d.dir)
 		}
 		return nil, fmt.Errorf("read pipelines dir: %w", err)
 	}

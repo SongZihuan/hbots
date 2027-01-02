@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -39,6 +40,8 @@ func NewRepo(source commonstore.PipelineSourceStore, parser commonscript.Parser)
 }
 
 // Reload 从原文存储重新读取、解析并校验全部流水线，全部成功后原子替换内存缓存。
+// 当原文存储返回 common/store.ErrSourceNotFound 时保留原有快照并返回 nil；
+// 当原文存储存在但返回空列表时清空缓存；
 // 任意文件读取、解析、校验失败或出现重名时返回错误，并保留原有快照不变。
 func (r *Repo) Reload(ctx context.Context) error {
 	if r.source == nil {
@@ -46,6 +49,9 @@ func (r *Repo) Reload(ctx context.Context) error {
 	}
 	sources, err := r.source.ListSources(ctx)
 	if err != nil {
+		if errors.Is(err, commonstore.ErrSourceNotFound) {
+			return nil
+		}
 		return err
 	}
 

@@ -9,6 +9,8 @@ type PipelineSource struct {
 }
 
 // PipelineSourceStore 定义列出并读取流水线脚本原文的存储接口，实现方不负责脚本解析。
+// 当脚本源位置不存在或未配置时，ListSources 应返回包装了 ErrSourceNotFound 的错误；
+// 当脚本源存在但没有脚本文件时，应返回空切片与 nil 错误。
 type PipelineSourceStore interface {
 	ListSources(ctx context.Context) ([]PipelineSource, error)
 }
