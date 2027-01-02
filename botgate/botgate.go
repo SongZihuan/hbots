@@ -7,10 +7,11 @@ import (
 	"sync"
 
 	"github.com/SongZihuan/hbots/botgate/common/value"
-	"github.com/SongZihuan/hbots/botgate/internal/pipeline"
-	"github.com/SongZihuan/hbots/botgate/internal/store"
-	"github.com/SongZihuan/hbots/botgate/internal/supervisor"
-	"github.com/SongZihuan/hbots/botgate/internal/workflow"
+	"github.com/SongZihuan/hbots/botgate/pipeline"
+	"github.com/SongZihuan/hbots/botgate/script"
+	"github.com/SongZihuan/hbots/botgate/store"
+	"github.com/SongZihuan/hbots/botgate/supervisor"
+	"github.com/SongZihuan/hbots/botgate/workflow"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -39,7 +40,7 @@ func WithPlugin(p contract.Plugin) Option {
 // Instance 表示一个已完成装配的 BotGate 内核实例。
 type Instance struct {
 	store      *store.SQLiteStore
-	pipelines  *store.FSPipelineStore
+	pipelines  *pipeline.Repo
 	workflow   *workflow.Runner
 	dispatcher *dispatcher
 	supervisor *supervisor.Supervisor
@@ -72,37 +73,49 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		return nil, err
 	}
 
-	fsStore, err := store.OpenFSPipelineStore(cfg.PipelinesDir, pipeline.ParseStarlark)
+	vars := value.NewRegistry("env")
+	secrets := value.NewRegistry("env")
+	registry := script.NewRegistry()
+	scriptEngine := script.NewEngine(registry)
+
+	srcStore := store.NewPipelineDir(cfg.PipelinesDir)
+	repo, err := pipeline.NewRepo(srcStore, scriptEngine)
 	if err != nil {
 		_ = st.Close()
 		return nil, err
 	}
-	repo := pipeline.NewRepo(fsStore)
 
-	vars := value.NewRegistry("env")
-	secrets := value.NewRegistry("env")
 	coreExecutors, sysEmitExec := newBuiltinSteps(repo)
-	registry := pipeline.NewRegistry(coreExecutors...)
+	for _, exec := range coreExecutors {
+		registry.Register(exec)
+	}
 
-	wf, err := workflow.NewRunner(cfg.WorkflowsDBPath, cfg.WorkerName, st, vars, secrets, registry)
+	wf, err := workflow.NewRunner(workflow.RunnerDeps{
+		WorkflowsDBPath: cfg.WorkflowsDBPath,
+		WorkerName:      cfg.WorkerName,
+		Store:           st,
+		Vars:            vars,
+		Secrets:         secrets,
+		Scripts:         scriptEngine,
+		Registry:        registry,
+	})
 	if err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("init durable workflow runner: %w", err)
 	}
 	sysEmitExec.workflow = wf
 
-	scriptRunner := &pipeline.SyncScriptRunner{Registry: registry}
 	disp := newDispatcher(dispatcherDeps{
 		Store:      st,
 		Pipelines:  repo,
 		Workflow:   wf,
-		Scripts:    scriptRunner,
+		Scripts:    scriptEngine,
 		Vars:       vars,
 		Secrets:    secrets,
 		Executors:  coreExecutors,
 		CallLimits: cfg.CallLimits,
 	})
-	scriptRunner.SetGate(disp)
+	scriptEngine.SetGate(disp)
 	wf.SetGate(disp)
 
 	sup := supervisor.New()
@@ -130,7 +143,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 
 	return &Instance{
 		store:      st,
-		pipelines:  fsStore,
+		pipelines:  repo,
 		workflow:   wf,
 		dispatcher: disp,
 		supervisor: sup,
@@ -140,7 +153,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 
 // ValidatePipeline 解析并校验一段 Starlark 流水线脚本，不修改运行时状态。
 func ValidatePipeline(fileName, source string) (*Pipeline, error) {
-	return pipeline.ParseStarlark(fileName, source)
+	return script.ParseStarlark(fileName, source)
 }
 
 // ListPipelines 按名称排序返回当前已加载的全部流水线。
@@ -168,7 +181,7 @@ func (i *Instance) ReloadPipelines() error {
 	if i == nil || i.pipelines == nil {
 		return fmt.Errorf("botgate instance is nil")
 	}
-	return i.pipelines.Reload()
+	return i.pipelines.Reload(context.Background())
 }
 
 // Command 执行会变更状态的命令型流水线（同步快路径或持久化异步执行）。

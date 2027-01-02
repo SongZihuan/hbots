@@ -6,7 +6,7 @@ import (
 	"log"
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
-	"github.com/SongZihuan/hbots/botgate/internal/workflow"
+	"github.com/SongZihuan/hbots/botgate/workflow"
 	"github.com/SongZihuan/hbots/contract"
 )
 

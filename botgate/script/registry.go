@@ -1,4 +1,4 @@
-package pipeline
+package script
 
 import (
 	"fmt"
@@ -6,10 +6,13 @@ import (
 	"sync"
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
+	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
 	"github.com/SongZihuan/hbots/contract"
 )
 
 // Registry holds StepExecutors keyed by step type (core steps + mounted Binding steps).
+var _ commonscript.StepRegistry = (*Registry)(nil)
+
 type Registry struct {
 	mu        sync.RWMutex
 	executors map[string]contract.StepExecutor

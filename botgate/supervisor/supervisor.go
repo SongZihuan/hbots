@@ -7,7 +7,7 @@ import (
 	"sync"
 )
 
-// TaskFunc is a managed background loop that runs until ctx is cancelled or a fatal error occurs.
+// TaskFunc 表示一个受托管的后台循环任务，持续运行直至 ctx 被取消或返回致命错误。
 type TaskFunc func(ctx context.Context) error
 
 type task struct {
@@ -15,20 +15,20 @@ type task struct {
 	fn   TaskFunc
 }
 
-// Supervisor manages in-process background loops (HTTP server, plugin loops, etc.)
-// with unified cancellation and graceful shutdown. It has zero dependency on Engine or Plugins.
+// Supervisor 统一管理进程内后台循环任务（如插件后台协程），支持集中取消与优雅等待退出。
+// 该组件不依赖调度器或任何插件包。
 type Supervisor struct {
 	mu    sync.Mutex
 	tasks []task
 	wg    sync.WaitGroup
 }
 
-// New creates an empty Supervisor.
+// New 创建一个空的 Supervisor 实例。
 func New() *Supervisor {
 	return &Supervisor{}
 }
 
-// Add registers a named background loop to be managed by the Supervisor.
+// Add 注册一个具名后台循环任务。fn 为 nil 时忽略。
 func (s *Supervisor) Add(name string, fn TaskFunc) {
 	if fn == nil {
 		return
@@ -46,7 +46,7 @@ func (s *Supervisor) snapshot() []task {
 	return out
 }
 
-// StartAsync launches all tasks in background goroutines without blocking (used by tests/embedders).
+// StartAsync 在后台 goroutine 中非阻塞地启动全部已注册任务（常用于测试或嵌入场景）。
 func (s *Supervisor) StartAsync(ctx context.Context) {
 	for _, t := range s.snapshot() {
 		tk := t
@@ -60,13 +60,13 @@ func (s *Supervisor) StartAsync(ctx context.Context) {
 	}
 }
 
-// Wait blocks until all StartAsync tasks have returned.
-// Callers must cancel the StartAsync context first so plugin lifecycle loops can exit.
+// Wait 阻塞等待通过 StartAsync 启动的全部任务返回。
+// 调用方必须先取消传入 StartAsync 的 context，以便各任务正常退出。
 func (s *Supervisor) Wait() {
 	s.wg.Wait()
 }
 
-// Run launches all tasks and blocks until ctx is cancelled or any task returns a fatal error.
+// Run 启动全部已注册任务并阻塞，直至 ctx 被取消或任意任务返回错误。
 func (s *Supervisor) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

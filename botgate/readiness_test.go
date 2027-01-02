@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/botgate/internal/workflow"
+	"github.com/SongZihuan/hbots/botgate/workflow"
 )
 
 func TestReadyClosesOnlyAfterWorkflowStarts(t *testing.T) {
