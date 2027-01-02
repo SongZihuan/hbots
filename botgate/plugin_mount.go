@@ -22,7 +22,7 @@ type registrar struct {
 	onMounted    func(contract.Plugin)
 }
 
-// Host 返回插件可用的宿主接口。
+// Host 返回插件可用的宿主接口；在挂载阶段宿主支持断言为 contract.BackgroundHost 以注册受托管后台任务。
 func (r *registrar) Host() contract.Host { return r.host }
 
 // RegisterStep 注册插件提供的步骤执行器。

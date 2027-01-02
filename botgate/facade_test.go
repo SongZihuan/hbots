@@ -357,6 +357,59 @@ func TestAddBackgroundRejectedAfterServe(t *testing.T) {
 	}
 }
 
+func TestPluginAddBackgroundViaHostRunsOnServe(t *testing.T) {
+	cfg := validConfig(t)
+	writeKernelPipelines(t, cfg.PipelinesDir)
+
+	plug := &hostBackgroundPlugin{}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var preServeStarted atomic.Bool
+	var preServeStopped atomic.Bool
+	inst.AddBackground("pre-serve-bg", func(ctx context.Context) error {
+		preServeStarted.Store(true)
+		<-ctx.Done()
+		preServeStopped.Store(true)
+		return nil
+	})
+
+	cancel, done := startInstance(t, inst)
+	waitUntil(t, plug.started.Load, "plugin task registered via Host().AddBackground did not start")
+	waitUntil(t, preServeStarted.Load, "pre-Serve background task did not start")
+
+	stopInstance(t, cancel, done)
+	if !plug.stopped.Load() {
+		t.Fatal("expected plugin task registered via Host().AddBackground to stop before Serve returned")
+	}
+	if !preServeStopped.Load() {
+		t.Fatal("expected pre-Serve background task to stop before Serve returned")
+	}
+}
+
+type hostBackgroundPlugin struct {
+	started atomic.Bool
+	stopped atomic.Bool
+}
+
+func (*hostBackgroundPlugin) Name() string { return "host-bg" }
+
+func (p *hostBackgroundPlugin) Register(r contract.Registrar) error {
+	bh, ok := r.Host().(contract.BackgroundHost)
+	if !ok {
+		return errors.New("registrar host does not implement contract.BackgroundHost")
+	}
+	bh.AddBackground("host-bg-task", func(ctx context.Context) error {
+		p.started.Store(true)
+		<-ctx.Done()
+		p.stopped.Store(true)
+		return nil
+	})
+	return nil
+}
+
 func TestWithPluginAcceptsContractPlugin(t *testing.T) {
 	cfg := validConfig(t)
 	writeKernelPipelines(t, cfg.PipelinesDir)

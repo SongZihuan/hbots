@@ -17,7 +17,7 @@
 // 并关闭 [Instance.Ready] 通道；同一实例仅允许调用一次 [Instance.Serve]，退出前（含提前失败或取消路径）会统一释放全部插件与内核资源。
 // 在 [Instance.Serve] 就绪前或返回后调用 [Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、
 // [Instance.GetPipeline]、[Instance.ReloadPipelines] 将返回 [ErrInvalidState]；[ValidatePipeline] 与 [ValidatePipelineDir] 为纯函数，可随时调用。
-// 对外还暴露 [Instance.AddBackground]（仅在 Serve 前生效）。
+// 对外还暴露 [Instance.AddBackground]（在 Serve 调用前及插件挂载阶段生效，组装 suture 托管树之后调用会被忽略）。
 // 后台任务与异步编排引擎由 github.com/thejerf/suture/v4 托管：后台任务出错或 panic 时按 suture 默认策略重启并退避；
 // 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时整个 Serve 终止并返回该错误；
 // 任务返回 nil 或 suture.ErrDoNotRestart（或包装它）时该任务正常完成且不再重启。
