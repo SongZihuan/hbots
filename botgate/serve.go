@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thejerf/suture/v4"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/SongZihuan/hbots/botgate/flow"
 	"github.com/SongZihuan/hbots/botgate/pipeline"
 	"github.com/SongZihuan/hbots/botgate/store"
+	"github.com/SongZihuan/hbots/contract"
 )
 
 const (
@@ -25,10 +28,38 @@ const (
 	stateStopped
 )
 
-// backgroundTask 保存一个在 Serve 前注册的具名后台任务。
+// backgroundTask 保存一个在 Serve 前或挂载阶段注册的具名后台任务。
 type backgroundTask struct {
 	name string
 	fn   func(context.Context) error
+}
+
+// trackedBackgroundTask 记录插件在 Serve 挂载阶段注册的后台任务及其是否已被 suture 启动。
+type trackedBackgroundTask struct {
+	task    backgroundTask
+	started *atomic.Bool
+}
+
+// drainUnstartedBackgrounds 使用已取消的上下文并发排空尚未被 suture 启动的插件后台任务，
+// 确保插件在 Register 中申请的资源在 Serve 提前失败或 ctx 就绪前取消时也能得到释放。
+func drainUnstartedBackgrounds(tasks []trackedBackgroundTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	drainCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var wg sync.WaitGroup
+	for _, t := range tasks {
+		if t.started.Load() {
+			continue
+		}
+		wg.Add(1)
+		go func(fn func(context.Context) error) {
+			defer wg.Done()
+			_ = fn(drainCtx)
+		}(t.task.fn)
+	}
+	wg.Wait()
 }
 
 // flowService 将 common/flow.Engine 适配为 suture.Service。
@@ -120,8 +151,8 @@ func (i *Instance) Ready() <-chan struct{} {
 	return i.ready
 }
 
-// Serve 打开数据库、加载流水线、启动 suture.Supervisor 托管异步编排引擎与后台任务并关闭 Ready 通道，
-// 阻塞直至 ctx 被取消或发生致命错误；返回前会等待所有在途操作结束并释放全部资源。
+// Serve 挂载插件、打开数据库、加载流水线、启动 suture.Supervisor 托管异步编排引擎与后台任务并关闭 Ready 通道，
+// 阻塞直至 ctx 被取消或发生致命错误；返回前（包括提前失败或 ctx 已取消路径）会等待所有在途操作结束并统一释放插件与内核资源。
 // 同一实例只能调用一次 Serve。
 // 后台托管语义：
 //   - 后台任务返回普通错误或 panic 时，由 suture 按默认策略重启并退避；
@@ -138,12 +169,15 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		return fmt.Errorf("%w: botgate instance can only be served once", ErrInvalidState)
 	}
 	i.state = stateStarting
-	backgrounds := append([]backgroundTask(nil), i.backgrounds...)
+	userBackgrounds := append([]backgroundTask(nil), i.backgrounds...)
+	plugins := append([]contract.Plugin(nil), i.plugins...)
 	i.mu.Unlock()
 
 	var (
-		st *store.SQLiteStore
-		fl commonflow.Engine
+		st                *store.SQLiteStore
+		fl                commonflow.Engine
+		pluginBackgrounds []trackedBackgroundTask
+		mountedPlugins    []contract.Plugin
 	)
 	defer func() {
 		i.mu.Lock()
@@ -151,6 +185,16 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		i.mu.Unlock()
 
 		i.opsWG.Wait()
+
+		var closeErrs []error
+		drainUnstartedBackgrounds(pluginBackgrounds)
+		for idx := len(mountedPlugins) - 1; idx >= 0; idx-- {
+			if closer, ok := mountedPlugins[idx].(io.Closer); ok {
+				if err := closer.Close(); err != nil {
+					closeErrs = append(closeErrs, err)
+				}
+			}
+		}
 
 		if i.sysListExec != nil {
 			i.sysListExec.setPipelines(nil)
@@ -164,7 +208,6 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		i.flow = nil
 		i.mu.Unlock()
 
-		var closeErrs []error
 		if fl != nil {
 			if err := fl.Close(); err != nil {
 				closeErrs = append(closeErrs, err)
@@ -180,6 +223,34 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	reg := &registrar{
+		host:     i,
+		mounted:  make(map[string]struct{}, len(plugins)),
+		onStep:   i.registry.Register,
+		onVar:    i.vars.Register,
+		onSecret: i.secrets.Register,
+		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
+			pluginBackgrounds = append(pluginBackgrounds, trackedBackgroundTask{
+				task: backgroundTask{
+					name: name,
+					fn: func(taskCtx context.Context) error {
+						return fn(taskCtx, i)
+					},
+				},
+				started: &atomic.Bool{},
+			})
+		},
+		onMounted: func(p contract.Plugin) {
+			mountedPlugins = append(mountedPlugins, p)
+		},
+	}
+	if err := reg.mount(plugins...); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -235,11 +306,22 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		engine:  fl,
 		onReady: markReady,
 	})
-	for _, bg := range backgrounds {
+	for _, bg := range userBackgrounds {
 		sup.Add(bgService{
 			name:  bg.name,
 			ready: i.ready,
 			fn:    bg.fn,
+		})
+	}
+	for _, t := range pluginBackgrounds {
+		task := t
+		sup.Add(bgService{
+			name:  task.task.name,
+			ready: i.ready,
+			fn: func(taskCtx context.Context) error {
+				task.started.Store(true)
+				return task.task.fn(taskCtx)
+			},
 		})
 	}
 
