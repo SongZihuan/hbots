@@ -2,7 +2,6 @@ package script
 
 import (
 	"fmt"
-	"strings"
 
 	starlarkjson "go.starlark.net/lib/json"
 	"go.starlark.net/starlark"
@@ -10,34 +9,13 @@ import (
 
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
 	commonruntime "github.com/SongZihuan/hbots/botgate/common/runtime"
-	"github.com/SongZihuan/hbots/botgate/common/value"
+	commonscript "github.com/SongZihuan/hbots/botgate/common/script"
 )
 
-// RunStarlark 按源码顺序使用 rt 执行已解析 Starlark 流水线的全部阶段。
-func RunStarlark(p *commonpipeline.Pipeline, inputs map[string]any, rt commonruntime.Runtime) (map[string]any, error) {
-	stages := resolveStages(p)
-	return RunStarlarkStages(p, inputs, rt, 0, len(stages))
-}
-
-// RunStarlarkStages 按顺序执行流水线的 [startIdx, endIdx) 阶段区间。
-func RunStarlarkStages(p *commonpipeline.Pipeline, inputs map[string]any, rt commonruntime.Runtime, startIdx, endIdx int) (map[string]any, error) {
-	return runStarlarkStagesWithFactory(p, inputs, rt, nil, startIdx, endIdx)
-}
-
-// runStarlarkStagesWithFactory 按顺序执行流水线的 [startIdx, endIdx) 阶段区间。
-// 当提供 factory 时通过其 ForStage 包装阶段运行时；guard 阶段要求显式 return True（默认拒绝），并输出审计日志。
-func runStarlarkStagesWithFactory(p *commonpipeline.Pipeline, inputs map[string]any, rt commonruntime.Runtime, factory commonruntime.Factory, startIdx, endIdx int) (map[string]any, error) {
-	stages := resolveStages(p)
-	if startIdx < 0 {
-		startIdx = 0
-	}
-	if endIdx > len(stages) {
-		endIdx = len(stages)
-	}
-	if startIdx >= endIdx {
-		return map[string]any{}, nil
-	}
-
+// RunStarlarkStage 加载已解析 Starlark 流水线并调用单个阶段函数。
+// guard 阶段返回 Allowed 与 ReturnType，run 阶段返回脱敏后的 Output；
+// 阶段循环、门禁收紧与审计日志均由编排层负责。
+func RunStarlarkStage(p *commonpipeline.Pipeline, stage commonpipeline.PipelineStage, inputs map[string]any, rt commonruntime.Runtime) (*commonscript.StageResult, error) {
 	noopPipeline := starlark.NewBuiltin("pipeline", func(_ *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
 		return starlark.None, nil
 	})
@@ -63,67 +41,47 @@ func runStarlarkStagesWithFactory(p *commonpipeline.Pipeline, inputs map[string]
 		return nil, fmt.Errorf("load starlark %s: %w", fileName, err)
 	}
 
+	fn, ok := globals[stage.Name].(starlark.Callable)
+	if !ok {
+		return nil, fmt.Errorf("%s: missing stage function %q", fileName, stage.Name)
+	}
+
 	inputsVal, err := goToStarlark(inputs)
 	if err != nil {
 		return nil, fmt.Errorf("convert inputs: %w", err)
 	}
 
-	var lastOut map[string]any
-	for i := startIdx; i < endIdx; i++ {
-		st := stages[i]
-		fn, ok := globals[st.Name].(starlark.Callable)
-		if !ok {
-			return nil, fmt.Errorf("%s: missing stage function %q", fileName, st.Name)
-		}
+	ctxObj := &starCtx{rt: rt}
+	envObj := &starEnv{rt: rt}
 
-		stageRT := rt
-		if factory != nil {
-			stageRT = factory.ForStage(rt, st.Name, st.Kind == commonpipeline.StageGuard)
-		}
-		ctxObj := &starCtx{rt: stageRT}
-		envObj := &starEnv{rt: stageRT}
-
-		callArgs := starlark.Tuple{ctxObj, inputsVal, envObj}
-		if sfn, ok := fn.(*starlark.Function); ok && !sfn.HasVarargs() && sfn.NumParams() == 2 {
-			callArgs = starlark.Tuple{ctxObj, inputsVal}
-		}
-
-		retVal, err := starlark.Call(thread, fn, callArgs, nil)
-		if st.Kind == commonpipeline.StageGuard {
-			actor, _ := rt.GetVar(value.RunNamespace, "actor_id")
-			if err != nil {
-				_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%v", st.Name, actor, err))
-				if !strings.Contains(err.Error(), commonpipeline.ErrGuardDenied.Error()) {
-					return nil, fmt.Errorf("%w: stage %q: %v", commonpipeline.ErrGuardDenied, st.Name, err)
-				}
-				return nil, err
-			}
-			if retVal != starlark.True {
-				reason := fmt.Sprintf("stage %q must explicitly return True (got %s)", st.Name, retVal.Type())
-				_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=deny reason=%s", st.Name, actor, reason))
-				return nil, fmt.Errorf("%w: %s", commonpipeline.ErrGuardDenied, reason)
-			}
-			_ = rt.Log(fmt.Sprintf("[audit] stage=%s actor=%s result=allow", st.Name, actor))
-			continue
-		}
-
-		if err != nil {
-			return nil, err
-		}
-		if retVal == nil || retVal == starlark.None {
-			lastOut = map[string]any{}
-			continue
-		}
-		// 返回值绝不允许携带原始密钥标记：任何误返回的 SecretRef 都会被脱敏。
-		goRet := starlarkToGo(retVal, false)
-		if m, ok := goRet.(map[string]any); ok {
-			lastOut = m
-		} else {
-			lastOut = map[string]any{"result": goRet}
-		}
+	callArgs := starlark.Tuple{ctxObj, inputsVal, envObj}
+	if sfn, ok := fn.(*starlark.Function); ok && !sfn.HasVarargs() && sfn.NumParams() == 2 {
+		callArgs = starlark.Tuple{ctxObj, inputsVal}
 	}
-	if lastOut == nil {
-		return map[string]any{}, nil
+
+	retVal, err := starlark.Call(thread, fn, callArgs, nil)
+	if err != nil {
+		return nil, err
 	}
-	return lastOut, nil
+
+	if stage.Kind == commonpipeline.StageGuard {
+		retType := "NoneType"
+		if retVal != nil {
+			retType = retVal.Type()
+		}
+		return &commonscript.StageResult{
+			Allowed:    retVal == starlark.True,
+			ReturnType: retType,
+		}, nil
+	}
+
+	if retVal == nil || retVal == starlark.None {
+		return &commonscript.StageResult{Output: map[string]any{}}, nil
+	}
+	// 返回值绝不允许携带原始密钥标记：任何误返回的 SecretRef 都会被脱敏。
+	goRet := starlarkToGo(retVal, false)
+	if m, ok := goRet.(map[string]any); ok {
+		return &commonscript.StageResult{Output: m}, nil
+	}
+	return &commonscript.StageResult{Output: map[string]any{"result": goRet}}, nil
 }

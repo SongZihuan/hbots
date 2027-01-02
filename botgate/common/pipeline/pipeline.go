@@ -107,6 +107,27 @@ func (p *Pipeline) ShouldRunAsync() bool {
 	return p.Kind == KindCommand && p.Mode == ModeAsync
 }
 
+// EffectiveStages 返回流水线的阶段列表；若未显式声明则返回默认的单 run 阶段。
+func (p *Pipeline) EffectiveStages() []PipelineStage {
+	if p != nil && len(p.Stages) > 0 {
+		return p.Stages
+	}
+	return []PipelineStage{{Name: "run", Kind: StageRun}}
+}
+
+// LeadingGuardCount 返回流水线开头连续 guard 阶段的数量。
+func (p *Pipeline) LeadingGuardCount() int {
+	stages := p.EffectiveStages()
+	n := 0
+	for _, st := range stages {
+		if st.Kind != StageGuard {
+			break
+		}
+		n++
+	}
+	return n
+}
+
 // Repository 定义按名查询与列出已加载流水线的只读仓储接口。
 type Repository interface {
 	Get(ctx context.Context, name string) (*Pipeline, error)

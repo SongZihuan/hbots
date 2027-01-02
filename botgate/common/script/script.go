@@ -1,11 +1,8 @@
 package script
 
 import (
-	"context"
-
 	"github.com/SongZihuan/hbots/botgate/common/pipeline"
 	"github.com/SongZihuan/hbots/botgate/common/runtime"
-	"github.com/SongZihuan/hbots/contract"
 )
 
 // Parser 定义将流水线脚本原文解析为 Pipeline 声明的接口。
@@ -13,23 +10,18 @@ type Parser interface {
 	Parse(fileName, source string) (*pipeline.Pipeline, error)
 }
 
-// PreFlightResult 携带前置 guard_* 阶段执行产出的 runner 变量与密钥，
-// 以便在启动持久化异步工作流时原样传入运行时。
-type PreFlightResult struct {
-	NextStage  int
-	RunVars    map[string]string
-	RunSecrets map[string]string
+// StageResult 表示执行单个脚本阶段函数的返回值摘要。
+// guard 阶段填充 Allowed 与 ReturnType，由编排层执行 Fail-Closed 门禁判断与审计；
+// run 阶段填充脱敏后的 Output。
+type StageResult struct {
+	Allowed    bool
+	ReturnType string
+	Output     map[string]any
 }
 
-// Engine 定义脚本引擎的统一能力：解析脚本原文、整段执行、分段执行、同步内联执行及前置门禁预检。
+// Engine 定义脚本引擎的语言层能力：解析脚本原文与执行单个阶段函数。
 type Engine interface {
 	Parser
-	// Run 按源码顺序执行流水线的全部阶段。
-	Run(p *pipeline.Pipeline, inputs map[string]any, rt runtime.Runtime) (map[string]any, error)
-	// RunStages 按顺序执行流水线的 [startIdx, endIdx) 阶段区间。
-	RunStages(p *pipeline.Pipeline, inputs map[string]any, rt runtime.Runtime, startIdx, endIdx int) (map[string]any, error)
-	// RunSync 在当前 goroutine 内联执行同步流水线。
-	RunSync(ctx context.Context, p *pipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (map[string]any, error)
-	// RunPreFlightGuards 在启动异步流水线前同步执行开头连续的 guard_* 阶段。
-	RunPreFlightGuards(ctx context.Context, p *pipeline.Pipeline, state *contract.StepState, initialSecrets map[string]string) (*PreFlightResult, error)
+	// RunStage 加载脚本并调用单个阶段函数，不包含阶段循环与门禁编排。
+	RunStage(p *pipeline.Pipeline, stage pipeline.PipelineStage, inputs map[string]any, rt runtime.Runtime) (*StageResult, error)
 }
