@@ -116,7 +116,6 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 	if err := config.Save(cfgPath, config.Config{
 		GatewayURL:  srv.execBase,
 		AccessToken: "existing_human_token",
-		Subject:     "human-approver",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +145,7 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 	if loadedCfg.OpsURL != srv.opsBase || loadedCfg.OpsToken == "" {
 		t.Fatalf("saved ops config invalid: %+v", loadedCfg)
 	}
-	if loadedCfg.GatewayURL != srv.execBase || loadedCfg.AccessToken != "existing_human_token" || loadedCfg.Subject != "human-approver" {
+	if loadedCfg.GatewayURL != srv.execBase || loadedCfg.AccessToken != "existing_human_token" {
 		t.Fatalf("shared client fields were overwritten: %+v", loadedCfg)
 	}
 	if strings.Contains(pairOut, loadedCfg.OpsToken) {

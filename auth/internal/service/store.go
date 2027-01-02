@@ -46,10 +46,6 @@ func openStore(path string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
-	if err := ensureAuthCodeFamilyColumn(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
 	if path != ":memory:" {
 		if err := chmodStore(path); err != nil {
 			_ = db.Close()
@@ -147,43 +143,6 @@ CREATE INDEX IF NOT EXISTS idx_oauth_access_tokens_expires_at ON oauth_access_to
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_family_id ON oauth_refresh_tokens(family_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_refresh_tokens_expires_at ON oauth_refresh_tokens(expires_at);`
 )
-
-func ensureAuthCodeFamilyColumn(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(oauth_auth_codes)`)
-	if err != nil {
-		return err
-	}
-	hasFamilyID := false
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			dfltValue sql.NullString
-			pk        int
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if name == "family_id" {
-			hasFamilyID = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if hasFamilyID {
-		return nil
-	}
-	_, err = db.Exec(`ALTER TABLE oauth_auth_codes ADD COLUMN family_id TEXT`)
-	return err
-}
 
 func loadState(db *sql.DB) (diskState, error) {
 	users, err := loadUsers(db)
