@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -17,12 +18,38 @@ import (
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/gateway"
 	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 	"github.com/SongZihuan/hbots/notify"
 	"github.com/SongZihuan/hbots/secret"
 )
+
+var (
+	bindPairAuth = func(pm *opsapi.PairManager, svc *auth.Service) {
+		pm.BindAuth(svc)
+	}
+	startControlIPC = func(ipc *localipc.Server) <-chan error {
+		return ipc.Start()
+	}
+	handleControlPair = func(pm *opsapi.PairManager, w http.ResponseWriter, r *http.Request) {
+		pm.HandleControlIssue(w, r)
+	}
+)
+
+// ShutdownBudget 根据服务端配置计算完整优雅停止的超时上限，
+// 与 [App.ServeWithOptions] 托管树停止超时共用同一计算公式。
+func ShutdownBudget(cfg config.Config) time.Duration {
+	return max(30*time.Second, resolveHTTPShutdownTimeout(cfg)+20*time.Second)
+}
+
+func resolveHTTPShutdownTimeout(cfg config.Config) time.Duration {
+	if cfg.Server.HTTP.ShutdownTimeout > 0 {
+		return cfg.Server.HTTP.ShutdownTimeout
+	}
+	return config.DefaultConfig().Server.HTTP.ShutdownTimeout
+}
 
 // ServeOptions 配置 [App.ServeWithOptions] 的可选监听与控制面参数。
 type ServeOptions struct {
@@ -98,10 +125,23 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 		err      error
 	)
 
+	isStopping := func() bool {
+		return stopping.Load() || runCtx.Err() != nil
+	}
+
 	// 启动前先抢占本机控制套接字单实例锁，避免重复实例触碰数据库或端口。
 	if strings.TrimSpace(opts.SocketPath) != "" {
 		controlMux := http.NewServeMux()
-		controlMux.HandleFunc("POST /pair", pm.HandleControlIssue)
+		controlMux.HandleFunc("POST /pair", func(w http.ResponseWriter, r *http.Request) {
+			if isStopping() {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(commonopsapi.ErrorResponse{Error: "服务正在停止"})
+				return
+			}
+			handleControlPair(pm, w, r)
+		})
 		ipc, err = localipc.Listen(localipc.Options{
 			SocketPath: opts.SocketPath,
 			Handler:    controlMux,
@@ -112,7 +152,7 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 			StatusFunc: func() any {
 				state := "starting"
 				switch {
-				case stopping.Load() || runCtx.Err() != nil:
+				case isStopping():
 					state = "stopping"
 				case a.Running():
 					state = "running"
@@ -136,8 +176,15 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 			return err
 		}
 		defer func() { _ = ipc.Close() }()
+	}
+
+	bindPairAuth(pm, authSvc)
+	defer bindPairAuth(pm, nil)
+
+	// 必须在 BindAuth 完成后才开始服务本机控制面，避免启动窗口内的 POST /pair 打到未绑定的配对管理器。
+	if ipc != nil {
 		ipcDone = make(chan struct{})
-		ipcServeCh := ipc.Start()
+		ipcServeCh := startControlIPC(ipc)
 		go func() {
 			defer close(ipcDone)
 			if serveErr := <-ipcServeCh; serveErr != nil {
@@ -150,14 +197,8 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 		}()
 	}
 
-	pm.BindAuth(authSvc)
-	defer pm.BindAuth(nil)
-
-	shutdownTimeout := cfg.Server.HTTP.ShutdownTimeout
-	if shutdownTimeout <= 0 {
-		shutdownTimeout = 5 * time.Second
-	}
-	supTimeout := max(30*time.Second, shutdownTimeout+20*time.Second)
+	shutdownTimeout := resolveHTTPShutdownTimeout(cfg)
+	supTimeout := ShutdownBudget(cfg)
 
 	ingressSup := suture.New("hbots-ingress", suture.Spec{
 		Timeout:   supTimeout,
@@ -209,11 +250,11 @@ func (a *App) ServeWithOptions(ctx context.Context, opts ServeOptions) error {
 	a.active.Store(false)
 	markDrained()
 	hookErr := a.closeHook()
+	bindPairAuth(pm, nil)
 	closeErr := a.Close()
 	if closeErr == nil {
 		closeErr = hookErr
 	}
-	pm.BindAuth(nil)
 
 	var ipcCloseErr error
 	if ipc != nil {

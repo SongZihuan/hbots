@@ -50,10 +50,12 @@ func (p *svcProgram) Stop(service.Service) error {
 	if p.cancel != nil {
 		p.cancel()
 	}
+	timer := time.NewTimer(ShutdownBudgetForHome(p.home, p.config) + serviceStopMargin)
+	defer timer.Stop()
 	select {
 	case err := <-p.done:
 		return err
-	case <-time.After(20 * time.Second):
+	case <-timer.C:
 		return fmt.Errorf("server stop timeout")
 	}
 }

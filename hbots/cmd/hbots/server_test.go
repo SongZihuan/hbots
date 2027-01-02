@@ -85,7 +85,9 @@ func TestServerInitAndForegroundLifecycle(t *testing.T) {
 		t.Fatalf("status = %+v err=%v", st, err)
 	}
 
-	if err := app.Halt(context.Background(), home); err != nil {
+	haltCtx, haltCancel := context.WithTimeout(context.Background(), app.ShutdownBudgetForHome(home, "")+5*time.Second)
+	defer haltCancel()
+	if err := app.Halt(haltCtx, home); err != nil {
 		t.Fatalf("halt: %v", err)
 	}
 	select {
@@ -183,7 +185,9 @@ def run(ctx, inputs, env):
 	done := make(chan error, 1)
 	go func() { done <- root.ExecuteContext(ctx) }()
 	t.Cleanup(func() {
-		_ = app.Halt(context.Background(), home)
+		haltCtx, haltCancel := context.WithTimeout(context.Background(), app.ShutdownBudgetForHome(home, "")+5*time.Second)
+		defer haltCancel()
+		_ = app.Halt(haltCtx, home)
 		cancel()
 		select {
 		case err := <-done:

@@ -12,7 +12,7 @@
 //   - [New]：根据 [config.Config] 打开 7 个子系统并装配 [*App] 与 [botgate.Instance]；
 //   - [App.Serve]、[App.ServeWithOptions]：使用 suture/v4 托管内核、HTTP 端口与本机 IPC；
 //   - [Run]、[RunForeground]：读取配置、加载并运行完整服务端实例；
-//   - [Init]、[InitWithOptions]、[Pair]、[Probe]、[Halt]、[ControlService]：宿主生命周期操作；
+//   - [Init]、[InitWithOptions]、[Pair]、[Probe]、[Halt]、[ShutdownBudget]、[ShutdownBudgetForHome]、[ControlService]：宿主生命周期操作；
 //   - [Check]、[ListPipelines]：离线校验与流水线声明检查。
 //
 // 推荐阅读顺序：

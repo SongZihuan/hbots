@@ -17,6 +17,7 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 func TestDefaultHomeAndOverride(t *testing.T) {
@@ -411,5 +412,110 @@ func TestRunReturnsErrorWhenPortInUse(t *testing.T) {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected bind error, got context error: %v", err)
+	}
+}
+
+func TestShutdownBudgetAndForHome(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{name: "zero_uses_default", timeout: 0, want: 30 * time.Second},
+		{name: "negative_uses_default", timeout: -5 * time.Second, want: 30 * time.Second},
+		{name: "5s_hits_floor", timeout: 5 * time.Second, want: 30 * time.Second},
+		{name: "10s_hits_floor", timeout: 10 * time.Second, want: 30 * time.Second},
+		{name: "20s_adds_margin", timeout: 20 * time.Second, want: 40 * time.Second},
+		{name: "45s_adds_margin", timeout: 45 * time.Second, want: 65 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Server.HTTP.ShutdownTimeout = tc.timeout
+			if got := app.ShutdownBudget(cfg); got != tc.want {
+				t.Fatalf("ShutdownBudget(%v) = %v, want %v", tc.timeout, got, tc.want)
+			}
+		})
+	}
+
+	if got := app.ShutdownBudgetForHome("", ""); got != 30*time.Second {
+		t.Fatalf("ShutdownBudgetForHome(\"\", \"\") = %v, want 30s", got)
+	}
+
+	home := t.TempDir()
+	cfgContent := "server:\n  http:\n    shutdown_timeout: 45s\n"
+	cfgPath := filepath.Join(home, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.ShutdownBudgetForHome(home, ""); got != 65*time.Second {
+		t.Fatalf("ShutdownBudgetForHome(home, \"\") = %v, want 65s", got)
+	}
+	if got := app.ShutdownBudgetForHome("", cfgPath); got != 65*time.Second {
+		t.Fatalf("ShutdownBudgetForHome(\"\", cfgPath) = %v, want 65s", got)
+	}
+	if got := app.ShutdownBudgetForHome("", home); got != 65*time.Second {
+		t.Fatalf("ShutdownBudgetForHome(\"\", homeDir) = %v, want 65s", got)
+	}
+
+	missingHome := filepath.Join(t.TempDir(), "missing")
+	if got := app.ShutdownBudgetForHome(missingHome, ""); got != 30*time.Second {
+		t.Fatalf("ShutdownBudgetForHome(missing) = %v, want 30s", got)
+	}
+
+	brokenCfg := filepath.Join(t.TempDir(), "broken.yaml")
+	if err := os.WriteFile(brokenCfg, []byte("server: [invalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.ShutdownBudgetForHome("", brokenCfg); got != 30*time.Second {
+		t.Fatalf("ShutdownBudgetForHome(broken) = %v, want 30s", got)
+	}
+}
+
+func TestHaltContextTimeoutAndCancel(t *testing.T) {
+	home := t.TempDir()
+	stopCalled := make(chan struct{}, 1)
+	ipc, err := localipc.Listen(localipc.Options{
+		SocketPath: app.SocketPath(home),
+		OnStop: func() {
+			select {
+			case stopCalled <- struct{}{}:
+			default:
+			}
+		},
+		StatusFunc: func() any {
+			return app.Status{OK: false, State: "stopping", PID: os.Getpid(), Home: home}
+		},
+	})
+	if err != nil {
+		t.Fatalf("localipc.Listen: %v", err)
+	}
+	errCh := ipc.Start()
+	t.Cleanup(func() {
+		_ = ipc.Close()
+		if err := <-errCh; err != nil {
+			t.Errorf("ipc serve: %v", err)
+		}
+	})
+
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer timeoutCancel()
+	if err := app.Halt(timeoutCtx, home); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Halt timeout err = %v, want wrapping DeadlineExceeded", err)
+	}
+
+	select {
+	case <-stopCalled:
+	case <-time.After(time.Second):
+		t.Fatal("OnStop was not invoked")
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	if err := app.Halt(cancelCtx, home); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Halt cancel err = %v, want wrapping Canceled", err)
 	}
 }
