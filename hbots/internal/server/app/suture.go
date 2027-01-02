@@ -251,7 +251,7 @@ func buildHTTPServices(
 		Ready:        a.Running,
 	})
 
-	var mainHandler http.Handler = gwHandler
+	mainHandler := gwHandler
 	if opsAddr == "" {
 		mux := http.NewServeMux()
 		mux.Handle("/v1/ops/", opsHandler)
@@ -359,7 +359,10 @@ func (s *httpServerService) Serve(ctx context.Context) error {
 		_ = s.server.Shutdown(shutdownCtx)
 		_ = s.server.Close()
 		_ = ln.Close()
-		<-serveErrCh
+		// Shutdown/Close 后等待 Serve 退出，避免遗留 goroutine。
+		if err := <-serveErrCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = err
+		}
 		return ctx.Err()
 	}
 }
