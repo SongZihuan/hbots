@@ -17,6 +17,9 @@ env:
 jobs:
   test:
     name: 代码检查和测试
+    permissions:
+      contents: read
+      pull-requests: write
     uses: ./.github/workflows/test.yml
 
   release:
