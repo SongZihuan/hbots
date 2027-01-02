@@ -8,13 +8,13 @@ import (
 	"strings"
 )
 
-// SecretRef is an opaque handle referencing a secret in a SecretResolver namespace.
+// SecretRef 表示指向 [SecretResolver] 命名空间中某个密钥的不透明句柄。
 type SecretRef struct {
 	Namespace string
 	Key       string
 }
 
-// Redacted returns a safe display string for logs and scripts.
+// Redacted 返回适合写入日志与脚本的安全脱敏文本。
 func (s SecretRef) Redacted() string {
 	if s.Namespace != "" {
 		return fmt.Sprintf("<secret:%s.%s>", s.Namespace, s.Key)
@@ -22,13 +22,13 @@ func (s SecretRef) Redacted() string {
 	return fmt.Sprintf("<secret:%s>", s.Key)
 }
 
-// SecretTemplate fills `{}` placeholders with SecretRefs.
+// SecretTemplate 使用 [SecretRef] 切片按顺序填充模板中的 `{}` 占位符。
 type SecretTemplate struct {
 	Template string
 	Refs     []SecretRef
 }
 
-// Redacted returns the template with every secret placeholder redacted.
+// Redacted 返回已将全部密钥占位符脱敏后的模板文本。
 func (t SecretTemplate) Redacted() string {
 	out := t.Template
 	for _, ref := range t.Refs {
@@ -37,11 +37,12 @@ func (t SecretTemplate) Redacted() string {
 	return out
 }
 
-// SecretResolver resolves namespaced secret keys at last moment before outbound I/O.
+// SecretResolver 在发起出站 I/O 前的最后时刻按命名空间和键名解析密钥。
 type SecretResolver interface {
 	Get(ctx context.Context, namespace, key string) (string, error)
 }
 
+// canonicalName 返回密钥引用的规范化名称（含命名空间前缀）。
 func canonicalName(ref SecretRef) string {
 	if ref.Namespace != "" {
 		return ref.Namespace + "." + ref.Key
@@ -49,12 +50,12 @@ func canonicalName(ref SecretRef) string {
 	return ref.Key
 }
 
-// RefTemplate wraps a single SecretRef as a one-placeholder SecretTemplate.
+// RefTemplate 将单个 [SecretRef] 包装为单占位符密钥模板。
 func RefTemplate(ref SecretRef) SecretTemplate {
 	return SecretTemplate{Template: "{}", Refs: []SecretRef{ref}}
 }
 
-// ValidateTemplate verifies placeholder count matches refs and every ref has a non-empty key.
+// ValidateTemplate 校验占位符数量与引用列表一致且每个引用键名非空。
 func ValidateTemplate(t SecretTemplate) error {
 	if strings.Count(t.Template, "{}") != len(t.Refs) {
 		return fmt.Errorf("secret template placeholder count must match refs")
@@ -67,6 +68,7 @@ func ValidateTemplate(t SecretTemplate) error {
 	return nil
 }
 
+// collectRefs 收集并校验请求中 URL、查询参数、请求头与请求体用到的全部密钥引用。
 func collectRefs(in Request) (map[string]SecretRef, error) {
 	refs := map[string]SecretRef{}
 	add := func(tpl SecretTemplate) error {
@@ -101,6 +103,7 @@ func collectRefs(in Request) (map[string]SecretRef, error) {
 	return refs, nil
 }
 
+// release 通过密钥解析器释放全部引用并记录明文映射以供注入和脱敏。
 func (c *Service) release(ctx context.Context, refs map[string]SecretRef, released map[string]string) error {
 	if len(refs) > 0 && c.secrets == nil {
 		return fmt.Errorf("secret resolver is required")
@@ -115,6 +118,7 @@ func (c *Service) release(ctx context.Context, refs map[string]SecretRef, releas
 	return nil
 }
 
+// inject 将已释放的密钥明文注入最终 URL、查询参数、请求头与请求体。
 func inject(in Request, rawURL string, urlTpl *SecretTemplate, released map[string]string) (string, stdhttp.Header, []byte, error) {
 	finalURL := rawURL
 	if urlTpl != nil {
@@ -153,6 +157,7 @@ func inject(in Request, rawURL string, urlTpl *SecretTemplate, released map[stri
 	return finalURL, header, body, nil
 }
 
+// applyQuery 合并普通查询参数与密钥查询参数并追加到目标 URL。
 func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTemplate, released map[string]string) (string, error) {
 	if len(query) == 0 && len(secretQuery) == 0 {
 		return raw, nil
@@ -186,6 +191,7 @@ func applyQuery(raw string, query url.Values, secretQuery map[string]SecretTempl
 	return target.String(), nil
 }
 
+// renderURL 渲染 URL 密钥模板，按位于路径还是查询串分别执行转义。
 func renderURL(tpl SecretTemplate, released map[string]string) (string, error) {
 	var b strings.Builder
 	inQuery := false
@@ -214,6 +220,7 @@ func renderURL(tpl SecretTemplate, released map[string]string) (string, error) {
 	}
 }
 
+// render 使用可选转义函数渲染密钥模板中的全部占位符。
 func render(tpl SecretTemplate, released map[string]string, escape func(string) string) (string, error) {
 	if err := ValidateTemplate(tpl); err != nil {
 		return "", err

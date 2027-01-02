@@ -1,5 +1,3 @@
-// Package service implements the controlled outbound HTTPS service without any
-// contract, botgate, hbots, or sibling subsystem dependencies.
 package service
 
 import (
@@ -13,6 +11,7 @@ import (
 	"time"
 )
 
+// Request 描述一次受控出站 HTTPS 请求参数。
 type Request struct {
 	Method           string
 	URL              string
@@ -27,12 +26,14 @@ type Request struct {
 	DisableRedirects bool
 }
 
+// Response 描述已脱敏且受大小限制的出站 HTTPS 响应。
 type Response struct {
 	StatusCode int
 	Header     stdhttp.Header
 	Body       []byte
 }
 
+// Service 提供带 SSRF 防护、延迟密钥注入与脱敏能力的出站 HTTPS 客户端。
 type Service struct {
 	cfg       Config
 	secrets   SecretResolver
@@ -40,6 +41,7 @@ type Service struct {
 	safe      stdhttp.RoundTripper
 }
 
+// New 校验配置并创建受控出站 HTTPS 服务实例。
 func New(cfg Config, secrets SecretResolver) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -53,6 +55,7 @@ func New(cfg Config, secrets SecretResolver) (*Service, error) {
 	return &Service{cfg: cfg, secrets: secrets, safe: publicTransport()}, nil
 }
 
+// Do 执行一次受控出站 HTTPS 请求，并对错误文本执行密钥脱敏。
 func (c *Service) Do(ctx context.Context, in Request) (*Response, error) {
 	released := map[string]string{}
 	resp, err := c.do(ctx, in, released)
@@ -62,6 +65,7 @@ func (c *Service) Do(ctx context.Context, in Request) (*Response, error) {
 	return resp, nil
 }
 
+// do 执行请求校验、路径护栏检查、密钥释放注入、发送与响应脱敏。
 func (c *Service) do(ctx context.Context, in Request, released map[string]string) (*Response, error) {
 	if in.Timeout < 0 {
 		return nil, fmt.Errorf("timeout must be >= 0, got %s", in.Timeout)
@@ -129,6 +133,7 @@ func (c *Service) do(ctx context.Context, in Request, released map[string]string
 	return &Response{StatusCode: res.StatusCode, Header: redactHeader(res.Header, released), Body: []byte(redact(string(raw), released))}, nil
 }
 
+// roundTripper 返回实际使用的 HTTP 传输器，优先采用自定义 Transport。
 func (c *Service) roundTripper() stdhttp.RoundTripper {
 	if c.Transport != nil {
 		return c.Transport
