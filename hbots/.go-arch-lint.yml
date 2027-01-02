@@ -1,19 +1,44 @@
 version: 3
 allow: { depOnAnyVendor: true, deepScan: false }
 excludeFiles: ["^.*_test\\.go$"]
+
+# 每个角色对应一层；未在 deps 中出现的角色不得依赖任何内部包。
 components:
   cmd: { in: cmd/** }
+
+  common: { in: internal/common/* }
+
   server_app: { in: internal/server/app }
-  server_gateway: { in: [internal/server/gateway, internal/server/mcp, internal/server/oauth] }
-  server_opsapi: { in: internal/server/opsapi }
   server_config: { in: internal/server/config }
-  client: { in: internal/client/** }
-  ops: { in: internal/ops/** }
-  common: { in: internal/common/** }
+  server_gateway: { in: internal/server/gateway }
+  server_mcp: { in: internal/server/mcp }
+  server_oauth: { in: internal/server/oauth }
+  server_opsapi: { in: internal/server/opsapi }
+
+  ops_app: { in: internal/ops/app }
+  ops_client: { in: internal/ops/client }
+  ops_config: { in: internal/ops/config }
+
+  client_app: { in: internal/client/app }
+  client_tui: { in: internal/client/tui }
+  client_daemon: { in: internal/client/daemon }
+  client_approval: { in: internal/client/approval }
+  client_gateway: { in: internal/client/gateway }
+  client_config: { in: internal/client/config }
+
 deps:
-  cmd: { mayDependOn: [server_app, client, ops, common] }
+  cmd: { mayDependOn: [server_app, ops_app, client_app, common] }
+
   server_app: { mayDependOn: [server_config, server_gateway, server_opsapi, common] }
-  server_gateway: { mayDependOn: [server_gateway, common] }
+  server_gateway: { mayDependOn: [server_mcp, server_oauth, common] }
+  server_mcp: { mayDependOn: [server_oauth] }
   server_opsapi: { mayDependOn: [common] }
-  client: { mayDependOn: [client, common] }
-  ops: { mayDependOn: [ops, common] }
+
+  ops_app: { mayDependOn: [ops_client, ops_config, common] }
+  ops_client: { mayDependOn: [common] }
+
+  client_app: { mayDependOn: [client_tui, client_daemon, client_approval, client_gateway, client_config, common] }
+  client_tui: { mayDependOn: [client_daemon, client_approval, common] }
+  client_daemon: { mayDependOn: [client_approval, common] }
+  client_approval: { mayDependOn: [client_gateway, client_config] }
+  client_gateway: { mayDependOn: [common] }
