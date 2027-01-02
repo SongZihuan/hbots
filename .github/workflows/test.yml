@@ -74,7 +74,7 @@ jobs:
           working-directory: botgate
       - name: 检查 botgate 包依赖
         working-directory: botgate
-        run: go run github.com/fe3dback/go-arch-lint@latest check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
       - name: 运行 botgate 测试
         working-directory: botgate
         run: go test -coverprofile="${RUNNER_TEMP}/cover-botgate.out" ./...
@@ -88,7 +88,7 @@ jobs:
           working-directory: hbots
       - name: 检查 hbots 包依赖
         working-directory: hbots
-        run: go run github.com/fe3dback/go-arch-lint@latest check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
       - name: 运行 hbots 测试
         working-directory: hbots
         run: go test -coverprofile="${RUNNER_TEMP}/cover-hbots.out" ./...
@@ -102,7 +102,7 @@ jobs:
           working-directory: contract
       - name: 检查 contract 包依赖
         working-directory: contract
-        run: go run github.com/fe3dback/go-arch-lint@latest check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
       - name: 运行 contract 测试
         working-directory: contract
         run: go test -coverprofile="${RUNNER_TEMP}/cover-contract.out" ./...
@@ -116,7 +116,7 @@ jobs:
           working-directory: templates
       - name: 检查 templates 包依赖
         working-directory: templates
-        run: go run github.com/fe3dback/go-arch-lint@latest check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
       - name: 运行 templates 测试
         working-directory: templates
         run: go test -coverprofile="${RUNNER_TEMP}/cover-templates.out" ./...
@@ -161,7 +161,7 @@ jobs:
       - name: 检查平级子系统包依赖
         run: |
           for module in auth secret httpclient notify ticket cron hook; do
-            (cd "$module" && go run github.com/fe3dback/go-arch-lint@latest check)
+            (cd "$module" && go run github.com/fe3dback/go-arch-lint@v1.19.3 check)
           done
       - name: 运行平级子系统测试与构建
         run: |
