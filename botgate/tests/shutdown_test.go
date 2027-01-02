@@ -22,9 +22,11 @@ func (failPlugin) Register(contract.Registrar) error {
 }
 
 type restartLifecyclePlugin struct {
-	name    string
-	started chan struct{}
-	closed  atomic.Int32
+	name     string
+	opened   atomic.Bool
+	started  chan struct{}
+	closed   atomic.Int32
+	released atomic.Bool
 }
 
 func newRestartLifecyclePlugin(name string) *restartLifecyclePlugin {
@@ -37,16 +39,20 @@ func newRestartLifecyclePlugin(name string) *restartLifecyclePlugin {
 func (p *restartLifecyclePlugin) Name() string { return p.name }
 
 func (p *restartLifecyclePlugin) Register(r contract.Registrar) error {
+	p.opened.Store(true)
 	r.AddBackground(p.name+"-lifecycle", func(ctx context.Context, _ contract.Host) error {
-		close(p.started)
-		<-ctx.Done()
+		if ctx.Err() == nil {
+			close(p.started)
+			<-ctx.Done()
+		}
 		p.closed.Add(1)
+		p.released.Store(true)
 		return nil
 	})
 	return nil
 }
 
-func TestNewMountFailureDoesNotBlockOrCreateDB(t *testing.T) {
+func TestServeMountFailureDoesNotBlockOrCreateDB(t *testing.T) {
 	tmp := t.TempDir()
 	pipeDir := filepath.Join(tmp, "pipelines")
 	if err := os.MkdirAll(pipeDir, 0o755); err != nil {
@@ -55,23 +61,36 @@ func TestNewMountFailureDoesNotBlockOrCreateDB(t *testing.T) {
 	dbPath := filepath.Join(tmp, "botgate.db")
 	wfDBPath := filepath.Join(tmp, "workflows.db")
 
+	plug := newRestartLifecyclePlugin("before-fail")
+	inst, err := botgate.New(botgate.Config{
+		DBPath:          dbPath,
+		WorkflowsDBPath: wfDBPath,
+		PipelinesDir:    pipeDir,
+	}, botgate.WithPlugin(plug), botgate.WithPlugin(failPlugin{}))
+	if err != nil {
+		t.Fatalf("botgate.New: %v", err)
+	}
+	if plug.opened.Load() {
+		t.Fatal("botgate.New must not invoke plugin Register")
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("botgate.db must not be created by New, got %v", err)
+	}
+
 	done := make(chan error, 1)
-	go func() {
-		_, err := botgate.New(botgate.Config{
-			DBPath:          dbPath,
-			WorkflowsDBPath: wfDBPath,
-			PipelinesDir:    pipeDir,
-		}, botgate.WithPlugin(failPlugin{}))
-		done <- err
-	}()
+	go func() { done <- inst.Serve(context.Background()) }()
 
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Fatal("expected botgate.New to fail when plugin registration fails")
+			t.Fatal("expected Serve to fail when plugin registration fails")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("botgate.New cleanup blocked after plugin mount failure")
+		t.Fatal("Serve cleanup blocked after plugin mount failure")
+	}
+	if !plug.opened.Load() || !plug.released.Load() {
+		t.Fatalf("expected plugin resource released on mount failure, opened=%v released=%v",
+			plug.opened.Load(), plug.released.Load())
 	}
 	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("botgate.db must not be created on mount failure, got %v", err)
@@ -87,11 +106,12 @@ func TestServeWithCanceledContextReleasesCleanly(t *testing.T) {
 	if err := os.MkdirAll(pipeDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	plug := newRestartLifecyclePlugin("canceled")
 	inst, err := botgate.New(botgate.Config{
 		DBPath:          filepath.Join(tmp, "botgate.db"),
 		WorkflowsDBPath: filepath.Join(tmp, "workflows.db"),
 		PipelinesDir:    pipeDir,
-	})
+	}, botgate.WithPlugin(plug))
 	if err != nil {
 		t.Fatalf("botgate.New: %v", err)
 	}
@@ -99,6 +119,10 @@ func TestServeWithCanceledContextReleasesCleanly(t *testing.T) {
 	cancel()
 	if err := inst.Serve(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Serve with canceled context = %v, want context.Canceled", err)
+	}
+	if plug.opened.Load() || plug.released.Load() {
+		t.Fatalf("plugin must not be mounted when Serve ctx is already canceled: opened=%v released=%v",
+			plug.opened.Load(), plug.released.Load())
 	}
 	if _, err := inst.ListPipelines(context.Background()); !errors.Is(err, botgate.ErrInvalidState) {
 		t.Fatalf("ListPipelines after canceled Serve = %v, want ErrInvalidState", err)

@@ -2,6 +2,7 @@ package botgate
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	commonflow "github.com/SongZihuan/hbots/botgate/common/flow"
@@ -87,7 +88,9 @@ type Instance struct {
 	vars         *value.Registry
 	secrets      *value.Registry
 	scriptEngine *script.Engine
+	registry     *runtime.Registry
 	rtFactory    *runtime.Factory
+	plugins      []contract.Plugin
 	sysListExec  *sysListPipelinesExecutor
 	sysEmitExec  *sysEmitEventExecutor
 
@@ -103,7 +106,7 @@ type Instance struct {
 }
 
 // New 使用调用方填充的 Config 及可选插件构造并校验一个内核实例。
-// New 只做纯内存构造与插件注册，不打开数据库、不读取流水线目录、不启动 goroutine，无外部副作用。
+// New 只做纯内存构造、重名校验并保存插件列表，不调用插件 Register、不打开数据库、不读取流水线目录、不启动 goroutine，无外部副作用。
 func New(cfg Config, opts ...Option) (*Instance, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -113,6 +116,15 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		if opt != nil {
 			opt(&o)
 		}
+	}
+
+	seen := make(map[string]struct{}, len(o.plugins))
+	for _, p := range o.plugins {
+		name := p.Name()
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("duplicate plugin %q", name)
+		}
+		seen[name] = struct{}{}
 	}
 
 	vars := value.NewRegistry("env")
@@ -136,33 +148,15 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		vars:         vars,
 		secrets:      secrets,
 		scriptEngine: scriptEngine,
+		registry:     registry,
 		rtFactory:    rtFactory,
+		plugins:      append([]contract.Plugin(nil), o.plugins...),
 		sysListExec:  sysListExec,
 		sysEmitExec:  sysEmitExec,
 		state:        stateInit,
 		ready:        make(chan struct{}),
 	}
 	rtFactory.SetGate(inst)
-
-	reg := &registrar{
-		host:     inst,
-		mounted:  make(map[string]struct{}),
-		onStep:   registry.Register,
-		onVar:    vars.Register,
-		onSecret: secrets.Register,
-		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
-			inst.backgrounds = append(inst.backgrounds, backgroundTask{
-				name: name,
-				fn: func(ctx context.Context) error {
-					return fn(ctx, inst)
-				},
-			})
-		},
-	}
-
-	if err := reg.mount(o.plugins...); err != nil {
-		return nil, err
-	}
 
 	return inst, nil
 }

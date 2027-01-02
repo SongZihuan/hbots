@@ -107,6 +107,9 @@ func TestNewHasNoSideEffectsAndInvalidStateBeforeServe(t *testing.T) {
 	if _, err := os.Stat(cfg.WorkflowsDBPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("New must not create workflows.db, stat err = %v", err)
 	}
+	if plug.opened.Load() {
+		t.Fatal("New must not invoke plugin Register")
+	}
 	if plug.started.Load() {
 		t.Fatal("New must not start plugin background tasks")
 	}
@@ -221,6 +224,91 @@ func TestCancelDuringServeStopsPluginBackground(t *testing.T) {
 	if !plug.released.Load() {
 		t.Fatal("expected plugin resource to be released before Serve returned")
 	}
+}
+
+func TestServeWithCanceledContextDoesNotMountPlugin(t *testing.T) {
+	cfg := validConfig(t)
+	plug := &lifecyclePlugin{name: "life-canceled"}
+	inst, err := botgate.New(cfg, botgate.WithPlugin(plug))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := inst.Serve(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Serve with canceled ctx = %v, want context.Canceled", err)
+	}
+	if plug.opened.Load() || plug.started.Load() || plug.released.Load() {
+		t.Fatalf("plugin must not be mounted when Serve ctx is already canceled: opened=%v started=%v released=%v",
+			plug.opened.Load(), plug.started.Load(), plug.released.Load())
+	}
+	if _, err := os.Stat(cfg.DBPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Serve with canceled ctx must not create botgate.db, stat err = %v", err)
+	}
+}
+
+func TestServeEarlyFailureReleasesMountedPlugins(t *testing.T) {
+	t.Run("later_plugin_mount_failure", func(t *testing.T) {
+		cfg := validConfig(t)
+		plugA := &lifecyclePlugin{name: "life-a"}
+		closerA := &closerPlugin{name: "closer-a"}
+		inst, err := botgate.New(cfg,
+			botgate.WithPlugin(plugA),
+			botgate.WithPlugin(closerA),
+			botgate.WithPlugin(registerFailPlugin{}),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if plugA.opened.Load() || closerA.opened.Load() {
+			t.Fatal("New must not invoke plugin Register")
+		}
+
+		if err := inst.Serve(context.Background()); err == nil {
+			t.Fatal("expected Serve to fail when a plugin Register fails")
+		}
+		if !plugA.opened.Load() || !plugA.released.Load() {
+			t.Fatalf("expected plugA mounted and released, opened=%v released=%v",
+				plugA.opened.Load(), plugA.released.Load())
+		}
+		if !closerA.opened.Load() || !closerA.closed.Load() {
+			t.Fatalf("expected closerA mounted and closed, opened=%v closed=%v",
+				closerA.opened.Load(), closerA.closed.Load())
+		}
+	})
+
+	t.Run("pipeline_init_failure_after_mount", func(t *testing.T) {
+		cfg := validConfig(t)
+		if err := os.MkdirAll(cfg.PipelinesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg.PipelinesDir, "broken.star"), []byte("def broken(\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		plugA := &lifecyclePlugin{name: "life-after-mount"}
+		closerA := &closerPlugin{name: "closer-after-mount"}
+		inst, err := botgate.New(cfg,
+			botgate.WithPlugin(plugA),
+			botgate.WithPlugin(closerA),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		if err := inst.Serve(context.Background()); err == nil {
+			t.Fatal("expected Serve to fail when pipeline repo init fails")
+		}
+		if !plugA.opened.Load() || !plugA.released.Load() {
+			t.Fatalf("expected plugA mounted and released, opened=%v released=%v",
+				plugA.opened.Load(), plugA.released.Load())
+		}
+		if !closerA.opened.Load() || !closerA.closed.Load() {
+			t.Fatalf("expected closerA mounted and closed, opened=%v closed=%v",
+				closerA.opened.Load(), closerA.closed.Load())
+		}
+	})
 }
 
 func TestAdaptBackgroundNilDoesNotPanicOnServe(t *testing.T) {
@@ -379,6 +467,32 @@ func (p *lifecyclePlugin) Register(r contract.Registrar) error {
 		p.released.Store(true)
 		return nil
 	})
+	return nil
+}
+
+type registerFailPlugin struct{}
+
+func (registerFailPlugin) Name() string { return "register-fail" }
+
+func (registerFailPlugin) Register(contract.Registrar) error {
+	return errors.New("forced register failure")
+}
+
+type closerPlugin struct {
+	name   string
+	opened atomic.Bool
+	closed atomic.Bool
+}
+
+func (p *closerPlugin) Name() string { return p.name }
+
+func (p *closerPlugin) Register(contract.Registrar) error {
+	p.opened.Store(true)
+	return nil
+}
+
+func (p *closerPlugin) Close() error {
+	p.closed.Store(true)
 	return nil
 }
 

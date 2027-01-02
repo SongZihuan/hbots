@@ -11,7 +11,7 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// registrar 实现 contract.Registrar，用于在内核装配阶段挂载插件能力。
+// registrar 实现 contract.Registrar，用于在 Serve 阶段挂载插件能力。
 type registrar struct {
 	host         contract.Host
 	mounted      map[string]struct{}
@@ -19,6 +19,7 @@ type registrar struct {
 	onVar        func(namespace string, p contract.ValueProvider)
 	onSecret     func(namespace string, p contract.ValueProvider)
 	onBackground func(name string, fn func(ctx context.Context, host contract.Host) error)
+	onMounted    func(contract.Plugin)
 }
 
 // Host 返回插件可用的宿主接口。
@@ -67,6 +68,9 @@ func (r *registrar) mount(plugins ...contract.Plugin) error {
 			return fmt.Errorf("register plugin %q: %w", name, err)
 		}
 		r.mounted[name] = struct{}{}
+		if r.onMounted != nil {
+			r.onMounted(p)
+		}
 		log.Printf("[botgate] mounted plugin %q", name)
 	}
 	return nil

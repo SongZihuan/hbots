@@ -12,9 +12,9 @@
 // 另见 .golangci.yml 的 depguard 规则：botgate 全包禁止导入平级子系统、hbots 装配模块
 // 以及配置加载或 CLI 解析库。
 //
-// 宿主通过 [New] 传入 [Config] 与可选的 [Option]（如 [WithPlugin]）构造 [Instance]（纯内存无副作用），
-// 再调用阻塞式的 [Instance.Serve] 打开数据库、加载流水线、启动持久化工作流 Worker 与后台任务，
-// 并关闭 [Instance.Ready] 通道；同一实例仅允许调用一次 [Instance.Serve]，退出前会自动释放全部资源。
+// 宿主通过 [New] 传入 [Config] 与可选的 [Option]（如 [WithPlugin]）构造 [Instance]（纯内存无副作用，仅保存插件列表，不调用插件 Register），
+// 再调用阻塞式的 [Instance.Serve] 挂载插件、打开数据库、加载流水线、启动持久化工作流 Worker 与后台任务，
+// 并关闭 [Instance.Ready] 通道；同一实例仅允许调用一次 [Instance.Serve]，退出前（含提前失败或取消路径）会统一释放全部插件与内核资源。
 // 在 [Instance.Serve] 就绪前或返回后调用 [Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、
 // [Instance.GetPipeline]、[Instance.ReloadPipelines] 将返回 [ErrInvalidState]；[ValidatePipeline] 与 [ValidatePipelineDir] 为纯函数，可随时调用。
 // 对外还暴露 [Instance.AddBackground]（仅在 Serve 前生效）。
@@ -26,7 +26,7 @@
 //   - doc.go：包职责、三层依赖规则与阅读顺序
 //   - botgate.go：对外类型与哨兵错误导出、[Option]/[WithPlugin]、[Instance] 定义、[New] 纯构造、[ValidatePipeline] 与 [ValidatePipelineDir]
 //   - call.go：[Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、[Instance.GetPipeline]、[Instance.ReloadPipelines] 与调用校验/预算辅助
-//   - serve.go：生命周期状态常量、suture 服务适配器（[flowService]/[bgService]）、[backgroundTask]、[Instance.AddBackground]、[Instance.Ready] 与 [Instance.Serve]
+//   - serve.go：生命周期状态常量、suture 服务适配器（[flowService]/[bgService]）、[backgroundTask]、[trackedBackgroundTask]、[drainUnstartedBackgrounds]、[Instance.AddBackground]、[Instance.Ready] 与 [Instance.Serve]
 //   - config.go：[Config]、[CallLimits]、[Unlimited]、[DefaultMaxDepth]、[DefaultMaxCalls] 与 [Config.Validate]
 //   - plugin_mount.go：[registrar] 插件挂载器、[newBuiltinSteps] 与 [logExecutor]、[sysListPipelinesExecutor]、[sysEmitEventExecutor] 内置步骤
 package botgate
