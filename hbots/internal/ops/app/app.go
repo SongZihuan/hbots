@@ -189,6 +189,7 @@ func ExportTemplate(name, destDir string, force bool) (templates.Template, strin
 	return tpl, destDir, written, nil
 }
 
+// isStarFile 报告路径是否以 .star 结尾且包含非空基名。
 func isStarFile(s string) bool {
 	ext := filepath.Ext(s)
 	return strings.EqualFold(ext, ".star") && strings.TrimSuffix(filepath.Base(s), ext) != ""
@@ -214,6 +215,7 @@ func ResolveConfiguredURL(cfgPath string) string {
 	return strings.TrimRight(firstNonEmpty(os.Getenv(opsconfig.EnvOpsURL), cfg.OpsURL), "/")
 }
 
+// firstNonEmpty 返回参数列表中首个去除空白后非空的字符串。
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if s := strings.TrimSpace(v); s != "" {

@@ -17,29 +17,37 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
+// 审批工作台标签页索引常量。
 const (
 	tabTickets = iota
 	tabInbox
 )
 
-// LocalDaemonControl talks to daemon.sock and spawns detached background daemons.
+// LocalDaemonControl 通过 daemon.sock 控制本机守护进程并支持后台拉起。
 type LocalDaemonControl struct {
 	SocketPath, StatePath, ScopeKey string
 	SpawnOpts                       daemon.SpawnOptions
 }
 
+// Status 查询本机通知守护进程当前状态与游标位置。
 func (d *LocalDaemonControl) Status(ctx context.Context) (daemon.ServiceStatus, error) {
 	return daemon.Probe(ctx, d.SocketPath, d.StatePath, d.ScopeKey)
 }
+
+// Start 在后台拉起本机通知守护进程。
 func (d *LocalDaemonControl) Start(ctx context.Context) (daemon.ServiceStatus, error) {
 	return daemon.Spawn(ctx, d.SpawnOpts)
 }
+
+// Stop 通过控制套接字停止本机通知守护进程。
 func (d *LocalDaemonControl) Stop(ctx context.Context) error { return daemon.Stop(ctx, d.SocketPath) }
+
+// Test 向本机通知守护进程发送一条测试通知请求。
 func (d *LocalDaemonControl) Test(ctx context.Context) (daemon.TestResult, error) {
 	return daemon.SendTest(ctx, d.SocketPath, daemon.TestRequest{})
 }
 
-// WorkbenchOptions configures the approval TUI workbench.
+// WorkbenchOptions 配置审批工作台 TUI 运行参数。
 type WorkbenchOptions struct {
 	ServerURL    string
 	API          WorkbenchAPI
@@ -47,7 +55,7 @@ type WorkbenchOptions struct {
 	PollInterval time.Duration
 }
 
-// WorkbenchModel is the Bubble Tea state machine for `hbots client tui`.
+// WorkbenchModel 是 `hbots client tui` 审批工作台的 Bubble Tea 状态机。
 type WorkbenchModel struct {
 	ctx                            context.Context
 	api                            WorkbenchAPI
@@ -67,6 +75,7 @@ type WorkbenchModel struct {
 	daemonGen                      uint64
 }
 
+// 审批工作台内部异步消息类型定义。
 type (
 	wbDataMsg struct {
 		reqID              int
@@ -92,13 +101,13 @@ type (
 	wbTickMsg struct{}
 )
 
-// RunWorkbench runs the Bubble Tea approval workbench until the user quits or ctx cancels.
+// RunWorkbench 启动审批工作台 Bubble Tea 程序直到用户退出或 ctx 取消。
 func RunWorkbench(ctx context.Context, opts WorkbenchOptions) error {
 	_, err := tea.NewProgram(NewWorkbench(ctx, opts), tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
 }
 
-// NewWorkbench constructs an initialized WorkbenchModel.
+// NewWorkbench 构造完成初始化的 [WorkbenchModel]。
 func NewWorkbench(ctx context.Context, opts WorkbenchOptions) WorkbenchModel {
 	if ctx == nil {
 		ctx = context.Background()
@@ -106,6 +115,7 @@ func NewWorkbench(ctx context.Context, opts WorkbenchOptions) WorkbenchModel {
 	return WorkbenchModel{ctx: ctx, api: opts.API, daemon: opts.Daemon, serverURL: opts.ServerURL, pollInterval: opts.PollInterval, busy: true, reqID: 1, daemonGen: 1}
 }
 
+// Init 触发初始数据拉取与可选的守护进程状态探测定时器。
 func (m WorkbenchModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.pullAllCmd(m.reqID)}
 	if m.daemon != nil {
@@ -117,6 +127,7 @@ func (m WorkbenchModel) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// Update 处理工单、详情、守护进程状态、定时刷新与键盘输入消息。
 func (m WorkbenchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case wbDataMsg:
@@ -206,6 +217,7 @@ func (m WorkbenchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleKey 处理工作台浏览与审批确认模式下的键盘事件。
 func (m WorkbenchModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
@@ -259,6 +271,7 @@ func (m WorkbenchModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleRejectKey 处理驳回原因输入模式下的键盘事件。
 func (m WorkbenchModel) handleRejectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -277,6 +290,7 @@ func (m WorkbenchModel) handleRejectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// move 在当前激活标签页内移动选中项下标。
 func (m *WorkbenchModel) move(delta int) {
 	if m.tab == tabTickets {
 		m.selTicket = clampIdx(m.selTicket+delta, len(m.tickets))
@@ -285,6 +299,7 @@ func (m *WorkbenchModel) move(delta int) {
 	}
 }
 
+// currentTicket 返回当前选中工单的指针；越界时返回 nil。
 func (m WorkbenchModel) currentTicket() *Ticket {
 	if m.selTicket < 0 || m.selTicket >= len(m.tickets) {
 		return nil
@@ -292,6 +307,7 @@ func (m WorkbenchModel) currentTicket() *Ticket {
 	return &m.tickets[m.selTicket]
 }
 
+// refreshAll 刷新工单、通知收件箱及本机守护进程状态。
 func (m WorkbenchModel) refreshAll() (tea.Model, tea.Cmd) {
 	if m.busy {
 		return m, nil
@@ -305,6 +321,7 @@ func (m WorkbenchModel) refreshAll() (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// fetchDetail 异步拉取当前选中工单的最新详情。
 func (m WorkbenchModel) fetchDetail() (tea.Model, tea.Cmd) {
 	t := m.currentTicket()
 	if t == nil || m.busy || m.api == nil {
@@ -318,6 +335,7 @@ func (m WorkbenchModel) fetchDetail() (tea.Model, tea.Cmd) {
 	}
 }
 
+// submitDecision 异步提交工单批准或驳回决策并处理同步/异步响应。
 func (m WorkbenchModel) submitDecision(approve bool) (tea.Model, tea.Cmd) {
 	t := m.currentTicket()
 	if t == nil || m.busy || t.Status != "pending" || m.api == nil {
@@ -367,6 +385,7 @@ func (m WorkbenchModel) submitDecision(approve bool) (tea.Model, tea.Cmd) {
 	}
 }
 
+// formatAsyncDecisionNotice 格式化异步审批请求已提交的提示文案。
 func formatAsyncDecisionNotice(id, status, runID string) string {
 	meta := fmt.Sprintf("status=%s", cmp.Or(strings.TrimSpace(status), "pending"))
 	if runID = strings.TrimSpace(runID); runID != "" {
@@ -375,6 +394,7 @@ func formatAsyncDecisionNotice(id, status, runID string) string {
 	return fmt.Sprintf("工单 %s：审批请求已提交，正在后台异步执行，请按 r 刷新查看最终结果（%s）", id, meta)
 }
 
+// pullAllCmd 生成同时拉取待审工单与通知收件箱的异步命令。
 func (m WorkbenchModel) pullAllCmd(reqID int) tea.Cmd {
 	return func() tea.Msg {
 		if m.api == nil {
@@ -386,6 +406,7 @@ func (m WorkbenchModel) pullAllCmd(reqID int) tea.Cmd {
 	}
 }
 
+// probeDaemonCmd 生成探测本机通知守护进程状态的异步命令。
 func (m WorkbenchModel) probeDaemonCmd(gen uint64, isPoll bool) tea.Cmd {
 	return func() tea.Msg {
 		st, err := m.daemon.Status(m.ctx)
@@ -393,6 +414,7 @@ func (m WorkbenchModel) probeDaemonCmd(gen uint64, isPoll bool) tea.Cmd {
 	}
 }
 
+// controlDaemon 异步执行守护进程启停或测试通知命令。
 func (m WorkbenchModel) controlDaemon(action string) (tea.Model, tea.Cmd) {
 	if m.daemon == nil || m.daemonBusy {
 		return m, nil
@@ -438,6 +460,7 @@ func (m WorkbenchModel) controlDaemon(action string) (tea.Model, tea.Cmd) {
 	}
 }
 
+// View 渲染审批工作台完整终端界面。
 func (m WorkbenchModel) View() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "HBots 审批工作台  %s\n%s\nTab 切换  j/k 选择  Enter 详情  a 批准  x 驳回  r 刷新  s 启动/S 停止/t 测试Daemon  q 退出\n\n", m.serverURL, m.renderDaemonBar())
@@ -468,6 +491,7 @@ func (m WorkbenchModel) View() string {
 	return b.String()
 }
 
+// renderDaemonBar 渲染顶部通知守护进程状态栏。
 func (m WorkbenchModel) renderDaemonBar() string {
 	if m.daemon == nil {
 		return "Daemon: 未配置"
@@ -500,6 +524,7 @@ func (m WorkbenchModel) renderDaemonBar() string {
 	return base
 }
 
+// renderTickets 渲染待审工单列表与当前选中工单详情。
 func (m WorkbenchModel) renderTickets(b *strings.Builder) {
 	if len(m.tickets) == 0 {
 		b.WriteString("暂无待审工单\n")
@@ -524,6 +549,7 @@ func (m WorkbenchModel) renderTickets(b *strings.Builder) {
 	}
 }
 
+// renderInbox 渲染通知收件箱列表与当前选中通知详情。
 func (m WorkbenchModel) renderInbox(b *strings.Builder) {
 	if len(m.inbox) == 0 {
 		b.WriteString("暂无通知消息\n")
@@ -553,6 +579,7 @@ func (m WorkbenchModel) renderInbox(b *strings.Builder) {
 	}
 }
 
+// writeMapSection 按键名排序渲染映射字段为缩进明细块。
 func writeMapSection(b *strings.Builder, label string, data map[string]any) {
 	if len(data) == 0 {
 		return
@@ -576,6 +603,7 @@ func writeMapSection(b *strings.Builder, label string, data map[string]any) {
 	}
 }
 
+// clampIdx 将下标限制在 [0, n-1] 区间内。
 func clampIdx(idx, n int) int {
 	if n <= 0 {
 		return 0
@@ -583,6 +611,7 @@ func clampIdx(idx, n int) int {
 	return max(0, min(idx, n-1))
 }
 
+// joinErrors 使用中文分号拼接多个非空错误文案。
 func joinErrors(errs ...error) error {
 	var parts []string
 	for _, err := range errs {
@@ -596,6 +625,7 @@ func joinErrors(errs ...error) error {
 	return errors.New(strings.Join(parts, "；"))
 }
 
+// tickDaemon 生成周期性探测守护进程状态的定时命令。
 func tickDaemon(d time.Duration) tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg { return wbTickMsg{} })
 }

@@ -22,8 +22,10 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
+// doctorHealthTimeout 定义诊断命令探测 HTTP 端点的默认超时时间。
 const doctorHealthTimeout = 3 * time.Second
 
+// 供诊断单元测试覆写的包级接缝变量。
 var (
 	doctorGOOS        = runtime.GOOS
 	doctorProbeServer = app.Probe
@@ -33,6 +35,7 @@ var (
 	doctorExecutable  = os.Executable
 )
 
+// doctorCheck 描述单条只读环境诊断结果。
 type doctorCheck struct {
 	ID      string `json:"id"`
 	Status  string `json:"status"`
@@ -41,6 +44,7 @@ type doctorCheck struct {
 	Hint    string `json:"hint,omitempty"`
 }
 
+// doctorReport 汇总全部只读环境诊断项及统计计数。
 type doctorReport struct {
 	OK         bool          `json:"ok"`
 	CLIVersion string        `json:"cli_version"`
@@ -51,11 +55,13 @@ type doctorReport struct {
 	Skip       int           `json:"skip"`
 }
 
+// doctorOpts 保存 `hbots doctor` 子命令的标志值。
 type doctorOpts struct {
 	jsonOut                                 bool
 	home, config, opsConfig, socket, state string
 }
 
+// newDoctorCmd 构造 `hbots doctor` 子命令。
 func newDoctorCmd() *cobra.Command {
 	opts := doctorOpts{}
 	cmd := &cobra.Command{
@@ -76,6 +82,7 @@ func newDoctorCmd() *cobra.Command {
 	return cmd
 }
 
+// runDoctor 执行环境诊断并按文本或 JSON 输出报告。
 func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -98,6 +105,7 @@ func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
 	return nil
 }
 
+// collectDoctor 依次采集版本、进程、权限、配置、健康检查与 PATH 诊断项。
 func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 	home, _ := app.ResolveHome(opts.home)
 	cfgPath, _ := clientapp.ResolveConfigPath(opts.config)
@@ -138,6 +146,7 @@ func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 	return rep
 }
 
+// checkDoctorVersion 比对运行中后台进程与当前 CLI 的版本号一致性。
 func checkDoctorVersion(id, name, state, running string, probeErr error, hint string) doctorCheck {
 	if probeErr != nil {
 		return doctorCheck{ID: id, Status: "fail", Summary: name + " 版本探测失败（未视为未运行）", Detail: probeErr.Error()}
@@ -154,6 +163,7 @@ func checkDoctorVersion(id, name, state, running string, probeErr error, hint st
 	return doctorCheck{ID: id, Status: "fail", Summary: fmt.Sprintf("%s 运行版本 %s 与当前 CLI %s 不一致（磁盘已升级但后台仍是旧进程）", name, running, version), Hint: hint}
 }
 
+// checkDoctorService 检查后台服务是否处于运行态。
 func checkDoctorService(id, name, state string, probeErr error) doctorCheck {
 	if probeErr != nil {
 		return doctorCheck{ID: id, Status: "fail", Summary: name + " 状态探测失败（未视为未运行）", Detail: probeErr.Error()}
@@ -164,6 +174,7 @@ func checkDoctorService(id, name, state string, probeErr error) doctorCheck {
 	return doctorCheck{ID: id, Status: "warn", Summary: name + " 未运行"}
 }
 
+// checkDoctorPerms 在非 Windows 平台上校验配置、数据目录、密钥与套接字权限。
 func checkDoctorPerms(cfgPath, opsCfgPath, home, sock, state string) []doctorCheck {
 	if doctorGOOS == "windows" {
 		return []doctorCheck{{ID: "perm.posix", Status: "skip", Summary: "Windows 跳过 POSIX 权限位检查"}}
@@ -196,6 +207,7 @@ func checkDoctorPerms(cfgPath, opsCfgPath, home, sock, state string) []doctorChe
 	return out
 }
 
+// checkDoctorMode 校验单个文件或目录是否未向 group/other 开放权限。
 func checkDoctorMode(id, path string, dir bool) doctorCheck {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -214,6 +226,7 @@ func checkDoctorMode(id, path string, dir bool) doctorCheck {
 	return doctorCheck{ID: id, Status: "pass", Summary: path + " 权限合规"}
 }
 
+// checkDoctorLocalHealth 探测本机运行中服务端的 /healthz 端点。
 func checkDoctorLocalHealth(ctx context.Context, st app.Status, probeErr error) doctorCheck {
 	if probeErr != nil {
 		return doctorCheck{ID: "health.local", Status: "fail", Summary: "本地 /healthz 跳过：server 探测失败（未视为未运行）", Detail: probeErr.Error()}
@@ -227,6 +240,7 @@ func checkDoctorLocalHealth(ctx context.Context, st app.Status, probeErr error) 
 	return probeDoctorHealth(ctx, "health.local", "http://"+app.DialAddr(st.Addr))
 }
 
+// checkDoctorClientConfig 检查普通用户客户端配置是否可读且可解析。
 func checkDoctorClientConfig(cfgPath string) doctorCheck {
 	err := clientapp.CheckConfig(cfgPath)
 	if err == nil {
@@ -238,6 +252,7 @@ func checkDoctorClientConfig(cfgPath string) doctorCheck {
 	return doctorCheck{ID: "config.client", Status: "fail", Summary: "客户端配置无法读取或解析：" + cfgPath, Detail: err.Error()}
 }
 
+// checkDoctorOpsConfig 检查管理员客户端配置是否可读且可解析。
 func checkDoctorOpsConfig(opsCfgPath string) doctorCheck {
 	err := opsapp.CheckConfig(opsCfgPath)
 	if err == nil {
@@ -249,6 +264,7 @@ func checkDoctorOpsConfig(opsCfgPath string) doctorCheck {
 	return doctorCheck{ID: "config.ops", Status: "fail", Summary: "管理员配置无法读取或解析：" + opsCfgPath, Detail: err.Error()}
 }
 
+// checkDoctorRemoteHealth 探测已配置的非回环远端执行面与 Ops 地址。
 func checkDoctorRemoteHealth(ctx context.Context, cfgPath, opsCfgPath string) doctorCheck {
 	gatewayURL, opsURL := doctorResolvedRemoteURLs(cfgPath, opsCfgPath)
 	if gatewayURL == "" && opsURL == "" {
@@ -280,6 +296,7 @@ func checkDoctorRemoteHealth(ctx context.Context, cfgPath, opsCfgPath string) do
 	return doctorCheck{ID: "health.remote", Status: "pass", Summary: "已配置远端可达（" + strings.Join(oks, ", ") + "）"}
 }
 
+// doctorResolvedRemoteURLs 解析并过滤出非回环的远端网关与 Ops 地址。
 func doctorResolvedRemoteURLs(cfgPath, opsCfgPath string) (gatewayURL, opsURL string) {
 	gatewayURL = clientapp.ResolveConfiguredURL(cfgPath)
 	opsURL = opsapp.ResolveConfiguredURL(opsCfgPath)
@@ -292,6 +309,7 @@ func doctorResolvedRemoteURLs(cfgPath, opsCfgPath string) (gatewayURL, opsURL st
 	return gatewayURL, opsURL
 }
 
+// probeDoctorOps 探测远端 /v1/ops/status 可达性。
 func probeDoctorOps(ctx context.Context, base string) doctorCheck {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/v1/ops/status", nil)
 	if err != nil {
@@ -305,6 +323,7 @@ func probeDoctorOps(ctx context.Context, base string) doctorCheck {
 	return doctorCheck{ID: "health.remote", Status: "pass", Summary: base + " ops 可达"}
 }
 
+// probeDoctorHealth 探测目标地址的 /healthz 接口。
 func probeDoctorHealth(ctx context.Context, id, base string) doctorCheck {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/healthz", nil)
 	if err != nil {
@@ -321,6 +340,7 @@ func probeDoctorHealth(ctx context.Context, id, base string) doctorCheck {
 	return doctorCheck{ID: id, Status: "pass", Summary: base + " /healthz 可达"}
 }
 
+// checkDoctorPATH 校验 PATH 中的 hbots 是否指向当前运行的可执行文件。
 func checkDoctorPATH() doctorCheck {
 	self, err := doctorExecutable()
 	if err != nil {
@@ -342,6 +362,7 @@ func checkDoctorPATH() doctorCheck {
 	return doctorCheck{ID: "path.hbots", Status: "pass", Summary: "PATH 中的 hbots 与当前二进制一致"}
 }
 
+// doctorLoopbackAddr 报告主机地址是否为本机回环地址。
 func doctorLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -354,6 +375,7 @@ func doctorLoopbackAddr(addr string) bool {
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
+// doctorDaemonRestartHint 生成与当前启动方式匹配的守护进程重启提示命令。
 func doctorDaemonRestartHint(st clientapp.DaemonServiceStatus, opts doctorOpts, sock, state string) string {
 	if strings.TrimSpace(opts.socket) != "" || strings.TrimSpace(opts.state) != "" {
 		return fmt.Sprintf("hbots client daemon stop --socket %s && hbots client daemon start --socket %s --state-file %s", sock, sock, state)
@@ -369,6 +391,7 @@ func doctorDaemonRestartHint(st clientapp.DaemonServiceStatus, opts doctorOpts, 
 	return "hbots client daemon stop && hbots client daemon start"
 }
 
+// doctorLoopbackURL 报告 URL 主机是否为本机回环地址。
 func doctorLoopbackURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -377,6 +400,7 @@ func doctorLoopbackURL(raw string) bool {
 	return doctorLoopbackAddr(u.Host)
 }
 
+// printDoctor 以可读文本格式打印全部诊断结果与汇总计数。
 func printDoctor(out io.Writer, report doctorReport) error {
 	for _, c := range report.Checks {
 		if _, err := fmt.Fprintf(out, "[%s] %s\n", strings.ToUpper(c.Status), c.Summary); err != nil {

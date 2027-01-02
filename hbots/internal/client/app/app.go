@@ -38,6 +38,7 @@ type Error struct {
 	SilentFlag bool
 }
 
+// Error 返回错误文案。
 func (e *Error) Error() string { return e.Message }
 
 // ExitCode 返回对应的 CLI 退出码。
@@ -267,6 +268,7 @@ func ClassifyHTTPError(serverURL, token string, err error) error {
 	return &Error{Code: code, HTTPStatus: apiErr.StatusCode, ErrCode: errCode, Message: msg, Detail: detail}
 }
 
+// clientJSONBody 提取并确保响应体为合法 JSON 文本。
 func clientJSONBody(resp *clientgw.Response) string {
 	body := strings.TrimSpace(string(resp.Body))
 	if body == "" {
@@ -279,6 +281,7 @@ func clientJSONBody(resp *clientgw.Response) string {
 	return string(wrapped)
 }
 
+// redactSecret 将文本中出现的敏感令牌替换为脱敏占位符。
 func redactSecret(s, secret string) string {
 	if secret = strings.TrimSpace(secret); secret == "" {
 		return s
@@ -326,6 +329,7 @@ func ResolveConfiguredURL(cfgPath string) string {
 	return strings.TrimRight(firstNonEmpty(os.Getenv("HBOTS_URL"), cfg.GatewayURL), "/")
 }
 
+// firstNonEmpty 返回参数列表中首个去除空白后非空的字符串。
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if s := strings.TrimSpace(v); s != "" {

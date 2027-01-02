@@ -82,6 +82,7 @@ func (c *HTTPInboxClient) PullUnread(ctx context.Context, sinceSeq int64) ([]Inb
 	return res.Output.Messages, nil
 }
 
+// redactToken 将错误文案中出现的明文用户令牌替换为脱敏占位符。
 func redactToken(s, token string) string {
 	if t := strings.TrimSpace(token); t != "" {
 		return strings.ReplaceAll(s, t, "<redacted>")

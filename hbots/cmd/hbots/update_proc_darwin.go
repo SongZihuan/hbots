@@ -11,16 +11,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// readProcessArgs 在 macOS 上通过 sysctl kern.procargs2 读取目标进程命令行参数。
 func readProcessArgs(pid int) ([]string, error) {
 	args, _, err := readDarwinProcargs(pid)
 	return args, err
 }
 
+// readProcessEnv 在 macOS 上通过 sysctl kern.procargs2 读取目标进程环境变量。
 func readProcessEnv(pid int) (map[string]string, error) {
 	_, env, err := readDarwinProcargs(pid)
 	return env, err
 }
 
+// readDarwinProcargs 解析 kern.procargs2 返回的进程参数与环境变量块。
 func readDarwinProcargs(pid int) ([]string, map[string]string, error) {
 	if pid <= 0 {
 		return nil, nil, fmt.Errorf("无效进程 ID")

@@ -11,9 +11,8 @@
 //   - [HTTPWorkbenchClient]：实现 [WorkbenchAPI]，驱动 TUI 工作台查询工单、收件箱与提交审批。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - approval.go：[*Client]、[Ticket]、[Flow]、[Inbox] 及审批流查询/批准/驳回实现；
-//   - inbox.go：[InboxItem]、[InboxAction]、[InboxClient] 与 [HTTPInboxClient] 实现；
-//   - workbench.go：[ApprovalTicket]、[AsyncCommandError]、[WorkbenchAPI] 与 [HTTPWorkbenchClient]；
-//   - approval_test.go：覆盖配置加载、抗伪造字段叠加与收件箱分页去重测试。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - approval.go：[*Client]、[Ticket]、[Flow]、[Inbox] 及审批流查询/批准/驳回实现
+//   - inbox.go：[InboxItem]、[InboxAction]、[InboxClient] 与 [HTTPInboxClient] 实现
+//   - workbench.go：[ApprovalTicket]、[AsyncCommandError]、[WorkbenchAPI] 与 [HTTPWorkbenchClient]
 package approval

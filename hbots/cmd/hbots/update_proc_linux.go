@@ -8,6 +8,7 @@ import (
 	"strings"
 )
 
+// readProcessArgs 在 Linux 上读取 /proc/<pid>/cmdline 获取目标进程命令行参数。
 func readProcessArgs(pid int) ([]string, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("无效进程 ID")
@@ -23,6 +24,7 @@ func readProcessArgs(pid int) ([]string, error) {
 	return strings.Split(raw, "\x00"), nil
 }
 
+// readProcessEnv 在 Linux 上读取 /proc/<pid>/environ 获取目标进程环境变量。
 func readProcessEnv(pid int) (map[string]string, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("无效进程 ID")
@@ -34,6 +36,7 @@ func readProcessEnv(pid int) (map[string]string, error) {
 	return parseProcEnv(data), nil
 }
 
+// parseProcEnv 将以 NUL 分隔的 /proc/<pid>/environ 字节流解析为键值对映射。
 func parseProcEnv(data []byte) map[string]string {
 	out := map[string]string{}
 	for _, item := range strings.Split(strings.TrimRight(string(data), "\x00"), "\x00") {

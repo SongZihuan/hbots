@@ -13,9 +13,9 @@ import (
 	"github.com/SongZihuan/hbots/hook"
 )
 
+// versionMu 保护服务端版本号读写；buildVersion 默认为 "0.0.0-dev"。
 var (
-	versionMu sync.RWMutex
-	// buildVersion 保存服务端对外报告的构建版本号，默认 "0.0.0-dev"。
+	versionMu    sync.RWMutex
 	buildVersion = "0.0.0-dev"
 )
 
@@ -275,6 +275,7 @@ func (c Config) Validate() error {
 	return c.Hook.Validate()
 }
 
+// normalizePublicURL 校验并规范化 server.http.public_url，仅允许纯 scheme://host[:port]。
 func normalizePublicURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -306,6 +307,7 @@ func normalizePublicURL(raw string) (string, error) {
 	return scheme + "://" + u.Host, nil
 }
 
+// absPath 将非空且非 :memory: 的相对路径基于 base 解析为绝对路径。
 func absPath(base, p string) string {
 	if p = strings.TrimSpace(p); p == "" || p == ":memory:" || filepath.IsAbs(p) {
 		return p
@@ -313,6 +315,7 @@ func absPath(base, p string) string {
 	return filepath.Join(base, p)
 }
 
+// readKey 从磁盘读取非空密钥文件字节内容。
 func readKey(path string) ([]byte, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("key file is required")

@@ -21,6 +21,7 @@ import (
 	"github.com/gofrs/flock"
 )
 
+// 控制面目录/文件权限、优雅关闭超时与客户端默认请求超时常量。
 const (
 	dirMode         = 0o700
 	fileMode        = 0o600
@@ -29,6 +30,7 @@ const (
 	DefaultTimeout = 5 * time.Second
 )
 
+// 控制面运行状态哨兵错误。
 var (
 	// ErrAlreadyRunning 表示已有其他进程持有该套接字路径对应的单实例文件锁。
 	ErrAlreadyRunning = errors.New("localipc: instance already running")
@@ -202,13 +204,16 @@ func (s *Server) Close() error {
 	return s.closeErr
 }
 
+// requestStop 幂等地关闭停止信号通道以触发服务退出。
 func (s *Server) requestStop() { s.stopOnce.Do(func() { close(s.stop) }) }
 
+// writeJSON 将响应对象编码为 JSON 写入 HTTP 响应体。
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// chmodUnix 在非 Windows 平台上收紧 Unix 套接字或其父目录权限。
 func chmodUnix(path string, mode os.FileMode) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -219,6 +224,7 @@ func chmodUnix(path string, mode os.FileMode) error {
 	return nil
 }
 
+// removeStaleSocket 在确认无活跃锁持有后清理残留的旧套接字文件。
 func removeStaleSocket(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -326,6 +332,7 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, in, out any) e
 	return nil
 }
 
+// wrapDialError 将底层拨号失败错误归类为 [ErrNotRunning] 或保留取消/超时语义。
 func wrapDialError(path string, err error) error {
 	if err == nil || errors.Is(err, ErrNotRunning) {
 		return err

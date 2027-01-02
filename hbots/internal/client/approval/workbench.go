@@ -40,6 +40,7 @@ type AsyncCommandError struct {
 	RunID    string
 }
 
+// Error 返回异步命令已提交的中文提示信息。
 func (e *AsyncCommandError) Error() string {
 	status := cmp.Or(strings.TrimSpace(e.Status), "pending")
 	if runID := strings.TrimSpace(e.RunID); runID != "" {
@@ -102,11 +103,13 @@ func (c *HTTPWorkbenchClient) ListInbox(ctx context.Context) ([]InboxItem, error
 	return cl.PullUnread(ctx, 0)
 }
 
+// callTicket 执行工单查询或审批命令并解码为 [ApprovalTicket]。
 func (c *HTTPWorkbenchClient) callTicket(ctx context.Context, isCmd bool, pipeline string, inputs map[string]any) (ApprovalTicket, error) {
 	var out ApprovalTicket
 	return out, c.call(ctx, isCmd, pipeline, inputs, &out)
 }
 
+// call 发送查询或命令请求，区分同步终态、异步接受态与业务失败。
 func (c *HTTPWorkbenchClient) call(ctx context.Context, isCmd bool, pipeline string, inputs map[string]any, dst any) error {
 	if c == nil || c.API == nil {
 		return fmt.Errorf("缺少服务端 HTTP 客户端")
@@ -153,6 +156,7 @@ func (c *HTTPWorkbenchClient) call(ctx context.Context, isCmd bool, pipeline str
 	return nil
 }
 
+// formatErr 将底层 HTTP 或网关错误格式化为脱敏的中文错误信息。
 func (c *HTTPWorkbenchClient) formatErr(pipeline string, err error) error {
 	var apiErr *clientgw.APIError
 	if errors.As(err, &apiErr) {

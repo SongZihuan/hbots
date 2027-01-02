@@ -12,8 +12,10 @@ import (
 	opsapp "github.com/SongZihuan/hbots/hbots/internal/ops/app"
 )
 
+// webhookTestTimeout 定义单次出站 Webhook 测试投递的默认请求超时。
 var webhookTestTimeout = 2 * time.Minute
 
+// newOpsWebhookCmd 构造 `hbots ops notify webhook` 子命令树。
 func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "webhook", Short: "远程管理出站 Webhook（set/list/delete/test）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
 	printWebhook := func(w io.Writer, wh opsapi.Webhook) {

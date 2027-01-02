@@ -12,6 +12,7 @@ import (
 	"github.com/SongZihuan/hbots/notify"
 )
 
+// toWebhookDTO 将 notify.WebhookInfo 转换为 Ops 传输对象。
 func toWebhookDTO(info notify.WebhookInfo) commonopsapi.Webhook {
 	headerNames := info.HeaderNames
 	if headerNames == nil {
@@ -32,6 +33,7 @@ func toWebhookDTO(info notify.WebhookInfo) commonopsapi.Webhook {
 	}
 }
 
+// withNotify 中间件确保通知子系统已装配。
 func (h *opsHandler) withNotify(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.notify == nil {
@@ -42,6 +44,7 @@ func (h *opsHandler) withNotify(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// handleListWebhooks 处理 GET /v1/ops/webhooks 脱敏列表查询。
 func (h *opsHandler) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
 	items, err := h.notify.ListWebhooks(r.Context())
 	if err != nil {
@@ -55,6 +58,7 @@ func (h *opsHandler) handleListWebhooks(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, commonopsapi.WebhookListResponse{Webhooks: out})
 }
 
+// handleUpsertWebhook 处理 POST/PUT /v1/ops/webhooks 创建或更新请求。
 func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request) {
 	var req commonopsapi.WebhookUpsertRequest
 	if !decodeOpsJSON(w, r, &req) {
@@ -101,6 +105,7 @@ func (h *opsHandler) handleUpsertWebhook(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, status, toWebhookDTO(info))
 }
 
+// handleWebhookByID 统一处理按 ID 删除或触发测试投递的 Webhook 操作。
 func (h *opsHandler) handleWebhookByID(w http.ResponseWriter, r *http.Request, op string, fn func(context.Context, string) error, isTest bool) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
@@ -118,6 +123,7 @@ func (h *opsHandler) handleWebhookByID(w http.ResponseWriter, r *http.Request, o
 	writeJSON(w, http.StatusOK, commonopsapi.WebhookDeleteResponse{ID: id, Deleted: true})
 }
 
+// writeWebhookErr 将通知 Webhook 错误映射为对应的 HTTP 状态码与提示文案。
 func writeWebhookErr(w http.ResponseWriter, err error, op string) {
 	msg := err.Error()
 	switch {

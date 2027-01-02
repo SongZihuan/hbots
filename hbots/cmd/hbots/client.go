@@ -19,14 +19,14 @@ import (
 	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 )
 
-// Package-level seams overridden in unit tests.
+// 供单元测试覆写的包级接缝变量。
 var (
 	isTerminal       = isatty.IsTerminal
 	readPassword     = term.ReadPassword
 	saveClientConfig func(path, serverURL, accessToken string) error
 )
 
-// Stable CLI exit codes for hbots client.
+// hbots client 子命令的稳定退出码常量。
 const (
 	ExitOK           = clientapp.ExitOK
 	ExitError        = clientapp.ExitError
@@ -36,12 +36,15 @@ const (
 	ExitServerFailed = clientapp.ExitServerFailed
 )
 
+// cliError 复导出客户端业务错误类型。
 type cliError = clientapp.Error
 
+// errCLI 构造携带稳定退出码与错误码的客户端错误。
 func errCLI(code int, errCode, msg string) error {
 	return clientapp.NewError(code, errCode, msg)
 }
 
+// clientEnvelope 是 --json 模式下的统一输出信封结构。
 type clientEnvelope struct {
 	OK       bool           `json:"ok"`
 	Command  string         `json:"command"`
@@ -50,6 +53,7 @@ type clientEnvelope struct {
 	Error    *clientErrBody `json:"error,omitempty"`
 }
 
+// clientErrBody 描述 --json 模式输出中的错误明细字段。
 type clientErrBody struct {
 	Code       string `json:"code"`
 	Message    string `json:"message"`
@@ -57,12 +61,14 @@ type clientErrBody struct {
 	Detail     string `json:"detail,omitempty"`
 }
 
+// clientFlags 保存 hbots client 及其子命令的持久标志值。
 type clientFlags struct {
 	configPath, url, token string
 	timeout                time.Duration
 	jsonOut                bool
 }
 
+// runtimeOpts 将命令行标志转换为客户端运行时解析参数。
 func (f *clientFlags) runtimeOpts(c *cobra.Command, requireToken bool) clientapp.RuntimeOptions {
 	return clientapp.RuntimeOptions{
 		ConfigPath:   f.configPath,
@@ -75,6 +81,7 @@ func (f *clientFlags) runtimeOpts(c *cobra.Command, requireToken bool) clientapp
 	}
 }
 
+// newClientCmd 构造 `hbots client` 命令树。
 func newClientCmd() *cobra.Command {
 	f := &clientFlags{timeout: clientapp.DefaultTimeout}
 	cmd := &cobra.Command{
@@ -113,6 +120,7 @@ func newClientCmd() *cobra.Command {
 	return cmd
 }
 
+// newClientExecCmd 构造 `hbots client query` 或 `hbots client cmd` 子命令。
 func newClientExecCmd(f *clientFlags, isQuery bool) *cobra.Command {
 	name, short := "cmd", "调用 /v1/command 发送命令流水线"
 	if isQuery {
@@ -131,6 +139,7 @@ func newClientExecCmd(f *clientFlags, isQuery bool) *cobra.Command {
 	return cmd
 }
 
+// run 包装子命令执行函数以统一处理标志解析、JSON 信封与错误输出。
 func (f *clientFlags) run(name string, fn func(*cobra.Command, []string) (any, string, error)) func(*cobra.Command, []string) error {
 	return func(c *cobra.Command, rawArgs []string) error {
 		args, shownHelp, err := f.parseFlags(c, rawArgs, name)
@@ -154,6 +163,7 @@ func (f *clientFlags) run(name string, fn func(*cobra.Command, []string) (any, s
 	}
 }
 
+// parseFlags 解析当前子命令参数并在失败时按需扫描 --json 标志输出结构化错误。
 func (f *clientFlags) parseFlags(c *cobra.Command, rawArgs []string, name string) ([]string, bool, error) {
 	c.DisableFlagParsing = false
 	err := c.ParseFlags(rawArgs)
@@ -170,6 +180,7 @@ func (f *clientFlags) parseFlags(c *cobra.Command, rawArgs []string, name string
 	return c.Flags().Args(), false, nil
 }
 
+// scanJSONFlag 在参数解析失败前预先扫描原始参数中的 --json 标志值。
 func scanJSONFlag(args []string, flags *pflag.FlagSet) (seen bool, val bool) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -201,6 +212,7 @@ func scanJSONFlag(args []string, flags *pflag.FlagSet) (seen bool, val bool) {
 	return seen, val
 }
 
+// emitError 在 --json 模式下输出错误信封并标记静默避免重复打印 stderr。
 func (f *clientFlags) emitError(c *cobra.Command, subcmd string, err error) error {
 	var ce *cliError
 	if !errors.As(err, &ce) {
@@ -218,6 +230,7 @@ func (f *clientFlags) emitError(c *cobra.Command, subcmd string, err error) erro
 	return ce
 }
 
+// doLogin 执行 `hbots client login` 逻辑。
 func (f *clientFlags) doLogin(c *cobra.Command, args []string) (any, string, error) {
 	if len(args) > 0 {
 		return nil, "", errCLI(ExitUsage, "invalid_argument", "login 不接受位置参数，请使用 --url / --token 或标准输入")
@@ -238,6 +251,7 @@ func (f *clientFlags) doLogin(c *cobra.Command, args []string) (any, string, err
 		fmt.Sprintf("登录成功：已保存服务端地址（%s）与用户凭据到 %s（权限 0600）", cleanURL, cfgPath), nil
 }
 
+// doLogout 执行 `hbots client logout` 逻辑。
 func (f *clientFlags) doLogout(_ *cobra.Command, args []string) (any, string, error) {
 	if len(args) > 0 {
 		return nil, "", errCLI(ExitUsage, "invalid_argument", "logout 不接受位置参数")
@@ -253,6 +267,7 @@ func (f *clientFlags) doLogout(_ *cobra.Command, args []string) (any, string, er
 	return map[string]any{"config_path": cfgPath, "cleared": cleared}, msg, nil
 }
 
+// doHealth 执行 `hbots client health` 逻辑。
 func (f *clientFlags) doHealth(c *cobra.Command, args []string) (any, string, error) {
 	if len(args) > 0 {
 		return nil, "", errCLI(ExitUsage, "invalid_argument", "health 不接受位置参数")
@@ -264,6 +279,7 @@ func (f *clientFlags) doHealth(c *cobra.Command, args []string) (any, string, er
 	return res, fmt.Sprintf("服务端可用（%s，status=%s）", res.ServerURL, res.Status), nil
 }
 
+// doExec 执行 `hbots client query` 或 `hbots client cmd` 流水线调用。
 func (f *clientFlags) doExec(c *cobra.Command, args []string, name string, isQuery bool, input, inputFile string) (any, string, error) {
 	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
 		return nil, "", errCLI(ExitUsage, "invalid_argument", fmt.Sprintf("请指定流水线名称，例如：hbots client %s <pipeline>", name))
@@ -280,6 +296,7 @@ func (f *clientFlags) doExec(c *cobra.Command, args []string, name string, isQue
 	return res, res.RawBody, nil
 }
 
+// resolveLoginInput 从标志、环境变量、终端交互或标准输入读取登录地址与令牌。
 func (f *clientFlags) resolveLoginInput(c *cobra.Command, defaultURL string) (string, string, error) {
 	urlSet, tokSet := flagChanged(c, "url"), flagChanged(c, "token")
 	serverURL, token := defaultURL, strings.TrimSpace(os.Getenv("HBOTS_TOKEN"))
@@ -322,6 +339,7 @@ func (f *clientFlags) resolveLoginInput(c *cobra.Command, defaultURL string) (st
 	return cleanURL, token, nil
 }
 
+// parseJSONInputs 从 --input 或 --input-file（含 stdin）解析并校验 JSON 对象参数。
 func parseJSONInputs(c *cobra.Command, raw, file string) (map[string]any, error) {
 	raw, file = strings.TrimSpace(raw), strings.TrimSpace(file)
 	if raw != "" && file != "" {
@@ -356,6 +374,7 @@ func parseJSONInputs(c *cobra.Command, raw, file string) (map[string]any, error)
 	return inputs, nil
 }
 
+// readLineUnbuffered 以单字节无缓冲方式从终端读取一行文本，避免预读吞掉后续输入。
 func readLineUnbuffered(r io.Reader, maxBytes int) (string, error) {
 	var buf []byte
 	var one [1]byte
@@ -377,6 +396,7 @@ func readLineUnbuffered(r io.Reader, maxBytes int) (string, error) {
 	return string(buf), nil
 }
 
+// flagChanged 报告指定名称的标志是否在命令行中被显式传入。
 func flagChanged(c *cobra.Command, name string) bool {
 	return c != nil && c.Flag(name) != nil && c.Flag(name).Changed
 }

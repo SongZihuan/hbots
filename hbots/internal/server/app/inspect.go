@@ -44,6 +44,7 @@ func ListPipelines(dir string) ([]PipelineInfo, error) {
 	return out, nil
 }
 
+// inspectPipeline 解析并校验单个 *.star 文件的语法及 pipeline() 声明。
 func inspectPipeline(path string) (PipelineInfo, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
@@ -59,6 +60,7 @@ func inspectPipeline(path string) (PipelineInfo, error) {
 	return PipelineInfo{Name: name, Kind: kind, Path: path}, nil
 }
 
+// pipelineDecl 执行 Starlark 文件的顶层声明以提取流水线名称与类型。
 func pipelineDecl(path, src string) (string, string, error) {
 	var name, kind string
 	pipelineFn := starlark.NewBuiltin("pipeline", func(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {

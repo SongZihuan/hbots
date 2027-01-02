@@ -1,5 +1,3 @@
-// Package config stores the human-facing HBots client settings under ~/.hbots/.
-// It never persists out-of-band execution secrets such as GITHUB_TOKEN.
 package config
 
 import (
@@ -12,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// 普通用户客户端默认地址、文件名与文件/目录权限常量。
 const (
 	// DefaultGatewayURL 是未指定服务端地址时的默认执行面地址。
 	DefaultGatewayURL = "http://127.0.0.1:8080"
@@ -21,15 +20,16 @@ const (
 	fileMode        = 0o600
 )
 
+// forbiddenKeys 列出禁止出现在客户端配置文件中的带外执行密钥字段。
 var forbiddenKeys = []string{"github_token", "notify_signing_secret", "github_webhook_secret"}
 
-// Config is the human-facing client configuration.
+// Config 表示普通用户客户端配置。
 type Config struct {
 	GatewayURL  string `yaml:"gateway_url,omitempty"`
 	AccessToken string `yaml:"access_token,omitempty"`
 }
 
-// ResolveClient resolves config path, server URL, and user access token with priority: flag > env > config file.
+// ResolveClient 按“命令行标志 > 环境变量 > 配置文件”解析配置路径、服务端地址与用户访问令牌。
 func ResolveClient(configFlag, urlFlag, tokenFlag string) (string, string, string, error) {
 	path, cfg, err := resolveAndLoadOptional(configFlag)
 	if err != nil {
@@ -39,6 +39,7 @@ func ResolveClient(configFlag, urlFlag, tokenFlag string) (string, string, strin
 	return path, serverURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_TOKEN"), cfg.AccessToken), nil
 }
 
+// resolveAndLoadOptional 解析配置路径并在文件存在时加载客户端配置。
 func resolveAndLoadOptional(configFlag string) (string, Config, error) {
 	path, err := ResolvePath(configFlag)
 	if err != nil {
@@ -55,6 +56,7 @@ func resolveAndLoadOptional(configFlag string) (string, Config, error) {
 	return path, cfg, nil
 }
 
+// normalizeConfigPath 校验并规范化客户端配置文件路径，拒绝目录形式。
 func normalizeConfigPath(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -78,9 +80,7 @@ func normalizeConfigPath(path string) (string, error) {
 	return clean, nil
 }
 
-// CheckWritable verifies that path can be parsed (if it already exists) and
-// that its parent directory can be created and written to before consuming
-// one-time credentials such as pairing codes.
+// CheckWritable 在消费一次性配对码等凭据前校验配置文件可读性及父目录可创建、可写。
 func CheckWritable(path string) error {
 	cleanPath, err := normalizeConfigPath(path)
 	if err != nil {
@@ -136,6 +136,7 @@ func CheckWritable(path string) error {
 	return nil
 }
 
+// missingAncestors 自底向上收集尚未创建的父目录路径。
 func missingAncestors(dir string) ([]string, error) {
 	var missing []string
 	cur := filepath.Clean(dir)
@@ -172,7 +173,7 @@ func missingAncestors(dir string) ([]string, error) {
 	}
 }
 
-// SaveClient updates gateway_url and access_token atomically.
+// SaveClient 原子更新客户端配置中的 gateway_url 与 access_token。
 func SaveClient(path, serverURL, accessToken string) error {
 	cfg, err := loadOptional(path)
 	if err != nil {
@@ -183,7 +184,7 @@ func SaveClient(path, serverURL, accessToken string) error {
 	return Save(path, cfg)
 }
 
-// ClearClient clears the persisted user access_token while preserving ops and other fields (mode 0600).
+// ClearClient 清除持久化的用户 access_token，同时保留其他字段（权限 0600）。
 func ClearClient(path string) (bool, error) {
 	cleanPath, err := normalizeConfigPath(path)
 	if err != nil {
@@ -209,6 +210,7 @@ func ClearClient(path string) (bool, error) {
 	return true, nil
 }
 
+// loadOptional 读取客户端配置；文件不存在时返回零值配置。
 func loadOptional(path string) (Config, error) {
 	cfg, err := Load(path)
 	if os.IsNotExist(err) {
@@ -217,6 +219,7 @@ func loadOptional(path string) (Config, error) {
 	return cfg, err
 }
 
+// firstNonEmpty 返回参数列表中首个去除空白后非空的字符串。
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if s := strings.TrimSpace(v); s != "" {
@@ -226,7 +229,7 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// ResolvePath returns --config, then HBOTS_CONFIG, then ~/.hbots/client.yaml.
+// ResolvePath 按 --config > HBOTS_CONFIG > ~/.hbots/client.yaml 顺序解析配置文件路径。
 func ResolvePath(explicit string) (string, error) {
 	if path := strings.TrimSpace(explicit); path != "" {
 		return path, nil
@@ -241,7 +244,7 @@ func ResolvePath(explicit string) (string, error) {
 	return filepath.Join(home, ".hbots", DefaultFileName), nil
 }
 
-// Load reads a client config, rejecting out-of-band secrets and overly open permissions.
+// Load 读取客户端配置，并拒绝带外执行密钥与过宽权限。
 func Load(path string) (Config, error) {
 	cleanPath, err := normalizeConfigPath(path)
 	if err != nil {
@@ -267,7 +270,7 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Save writes cfg atomically with directory 0700 and file 0600.
+// Save 将 cfg 以目录 0700、文件 0600 的权限原子写入磁盘。
 func Save(path string, cfg Config) error {
 	cleanPath, err := normalizeConfigPath(path)
 	if err != nil {
@@ -321,6 +324,7 @@ func Save(path string, cfg Config) error {
 	return os.Chmod(cleanPath, fileMode)
 }
 
+// rejectForbidden 解析 YAML 内容并拒绝任何带外执行密钥字段。
 func rejectForbidden(raw []byte) error {
 	var doc any
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -329,6 +333,7 @@ func rejectForbidden(raw []byte) error {
 	return walkForbidden(doc)
 }
 
+// walkForbidden 递归遍历 YAML 文档节点以检测禁用键名。
 func walkForbidden(v any) error {
 	switch node := v.(type) {
 	case map[string]any:
@@ -353,14 +358,17 @@ func walkForbidden(v any) error {
 	return nil
 }
 
+// shouldCheckPOSIXPerms 报告目标操作系统是否应执行 POSIX 权限位校验。
 func shouldCheckPOSIXPerms(goos string) bool {
 	return goos != "windows"
 }
 
+// checkPerms 按当前操作系统校验配置文件与 .hbots 目录权限。
 func checkPerms(path string) error {
 	return checkPermsForOS(path, runtime.GOOS)
 }
 
+// checkPermsForOS 按指定操作系统名称校验配置文件（0600）与 .hbots 目录（0700）权限。
 func checkPermsForOS(path, goos string) error {
 	info, err := os.Stat(path)
 	if err != nil {

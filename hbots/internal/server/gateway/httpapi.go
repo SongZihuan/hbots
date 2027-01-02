@@ -11,6 +11,7 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/common/gateapi"
 )
 
+// newRESTHandler 装配 /v1/command 与 /v1/query 执行面 HTTP 处理器。
 func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string, ready func() bool) http.Handler {
 	mux := http.NewServeMux()
 	handle := func(isCommand bool) http.HandlerFunc {
@@ -77,6 +78,7 @@ func newRESTHandler(g Gate, authSvc TokenExchanger, publicURL string, ready func
 	return mux
 }
 
+// extractSecrets 从请求头与查询参数提取令牌及签名凭据。
 func extractSecrets(r *http.Request) map[string]string {
 	secrets := map[string]string{}
 	token := parseBearerToken(r.Header.Get("Authorization"))
@@ -98,6 +100,7 @@ func extractSecrets(r *http.Request) map[string]string {
 	return secrets
 }
 
+// parseBearerToken 解析 Authorization 请求头中的 Bearer 令牌。
 func parseBearerToken(hdr string) string {
 	trimmed := strings.TrimSpace(hdr)
 	if trimmed == "" {
@@ -116,12 +119,14 @@ func parseBearerToken(hdr string) string {
 	return trimmed
 }
 
+// writeJSON 以指定状态码写入 JSON 响应体。
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError 将 BotGate 哨兵错误映射为对应的 HTTP 状态码与 JSON 错误体。
 func writeError(w http.ResponseWriter, err error) {
 	if errors.Is(err, botgate.ErrInvalidState) {
 		writeJSON(w, http.StatusServiceUnavailable, gateapi.ErrorResponse{Error: ServiceNotReadyMessage})

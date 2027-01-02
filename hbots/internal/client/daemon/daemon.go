@@ -1,5 +1,3 @@
-// Package daemon implements a zero-dependency local client daemon that polls
-// BotGate Inbox and triggers OS notifications with persistent 0600 deduplication state.
 package daemon
 
 import (
@@ -18,18 +16,24 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 )
 
+// 默认轮询间隔以及去重状态目录与文件权限常量。
 const (
 	DefaultInterval = 15 * time.Second
 	stateDirMode    = 0o700
 	stateFileMode   = 0o600
 )
 
+// InboxPuller 定义拉取待审批收件箱的接口。
 type InboxPuller interface {
 	PullInbox(context.Context) (approval.Inbox, error)
 }
+
+// Notifier 定义桌面通知发送接口。
 type Notifier interface {
 	Notify(ctx context.Context, title, body string) error
 }
+
+// Options 配置轻量级收件箱轮询守护进程。
 type Options struct {
 	Puller    InboxPuller
 	Notifier  Notifier
@@ -39,6 +43,7 @@ type Options struct {
 	Stderr    io.Writer
 }
 
+// DefaultNotifier 按当前操作系统返回默认的通知发送器。
 func DefaultNotifier(stderr io.Writer) Notifier {
 	if runtime.GOOS == "darwin" {
 		return &OSAScriptNotifier{}
@@ -46,15 +51,17 @@ func DefaultNotifier(stderr io.Writer) Notifier {
 	return &StderrNotifier{Writer: stderr}
 }
 
-// OSAScriptArgs passes title and body strictly via argv, never into script text.
+// OSAScriptArgs 通过 argv 传递标题与正文，避免将不可信文本拼入 AppleScript 源码。
 func OSAScriptArgs(title, body string) []string {
 	return []string{"-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", strings.ReplaceAll(title, "\x00", ""), strings.ReplaceAll(body, "\x00", "")}
 }
 
+// OSAScriptNotifier 通过 macOS osascript 弹出桌面通知。
 type OSAScriptNotifier struct {
 	run func(ctx context.Context, name string, args ...string) error
 }
 
+// Notify 调用 osascript 发送系统桌面通知。
 func (n *OSAScriptNotifier) Notify(ctx context.Context, title, body string) error {
 	args := OSAScriptArgs(title, body)
 	if n.run != nil {
@@ -66,8 +73,10 @@ func (n *OSAScriptNotifier) Notify(ctx context.Context, title, body string) erro
 	return nil
 }
 
+// StderrNotifier 将通知内容打印到标准错误输出或指定 Writer。
 type StderrNotifier struct{ Writer io.Writer }
 
+// Notify 向目标输出流写入一行格式化的通知记录。
 func (n *StderrNotifier) Notify(_ context.Context, title, body string) error {
 	w := n.Writer
 	if w == nil {
@@ -77,13 +86,14 @@ func (n *StderrNotifier) Notify(_ context.Context, title, body string) error {
 	return err
 }
 
-// StateStore persists notified entry IDs atomically with 0600 permissions.
+// StateStore 以 0600 权限原子持久化已通知条目 ID 以实现去重。
 type StateStore struct {
 	path    string
 	seen    map[string]time.Time
 	pending map[string]time.Time
 }
 
+// DefaultStatePath 返回默认的守护进程状态文件路径 ~/.hbots/daemon-state.json。
 func DefaultStatePath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -92,6 +102,7 @@ func DefaultStatePath() (string, error) {
 	return filepath.Join(home, ".hbots", "daemon-state.json"), nil
 }
 
+// readStateFile 从磁盘读取已通知 ID 时间戳映射；文件不存在时返回空映射。
 func readStateFile(path string) (map[string]time.Time, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -110,6 +121,7 @@ func readStateFile(path string) (map[string]time.Time, error) {
 	return seen, nil
 }
 
+// mergeSeen 合并磁盘状态与内存待落盘记录，优先保留磁盘已有时间戳。
 func mergeSeen(disk, pending map[string]time.Time) map[string]time.Time {
 	merged := make(map[string]time.Time, len(disk)+len(pending))
 	for id, ts := range disk {
@@ -123,6 +135,7 @@ func mergeSeen(disk, pending map[string]time.Time) map[string]time.Time {
 	return merged
 }
 
+// ensureStateDir 确保状态文件父目录存在并在新建或为 .hbots 时收紧为 0700。
 func ensureStateDir(dir string) error {
 	_, statErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, stateDirMode); err != nil {
@@ -136,6 +149,7 @@ func ensureStateDir(dir string) error {
 	return nil
 }
 
+// LoadState 加载指定路径的去重状态文件并返回 [*StateStore]。
 func LoadState(path string) (*StateStore, error) {
 	seen, err := readStateFile(path)
 	if err != nil {
@@ -148,13 +162,19 @@ func LoadState(path string) (*StateStore, error) {
 	}, nil
 }
 
+// lockPath 返回状态文件对应的协作锁文件路径。
 func (s *StateStore) lockPath() string { return s.path + ".lock" }
-func (s *StateStore) Dirty() bool      { return len(s.pending) > 0 }
+
+// Dirty 报告是否存在尚未写入磁盘的待提交通知记录。
+func (s *StateStore) Dirty() bool { return len(s.pending) > 0 }
+
+// Has 报告指定条目 ID 是否已被记录为已通知。
 func (s *StateStore) Has(id string) bool {
 	_, ok := s.seen[id]
 	return ok
 }
 
+// Mark 在内存中将条目 ID 标记为已通知并加入待落盘队列。
 func (s *StateStore) Mark(id string, now time.Time) {
 	if s.seen == nil {
 		s.seen = map[string]time.Time{}
@@ -167,6 +187,7 @@ func (s *StateStore) Mark(id string, now time.Time) {
 	s.pending[id] = ts
 }
 
+// reloadLocked 在持有文件锁的情况下合并磁盘最新状态与内存待落盘记录。
 func (s *StateStore) reloadLocked() error {
 	diskSeen, err := readStateFile(s.path)
 	if err != nil {
@@ -176,8 +197,10 @@ func (s *StateStore) reloadLocked() error {
 	return nil
 }
 
+// Save 加锁并原子保存去重状态到磁盘。
 func (s *StateStore) Save() error { return s.saveWithContext(context.Background()) }
 
+// saveWithContext 在 ctx 控制下获取文件锁并执行保存。
 func (s *StateStore) saveWithContext(ctx context.Context) error {
 	lock, err := acquireFileLock(ctx, s.lockPath(), defaultLockTimeout)
 	if err != nil {
@@ -187,6 +210,7 @@ func (s *StateStore) saveWithContext(ctx context.Context) error {
 	return s.saveLocked()
 }
 
+// saveLocked 在已持有文件锁的情况下合并并原子写入状态文件（0600）。
 func (s *StateStore) saveLocked() error {
 	diskSeen, err := readStateFile(s.path)
 	if err != nil {
@@ -227,6 +251,7 @@ func (s *StateStore) saveLocked() error {
 	return nil
 }
 
+// Run 启动轻量级收件箱轮询循环；Once 为 true 时仅执行一轮后返回。
 func Run(ctx context.Context, opts Options) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -282,6 +307,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 }
 
+// pollOnce 执行单轮收件箱拉取、去重、弹出通知与落盘。
 func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store *StateStore, stderr io.Writer) error {
 	inbox, err := puller.PullInbox(ctx)
 	if err != nil {
@@ -347,6 +373,7 @@ func pollOnce(ctx context.Context, puller InboxPuller, notifier Notifier, store 
 	return nil
 }
 
+// FormatNotification 将审批工单格式化为桌面通知标题与正文。
 func FormatNotification(t approval.Ticket) (string, string) {
 	title := "HBots 待审批工单"
 	if t.Repo != "" && t.PRNumber > 0 {
@@ -365,6 +392,7 @@ func FormatNotification(t approval.Ticket) (string, string) {
 	}
 	return title, strings.Join(parts, " · ")
 }
+// ticketID 提取工单的去重标识，优先使用 MessageID。
 func ticketID(t approval.Ticket) string {
 	if id := strings.TrimSpace(t.MessageID); id != "" {
 		return id

@@ -21,8 +21,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// updateRepo 指定自更新检查与下载归档使用的 GitHub 仓库。
 const updateRepo = "SongZihuan/hbots"
 
+// 供自更新单元测试覆写的包级接缝变量。
 var (
 	updateAPIBase, updateDownloadBase        = "https://api.github.com", ""
 	updateGOOS, updateGOARCH                 = runtime.GOOS, runtime.GOARCH
@@ -34,6 +36,7 @@ var (
 	updateDaemonState                        = ""
 )
 
+// newUpdateCmd 构造 `hbots update` 子命令。
 func newUpdateCmd() *cobra.Command {
 	var check, rc, restart bool
 	var wantVersion, home, socketPath, statePath string
@@ -57,6 +60,7 @@ func newUpdateCmd() *cobra.Command {
 	return cmd
 }
 
+// runUpdate 执行目标版本解析、下载校验、原子替换以及可选的进程重启。
 func runUpdate(ctx context.Context, out io.Writer, check, rc, restart bool, wantVersion string, versionSet bool) error {
 	tag, display, err := resolveUpdateTarget(ctx, rc, wantVersion, versionSet)
 	if err != nil {
@@ -88,6 +92,7 @@ func runUpdate(ctx context.Context, out io.Writer, check, rc, restart bool, want
 	return handleUpdatedProcesses(ctx, out, restart)
 }
 
+// resolveUpdateTarget 解析待安装的 Release 标签与展示版本号。
 func resolveUpdateTarget(ctx context.Context, rc bool, wantVersion string, versionSet bool) (string, string, error) {
 	trimmed := strings.TrimSpace(wantVersion)
 	if rc {
@@ -116,6 +121,7 @@ func resolveUpdateTarget(ctx context.Context, rc bool, wantVersion string, versi
 	return "v" + ver, ver, err
 }
 
+// parseUpdateVersion 校验并归一化版本号字符串，防止路径穿越字符。
 func parseUpdateVersion(input string) (string, error) {
 	ver := normalizeUpdateVersion(input)
 	if ver == "" || strings.ContainsAny(ver, "/\\ \t") || strings.Contains(ver, "..") {
@@ -124,13 +130,17 @@ func parseUpdateVersion(input string) (string, error) {
 	return ver, nil
 }
 
+// normalizeUpdateVersion 去除首尾空白与可选的前导 v。
 func normalizeUpdateVersion(input string) string {
 	return strings.TrimPrefix(strings.TrimSpace(input), "v")
 }
+
+// updateVersionsEqual 忽略前导 v 比较两个版本号是否相同。
 func updateVersionsEqual(a, b string) bool {
 	return normalizeUpdateVersion(a) == normalizeUpdateVersion(b)
 }
 
+// updateArchiveName 根据标签、操作系统与架构生成 Release 归档文件名。
 func updateArchiveName(tag, goos, goarch string) (string, error) {
 	if goos != "darwin" && goos != "linux" && goos != "windows" {
 		return "", fmt.Errorf("不支持的操作系统：%s", goos)
@@ -149,6 +159,7 @@ func updateArchiveName(tag, goos, goarch string) (string, error) {
 	return "hbots_" + ver + "_" + goos + "_" + goarch + ext, err
 }
 
+// installUpdateArchive 下载 Release 归档与校验文件，验证 SHA256 后解压并原子替换目标二进制。
 func installUpdateArchive(ctx context.Context, tag, dest string) error {
 	name, err := updateArchiveName(tag, updateGOOS, updateGOARCH)
 	if err != nil {
@@ -184,6 +195,7 @@ func installUpdateArchive(ctx context.Context, tag, dest string) error {
 	return replaceExecutable(dest, extracted)
 }
 
+// fetchUpdate 发起 HTTP GET 请求并将响应解码为 JSON 或写入目标文件。
 func fetchUpdate(ctx context.Context, rawURL, dest string, jsonDest any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -213,6 +225,7 @@ func fetchUpdate(ctx context.Context, rawURL, dest string, jsonDest any) error {
 	return err
 }
 
+// verifyUpdateChecksum 使用 checksums.txt 中的 SHA256 摘要校验归档文件完整性。
 func verifyUpdateChecksum(checksumsPath, filename, archivePath string) error {
 	data, err := os.ReadFile(checksumsPath)
 	if err != nil {
@@ -237,6 +250,7 @@ func verifyUpdateChecksum(checksumsPath, filename, archivePath string) error {
 	return nil
 }
 
+// extractUpdateBinary 从 tar.gz 或 zip 归档中提取目标可执行文件。
 func extractUpdateBinary(archivePath, binName, dest string) error {
 	copyBin := func(r io.Reader) error {
 		out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
@@ -290,6 +304,7 @@ func extractUpdateBinary(archivePath, binName, dest string) error {
 	}
 }
 
+// replaceExecutable 以临时文件加原子重命名方式替换目标可执行文件。
 func replaceExecutable(dest, src string) error {
 	in, err := os.ReadFile(src)
 	if err != nil {
@@ -330,6 +345,7 @@ func replaceExecutable(dest, src string) error {
 	return nil
 }
 
+// cleanupUpdateBackups 尝试清理同目录下残留的 .old* 备份文件。
 func cleanupUpdateBackups(dest string) {
 	matches, err := filepath.Glob(dest + ".old*")
 	if err != nil {

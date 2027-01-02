@@ -3,6 +3,8 @@ version: "2"
 linters:
   enable:
     - depguard
+    - godoclint
+    - revive
   settings:
     depguard:
       rules:
@@ -107,7 +109,6 @@ linters:
               desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
             - pkg: "github.com/SongZihuan/hbots/hook"
               desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
-
         # 规则 8：cmd 非测试代码仅允许导入三个 app 与 common/opsapi，禁止直接导入其他 internal 包
         no_cmd_import_internal_except_apps:
           list-mode: lax
@@ -122,5 +123,136 @@ linters:
           deny:
             - pkg: "github.com/SongZihuan/hbots/hbots/internal"
               desc: "cmd 非测试代码仅允许导入 internal/server/app、internal/ops/app、internal/client/app 与 internal/common/opsapi"
+    godoclint:
+      default: none
+      enable:
+        - require-pkg-doc
+        - require-doc
+        - start-with-name
+      options:
+        require-doc:
+          ignore-exported: false
+          ignore-unexported: false
+    revive:
+      rules:
+        - name: flag-parameter
+        - name: argument-limit
+          arguments: [4]
+        - name: function-result-limit
+          arguments: [3]
   exclusions:
     generated: disable
+    rules:
+      - path: _test\.go
+        linters:
+          - godoclint
+          - revive
+      # 存量例外（本 PR 不重构逻辑，留待后续处理）
+      - path: ^cmd/hbots/client\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^cmd/hbots/doctor\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^cmd/hbots/ops\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^cmd/hbots/update\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^cmd/hbots/update_restart\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|function-result-limit):"
+      - path: ^internal/client/app/app\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^internal/client/app/daemon\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/client/app/tui\.go$
+        linters:
+          - revive
+        text: "(argument-limit|function-result-limit):"
+      - path: ^internal/client/approval/approval\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^internal/client/approval/inbox\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/client/approval/workbench\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^internal/client/config/config\.go$
+        linters:
+          - revive
+        text: "function-result-limit:"
+      - path: ^internal/client/daemon/daemon\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/client/daemon/install\.go$
+        linters:
+          - revive
+        text: "flag-parameter:"
+      - path: ^internal/client/gateway/gateway\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^internal/client/tui/inbox\.go$
+        linters:
+          - revive
+        text: "flag-parameter:"
+      - path: ^internal/client/tui/workbench\.go$
+        linters:
+          - revive
+        text: "flag-parameter:"
+      - path: ^internal/common/localipc/localipc\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/ops/app/app\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|function-result-limit):"
+      - path: ^internal/ops/client/client\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"
+      - path: ^internal/ops/config/config\.go$
+        linters:
+          - revive
+        text: "function-result-limit:"
+      - path: ^internal/server/app/app\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/server/app/suture\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/server/oauth/authorize\.go$
+        linters:
+          - revive
+        text: "argument-limit:"
+      - path: ^internal/server/opsapi/pair\.go$
+        linters:
+          - revive
+        text: "flag-parameter:"
+      - path: ^internal/server/opsapi/pipelines\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit|function-result-limit):"
+      - path: ^internal/server/opsapi/webhooks\.go$
+        linters:
+          - revive
+        text: "(flag-parameter|argument-limit):"

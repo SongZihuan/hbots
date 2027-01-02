@@ -9,21 +9,24 @@ import (
 )
 
 const (
-	// TokenPath is the RFC 6749 OAuth 2.1 token endpoint path.
+	// TokenPath 是 RFC 6749 OAuth 2.1 令牌端点路径。
 	TokenPath = "/oauth/token"
-	// RevokePath is the RFC 7009 OAuth token revocation endpoint path.
-	RevokePath        = "/oauth/revoke"
+	// RevokePath 是 RFC 7009 OAuth 令牌吊销端点路径。
+	RevokePath = "/oauth/revoke"
+	// maxTokenBodyBytes 限制令牌签发与吊销表单请求体大小上限。
 	maxTokenBodyBytes = 16 << 10
 )
 
-// TokenResponse is an alias for auth.OAuthTokenResponse.
+// TokenResponse 是 [auth.OAuthTokenResponse] 的别名。
 type TokenResponse = auth.OAuthTokenResponse
 
+// setNoCacheHeaders 为令牌响应设置禁止缓存的 HTTP 响应头。
 func setNoCacheHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 }
 
+// parseOAuthForm 校验表单 Content-Type 并按大小上限解析 URL 编码表单。
 func parseOAuthForm(w http.ResponseWriter, r *http.Request) bool {
 	ct := r.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(ct)
@@ -39,7 +42,7 @@ func parseOAuthForm(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// RegisterTokenRoute mounts POST /oauth/token on mux.
+// RegisterTokenRoute 在 mux 上挂载 POST /oauth/token 路由。
 func RegisterTokenRoute(mux *http.ServeMux, authSvc *auth.Service, publicURL string) {
 	mux.HandleFunc(TokenPath, func(w http.ResponseWriter, r *http.Request) {
 		setNoCacheHeaders(w)
@@ -66,6 +69,7 @@ func RegisterTokenRoute(mux *http.ServeMux, authSvc *auth.Service, publicURL str
 	})
 }
 
+// handleAuthorizationCodeGrant 处理 authorization_code 模式的令牌兑换请求。
 func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, authSvc *auth.Service, publicURL string) {
 	code := r.PostForm.Get("code")
 	clientID := r.PostForm.Get("client_id")
@@ -102,6 +106,7 @@ func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, authSv
 	writeJSONStatus(w, http.StatusOK, resp)
 }
 
+// handleRefreshTokenGrant 处理 refresh_token 模式的令牌轮换请求。
 func handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, authSvc *auth.Service, publicURL string) {
 	refreshToken := r.PostForm.Get("refresh_token")
 	if refreshToken == "" {
@@ -135,7 +140,7 @@ func handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, authSvc *au
 	writeJSONStatus(w, http.StatusOK, resp)
 }
 
-// RegisterRevokeRoute mounts POST /oauth/revoke (RFC 7009) on mux.
+// RegisterRevokeRoute 在 mux 上挂载 RFC 7009 的 POST /oauth/revoke 路由。
 func RegisterRevokeRoute(mux *http.ServeMux, authSvc *auth.Service) {
 	mux.HandleFunc(RevokePath, func(w http.ResponseWriter, r *http.Request) {
 		setNoCacheHeaders(w)

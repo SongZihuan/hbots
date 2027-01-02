@@ -11,8 +11,10 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
+// resolveServerHome 解析服务端数据目录路径。
 func resolveServerHome(explicit string) (string, error) { return app.ResolveHome(explicit) }
 
+// newServerCmd 构造 `hbots server` 命令树。
 func newServerCmd() *cobra.Command {
 	var home, configFile string
 	cmd := &cobra.Command{

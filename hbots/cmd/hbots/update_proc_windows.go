@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// readProcessArgs 在 Windows 上查询目标进程的命令行参数列表。
 func readProcessArgs(pid int) ([]string, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("无效进程 ID")
@@ -28,6 +29,7 @@ func readProcessArgs(pid int) ([]string, error) {
 	return args, nil
 }
 
+// readProcessEnv 在 Windows 上读取目标进程 PEB 中的环境变量块。
 func readProcessEnv(pid int) (map[string]string, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("无效进程 ID")
@@ -62,11 +64,13 @@ func readProcessEnv(pid int) (map[string]string, error) {
 	return parseWindowsEnvBlock(raw), nil
 }
 
+// readProcessUintptr 从目标进程指定内存地址读取一个指针大小的无符号整数。
 func readProcessUintptr(handle windows.Handle, addr uintptr, dest *uintptr) error {
 	var n uintptr
 	return windows.ReadProcessMemory(handle, addr, (*byte)(unsafe.Pointer(dest)), unsafe.Sizeof(*dest), &n)
 }
 
+// readProcessEnvBlock 从目标进程地址空间分块读取以双 NUL 结尾的 UTF-16 环境块。
 func readProcessEnvBlock(handle windows.Handle, addr uintptr) ([]uint16, error) {
 	const chunk = 256
 	var out []uint16
@@ -86,6 +90,7 @@ func readProcessEnvBlock(handle windows.Handle, addr uintptr) ([]uint16, error) 
 	return nil, fmt.Errorf("进程环境块过长或无法结束")
 }
 
+// parseWindowsEnvBlock 将 UTF-16 环境块解析为环境变量键值对映射。
 func parseWindowsEnvBlock(raw []uint16) map[string]string {
 	out := map[string]string{}
 	start := 0
@@ -105,6 +110,7 @@ func parseWindowsEnvBlock(raw []uint16) map[string]string {
 	return out
 }
 
+// splitWindowsCmdline 按引号边界拆分 Windows 命令行字符串。
 func splitWindowsCmdline(s string) []string {
 	var args []string
 	var b strings.Builder

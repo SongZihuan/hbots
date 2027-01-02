@@ -8,12 +8,13 @@ import (
 	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 )
 
-// Package-level test seams for `hbots client tui` and bare `hbots` quick entry.
+// 供 `hbots client tui` 与裸 `hbots` 快捷入口测试覆写的包级接缝变量。
 var (
 	isTTY        = func() bool { return isTerminal(os.Stdin.Fd()) && isTerminal(os.Stdout.Fd()) }
 	runClientTUI clientapp.WorkbenchRunner
 )
 
+// newClientTUICmd 构造 `hbots client tui` 子命令。
 func newClientTUICmd(f *clientFlags) *cobra.Command {
 	df := &clientDaemonFlags{pipeline: clientapp.DefaultDaemonPipeline, interval: clientapp.DefaultDaemonInterval}
 	cmd := &cobra.Command{
@@ -58,6 +59,7 @@ func newClientTUICmd(f *clientFlags) *cobra.Command {
 	return cmd
 }
 
+// launchBareTUI 在交互式终端且已配置凭据时直接打开审批工作台，否则打印帮助。
 func launchBareTUI(c *cobra.Command) error {
 	if !isTTY() {
 		return c.Help()

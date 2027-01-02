@@ -1,4 +1,3 @@
-// Package mcp exposes BotGate cmd/query as a Streamable HTTP MCP endpoint.
 package mcp
 
 import (
@@ -20,25 +19,26 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
-// Gate is the consumer-defined inbound interface required by the MCP handler.
+// Gate 是 MCP 处理器依赖的入站编排内核接口。
 type Gate interface {
 	Command(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 	Query(ctx context.Context, req botgate.ExecuteRequest) (*botgate.ExecuteResult, error)
 }
 
-// TokenExchanger authenticates external credentials and signs request-bound hbsc1: contexts.
+// TokenExchanger 负责校验外部凭据并签发绑定请求的 hbsc1: 内部票据。
 type TokenExchanger interface {
 	AuthenticateExternalToken(plain, oauthPublicURL string) (*auth.User, error)
 	SignPipelineContext(user auth.User, pipeline string, inputs map[string]any) (string, error)
 }
 
+// MCP 协议版本、会话有效期与最大会话数量常量。
 const (
 	protocolVersion = "2025-11-25"
 	sessionTTL      = 30 * time.Minute
 	maxSessions     = 256
 )
 
-// Handler serves JSON-RPC MCP methods over Streamable HTTP.
+// Handler 通过 Streamable HTTP 提供 JSON-RPC MCP 方法服务。
 type Handler struct {
 	gate      Gate
 	exchanger TokenExchanger
@@ -47,20 +47,20 @@ type Handler struct {
 	sessions  map[string]time.Time
 }
 
-// Option configures an MCP Handler.
+// Option 配置 MCP [Handler]。
 type Option func(*Handler)
 
-// WithPublicURL sets the configured public origin for OAuth WWW-Authenticate metadata links.
+// WithPublicURL 设置用于 OAuth WWW-Authenticate 元数据链接的公网来源地址。
 func WithPublicURL(publicURL string) Option {
 	return func(h *Handler) {
 		h.publicURL = publicURL
 	}
 }
 
-// WithTokenExchanger configures gateway exchange of external tokens into hbsc1: contexts.
+// WithTokenExchanger 配置将外部令牌交换为 hbsc1: 内部上下文的交换器。
 func WithTokenExchanger(ex TokenExchanger) Option { return func(h *Handler) { h.exchanger = ex } }
 
-// New returns an MCP handler that forwards tools to g.
+// New 返回将工具调用转发至 g 的 MCP 处理器。
 func New(g Gate, opts ...Option) *Handler {
 	h := &Handler{gate: g, sessions: map[string]time.Time{}}
 	for _, opt := range opts {
@@ -71,6 +71,7 @@ func New(g Gate, opts ...Option) *Handler {
 	return h
 }
 
+// ServeHTTP 执行 Bearer/OAuth 鉴权并按 HTTP 方法分发 MCP 请求。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := parseBearerToken(r.Header.Get("Authorization"))
 	if token == "" {
@@ -112,11 +113,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// signSecrets 为目标流水线签发绑定入参的内部 hbsc1: 凭据映射。
 func (h *Handler) signSecrets(user *auth.User, pipeline string, inputs map[string]any) (map[string]string, error) {
 	encoded, err := h.exchanger.SignPipelineContext(*user, pipeline, inputs)
 	return map[string]string{"token": encoded}, err
 }
 
+// post 校验身份会话后解析 JSON-RPC 请求体并分发执行。
 func (h *Handler) post(w http.ResponseWriter, r *http.Request, user *auth.User) {
 	meSecrets, err := h.signSecrets(user, "auth.me", nil)
 	if err != nil {
@@ -176,6 +179,7 @@ func (h *Handler) post(w http.ResponseWriter, r *http.Request, user *auth.User) 
 	writeRPC(w, r, map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
 
+// dispatch 分发 initialize、ping、tools/list 与 tools/call JSON-RPC 方法。
 func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessage, user *auth.User) (any, int, string) {
 	switch method {
 	case "initialize":
@@ -195,6 +199,7 @@ func (h *Handler) dispatch(r *http.Request, method string, params json.RawMessag
 	}
 }
 
+// call 处理 tools/call 调用，核验流水线类型后转发至内核执行。
 func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User) (any, int, string) {
 	var in struct {
 		Name      string `json:"name"`
@@ -252,6 +257,7 @@ func (h *Handler) call(r *http.Request, params json.RawMessage, user *auth.User)
 	return map[string]any{"content": []map[string]any{{"type": "text", "text": string(raw)}}}, 0, ""
 }
 
+// pipelineKinds 通过 pipeline.list 查询当前可用流水线及其 kind 映射。
 func (h *Handler) pipelineKinds(r *http.Request, user *auth.User) (map[string]string, error) {
 	secrets, err := h.signSecrets(user, "pipeline.list", nil)
 	if err != nil {
@@ -275,6 +281,7 @@ func (h *Handler) pipelineKinds(r *http.Request, user *auth.User) (map[string]st
 	return kinds, nil
 }
 
+// toolSchema 生成 query 或 cmd 工具的 JSON Schema 描述。
 func toolSchema(name string, kinds map[string]string, kind contract.PipelineKind) map[string]any {
 	names := []string{}
 	for pipe, k := range kinds {
@@ -285,6 +292,7 @@ func toolSchema(name string, kinds map[string]string, kind contract.PipelineKind
 	return map[string]any{"name": name, "description": "Available pipelines: " + strings.Join(names, ", "), "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"pipeline": map[string]any{"type": "string", "enum": names}, "inputs": map[string]any{"type": "object"}}, "required": []string{"pipeline"}}}
 }
 
+// knownSession 校验 MCP-Session-Id 是否存在且未过期并续期。
 func (h *Handler) knownSession(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -297,6 +305,7 @@ func (h *Handler) knownSession(id string) bool {
 	return true
 }
 
+// pruneSessionsLocked 在持有锁时清理过期会话并在超上限时淘汰最旧会话。
 func (h *Handler) pruneSessionsLocked(now time.Time) {
 	for id, seen := range h.sessions {
 		if now.Sub(seen) > sessionTTL {
@@ -315,6 +324,7 @@ func (h *Handler) pruneSessionsLocked(now time.Time) {
 	}
 }
 
+// dropSession 处理 DELETE /mcp 请求以销毁指定 MCP 会话。
 func (h *Handler) dropSession(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("MCP-Session-Id")
 	h.mu.Lock()
@@ -328,10 +338,12 @@ func (h *Handler) dropSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// toolErr 构造 MCP isError=true 的工具错误返回载荷。
 func toolErr(msg string) map[string]any {
 	return map[string]any{"content": []map[string]any{{"type": "text", "text": msg}}, "isError": true}
 }
 
+// writeRPC 按请求 Accept 头以 JSON 或 SSE 格式写出 JSON-RPC 响应。
 func writeRPC(w http.ResponseWriter, r *http.Request, payload map[string]any) {
 	raw, _ := json.Marshal(payload)
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -343,6 +355,7 @@ func writeRPC(w http.ResponseWriter, r *http.Request, payload map[string]any) {
 	_, _ = w.Write(append(raw, '\n'))
 }
 
+// isInvalidCredentialError 判定错误是否应映射为 401 invalid_token 质询。
 func isInvalidCredentialError(err error) bool {
 	if errors.Is(err, botgate.ErrUnauthorized) {
 		return true
@@ -363,12 +376,14 @@ func isInvalidCredentialError(err error) bool {
 	return false
 }
 
+// httpError 以 JSON 格式写出 HTTP 错误响应。
 func httpError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+// parseBearerToken 解析 Authorization 请求头中的 Bearer 令牌。
 func parseBearerToken(hdr string) string {
 	trimmed := strings.TrimSpace(hdr)
 	if trimmed == "" {

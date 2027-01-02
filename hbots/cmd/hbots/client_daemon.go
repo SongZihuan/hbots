@@ -9,12 +9,13 @@ import (
 	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 )
 
-// Package-level test seams for `hbots client daemon`.
+// 供 `hbots client daemon` 单元测试覆写的包级接缝变量。
 var (
 	newClientDaemonNotifier func() clientapp.Notifier
 	daemonAutostartRunner   clientapp.CommandRunner
 )
 
+// clientDaemonFlags 保存通知守护进程相关子命令的共享标志值。
 type clientDaemonFlags struct {
 	socketPath string
 	statePath  string
@@ -23,6 +24,7 @@ type clientDaemonFlags struct {
 	interval   time.Duration
 }
 
+// options 将命令行标志组装为 [clientapp.DaemonOptions]。
 func (df *clientDaemonFlags) options(c *cobra.Command, f *clientFlags, foreground bool) clientapp.DaemonOptions {
 	var notifier clientapp.Notifier
 	if newClientDaemonNotifier != nil {
@@ -43,6 +45,7 @@ func (df *clientDaemonFlags) options(c *cobra.Command, f *clientFlags, foregroun
 	}
 }
 
+// newClientDaemonCmd 构造 `hbots client daemon` 命令树。
 func newClientDaemonCmd(f *clientFlags) *cobra.Command {
 	df := &clientDaemonFlags{pipeline: clientapp.DefaultDaemonPipeline, interval: clientapp.DefaultDaemonInterval}
 	cmd := &cobra.Command{

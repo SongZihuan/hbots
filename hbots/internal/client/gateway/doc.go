@@ -11,7 +11,6 @@
 //   - [APIError]：服务端返回 HTTP >= 400 时携带状态码与原始响应体的错误类型。
 //
 // 推荐阅读顺序：
-//   - doc.go：包职责、依赖边界、主要入口与阅读顺序；
-//   - gateway.go：[*Client]、[Response]、[APIError] 与底层 HTTP JSON 请求实现；
-//   - gateway_test.go：外部测试，覆盖请求构造、令牌头、响应解码与 APIError 保留。
+//   - doc.go：包职责、依赖边界、主要入口与阅读顺序
+//   - gateway.go：[*Client]、[Response]、[APIError] 与底层 HTTP JSON 请求实现
 package gateway

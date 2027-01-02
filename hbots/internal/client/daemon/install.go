@@ -14,13 +14,14 @@ import (
 	"time"
 )
 
+// 用户级开机自启配置的名称与标签常量。
 const (
 	LaunchAgentLabel = "com.hbots.client.daemon"
 	SystemdUnitName  = "hbots-client-daemon.service"
 	WindowsTaskName  = "HBotsClientDaemon"
 )
 
-// AutostartSpec defines parameters for generating a user-level autostart config.
+// AutostartSpec 定义生成用户级开机自启配置所需的参数。
 type AutostartSpec struct {
 	GOOS       string
 	HomeDir    string
@@ -33,7 +34,7 @@ type AutostartSpec struct {
 	Interval   time.Duration
 }
 
-// AutostartResult describes the generated/installed user autostart config.
+// AutostartResult 描述已生成或已安装的用户级开机自启配置信息。
 type AutostartResult struct {
 	OS         string `json:"os"`
 	Kind       string `json:"kind"`
@@ -43,8 +44,10 @@ type AutostartResult struct {
 	Content    string `json:"-"`
 }
 
+// CommandRunner 抽象外部系统命令执行函数，便于测试替换。
 type CommandRunner func(ctx context.Context, name string, args ...string) error
 
+// RenderAutostart 根据目标操作系统生成 launchd、systemd --user 或 Windows 计划任务配置。
 func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
 	goos := cmp.Or(strings.TrimSpace(spec.GOOS), runtime.GOOS)
 	home := strings.TrimSpace(spec.HomeDir)
@@ -84,16 +87,14 @@ func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
 		content := fmt.Sprintf("[Unit]\nDescription=HBots Client Notification Daemon\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart=%s\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n", strings.Join(quoted, " "))
 		return AutostartResult{OS: "linux", Kind: "systemd-user", Path: path, Command: "systemctl --user daemon-reload && systemctl --user enable --now " + SystemdUnitName, Content: content}, nil
 	case "windows":
-		// Omit --foreground on Windows so `client daemon start` spawns the hidden background
-		// worker via detach_windows.go (CREATE_NO_WINDOW) and exits immediately without leaving
-		// a visible console window.
+		// Windows 下省略 --foreground，由 detach_windows.go（CREATE_NO_WINDOW）拉起隐藏后台进程并立即退出，避免残留控制台窗口。
 		args := autostartArgs(spec, false)
 		path := filepath.Join(home, ".hbots", "hbots-client-daemon-task.xml")
 		quoted := make([]string, 0, len(args))
 		for _, a := range args {
 			quoted = append(quoted, quoteWindowsArg(a))
 		}
-		// Must run as InteractiveToken (current user logon session), never Session 0 Windows Service, so Toast notifications work.
+		// 必须以 InteractiveToken（当前用户登录会话）运行，不能使用 Session 0 服务，以确保 Toast 弹窗正常显示。
 		content := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
@@ -127,8 +128,7 @@ func RenderAutostart(spec AutostartSpec) (AutostartResult, error) {
 	}
 }
 
-// InstallAutostart writes the user-level autostart configuration (and registers the
-// Windows logon Scheduled Task when targeting Windows).
+// InstallAutostart 写入用户级开机自启配置，在 Windows 上同时注册登录计划任务。
 func InstallAutostart(ctx context.Context, spec AutostartSpec, run CommandRunner) (AutostartResult, error) {
 	res, err := RenderAutostart(spec)
 	if err != nil {
@@ -149,6 +149,7 @@ func InstallAutostart(ctx context.Context, spec AutostartSpec, run CommandRunner
 	return res, nil
 }
 
+// defaultCommandRunner 使用 os/exec 执行外部命令并返回合并输出错误。
 func defaultCommandRunner(ctx context.Context, name string, args ...string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -160,6 +161,7 @@ func defaultCommandRunner(ctx context.Context, name string, args ...string) erro
 	return nil
 }
 
+// resolveExecutablePath 解析并归一化守护进程可执行文件路径。
 func resolveExecutablePath(exe, goos string) (string, error) {
 	exe = strings.TrimSpace(exe)
 	if exe == "" {
@@ -182,6 +184,7 @@ func resolveExecutablePath(exe, goos string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
+// isWindowsAbsPath 报告路径是否符合 Windows 盘符或 UNC 绝对路径格式。
 func isWindowsAbsPath(p string) bool {
 	if strings.HasPrefix(p, `\\`) {
 		return true
@@ -189,6 +192,7 @@ func isWindowsAbsPath(p string) bool {
 	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
 }
 
+// autostartArgs 组装开机自启条目调用 hbots client daemon start 的参数列表。
 func autostartArgs(spec AutostartSpec, foreground bool) []string {
 	args := []string{"client", "daemon", "start"}
 	if foreground {
@@ -215,12 +219,14 @@ func autostartArgs(spec AutostartSpec, foreground bool) []string {
 	return args
 }
 
+// xmlEscape 对字符串执行 XML 实体转义。
 func xmlEscape(s string) string {
 	var buf bytes.Buffer
 	_ = xml.EscapeText(&buf, []byte(s))
 	return buf.String()
 }
 
+// quoteSystemd 对 systemd ExecStart 参数执行必要的反斜杠、引号与百分号转义。
 func quoteSystemd(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
@@ -231,6 +237,7 @@ func quoteSystemd(s string) string {
 	return s
 }
 
+// quoteWindowsArg 在包含空白或双引号时为 Windows 命令行参数加引号。
 func quoteWindowsArg(s string) string {
 	if s == "" || strings.ContainsAny(s, " \t\"") {
 		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`

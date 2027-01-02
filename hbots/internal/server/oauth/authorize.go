@@ -14,20 +14,25 @@ import (
 	"github.com/SongZihuan/hbots/auth"
 )
 
+// 授权端点路径、CSRF Cookie 名称与请求体上限常量。
 const (
 	AuthorizePath         = "/oauth/authorize"
 	csrfCookieName        = "hbots_oauth_csrf"
 	maxAuthorizeBodyBytes = 16 << 10
 )
 
+// authorizeParams 保存 OAuth 2.1 授权请求的查询/表单参数。
 type authorizeParams struct {
 	ClientID, RedirectURI, ResponseType, CodeChallenge, CodeChallengeMethod, Resource, Scope, State string
 }
+
+// authorizePageData 保存渲染授权确认 HTML 页面所需的模板数据。
 type authorizePageData struct {
 	authorizeParams
 	ClientLabel, CSRFToken, Error, ScriptNonce string
 }
 
+// authorizeTmpl 是带 CSP nonce 防重提交脚本的 OAuth 授权确认页模板。
 var authorizeTmpl = template.Must(template.New("authorize").Parse(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OAuth 授权</title>
 <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:48px auto;padding:0 16px;color:#111}h1{font-size:20px;margin:0 0 12px}.meta{background:#f5f5f5;padding:12px;border-radius:6px;margin:12px 0;word-break:break-all;font-size:14px}.err{color:#b00020;margin:12px 0;font-size:14px}label{display:block;margin:12px 0 6px;font-size:14px}input[type=text]{width:100%;box-sizing:border-box;padding:8px}.actions{margin-top:16px;display:flex;gap:8px}button{padding:8px 16px;cursor:pointer}button:disabled{opacity:.55;cursor:wait}.hint{margin-top:12px;font-size:14px;color:#555;min-height:1.2em}</style>
 </head><body><h1>授权应用访问 MCP</h1>
@@ -42,7 +47,7 @@ var authorizeTmpl = template.Must(template.New("authorize").Parse(`<!doctype htm
 <script nonce="{{.ScriptNonce}}">(function(){var f=document.getElementById("auth_form"),a=document.getElementById("action_input"),p=document.getElementById("pending");if(!f||!a||!p)return;var btns=f.querySelectorAll('button[type="submit"]'),submitted=false,clicked="";Array.prototype.forEach.call(btns,function(b){b.addEventListener("click",function(){if(!submitted)clicked=b.value||"";});});f.addEventListener("submit",function(e){if(submitted){e.preventDefault();return;}submitted=true;var act=(e.submitter&&e.submitter.value)||clicked||"approve";a.value=act;a.name="action";Array.prototype.forEach.call(btns,function(b){b.removeAttribute("name");b.disabled=true;});p.textContent=act==="deny"?"正在取消授权...":"正在授权并跳转...";});})();</script>
 </body></html>`))
 
-// RegisterAuthorizeRoute mounts GET and POST /oauth/authorize on mux.
+// RegisterAuthorizeRoute 在 mux 上挂载 GET 与 POST /oauth/authorize 路由。
 func RegisterAuthorizeRoute(mux *http.ServeMux, authSvc *auth.Service, resolver *ClientResolver, publicURL string) {
 	if resolver == nil {
 		resolver = NewClientResolver(authSvc)
@@ -61,10 +66,12 @@ func RegisterAuthorizeRoute(mux *http.ServeMux, authSvc *auth.Service, resolver 
 	})
 }
 
+// isHTTPS 报告当前请求或推导来源是否采用 HTTPS。
 func isHTTPS(r *http.Request, origin string) bool {
 	return r.TLS != nil || strings.HasPrefix(strings.ToLower(origin), "https://")
 }
 
+// handleAuthorizeGet 校验授权参数、写入 CSRF Cookie 并渲染授权确认页。
 func handleAuthorizeGet(w http.ResponseWriter, r *http.Request, resolver *ClientResolver, publicURL string) {
 	origin := RequestOrigin(r, publicURL)
 	client, p, ok := validateAuthorizeRequest(w, r, resolver, r.URL.Query(), origin)
@@ -81,6 +88,7 @@ func handleAuthorizeGet(w http.ResponseWriter, r *http.Request, resolver *Client
 	renderAuthorizePage(w, http.StatusOK, client, p, csrf, "")
 }
 
+// handleAuthorizePost 校验 CSRF 与一次性授权码后签发授权码并重定向回客户端。
 func handleAuthorizePost(w http.ResponseWriter, r *http.Request, authSvc *auth.Service, resolver *ClientResolver, publicURL string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthorizeBodyBytes)
 	if err := r.ParseForm(); err != nil {
@@ -140,6 +148,7 @@ func handleAuthorizePost(w http.ResponseWriter, r *http.Request, authSvc *auth.S
 	redirectOAuth(w, r, p.RedirectURI, p.State, origin, "code", code)
 }
 
+// validateAuthorizeRequest 解析并核验 client_id、redirect_uri、PKCE、resource 与 scope 参数。
 func validateAuthorizeRequest(w http.ResponseWriter, r *http.Request, resolver *ClientResolver, vals url.Values, origin string) (auth.OAuthClient, authorizeParams, bool) {
 	p := authorizeParams{
 		ClientID:            vals.Get("client_id"),
@@ -188,6 +197,7 @@ func validateAuthorizeRequest(w http.ResponseWriter, r *http.Request, resolver *
 	return client, p, true
 }
 
+// redirectOAuth 附加结果参数、state 与 iss 后 302 重定向回客户端 redirect_uri。
 func redirectOAuth(w http.ResponseWriter, r *http.Request, redirectURI, state, origin, key, val string) {
 	u, err := url.Parse(redirectURI)
 	if err != nil {
@@ -204,10 +214,12 @@ func redirectOAuth(w http.ResponseWriter, r *http.Request, redirectURI, state, o
 	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
+// clearCSRFCookie 清除授权表单使用的 CSRF Cookie。
 func clearCSRFCookie(w http.ResponseWriter, secure bool) {
 	http.SetCookie(w, &http.Cookie{Name: csrfCookieName, Value: "", Path: AuthorizePath, MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure})
 }
 
+// renderAuthorizePage 生成随机 CSP nonce 并渲染 OAuth 授权确认页面。
 func renderAuthorizePage(w http.ResponseWriter, status int, c auth.OAuthClient, p authorizeParams, csrf, errMsg string) {
 	nonceBuf := make([]byte, 16)
 	if _, err := rand.Read(nonceBuf); err != nil {
