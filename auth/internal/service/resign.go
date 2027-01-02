@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// SignedContextPrefix marks internal HMAC-signed request contexts (no expiry/TTL).
+// SignedContextPrefix 标记无过期时间的内部 HMAC 签名请求上下文前缀。
 const SignedContextPrefix = "hbsc1:"
 
 const (
@@ -27,10 +27,10 @@ const (
 	CapacityRequester = "requester"
 )
 
-// ErrUnauthorized indicates an invalid or unaccepted credential.
+// ErrUnauthorized 表示凭据无效或未被接受。
 var ErrUnauthorized = errors.New("unauthorized")
 
-// RequestContext is the immutable request snapshot used to compute a fingerprint.
+// RequestContext 是用于计算请求指纹的不可变请求快照。
 type RequestContext struct {
 	Action      string
 	Target      string
@@ -53,12 +53,12 @@ type SignedContext struct {
 	Signature   string    `json:"signature"`
 }
 
-// IsSignedContext reports whether token carries the internal hbsc1: prefix.
+// IsSignedContext 报告 token 是否带有内部 hbsc1: 前缀。
 func IsSignedContext(token string) bool {
 	return strings.HasPrefix(strings.TrimSpace(token), SignedContextPrefix)
 }
 
-// EncodeSignedContext serializes a SignedContext as hbsc1:<base64url>.
+// EncodeSignedContext 将 [SignedContext] 序列化为 hbsc1:<base64url> 字符串。
 func EncodeSignedContext(signed SignedContext) (string, error) {
 	if strings.TrimSpace(signed.UserID) == "" || strings.TrimSpace(signed.Signature) == "" ||
 		strings.TrimSpace(signed.Issuer) == "" || strings.TrimSpace(signed.Capacity) == "" {
@@ -71,7 +71,7 @@ func EncodeSignedContext(signed SignedContext) (string, error) {
 	return SignedContextPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// DecodeSignedContext parses an hbsc1:<base64url> string into a SignedContext.
+// DecodeSignedContext 将 hbsc1:<base64url> 字符串解析为 [SignedContext]。
 func DecodeSignedContext(token string) (SignedContext, error) {
 	body, ok := strings.CutPrefix(strings.TrimSpace(token), SignedContextPrefix)
 	if !ok || body == "" {
@@ -85,8 +85,7 @@ func DecodeSignedContext(token string) (SignedContext, error) {
 	return signed, nil
 }
 
-// CanonicalInputParams normalizes inputs so nil/{} and JSON/Starlark numeric round-trips match
-// without losing integer precision through float64.
+// CanonicalInputParams 规范化流水线入参，避免 nil/{} 差异及 float64 往返损失整数精度。
 func CanonicalInputParams(inputs map[string]any) (map[string]string, error) {
 	if len(inputs) == 0 {
 		return map[string]string{"inputs": "{}"}, nil
@@ -109,6 +108,7 @@ func CanonicalInputParams(inputs map[string]any) (map[string]string, error) {
 	return map[string]string{"inputs": string(canon)}, err
 }
 
+// canonicalizeJSONValue 递归规范化 JSON 值中的数值表示。
 func canonicalizeJSONValue(v any) (any, error) {
 	switch val := v.(type) {
 	case map[string]any:
@@ -136,6 +136,7 @@ func canonicalizeJSONValue(v any) (any, error) {
 	}
 }
 
+// normalizeJSONNumber 将 JSON 数值规范化为确定性字符串表示。
 func normalizeJSONNumber(n json.Number) (json.Number, error) {
 	s := strings.TrimSpace(n.String())
 	if s == "" {
@@ -210,6 +211,7 @@ func normalizeJSONNumber(n json.Number) (json.Number, error) {
 	return json.Number(b.String()), nil
 }
 
+// allASCIIDigits 报告 s 是否全部由 ASCII 数字字符组成。
 func allASCIIDigits(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
@@ -219,8 +221,7 @@ func allASCIIDigits(s string) bool {
 	return true
 }
 
-// Fingerprint returns a deterministic SHA-256 digest of the canonical request
-// and RequestedAt.UTC().UnixNano(). The same request always yields the same digest.
+// Fingerprint 返回规范化请求与 RequestedAt.UTC().UnixNano() 的确定性 SHA-256 摘要。
 func Fingerprint(req RequestContext) (string, error) {
 	payload, err := canonicalRequest(req)
 	if err != nil {
@@ -230,7 +231,7 @@ func Fingerprint(req RequestContext) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// AuthenticateExternalToken validates a static or OAuth access token and rejects hbsc1:.
+// AuthenticateExternalToken 校验静态令牌或 OAuth 访问令牌，并拒绝 hbsc1: 内部票据。
 func (s *Service) AuthenticateExternalToken(plain, oauthPublicURL string) (*User, error) {
 	if strings.TrimSpace(plain) == "" || IsSignedContext(plain) {
 		return nil, ErrUnauthorized
@@ -284,8 +285,7 @@ func (s *Service) issueSignedContext(user User, req RequestContext, issuer, capa
 	return signed, nil
 }
 
-// Exchange authenticates rawToken and returns a signed ticket bound to the
-// request fingerprint. The returned ticket does not include the raw token.
+// Exchange 校验原始令牌并返回绑定请求指纹的签名票据（不包含原始令牌）。
 func (s *Service) Exchange(rawToken string, req RequestContext) (SignedContext, error) {
 	if strings.TrimSpace(rawToken) == "" || IsSignedContext(rawToken) {
 		return SignedContext{}, fmt.Errorf("token is required")
@@ -349,8 +349,7 @@ func matchTicketExpect(signed SignedContext, issuer, capacity string) error {
 	return nil
 }
 
-// Verify checks the ticket signature, recomputes the request fingerprint, and
-// optionally requires roles. Ticket age is not used as an expiry condition.
+// Verify 校验票据签名、重新计算请求指纹，并按需检查必需角色；不按签发时长过期。
 func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles ...string) error {
 	if err := s.signingReady(); err != nil {
 		return err
@@ -390,6 +389,7 @@ func (s *Service) Verify(signed SignedContext, req RequestContext, requiredRoles
 	return nil
 }
 
+// signingReady 确认身份服务已配置非空 HMAC 签名密钥。
 func (s *Service) signingReady() error {
 	if s == nil || len(s.signKey) == 0 {
 		return fmt.Errorf("signing key is required")
@@ -397,12 +397,14 @@ func (s *Service) signingReady() error {
 	return nil
 }
 
+// sign 计算签名票据规范化编码的 HMAC-SHA256 十六进制摘要。
 func (s *Service) sign(signed SignedContext) string {
 	mac := hmac.New(sha256.New, s.signKey)
 	_, _ = mac.Write(canonicalTicket(signed))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// canonicalRequest 将请求上下文编码为确定性二进制字节流用于计算指纹。
 func canonicalRequest(req RequestContext) ([]byte, error) {
 	action := strings.TrimSpace(req.Action)
 	if action == "" {
@@ -431,6 +433,7 @@ func canonicalRequest(req RequestContext) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// canonicalTicket 将票据字段编码为确定性二进制字节流用于 HMAC 签名。
 func canonicalTicket(signed SignedContext) []byte {
 	var buf bytes.Buffer
 	writeString(&buf, signed.UserID)
@@ -449,6 +452,7 @@ func canonicalTicket(signed SignedContext) []byte {
 	return buf.Bytes()
 }
 
+// writeString 以大端长度前缀将字符串写入缓冲区。
 func writeString(buf *bytes.Buffer, value string) {
 	_ = binary.Write(buf, binary.BigEndian, uint32(len(value)))
 	buf.WriteString(value)

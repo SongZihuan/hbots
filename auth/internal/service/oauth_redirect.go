@@ -11,9 +11,10 @@ import (
 	"strings"
 )
 
+// reverseSchemeRE 匹配反向域名格式的自定义 URI scheme。
 var reverseSchemeRE = regexp.MustCompile(`^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+$`)
 
-// ValidateOAuthRedirectURIs validates a non-empty list of OAuth redirect URIs.
+// ValidateOAuthRedirectURIs 校验非空的 OAuth 重定向 URI 列表。
 func ValidateOAuthRedirectURIs(uris []string) error {
 	if len(uris) == 0 {
 		return fmt.Errorf("%w: redirect_uris 不能为空", ErrOAuthInvalidRedirectURI)
@@ -26,7 +27,7 @@ func ValidateOAuthRedirectURIs(uris []string) error {
 	return nil
 }
 
-// ValidateOAuthRedirectURI validates a single OAuth 2.1 redirect URI.
+// ValidateOAuthRedirectURI 校验单个 OAuth 2.1 重定向 URI。
 func ValidateOAuthRedirectURI(raw string) error {
 	if raw == "" || strings.TrimSpace(raw) != raw || strings.Contains(raw, "#") || strings.ContainsFunc(raw, func(r rune) bool { return r <= 0x20 || r == 0x7f }) {
 		return fmt.Errorf("%w: 无效的 redirect_uri", ErrOAuthInvalidRedirectURI)
@@ -52,7 +53,7 @@ func ValidateOAuthRedirectURI(raw string) error {
 	return nil
 }
 
-// MatchOAuthRedirectURI checks exact match or RFC 8252 loopback HTTP dynamic port match.
+// MatchOAuthRedirectURI 检查精确匹配或 RFC 8252 回环 HTTP 动态端口匹配。
 func MatchOAuthRedirectURI(registeredURIs []string, requested string) bool {
 	if slices.Contains(registeredURIs, requested) {
 		return true
@@ -81,7 +82,7 @@ func MatchOAuthRedirectURI(registeredURIs []string, requested string) bool {
 	return false
 }
 
-// IsValidOAuthCodeChallenge validates a 43-character unpadded base64url PKCE S256 challenge.
+// IsValidOAuthCodeChallenge 校验 43 位无填充 base64url 的 PKCE S256 质询串。
 func IsValidOAuthCodeChallenge(s string) bool {
 	if len(s) != 43 {
 		return false
@@ -95,11 +96,12 @@ func IsValidOAuthCodeChallenge(s string) bool {
 	return true
 }
 
-// IsReverseDomainScheme reports whether scheme matches the reverse-domain custom scheme format.
+// IsReverseDomainScheme 报告 scheme 是否符合反向域名自定义协议格式。
 func IsReverseDomainScheme(scheme string) bool {
 	return reverseSchemeRE.MatchString(strings.ToLower(scheme))
 }
 
+// isLoopbackHost 报告主机名是否为本地回环地址。
 func isLoopbackHost(host string) bool {
 	switch strings.ToLower(host) {
 	case "127.0.0.1", "localhost", "::1":
@@ -109,6 +111,7 @@ func isLoopbackHost(host string) bool {
 	}
 }
 
+// isLoopbackHTTPRedirect 报告 u 是否为合法的回环明文 HTTP 重定向 URI。
 func isLoopbackHTTPRedirect(u *url.URL) bool {
 	if u == nil || strings.ToLower(u.Scheme) != "http" || u.Opaque != "" || u.User != nil || u.Host == "" || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
 		return false
@@ -119,6 +122,7 @@ func isLoopbackHTTPRedirect(u *url.URL) bool {
 	return isLoopbackHost(u.Hostname())
 }
 
+// isValidPort 校验十进制端口号是否处于 1..65535 范围内且无前导零。
 func isValidPort(port string) bool {
 	if port == "" || len(port) > 5 || port[0] == '0' {
 		return false
@@ -134,6 +138,7 @@ func isValidPort(port string) bool {
 	return n >= 1 && n <= 65535
 }
 
+// isValidOAuthCodeVerifier 校验 PKCE code_verifier 的长度与字符集。
 func isValidOAuthCodeVerifier(s string) bool {
 	if len(s) < 43 || len(s) > 128 {
 		return false
@@ -148,6 +153,7 @@ func isValidOAuthCodeVerifier(s string) bool {
 	return true
 }
 
+// verifyPKCES256 以常量时间校验 PKCE S256 的 verifier 与 challenge 是否匹配。
 func verifyPKCES256(verifier, challenge string) bool {
 	if !isValidOAuthCodeVerifier(verifier) || challenge == "" {
 		return false
@@ -157,6 +163,7 @@ func verifyPKCES256(verifier, challenge string) bool {
 	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
 }
 
+// isValidAccessTokenResource 校验访问令牌绑定的受众资源 URI 是否合法。
 func isValidAccessTokenResource(resource, publicURL string) bool {
 	if p := strings.TrimRight(strings.TrimSpace(publicURL), "/"); p != "" {
 		return resource == p+"/mcp"

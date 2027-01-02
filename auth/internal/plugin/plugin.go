@@ -1,4 +1,3 @@
-// Package plugin adapts a Provider as a BotGate contract.Plugin for token verification.
 package plugin
 
 import (
@@ -11,10 +10,10 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// SignedContextPrefix marks internal HMAC-signed identity contexts.
+// SignedContextPrefix 标记内部 HMAC 签名身份上下文的前缀。
 const SignedContextPrefix = "hbsc1:"
 
-// Identity is the plugin-owned verified identity snapshot.
+// Identity 表示插件侧持有的已验明身份快照。
 type Identity struct {
 	ID     string
 	Name   string
@@ -22,12 +21,12 @@ type Identity struct {
 	Roles  []string
 }
 
-// Provider verifies opaque bearer tokens into Identity values.
+// Provider 将不透明 Bearer 令牌校验为 [Identity]。
 type Provider interface {
 	VerifyToken(plain string) (*Identity, error)
 }
 
-// SignedContextVerifier verifies internal hbsc1: HMAC-signed contexts bound to pipeline and inputs.
+// SignedContextVerifier 校验绑定流水线名与入参的内部 hbsc1: HMAC 签名票据。
 type SignedContextVerifier interface {
 	VerifySignedContext(token, pipelineName string, inputs map[string]any) (*Identity, error)
 }
@@ -38,12 +37,16 @@ type SignedContextExpectVerifier interface {
 	VerifySignedContextExpect(token, pipelineName string, inputs map[string]any, issuer, capacity string) (*Identity, error)
 }
 
+// plugin 实现身份认证的 [contract.Plugin] 接口。
 type plugin struct{ provider Provider }
 
-// New adapts Provider as a contract.Plugin that verifies tokens and exposes identity.
+// New 将 [Provider] 适配为提供令牌校验与身份查询能力的 [contract.Plugin]。
 func New(p Provider) contract.Plugin { return &plugin{provider: p} }
-func (p *plugin) Name() string       { return "auth" }
 
+// Name 返回插件名称。
+func (p *plugin) Name() string { return "auth" }
+
+// Register 向宿主注册 auth.verify、auth.me 与 auth.sign 步骤。
 func (p *plugin) Register(r contract.Registrar) error {
 	if p.provider == nil {
 		return fmt.Errorf("auth provider is required")
@@ -54,17 +57,23 @@ func (p *plugin) Register(r contract.Registrar) error {
 	return nil
 }
 
+// BoundTokenIssuer 定义按外部渠道绑定签发目标流水线受限令牌的能力。
 type BoundTokenIssuer interface {
 	IssueBoundPipelineToken(channel, externalID, pipeline string, inputs map[string]any) (string, error)
 }
 
+// signStep 实现 auth.sign 步骤。
 type signStep struct{ provider Provider }
 
+// Type 返回步骤类型名。
 func (signStep) Type() string { return "auth.sign" }
+
+// Capabilities 声明 auth.sign 为可写且支持双模式的步骤。
 func (signStep) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: false, Modes: contract.StepBoth}
 }
 
+// Execute 按渠道绑定签发受限流水线令牌并写入运行作用域密钥。
 func (s signStep) Execute(_ context.Context, spec contract.StepSpec, state *contract.StepState) (map[string]any, error) {
 	issuer, ok := s.provider.(BoundTokenIssuer)
 	if !ok {
@@ -120,6 +129,7 @@ func (s signStep) Execute(_ context.Context, spec contract.StepSpec, state *cont
 	return map[string]any{"ok": true, "secret": secretKey}, nil
 }
 
+// configString 从步骤配置读取并校验非空字符串字段。
 func configString(spec contract.StepSpec, key string) (string, error) {
 	if spec.Config == nil {
 		return "", fmt.Errorf("%s is required", key)
@@ -149,16 +159,21 @@ func configString(spec contract.StepSpec, key string) (string, error) {
 	}
 }
 
+// step 实现 auth.verify 与 auth.me 只读步骤。
 type step struct {
 	provider Provider
 	typ      string
 }
 
+// Type 返回步骤类型名。
 func (s step) Type() string { return s.typ }
+
+// Capabilities 声明 auth.verify 与 auth.me 为只读且支持双模式的步骤。
 func (step) Capabilities() contract.StepCapabilities {
 	return contract.StepCapabilities{ReadOnly: true, Modes: contract.StepBoth}
 }
 
+// Execute 执行身份校验，并在 auth.verify 通过时写入 actor_* 运行变量。
 func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contract.StepState) (map[string]any, error) {
 	user, err := s.resolve(ctx, spec, state)
 	if err != nil {
@@ -195,6 +210,7 @@ func (s step) Execute(ctx context.Context, spec contract.StepSpec, state *contra
 	return map[string]any{"ok": true, "id": user.ID, "name": user.Name, "roles": user.Roles}, nil
 }
 
+// resolve 解析步骤配置或运行密钥中的令牌并完成身份校验。
 func (s step) resolve(ctx context.Context, spec contract.StepSpec, state *contract.StepState) (*Identity, error) {
 	token := ""
 	if spec.Config != nil {
@@ -309,6 +325,7 @@ func signedContextVerify(provider Provider, issuer, capacity string) func(token,
 	return nil
 }
 
+// stepRequest 从运行状态或系统变量中提取当前流水线名与输入参数。
 func stepRequest(ctx context.Context, state *contract.StepState) (string, map[string]any) {
 	if state == nil {
 		return "", nil
@@ -328,6 +345,7 @@ func stepRequest(ctx context.Context, state *contract.StepState) (string, map[st
 	return name, inputs
 }
 
+// allowedOf 解析并校验 allowed 配置项中的非空字符串列表。
 func allowedOf(v any) ([]string, error) {
 	var items []any
 	switch raw := v.(type) {
@@ -362,6 +380,7 @@ func allowedOf(v any) ([]string, error) {
 	return out, nil
 }
 
+// identityAllowed 判定用户身份是否命中允许列表。
 func identityAllowed(user *Identity, allowed []string) bool {
 	for _, item := range allowed {
 		if item == "*" || item == user.ID || item == user.Name {
