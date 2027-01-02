@@ -305,3 +305,32 @@ func EffectiveConfigOverride(explicit string) string {
 	}
 	return absEnv
 }
+
+// ResolveConfigPath 按 --config > HBOTS_CONFIG > ~/.hbots/client.yaml 解析客户端配置文件路径。
+func ResolveConfigPath(explicit string) (string, error) {
+	return config.ResolvePath(explicit)
+}
+
+// CheckConfig 读取并校验普通用户客户端配置文件（保留 os.IsNotExist 等原始错误）。
+func CheckConfig(path string) error {
+	_, err := config.Load(path)
+	return err
+}
+
+// ResolveConfiguredURL 按“HBOTS_URL > client.yaml”返回配置的服务端执行面地址。
+func ResolveConfiguredURL(cfgPath string) string {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		cfg = config.Config{}
+	}
+	return strings.TrimRight(firstNonEmpty(os.Getenv("HBOTS_URL"), cfg.GatewayURL), "/")
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}

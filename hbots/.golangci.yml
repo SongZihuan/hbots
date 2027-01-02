@@ -107,5 +107,20 @@ linters:
               desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
             - pkg: "github.com/SongZihuan/hbots/hook"
               desc: "cmd 仅作为薄 CLI 外壳，禁止直接导入内核、契约或业务子系统，请通过 internal/ 调用"
+
+        # 规则 8：cmd 非测试代码仅允许导入三个 app 与 common/opsapi，禁止直接导入其他 internal 包
+        no_cmd_import_internal_except_apps:
+          list-mode: lax
+          files:
+            - "!$test"
+            - "**/cmd/**/*.go"
+          allow:
+            - "github.com/SongZihuan/hbots/hbots/internal/server/app"
+            - "github.com/SongZihuan/hbots/hbots/internal/ops/app"
+            - "github.com/SongZihuan/hbots/hbots/internal/client/app"
+            - "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+          deny:
+            - pkg: "github.com/SongZihuan/hbots/hbots/internal"
+              desc: "cmd 非测试代码仅允许导入 internal/server/app、internal/ops/app、internal/client/app 与 internal/common/opsapi"
   exclusions:
     generated: disable

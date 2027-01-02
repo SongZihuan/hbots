@@ -8,9 +8,10 @@
 //
 // 主要入口：
 //   - [ResolveRuntime]、[ValidateServerURL]：运行时连接参数解析与 URL 校验；
+//   - [ResolveConfigPath]、[CheckConfig]、[ResolveConfiguredURL]：供诊断命令读取与校验客户端配置；
 //   - [Login]、[Logout]、[Health]、[Exec]：普通用户基础执行面操作；
-//   - [DaemonStart]、[DaemonStop]、[DaemonStatus]、[DaemonTest]、[DaemonInstall]：通知守护进程控制；
-//   - [LaunchWorkbench]、[RunBareTUI]：审批工作台 TUI 与裸命令快捷入口。
+//   - [DaemonStart]、[DaemonStop]、[DaemonStatus]、[DaemonTest]、[DaemonInstall]、[ProbeDaemon]、[RestartDaemon]：通知守护进程控制与探测；
+//   - [LaunchWorkbench]、[TryRunBareTUI]：审批工作台 TUI 与裸命令快捷入口。
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界、主要入口与阅读顺序；

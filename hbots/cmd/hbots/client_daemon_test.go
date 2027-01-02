@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 )
@@ -139,7 +140,7 @@ func TestClientDaemonLifecycleAndJSONEnvelopes(t *testing.T) {
 
 	stub := &syncStubNotifier{}
 	orig := newClientDaemonNotifier
-	newClientDaemonNotifier = func() daemon.Notifier { return stub }
+	newClientDaemonNotifier = func() clientapp.Notifier { return stub }
 	t.Cleanup(func() { newClientDaemonNotifier = orig })
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -358,7 +359,7 @@ func TestClientDaemonReloadsCredentialsOnLogoutAndLogin(t *testing.T) {
 
 	stub := &syncStubNotifier{}
 	orig := newClientDaemonNotifier
-	newClientDaemonNotifier = func() daemon.Notifier { return stub }
+	newClientDaemonNotifier = func() clientapp.Notifier { return stub }
 	t.Cleanup(func() { newClientDaemonNotifier = orig })
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -483,7 +484,7 @@ func TestClientDaemonForegroundStartsUnauthenticatedAndSelfHealsOnLoginAndCorrup
 
 	stub := &syncStubNotifier{}
 	orig := newClientDaemonNotifier
-	newClientDaemonNotifier = func() daemon.Notifier { return stub }
+	newClientDaemonNotifier = func() clientapp.Notifier { return stub }
 	t.Cleanup(func() { newClientDaemonNotifier = orig })
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -652,7 +653,7 @@ func TestClientDaemonHonorsExplicitFlagAndEnvPrecedenceOnRelogin(t *testing.T) {
 
 		stub := &syncStubNotifier{}
 		orig := newClientDaemonNotifier
-		newClientDaemonNotifier = func() daemon.Notifier { return stub }
+		newClientDaemonNotifier = func() clientapp.Notifier { return stub }
 		t.Cleanup(func() { newClientDaemonNotifier = orig })
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -708,7 +709,7 @@ func TestClientDaemonHonorsExplicitFlagAndEnvPrecedenceOnRelogin(t *testing.T) {
 
 		stub := &syncStubNotifier{}
 		orig := newClientDaemonNotifier
-		newClientDaemonNotifier = func() daemon.Notifier { return stub }
+		newClientDaemonNotifier = func() clientapp.Notifier { return stub }
 		t.Cleanup(func() { newClientDaemonNotifier = orig })
 
 		ctx, cancel := context.WithCancel(context.Background())

@@ -62,3 +62,40 @@ func TestLoginHealthExecLogout(t *testing.T) {
 		t.Fatalf("Logout cleared=%v err=%v", cleared, err)
 	}
 }
+
+func TestConfigHelpersAndProbeDaemon(t *testing.T) {
+	t.Setenv("HBOTS_CONFIG", "")
+	t.Setenv("HBOTS_URL", "")
+
+	cfgPath := filepath.Join(t.TempDir(), ".hbots", clientcfg.DefaultFileName)
+	if got, err := clientapp.ResolveConfigPath(cfgPath); err != nil || got != cfgPath {
+		t.Fatalf("ResolveConfigPath = (%q, %v), want (%q, nil)", got, err, cfgPath)
+	}
+	if err := clientapp.CheckConfig(cfgPath); err == nil {
+		t.Fatal("expected error for missing client config")
+	}
+	if got := clientapp.ResolveConfiguredURL(cfgPath); got != "" {
+		t.Fatalf("ResolveConfiguredURL(missing) = %q, want empty", got)
+	}
+
+	if err := clientcfg.SaveClient(cfgPath, "https://gw.example.test/", "tok-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := clientapp.CheckConfig(cfgPath); err != nil {
+		t.Fatalf("CheckConfig valid: %v", err)
+	}
+	if got := clientapp.ResolveConfiguredURL(cfgPath); got != "https://gw.example.test" {
+		t.Fatalf("ResolveConfiguredURL(file) = %q, want https://gw.example.test", got)
+	}
+	t.Setenv("HBOTS_URL", "https://env-gw.example.test/")
+	if got := clientapp.ResolveConfiguredURL(cfgPath); got != "https://env-gw.example.test" {
+		t.Fatalf("ResolveConfiguredURL(env) = %q, want https://env-gw.example.test", got)
+	}
+
+	sock := filepath.Join(t.TempDir(), "missing.sock")
+	state := filepath.Join(t.TempDir(), "state.json")
+	st, err := clientapp.ProbeDaemon(context.Background(), sock, state, "")
+	if err != nil || st.State != "stopped" {
+		t.Fatalf("ProbeDaemon(missing) = (%+v, %v), want stopped", st, err)
+	}
+}

@@ -13,6 +13,12 @@ import (
 // TUIDaemonPollInterval 是 TUI 工作台刷新本机守护进程状态的默认间隔。
 const TUIDaemonPollInterval = 5 * time.Second
 
+// WorkbenchOptions 保存启动审批工作台 TUI 所需的界面运行选项。
+type WorkbenchOptions = tui.WorkbenchOptions
+
+// WorkbenchRunner 运行审批工作台 TUI。
+type WorkbenchRunner func(context.Context, WorkbenchOptions) error
+
 // TUIOptions 保存启动审批工作台 TUI 所需的装配参数。
 type TUIOptions struct {
 	Runtime    RuntimeOptions
@@ -21,7 +27,7 @@ type TUIOptions struct {
 	Pipeline   string
 	To         string
 	Interval   time.Duration
-	RunFunc    func(context.Context, tui.WorkbenchOptions) error
+	RunFunc    WorkbenchRunner
 }
 
 // LaunchWorkbench 装配审批客户端与本机 daemon 控制器并运行工作台 TUI。
@@ -48,7 +54,7 @@ func LaunchWorkbench(ctx context.Context, opts TUIOptions) error {
 
 // TryRunBareTUI 尝试在交互式终端且已配置有效客户端凭据时直接打开审批工作台。
 // 若尚未配置地址或令牌则返回 launched=false, err=nil，由调用方改为显示帮助信息。
-func TryRunBareTUI(ctx context.Context, runFunc func(context.Context, tui.WorkbenchOptions) error) (launched bool, err error) {
+func TryRunBareTUI(ctx context.Context, runFunc WorkbenchRunner) (launched bool, err error) {
 	_, serverURL, token, err := resolveBareRuntime()
 	if err != nil {
 		return false, err
@@ -77,7 +83,7 @@ func launchPreparedWorkbench(
 	tokenSet bool,
 	sock, state, pipeline, to string,
 	interval, timeout time.Duration,
-	runFunc func(context.Context, tui.WorkbenchOptions) error,
+	runFunc WorkbenchRunner,
 ) error {
 	wbAPI := approval.NewHTTPWorkbenchClient(serverURL, token, timeout, pipeline, to)
 	daemonCtrl := &tui.LocalDaemonControl{

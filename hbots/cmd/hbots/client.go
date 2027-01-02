@@ -17,14 +17,13 @@ import (
 	"golang.org/x/term"
 
 	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
-	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 )
 
 // Package-level seams overridden in unit tests.
 var (
 	isTerminal       = isatty.IsTerminal
 	readPassword     = term.ReadPassword
-	saveClientConfig = config.SaveClient
+	saveClientConfig func(path, serverURL, accessToken string) error
 )
 
 // Stable CLI exit codes for hbots client.

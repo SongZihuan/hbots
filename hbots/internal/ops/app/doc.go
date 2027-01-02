@@ -6,7 +6,8 @@
 //   - 禁止依赖 botgate、internal/server、internal/client 或 cmd/。
 //
 // 主要入口：
-//   - [Connect]：解析配置并构造 [*client.Client]；
+//   - [Connect]：解析配置并构造 [Client]；
+//   - [ResolveConfigPath]、[CheckConfig]、[ResolveConfiguredURL]：供诊断命令读取与校验管理员配置；
 //   - [Pair]：预检配置文件可写性后兑换配对码并写入 ops.yaml；
 //   - [ResolvePushTargets]：解析单个或批量 .star 流水线推送目标；
 //   - [ListTemplates]、[ExportTemplate]：离线列出与导出内置流水线模板。
