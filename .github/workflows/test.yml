@@ -72,6 +72,9 @@ jobs:
         with:
           version: v2.16.0
           working-directory: botgate
+      - name: 检查 botgate 包依赖
+        working-directory: botgate
+        run: go run github.com/fe3dback/go-arch-lint@latest check
       - name: 运行 botgate 测试
         working-directory: botgate
         run: go test -coverprofile="${RUNNER_TEMP}/cover-botgate.out" ./...

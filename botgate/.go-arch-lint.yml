@@ -1,0 +1,11 @@
+version: 3
+allow: { depOnAnyVendor: true, deepScan: false }
+excludeFiles: ["^.*_test\\.go$"]
+components:
+  root: { in: . }
+  domain: { in: [pipeline, script, workflow, supervisor, store] }
+  contract: { in: common/** }
+deps:
+  root: { mayDependOn: [domain, contract] }
+  domain: { mayDependOn: [contract] }
+  contract: { mayDependOn: [contract] }

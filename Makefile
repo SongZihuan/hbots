@@ -49,6 +49,7 @@ lint: lint-botgate lint-hbots lint-contract lint-templates lint-subsystems
 
 lint-botgate:
 	cd botgate && golangci-lint run
+	cd botgate && if command -v go-arch-lint >/dev/null 2>&1; then go-arch-lint check; else go run github.com/fe3dback/go-arch-lint@latest check; fi
 
 lint-hbots:
 	cd hbots && golangci-lint run
