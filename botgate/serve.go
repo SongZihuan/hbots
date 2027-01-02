@@ -1,0 +1,251 @@
+package botgate
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/thejerf/suture/v4"
+
+	commonflow "github.com/SongZihuan/hbots/botgate/common/flow"
+	"github.com/SongZihuan/hbots/botgate/flow"
+	"github.com/SongZihuan/hbots/botgate/pipeline"
+	"github.com/SongZihuan/hbots/botgate/store"
+)
+
+const (
+	// stateInit 表示实例已完成构造，尚未调用 Serve。
+	stateInit = iota
+	// stateStarting 表示实例正在 Serve 中打开资源并等待工作流 Worker 就绪。
+	stateStarting
+	// stateRunning 表示实例已在 Serve 中就绪并对外提供服务。
+	stateRunning
+	// stateStopped 表示实例的 Serve 已退出并完成资源清理，不可再运行。
+	stateStopped
+)
+
+// backgroundTask 保存一个在 Serve 前注册的具名后台任务。
+type backgroundTask struct {
+	name string
+	fn   func(context.Context) error
+}
+
+// flowService 将 common/flow.Engine 适配为 suture.Service。
+// 当底层异步编排引擎在 ctx 未取消时启动失败或异常退出，将返回包装了
+// suture.ErrTerminateSupervisorTree 的错误以终止整个 Serve 托管树。
+type flowService struct {
+	engine  commonflow.Engine
+	onReady func()
+}
+
+// String 返回编排引擎服务的日志名称。
+func (s flowService) String() string { return "botgate.flow" }
+
+// Serve 监听底层编排引擎就绪信号并阻塞执行其 Serve 循环。
+func (s flowService) Serve(ctx context.Context) error {
+	done := make(chan struct{})
+	var readyWG sync.WaitGroup
+	readyWG.Add(1)
+	go func() {
+		defer readyWG.Done()
+		select {
+		case <-s.engine.Ready():
+			if ctx.Err() == nil && s.onReady != nil {
+				s.onReady()
+			}
+		case <-done:
+		}
+	}()
+	err := s.engine.Serve(ctx)
+	close(done)
+	readyWG.Wait()
+	if err != nil && ctx.Err() == nil {
+		return fmt.Errorf("%w: flow engine: %w", suture.ErrTerminateSupervisorTree, err)
+	}
+	return err
+}
+
+// bgService 将 func(ctx) error 后台任务适配为 suture.Service，
+// 并在实例就绪后再启动任务以避免任务初始化阶段触发 ErrInvalidState。
+type bgService struct {
+	name  string
+	ready <-chan struct{}
+	fn    func(context.Context) error
+}
+
+// String 返回后台任务的日志名称。
+func (s bgService) String() string {
+	if s.name == "" {
+		return "botgate.background"
+	}
+	return s.name
+}
+
+// Serve 等待内核就绪或 ctx 取消，随后执行受 suture 托管的后台任务函数。
+func (s bgService) Serve(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ready:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.fn(ctx)
+}
+
+// AddBackground 注册一个受 suture 托管的后台循环任务；仅在 Serve 调用之前生效。
+// 语义：
+//   - 任务返回普通错误或发生 panic 时，由 suture 按默认策略退避重启；
+//   - 任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 托管树会终止并返回该错误；
+//   - 任务返回 suture.ErrDoNotRestart（或包装它）时，该任务停止且不再重启。
+func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
+	if i == nil || fn == nil {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.state != stateInit {
+		return
+	}
+	i.backgrounds = append(i.backgrounds, backgroundTask{name: name, fn: fn})
+}
+
+// Ready 返回一个在持久化工作流 Worker 启动完成后关闭的通道。
+func (i *Instance) Ready() <-chan struct{} {
+	if i == nil {
+		return nil
+	}
+	return i.ready
+}
+
+// Serve 打开数据库、加载流水线、启动 suture.Supervisor 托管异步编排引擎与后台任务并关闭 Ready 通道，
+// 阻塞直至 ctx 被取消或发生致命错误；返回前会等待所有在途操作结束并释放全部资源。
+// 同一实例只能调用一次 Serve。
+// 后台托管语义：
+//   - 后台任务返回普通错误或 panic 时，由 suture 按默认策略重启并退避；
+//   - 后台任务返回 suture.ErrTerminateSupervisorTree（或包装它）时，整个 Serve 终止并返回该错误；
+//   - 后台任务返回 suture.ErrDoNotRestart（或包装它）时，该任务停止且不再重启；
+//   - AddBackground 仅在 Serve 调用之前生效。
+func (i *Instance) Serve(ctx context.Context) (retErr error) {
+	if i == nil {
+		return fmt.Errorf("%w: botgate instance is nil", ErrInvalidState)
+	}
+	i.mu.Lock()
+	if i.state != stateInit {
+		i.mu.Unlock()
+		return fmt.Errorf("%w: botgate instance can only be served once", ErrInvalidState)
+	}
+	i.state = stateStarting
+	backgrounds := append([]backgroundTask(nil), i.backgrounds...)
+	i.mu.Unlock()
+
+	var (
+		st *store.SQLiteStore
+		fl commonflow.Engine
+	)
+	defer func() {
+		i.mu.Lock()
+		i.state = stateStopped
+		i.mu.Unlock()
+
+		i.opsWG.Wait()
+
+		if i.sysListExec != nil {
+			i.sysListExec.setPipelines(nil)
+		}
+		if i.sysEmitExec != nil {
+			i.sysEmitExec.setWorkflow(nil)
+		}
+		i.mu.Lock()
+		i.store = nil
+		i.pipelines = nil
+		i.flow = nil
+		i.mu.Unlock()
+
+		var closeErrs []error
+		if fl != nil {
+			if err := fl.Close(); err != nil {
+				closeErrs = append(closeErrs, err)
+			}
+		}
+		if st != nil {
+			if err := st.Close(); err != nil {
+				closeErrs = append(closeErrs, err)
+			}
+		}
+		if len(closeErrs) > 0 {
+			retErr = errors.Join(retErr, errors.Join(closeErrs...))
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var err error
+	st, err = store.OpenSQLite(i.cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	repo, err := pipeline.NewRepo(store.NewPipelineDir(i.cfg.PipelinesDir), i.scriptEngine)
+	if err != nil {
+		return err
+	}
+	fl, err = flow.New(flow.Deps{
+		WorkflowsDBPath: i.cfg.WorkflowsDBPath,
+		WorkerName:      i.cfg.WorkerName,
+		Store:           st,
+		Vars:            i.vars,
+		Secrets:         i.secrets,
+		Scripts:         i.scriptEngine,
+		Runtime:         i.rtFactory,
+	})
+	if err != nil {
+		return fmt.Errorf("init flow engine: %w", err)
+	}
+
+	if i.sysListExec != nil {
+		i.sysListExec.setPipelines(repo)
+	}
+	if i.sysEmitExec != nil {
+		i.sysEmitExec.setWorkflow(fl)
+	}
+	i.mu.Lock()
+	i.store = st
+	i.pipelines = repo
+	i.flow = fl
+	i.mu.Unlock()
+
+	var readyOnce sync.Once
+	markReady := func() {
+		readyOnce.Do(func() {
+			i.mu.Lock()
+			if i.state == stateStarting {
+				i.state = stateRunning
+				close(i.ready)
+			}
+			i.mu.Unlock()
+		})
+	}
+
+	sup := suture.NewSimple("botgate")
+	sup.Add(flowService{
+		engine:  fl,
+		onReady: markReady,
+	})
+	for _, bg := range backgrounds {
+		sup.Add(bgService{
+			name:  bg.name,
+			ready: i.ready,
+			fn:    bg.fn,
+		})
+	}
+
+	serveErr := sup.Serve(ctx)
+	if serveErr == nil && ctx.Err() != nil {
+		serveErr = ctx.Err()
+	}
+	return serveErr
+}
