@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"log"
 
+	commonflow "github.com/SongZihuan/hbots/botgate/common/flow"
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
-	"github.com/SongZihuan/hbots/botgate/workflow"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -74,7 +74,7 @@ func (r *registrar) mount(plugins ...contract.Plugin) error {
 // eventSignaler 定义内置 sys.emit_event 步骤向等待中工作流投递信号的接口。
 type eventSignaler interface {
 	SignalRun(ctx context.Context, runID string, signalName string, payload any) error
-	MatchEvent(event workflow.Event) int
+	MatchEvent(event commonflow.Event) int
 }
 
 // newBuiltinSteps 构造内核内置步骤执行器列表，并单独返回需后续绑定工作流的事件发送执行器。
@@ -162,11 +162,11 @@ func (e *sysEmitEventExecutor) Execute(ctx context.Context, step contract.StepSp
 	}
 	matched := 0
 	if runID != "" && e.workflow != nil {
-		if err := e.workflow.SignalRun(ctx, runID, workflow.SignalEvent, payload); err == nil {
+		if err := e.workflow.SignalRun(ctx, runID, commonflow.SignalEvent, payload); err == nil {
 			matched = 1
 		}
 	} else if e.workflow != nil {
-		matched = e.workflow.MatchEvent(workflow.Event{
+		matched = e.workflow.MatchEvent(commonflow.Event{
 			Name:     eventName,
 			MatchKey: matchKey,
 			Payload:  payload,

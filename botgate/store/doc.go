@@ -2,7 +2,7 @@
 // 目录读取只负责列出文件名并读取原文，不做任何脚本解析。
 //
 // 本包属于中层领域包，仅依赖 common/pipeline、common/store 契约包、modernc.org/sqlite 与 Go 标准库，
-// 不依赖其他领域包（如 pipeline、script、workflow、supervisor）或根包。
+// 不依赖其他领域包（如 pipeline、script、runtime、flow、supervisor）或根包。
 //
 // 对外入口为 [SQLiteStore]、[OpenSQLite]、[PipelineDir] 与 [NewPipelineDir]。
 //
