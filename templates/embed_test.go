@@ -1,4 +1,4 @@
-package templates
+package templates_test
 
 import (
 	"bytes"
@@ -7,17 +7,19 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/SongZihuan/hbots/templates"
 )
 
 func TestListAndGetMetadata(t *testing.T) {
-	list := List()
+	list := templates.List()
 	if len(list) == 0 {
 		t.Fatal("expected at least one built-in template")
 	}
 	// Mutating returned slice must not affect registry.
 	list[0].RequiredSecrets[0] = "mutated"
 
-	tpl, err := Get("  github-pr-triage  ")
+	tpl, err := templates.Get("  github-pr-triage  ")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -28,14 +30,14 @@ func TestListAndGetMetadata(t *testing.T) {
 		t.Fatalf("RequiredSecrets = %v, want [github_token]", tpl.RequiredSecrets)
 	}
 
-	_, err = Get("nonexistent-tpl")
+	_, err = templates.Get("nonexistent-tpl")
 	if err == nil || !strings.Contains(err.Error(), "github-pr-triage") {
 		t.Fatalf("expected unknown template error listing available templates, got: %v", err)
 	}
 }
 
 func TestFilesMatchDiskAndExcludeConfig(t *testing.T) {
-	tpl, err := Get("github-pr-triage")
+	tpl, err := templates.Get("github-pr-triage")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +103,7 @@ func TestApprovalRequiredCarriesTicketActions(t *testing.T) {
 }
 
 func TestExportFailClosedAndForce(t *testing.T) {
-	tpl, err := Get("github-pr-triage")
+	tpl, err := templates.Get("github-pr-triage")
 	if err != nil {
 		t.Fatal(err)
 	}
