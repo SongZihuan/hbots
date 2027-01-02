@@ -155,11 +155,10 @@ func serverRestartHint() string {
 			return "hbots server service stop && hbots server service start"
 		}
 	}
-	cmd := "hbots server stop && hbots server start"
 	if home != "" && strings.TrimSpace(updateServerHome) != "" {
-		cmd = "hbots server stop --home " + home + " && hbots server start --home " + home
+		return "停止当前 hbots server 进程后重新执行：hbots server start --home " + home
 	}
-	return cmd
+	return "停止当前 hbots server 进程后重新执行：hbots server start"
 }
 
 func daemonRestartHint() string {
@@ -192,7 +191,8 @@ func restartLocalServer(ctx context.Context) error {
 	if serr != nil && !serviceQueryMeansUnmanaged(serr) {
 		return fmt.Errorf("%w: 无法确认 hbots server 是否由系统服务监管，已避免停掉后拉成孤立进程。请手动执行：hbots server service stop && hbots server service start。原因：%v", errRestartSkipped, serr)
 	}
-	args, argErr := updateReadProcessArgs(st.PID)
+	_, err = updateReadProcessArgs(st.PID)
+	_ = err
 	if serr == nil && svc == "running" {
 		matched, matchErr := updateServerServiceMatch(st)
 		if matchErr != nil {
@@ -206,24 +206,7 @@ func restartLocalServer(ctx context.Context) error {
 			return err
 		}
 	}
-	if argErr != nil {
-		return fmt.Errorf("%w: 无法读取运行中 server 的启动参数，已避免用默认配置盲目拉起。请手动执行：%s。原因：%v", errRestartSkipped, serverRestartHint(), argErr)
-	}
-	if st.Home != "" {
-		home = st.Home
-	}
-	if v := processFlag(args, "--home"); v != "" {
-		home = v
-	}
-	configPath := processFlag(args, "--config")
-	if configPath == "" {
-		configPath = processFlag(args, "-c")
-	}
-	if err := app.Halt(ctx, home); err != nil {
-		return err
-	}
-	app.SetVersion(version)
-	return app.Spawn(ctx, home, configPath)
+	return fmt.Errorf("%w: 当前 hbots server 非用户级系统服务托管，请停止原进程后重新执行 hbots server start", errRestartSkipped)
 }
 
 func restartLocalDaemon(ctx context.Context) error {

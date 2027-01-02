@@ -76,14 +76,15 @@ func TestClientEndToEndWithRealServer(t *testing.T) {
 	clearClientEnv(t)
 	srv := startRemoteOpsServer(t, true)
 
-	// Prepare shared ~/.hbots/config.yaml with admin ops credentials first.
+	// Prepare separate ops.yaml and client config paths.
 	clientDir := filepath.Join(t.TempDir(), ".hbots")
 	cfgPath := filepath.Join(clientDir, "config.yaml")
+	opsCfgPath := filepath.Join(clientDir, "ops.yaml")
 	issuedPair, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
 	}
-	if out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", srv.opsBase, "--name", "rootadmin", issuedPair.Code); err != nil {
+	if out, err := execute(t, "ops", "pair", "--config", opsCfgPath, "--ops-url", srv.opsBase, "--name", "rootadmin", issuedPair.Code); err != nil {
 		t.Fatalf("ops pair: %v\n%s", err, out)
 	}
 
@@ -96,7 +97,7 @@ def run(ctx, inputs, env):
     me = env.auth.me(token = ctx.secret("runner", "token"))
     return {"actor": me["name"], "note": inputs.get("note", "")}
 `
-	if out, err := executeIn(t, cmdPipe, "ops", "pipeline", "push", "--config", cfgPath, "--name", "demo.note"); err != nil {
+	if out, err := executeIn(t, cmdPipe, "ops", "pipeline", "push", "--config", opsCfgPath, "--name", "demo.note"); err != nil {
 		t.Fatalf("push demo.note: %v\n%s", err, out)
 	}
 	adminOnlyPipe := `pipeline(name = "admin.secret_info", kind = "query", mode = "sync")
@@ -106,17 +107,17 @@ def guard(ctx, inputs, env):
 def run(ctx, inputs, env):
     return {"secret": "ok"}
 `
-	if out, err := executeIn(t, adminOnlyPipe, "ops", "pipeline", "push", "--config", cfgPath, "--name", "admin.secret_info"); err != nil {
+	if out, err := executeIn(t, adminOnlyPipe, "ops", "pipeline", "push", "--config", opsCfgPath, "--name", "admin.secret_info"); err != nil {
 		t.Fatalf("push admin.secret_info: %v\n%s", err, out)
 	}
 
 	// Create ordinary non-admin user bob and issue a token.
-	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", cfgPath, "--name", "bob", "--role", "user")
+	createdOut, err := execute(t, "ops", "auth", "user", "create", "--config", opsCfgPath, "--name", "bob", "--role", "user")
 	if err != nil {
 		t.Fatalf("create bob: %v\n%s", err, createdOut)
 	}
 	bobID := fieldValue(t, createdOut, "id=")
-	issueOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", cfgPath, bobID)
+	issueOut, err := execute(t, "ops", "auth", "user", "issue-token", "--config", opsCfgPath, bobID)
 	if err != nil {
 		t.Fatalf("issue bob token: %v\n%s", err, issueOut)
 	}
@@ -146,8 +147,9 @@ def run(ctx, inputs, env):
 	if savedCfg.GatewayURL != srv.execBase || savedCfg.AccessToken != bobToken {
 		t.Fatalf("saved client fields invalid: %+v", savedCfg)
 	}
-	if savedCfg.OpsURL != srv.opsBase || savedCfg.OpsToken == "" {
-		t.Fatalf("ops fields overwritten by client login: %+v", savedCfg)
+	opsBeforeLogout, err := os.ReadFile(opsCfgPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// 2. Health check (text and --json) using saved config.
@@ -233,7 +235,7 @@ def run(ctx, inputs, env):
 	}
 
 	// 5d. Revoke bob's token -> 401 Unauthorized -> ExitAuth (3) without leaking token.
-	if out, err := execute(t, "ops", "auth", "user", "revoke-token", "--config", cfgPath, bobID, bobTokID); err != nil {
+	if out, err := execute(t, "ops", "auth", "user", "revoke-token", "--config", opsCfgPath, bobID, bobTokID); err != nil {
 		t.Fatalf("revoke bob token: %v\n%s", err, out)
 	}
 	unauthOut, err := execute(t, "client", "query", "auth.me", "--config", cfgPath, "--json")
@@ -257,8 +259,12 @@ def run(ctx, inputs, env):
 		t.Fatalf("config perm after logout = %v err=%v, want 0600", finfo, err)
 	}
 	// Ops status still works after client logout!
-	if opsOut, err := execute(t, "ops", "status", "--config", cfgPath); err != nil || !strings.Contains(opsOut, "status=running") {
+	if opsOut, err := execute(t, "ops", "status", "--config", opsCfgPath); err != nil || !strings.Contains(opsOut, "status=running") {
 		t.Fatalf("ops status broken after client logout: err=%v out=%s", err, opsOut)
+	}
+	opsAfterLogout, err := os.ReadFile(opsCfgPath)
+	if err != nil || string(opsAfterLogout) != string(opsBeforeLogout) {
+		t.Fatalf("ops.yaml modified by client login/logout: err=%v", err)
 	}
 	// Subsequent client query reports unauthenticated (ExitAuth).
 	noLoginOut, err := execute(t, "client", "query", "auth.me", "--config", cfgPath, "--json")

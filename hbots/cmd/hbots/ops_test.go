@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	servercfg "github.com/SongZihuan/hbots/hbots/internal/server/config"
@@ -113,17 +114,22 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
-	// Prepare an existing shared client config with human client fields to verify preservation.
+	// Prepare independent client config and ops config files.
 	clientDir := filepath.Join(t.TempDir(), ".hbots")
-	cfgPath := filepath.Join(clientDir, "config.yaml")
-	if err := config.Save(cfgPath, config.Config{
+	clientCfgPath := filepath.Join(clientDir, "config.yaml")
+	if err := config.Save(clientCfgPath, config.Config{
 		GatewayURL:  srv.execBase,
 		AccessToken: "existing_human_token",
 	}); err != nil {
 		t.Fatal(err)
 	}
+	clientBefore, err := os.ReadFile(clientCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(clientDir, "ops.yaml")
 
-	// 1. Pair using one-time pairing code -> writes 0600 shared config without touching server data dir.
+	// 1. Pair using one-time pairing code -> writes 0600 ops.yaml without touching client config or server data dir.
 	issuedPair, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatalf("pair.Issue: %v", err)
@@ -139,17 +145,17 @@ func TestOpsCLIEndToEndRemoteOnly(t *testing.T) {
 		t.Fatalf("client dir perm = %v err=%v, want 0700", dinfo, err)
 	}
 	if finfo, err := os.Stat(cfgPath); err != nil || finfo.Mode().Perm() != 0o600 {
-		t.Fatalf("client config perm = %v err=%v, want 0600", finfo, err)
+		t.Fatalf("ops config perm = %v err=%v, want 0600", finfo, err)
 	}
-	loadedCfg, err := config.Load(cfgPath)
+	loadedCfg, err := opsconfig.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if loadedCfg.OpsURL != srv.opsBase || loadedCfg.OpsToken == "" {
 		t.Fatalf("saved ops config invalid: %+v", loadedCfg)
 	}
-	if loadedCfg.GatewayURL != srv.execBase || loadedCfg.AccessToken != "existing_human_token" {
-		t.Fatalf("shared client fields were overwritten: %+v", loadedCfg)
+	if clientAfter, err := os.ReadFile(clientCfgPath); err != nil || string(clientAfter) != string(clientBefore) {
+		t.Fatalf("client config modified by ops pair: err=%v", err)
 	}
 	if strings.Contains(pairOut, loadedCfg.OpsToken) {
 		t.Fatalf("ops pair echoed raw admin token to stdout")

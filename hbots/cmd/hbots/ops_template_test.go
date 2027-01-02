@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
@@ -48,8 +48,8 @@ func TestOpsPipelineTemplateListAndExportOffline(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(defaultDir, "auth.me.star")); err != nil {
 		t.Fatalf("missing exported auth.me.star: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(defaultDir, "config.yaml")); !os.IsNotExist(err) {
-		t.Fatalf("config.yaml must not be exported: %v", err)
+	if _, err := os.Stat(filepath.Join(defaultDir, "opsconfig.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("opsconfig.yaml must not be exported: %v", err)
 	}
 
 	// Explicit target dir: Fail-Closed conflict check writes nothing and preserves existing file.
@@ -89,7 +89,7 @@ func TestOpsPipelinePushMultiFileAndCompatibility(t *testing.T) {
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
-	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	cfgPath := filepath.Join(t.TempDir(), ".hbots", "opsconfig.yaml")
 	issued, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestOpsPipelinePushMultiFileAndCompatibility(t *testing.T) {
 	if out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", srv.opsBase, issued.Code); err != nil {
 		t.Fatalf("ops pair: %v\n%s", err, out)
 	}
-	loadedCfg, err := config.Load(cfgPath)
+	loadedCfg, err := opsconfig.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -20,22 +20,10 @@ const (
 
 var forbiddenKeys = []string{"github_token", "notify_signing_secret", "github_webhook_secret"}
 
-// Config is the shared human/ops client configuration persisted at ~/.hbots/config.yaml.
+// Config is the human-facing client configuration.
 type Config struct {
 	GatewayURL  string `yaml:"gateway_url,omitempty"`
 	AccessToken string `yaml:"access_token,omitempty"`
-	OpsURL      string `yaml:"ops_url,omitempty"`
-	OpsToken    string `yaml:"ops_token,omitempty"`
-}
-
-// ResolveOps resolves config path, Ops URL, and Ops Token with priority: flag > env > config file.
-func ResolveOps(configFlag, urlFlag, tokenFlag string) (string, string, string, error) {
-	path, cfg, err := resolveAndLoadOptional(configFlag)
-	if err != nil {
-		return "", "", "", err
-	}
-	opsURL := strings.TrimRight(firstNonEmpty(urlFlag, os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL, cfg.GatewayURL, DefaultGatewayURL), "/")
-	return path, opsURL, firstNonEmpty(tokenFlag, os.Getenv("HBOTS_OPS_TOKEN"), cfg.OpsToken), nil
 }
 
 // ResolveClient resolves config path, server URL, and user access token with priority: flag > env > config file.
@@ -181,17 +169,7 @@ func missingAncestors(dir string) ([]string, error) {
 	}
 }
 
-// SaveOps updates ops_url and ops_token atomically while preserving existing client fields.
-func SaveOps(path, opsURL, opsToken string) error {
-	cfg, err := loadOptional(path)
-	if err != nil {
-		return fmt.Errorf("读取已有客户端配置失败：%w", err)
-	}
-	cfg.OpsURL, cfg.OpsToken = strings.TrimRight(strings.TrimSpace(opsURL), "/"), strings.TrimSpace(opsToken)
-	return Save(path, cfg)
-}
-
-// SaveClient updates gateway_url and access_token atomically while preserving ops and other fields.
+// SaveClient updates gateway_url and access_token atomically.
 func SaveClient(path, serverURL, accessToken string) error {
 	cfg, err := loadOptional(path)
 	if err != nil {

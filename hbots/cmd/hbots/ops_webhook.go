@@ -8,14 +8,15 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
+	"github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	opsclient "github.com/SongZihuan/hbots/hbots/internal/ops/client"
 )
 
 var webhookTestTimeout = 2 * time.Minute
 
 func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 	cmd := &cobra.Command{Use: "webhook", Short: "远程管理出站 Webhook（set/list/delete/test）", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error { return c.Help() }}
-	printWebhook := func(w io.Writer, wh ops.Webhook) {
+	printWebhook := func(w io.Writer, wh opsapi.Webhook) {
 		_, _ = fmt.Fprintf(w, "id=%s target=%s url=%s enabled=%t has_secret=%t headers=%s format=%s telegram_chat_id=%s\n", wh.ID, wh.Target, wh.URL, wh.Enabled, wh.HasSecret, strings.Join(wh.HeaderNames, ","), wh.Format, wh.TelegramChatID)
 	}
 	var id, to, targetURL, secretFile, format, telegramChatID, telegramKeyboard string
@@ -31,7 +32,7 @@ func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 			"若接收端使用静态 Authorization: Bearer ... 或 X-Webhook-Secret 等认证头，请改用 --header K=V 传入。\n" +
 			"服务端会加密保存请求头，list 与 set 仅显示请求头名称，不会回显头值。",
 		Args: cobra.NoArgs,
-		RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+		RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
 			hasFile := strings.TrimSpace(secretFile) != ""
 			if (secretStdin && hasFile) || (secretStdin && clearSecret) || (hasFile && clearSecret) {
 				return fmt.Errorf("--secret-stdin、--secret-file 与 --clear-secret 不能同时使用")
@@ -40,7 +41,7 @@ func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 			if trimmedID == "" && (strings.TrimSpace(to) == "" || strings.TrimSpace(targetURL) == "") {
 				return fmt.Errorf("创建 Webhook 必须指定 --to 和 --url")
 			}
-			req := ops.WebhookUpsert{ID: trimmedID, Target: strings.TrimSpace(to), URL: strings.TrimSpace(targetURL), ClearSecret: clearSecret, Format: strings.TrimSpace(format), TelegramChatID: strings.TrimSpace(telegramChatID)}
+			req := opsapi.WebhookUpsertRequest{ID: trimmedID, Target: strings.TrimSpace(to), URL: strings.TrimSpace(targetURL), ClearSecret: clearSecret, Format: strings.TrimSpace(format), TelegramChatID: strings.TrimSpace(telegramChatID)}
 			if kb := strings.TrimSpace(telegramKeyboard); kb != "" {
 				req.TelegramKeyboard = []byte(kb)
 			}
@@ -82,21 +83,21 @@ func newOpsWebhookCmd(f *opsFlags) *cobra.Command {
 	set.Flags().StringVar(&telegramChatID, "telegram-chat-id", "", "Telegram chat_id（--format telegram 时必填；更新未传则保留）")
 	set.Flags().StringVar(&telegramKeyboard, "telegram-keyboard", "", "Telegram inline keyboard JSON（二维按钮数组；传 [] 可清空；更新未传则保留）")
 
-	list := &cobra.Command{Use: "list", Short: "列出所有出站 Webhook（脱敏）", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *ops.Client) error {
+	list := &cobra.Command{Use: "list", Short: "列出所有出站 Webhook（脱敏）", Args: cobra.NoArgs, RunE: f.run(func(c *cobra.Command, _ []string, cl *opsclient.Client) error {
 		items, err := cl.ListWebhooks(c.Context())
 		for _, wh := range items {
 			printWebhook(c.OutOrStdout(), wh)
 		}
 		return err
 	})}
-	del := f.oneArg("delete [id]", "删除出站 Webhook", "id", "Webhook ID", "Webhook ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, whID string) error {
+	del := f.oneArg("delete [id]", "删除出站 Webhook", "id", "Webhook ID", "Webhook ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, whID string) error {
 		if err := cl.DeleteWebhook(c.Context(), whID); err != nil {
 			return err
 		}
 		_, _ = fmt.Fprintf(c.OutOrStdout(), "已删除 Webhook：%s\n", whID)
 		return nil
 	})
-	test := f.oneArg("test [id]", "触发单次 Webhook 测试投递", "id", "Webhook ID", "Webhook ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *ops.Client, whID string) error {
+	test := f.oneArg("test [id]", "触发单次 Webhook 测试投递", "id", "Webhook ID", "Webhook ID（请传入位置参数或 --id）", func(c *cobra.Command, cl *opsclient.Client, whID string) error {
 		if err := cl.TestWebhook(c.Context(), whID); err != nil {
 			return err
 		}

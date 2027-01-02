@@ -161,6 +161,8 @@ func TestUpdatePrintsRestartHintsWithoutRestartFlag(t *testing.T) {
 	env := newUpdateTestEnv(t, "0.4.0", "v0.4.1")
 	updateProbeServer = func() (bool, error) { return true, nil }
 	updateProbeDaemon = func() (bool, error) { return true, nil }
+	updateServerServiceState = func(string) (string, error) { return "stopped", nil }
+	t.Cleanup(func() { updateServerServiceState = localServerServiceState })
 	restarted := 0
 	updateRestartServer = func(ctx context.Context) error { restarted++; return nil }
 	updateRestartDaemon = func(ctx context.Context) error { restarted++; return nil }
@@ -175,7 +177,7 @@ func TestUpdatePrintsRestartHintsWithoutRestartFlag(t *testing.T) {
 	if restarted != 0 {
 		t.Fatalf("restarted %d processes without --restart", restarted)
 	}
-	if !strings.Contains(out, "hbots server stop && hbots server start") {
+	if !strings.Contains(out, "hbots server start") {
 		t.Fatalf("missing server restart hint:\n%s", out)
 	}
 	if !strings.Contains(out, "hbots client daemon stop && hbots client daemon start") {
@@ -227,6 +229,8 @@ func TestUpdateProbeErrorIsNotTreatedAsStopped(t *testing.T) {
 	_ = newUpdateTestEnv(t, "0.4.0", "v0.4.1")
 	updateProbeServer = func() (bool, error) { return false, fmt.Errorf("status timeout") }
 	updateProbeDaemon = func() (bool, error) { return false, nil }
+	updateServerServiceState = func(string) (string, error) { return "stopped", nil }
+	t.Cleanup(func() { updateServerServiceState = localServerServiceState })
 	out, err := execute(t, "update", "--version", "0.4.1")
 	if err != nil {
 		t.Fatalf("update: %v\n%s", err, out)
@@ -234,7 +238,7 @@ func TestUpdateProbeErrorIsNotTreatedAsStopped(t *testing.T) {
 	if !strings.Contains(out, "探测 hbots server 失败") || !strings.Contains(out, "未视为未运行") {
 		t.Fatalf("missing probe failure warning:\n%s", out)
 	}
-	if !strings.Contains(out, "hbots server stop") {
+	if !strings.Contains(out, "hbots server start") {
 		t.Fatalf("probe failure should still print restart hint:\n%s", out)
 	}
 }
