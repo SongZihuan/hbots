@@ -50,6 +50,9 @@ type Options struct {
 	SocketPath string
 	// Handler 挂载除 /status 与 /stop 之外的自定义控制面路由。
 	Handler http.Handler
+	// OnStop 在收到 POST /stop 请求时异步触发；非 nil 时不再由本服务自动退出监听，
+	// 供宿主自行编排停机流程并在全部资源释放完成后显式调用 [Server.Close]。
+	OnStop func()
 	// OnShutdown 在关闭 HTTP 监听后、删除套接字与释放锁之前执行。
 	OnShutdown func(context.Context) error
 	// StatusFunc 自定义 GET /status 的 JSON 响应对象；为 nil 时返回默认 [Status]。
@@ -116,6 +119,10 @@ func Listen(opts Options) (*Server, error) {
 	})
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]bool{"ok": true})
+		if opts.OnStop != nil {
+			go opts.OnStop()
+			return
+		}
 		go s.requestStop()
 	})
 	if opts.Handler != nil {
@@ -125,13 +132,10 @@ func Listen(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// Serve 处理控制面请求，直到 ctx 取消、收到 SIGINT/SIGTERM、触发 POST /stop 或调用 [Server.Close]。
-func (s *Server) Serve(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
+// Start 在后台启动本机控制面 HTTP 服务，并在监听循环退出时发送非关闭错误。
+// 与 [Server.Serve] 不同，Start 不会注册操作系统信号监听，也不会在退出时自动关闭套接字；
+// 调用方需在全部关闭流程完成后显式调用 [Server.Close] 删除套接字并释放文件锁。
+func (s *Server) Start() <-chan error {
 	errCh := make(chan error, 1)
 	go func() {
 		err := s.httpSrv.Serve(s.ln)
@@ -140,13 +144,32 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 		errCh <- err
 	}()
-	var serveErr error
+	return errCh
+}
+
+// Serve 处理控制面请求，直到 ctx 取消、收到 SIGINT/SIGTERM、触发 POST /stop 或调用 [Server.Close]。
+func (s *Server) Serve(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errCh := s.Start()
+	var (
+		serveErr  error
+		serveDone bool
+	)
 	select {
 	case <-ctx.Done():
 	case <-s.stop:
 	case serveErr = <-errCh:
+		serveDone = true
 	}
-	return errors.Join(serveErr, s.Close())
+	closeErr := s.Close()
+	if !serveDone {
+		serveErr = <-errCh
+	}
+	return errors.Join(serveErr, closeErr)
 }
 
 // Close 幂等地关闭 HTTP 服务、执行 OnShutdown 回调、删除套接字文件并释放文件锁。
