@@ -60,13 +60,6 @@ func TestInitValidateAndConfig(t *testing.T) {
 	if err := app.Validate(home, ""); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	sum, err := app.ConfigSummary(home, "")
-	if err != nil {
-		t.Fatalf("config: %v", err)
-	}
-	if sum.Workspace == "" || sum.Addr == "" || sum.PipelinesDir == "" {
-		t.Fatalf("incomplete config summary: %+v", sum)
-	}
 	if err := app.Init(home); err != nil {
 		t.Fatalf("second init should be idempotent: %v", err)
 	}

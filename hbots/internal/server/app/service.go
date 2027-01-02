@@ -63,7 +63,7 @@ func newService(home, configPath string, parent context.Context) (service.Servic
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"server", "start", "--foreground", "--home", home}
+	args := []string{"server", "start", "--home", home}
 	if path := strings.TrimSpace(configPath); path != "" {
 		abs, absErr := filepath.Abs(path)
 		if absErr != nil {

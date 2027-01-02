@@ -19,17 +19,18 @@ import (
 )
 
 type doctorTestEnv struct {
-	home, config, socket, state string
+	home, config, opsConfig, socket, state string
 }
 
 func newDoctorTestEnv(t *testing.T) doctorTestEnv {
 	t.Helper()
 	root := t.TempDir()
 	env := doctorTestEnv{
-		home:   filepath.Join(root, "server"),
-		config: filepath.Join(root, "config.yaml"),
-		socket: filepath.Join(root, "daemon.sock"),
-		state:  filepath.Join(root, "daemon-state.json"),
+		home:      filepath.Join(root, "server"),
+		config:    filepath.Join(root, "config.yaml"),
+		opsConfig: filepath.Join(root, "ops.yaml"),
+		socket:    filepath.Join(root, "daemon.sock"),
+		state:     filepath.Join(root, "daemon-state.json"),
 	}
 	if err := os.MkdirAll(env.home, 0o700); err != nil {
 		t.Fatal(err)
@@ -55,7 +56,7 @@ func newDoctorTestEnv(t *testing.T) doctorTestEnv {
 }
 
 func (e doctorTestEnv) args(extra ...string) []string {
-	args := []string{"doctor", "--home", e.home, "--config", e.config, "--socket", e.socket, "--state-file", e.state}
+	args := []string{"doctor", "--home", e.home, "--config", e.config, "--ops-config", e.opsConfig, "--socket", e.socket, "--state-file", e.state}
 	return append(args, extra...)
 }
 
@@ -139,12 +140,15 @@ func TestDoctorVersionMismatchFailsWithRestartHint(t *testing.T) {
 		daemon.ServiceStatus{OK: true, State: "running", Version: "0.0.1-old"},
 		nil,
 	)
+	origSvc := updateServerServiceState
+	updateServerServiceState = func(string) (string, error) { return "stopped", nil }
+	t.Cleanup(func() { updateServerServiceState = origSvc })
 	out, err := execute(t, env.args()...)
 	if err == nil {
 		t.Fatalf("expected non-zero exit on version mismatch:\n%s", out)
 	}
 	mustExitCode(t, err, ExitError)
-	if !strings.Contains(out, "0.0.1-old") || !strings.Contains(out, "hbots server stop") || !strings.Contains(out, "hbots client daemon stop") {
+	if !strings.Contains(out, "0.0.1-old") || !strings.Contains(out, "hbots server start") || !strings.Contains(out, "hbots client daemon stop") {
 		t.Fatalf("mismatch output missing versions or restart commands:\n%s", out)
 	}
 }
@@ -407,7 +411,10 @@ func TestDoctorIsolatedOpsURLDoesNotRequireHealthz(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
-	if err := os.WriteFile(env.config, []byte("gateway_url: http://gw.example.test\nops_url: http://ops.example.test\n"), 0o600); err != nil {
+	if err := os.WriteFile(env.config, []byte("gateway_url: http://gw.example.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.opsConfig, []byte("ops_url: http://ops.example.test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	origClient := doctorHTTPClient
@@ -451,31 +458,31 @@ func TestDoctorRestartHintUsesSupervisedService(t *testing.T) {
 	}
 }
 
-func TestDoctorOpsFallsBackToGatewayURL(t *testing.T) {
+func TestDoctorOpsUsesIndependentOpsConfig(t *testing.T) {
 	env := newDoctorTestEnv(t)
 	stubDoctorPATH(t)
 	stubDoctorProbes(t, app.Status{State: "stopped"}, nil, daemon.ServiceStatus{State: "stopped"}, nil)
-	if err := os.WriteFile(env.config, []byte("gateway_url: http://ops-fallback.example.test\n"), 0o600); err != nil {
+	if err := os.WriteFile(env.opsConfig, []byte("ops_url: http://ops-only.example.test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HBOTS_URL", "http://127.0.0.1:9")
 	origClient := doctorHTTPClient
 	doctorHTTPClient = &http.Client{Transport: doctorRoundTrip(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "ops-fallback.example.test" && r.URL.Path == "/v1/ops/status" {
+		if r.URL.Host == "ops-only.example.test" && r.URL.Path == "/v1/ops/status" {
 			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(`{"error":"unauthorized"}`)), Header: make(http.Header), Request: r}, nil
 		}
-		if r.URL.Host == "ops-fallback.example.test" && r.URL.Path == "/healthz" {
-			return nil, fmt.Errorf("client URL was overridden; gateway healthz should not be required")
+		if r.URL.Host == "ops-only.example.test" && r.URL.Path == "/healthz" {
+			return nil, fmt.Errorf("ops-only URL should not require /healthz")
 		}
 		return nil, fmt.Errorf("unexpected %s", r.URL)
 	})}
 	t.Cleanup(func() { doctorHTTPClient = origClient })
 	out, err := execute(t, env.args()...)
 	if err != nil {
-		t.Fatalf("ops fallback remote: %v\n%s", err, out)
+		t.Fatalf("ops remote: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "ops-fallback.example.test") {
-		t.Fatalf("expected ops fallback URL to be checked:\n%s", out)
+	if !strings.Contains(out, "ops-only.example.test") {
+		t.Fatalf("expected ops URL to be checked:\n%s", out)
 	}
 }
 

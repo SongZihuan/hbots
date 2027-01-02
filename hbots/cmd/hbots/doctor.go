@@ -19,7 +19,7 @@ import (
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
-	"github.com/SongZihuan/hbots/hbots/internal/server/control"
+	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 )
 
@@ -53,8 +53,8 @@ type doctorReport struct {
 }
 
 type doctorOpts struct {
-	jsonOut                     bool
-	home, config, socket, state string
+	jsonOut                                 bool
+	home, config, opsConfig, socket, state string
 }
 
 func newDoctorCmd() *cobra.Command {
@@ -70,7 +70,8 @@ func newDoctorCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "以 JSON 输出结构化诊断结果")
 	cmd.Flags().StringVar(&opts.home, "home", "", "server 数据目录（默认 ~/.hbots/server）")
-	cmd.Flags().StringVar(&opts.config, "config", "", "共享客户端配置路径（默认 ~/.hbots/config.yaml）")
+	cmd.Flags().StringVar(&opts.config, "config", "", "普通用户客户端配置路径（默认 ~/.hbots/config.yaml）")
+	cmd.Flags().StringVar(&opts.opsConfig, "ops-config", "", "管理员客户端配置路径（默认 ~/.hbots/ops.yaml）")
 	cmd.Flags().StringVar(&opts.socket, "socket", "", "daemon 控制 Socket 路径（默认 ~/.hbots/daemon.sock）")
 	cmd.Flags().StringVar(&opts.state, "state-file", "", "daemon 游标状态文件路径（默认 ~/.hbots/daemon-state.json）")
 	return cmd
@@ -101,6 +102,7 @@ func runDoctor(ctx context.Context, out io.Writer, opts doctorOpts) error {
 func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 	home, _ := app.ResolveHome(opts.home)
 	cfgPath, _ := config.ResolvePath(opts.config)
+	opsCfgPath, _ := opsconfig.ResolvePath(opts.opsConfig)
 	sock, state := strings.TrimSpace(opts.socket), strings.TrimSpace(opts.state)
 	if sock == "" {
 		sock, _ = daemon.DefaultSocketPath()
@@ -121,8 +123,8 @@ func collectDoctor(ctx context.Context, opts doctorOpts) doctorReport {
 		checkDoctorService("service.server", "hbots server", serverSt.State, serverErr),
 		checkDoctorService("service.daemon", "hbots client daemon", daemonSt.State, daemonErr),
 	}
-	checks = append(checks, checkDoctorPerms(cfgPath, home, sock, state)...)
-	checks = append(checks, checkDoctorClientConfig(cfgPath), checkDoctorLocalHealth(ctx, serverSt, serverErr), checkDoctorRemoteHealth(ctx, cfgPath), checkDoctorPATH())
+	checks = append(checks, checkDoctorPerms(cfgPath, opsCfgPath, home, sock, state)...)
+	checks = append(checks, checkDoctorClientConfig(cfgPath), checkDoctorOpsConfig(opsCfgPath), checkDoctorLocalHealth(ctx, serverSt, serverErr), checkDoctorRemoteHealth(ctx, cfgPath, opsCfgPath), checkDoctorPATH())
 	if doctorGOOS == "darwin" && serverErr == nil && (serverSt.State == "running" || serverSt.State == "starting") && !doctorLoopbackAddr(serverSt.Addr) {
 		checks = append(checks, doctorCheck{ID: "hint.macos_firewall", Status: "warn", Summary: "macOS 应用防火墙可能拦截非本机访问", Hint: "若其他机器访问超时，请在系统设置中允许 hbots 传入连接"})
 	}
@@ -169,11 +171,14 @@ func checkDoctorService(id, name, state string, probeErr error) doctorCheck {
 	return doctorCheck{ID: id, Status: "warn", Summary: name + " 未运行"}
 }
 
-func checkDoctorPerms(cfgPath, home, sock, state string) []doctorCheck {
+func checkDoctorPerms(cfgPath, opsCfgPath, home, sock, state string) []doctorCheck {
 	if doctorGOOS == "windows" {
 		return []doctorCheck{{ID: "perm.posix", Status: "skip", Summary: "Windows 跳过 POSIX 权限位检查"}}
 	}
 	out := []doctorCheck{checkDoctorMode("perm.client_config", cfgPath, false)}
+	if _, err := os.Stat(opsCfgPath); err == nil {
+		out = append(out, checkDoctorMode("perm.ops_config", opsCfgPath, false))
+	}
 	if dir := filepath.Dir(cfgPath); filepath.Base(dir) == ".hbots" {
 		out = append([]doctorCheck{checkDoctorMode("perm.client_dir", dir, true)}, out...)
 	}
@@ -226,7 +231,7 @@ func checkDoctorLocalHealth(ctx context.Context, st app.Status, probeErr error) 
 	if strings.TrimSpace(st.Addr) == "" {
 		return doctorCheck{ID: "health.local", Status: "fail", Summary: "本地 server 在运行但未报告监听地址"}
 	}
-	return probeDoctorHealth(ctx, "health.local", "http://"+control.DialAddr(st.Addr))
+	return probeDoctorHealth(ctx, "health.local", "http://"+app.DialAddr(st.Addr))
 }
 
 func checkDoctorClientConfig(cfgPath string) doctorCheck {
@@ -244,8 +249,19 @@ func loadDoctorClientConfig(cfgPath string) (config.Config, error) {
 	return config.Load(cfgPath)
 }
 
-func checkDoctorRemoteHealth(ctx context.Context, cfgPath string) doctorCheck {
-	gatewayURL, opsURL := doctorResolvedRemoteURLs(cfgPath)
+func checkDoctorOpsConfig(opsCfgPath string) doctorCheck {
+	_, err := opsconfig.Load(opsCfgPath)
+	if err == nil {
+		return doctorCheck{ID: "config.ops", Status: "pass", Summary: "管理员配置可读取：" + opsCfgPath}
+	}
+	if os.IsNotExist(err) {
+		return doctorCheck{ID: "config.ops", Status: "warn", Summary: "管理员配置不存在：" + opsCfgPath}
+	}
+	return doctorCheck{ID: "config.ops", Status: "fail", Summary: "管理员配置无法读取或解析：" + opsCfgPath, Detail: err.Error()}
+}
+
+func checkDoctorRemoteHealth(ctx context.Context, cfgPath, opsCfgPath string) doctorCheck {
+	gatewayURL, opsURL := doctorResolvedRemoteURLs(cfgPath, opsCfgPath)
 	if gatewayURL == "" && opsURL == "" {
 		return doctorCheck{ID: "health.remote", Status: "skip", Summary: "未配置远端 server，跳过 /healthz"}
 	}
@@ -275,13 +291,17 @@ func checkDoctorRemoteHealth(ctx context.Context, cfgPath string) doctorCheck {
 	return doctorCheck{ID: "health.remote", Status: "pass", Summary: "已配置远端可达（" + strings.Join(oks, ", ") + "）"}
 }
 
-func doctorResolvedRemoteURLs(cfgPath string) (gatewayURL, opsURL string) {
+func doctorResolvedRemoteURLs(cfgPath, opsCfgPath string) (gatewayURL, opsURL string) {
 	cfg, err := loadDoctorClientConfig(cfgPath)
 	if err != nil {
 		cfg = config.Config{}
 	}
+	opsCfg, err := opsconfig.Load(opsCfgPath)
+	if err != nil {
+		opsCfg = opsconfig.Config{}
+	}
 	gatewayURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_URL"), cfg.GatewayURL), "/")
-	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv("HBOTS_OPS_URL"), cfg.OpsURL, cfg.GatewayURL), "/")
+	opsURL = strings.TrimRight(firstNonEmptyDoctor(os.Getenv(opsconfig.EnvOpsURL), opsCfg.OpsURL), "/")
 	if doctorLoopbackURL(gatewayURL) {
 		gatewayURL = ""
 	}

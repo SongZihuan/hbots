@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 )
 
@@ -21,7 +21,7 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
-	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
+	cfgPath := filepath.Join(t.TempDir(), ".hbots", "opsconfig.yaml")
 	issued, err := srv.pair.Issue(commonopsapi.PairIssueRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +29,7 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 	if out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", srv.opsBase, issued.Code); err != nil {
 		t.Fatalf("ops pair: %v\n%s", err, out)
 	}
-	loaded, err := config.Load(cfgPath)
+	loaded, err := opsconfig.Load(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Setenv("HBOTS_CONFIG", filepath.Join(t.TempDir(), "config.yaml"))
+	t.Setenv("HBOTS_CONFIG", filepath.Join(t.TempDir(), "opsconfig.yaml"))
 	t.Setenv("HBOTS_OPS_URL", srv.URL)
 	t.Setenv("HBOTS_OPS_TOKEN", "dummy")
 

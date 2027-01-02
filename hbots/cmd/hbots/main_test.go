@@ -53,7 +53,7 @@ func TestHelp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"HBots — 面向人与 AI 协同的命令行与审批工作台",
-		"server", "管理装配层服务端",
+		"server", "管理 HBots 服务端与系统用户级服务",
 		"ops", "远程运维与管理服务端",
 		"client", "普通用户执行面客户端命令行",
 		"version", "查看 hbots 版本",

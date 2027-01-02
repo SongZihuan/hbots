@@ -26,7 +26,7 @@ import (
 	"github.com/SongZihuan/hbots/botgate"
 	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 	"github.com/SongZihuan/hbots/hbots/internal/client/httpapi"
-	"github.com/SongZihuan/hbots/hbots/internal/client/ops"
+	"github.com/SongZihuan/hbots/hbots/internal/ops/client"
 	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
@@ -175,7 +175,7 @@ server:
 
 	// 1. Ops pairing: issue one-time pairing code and redeem via Ops HTTP client.
 	pairCode := issuePairingCode(t, pm)
-	anonOps, err := ops.New(opsBase, "", 10*time.Second)
+	anonOps, err := client.New(opsBase, "", 10*time.Second)
 	if err != nil {
 		t.Fatalf("ops.New: %v", err)
 	}
@@ -184,9 +184,9 @@ server:
 		t.Fatalf("ops.Pair: %v", err)
 	}
 	adminToken := paired.Token
-	opsClient, err := ops.New(opsBase, adminToken, 10*time.Second)
+	opsClient, err := client.New(opsBase, adminToken, 10*time.Second)
 	if err != nil {
-		t.Fatalf("ops.New(admin): %v", err)
+		t.Fatalf("client.New(admin): %v", err)
 	}
 
 	// 2. Push & hot-reload all pipelines from templates/github-pr-triage/pipelines/ via Ops API.

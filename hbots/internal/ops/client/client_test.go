@@ -1,4 +1,4 @@
-package ops
+package client_test
 
 import (
 	"context"
@@ -12,13 +12,15 @@ import (
 	"strings"
 	"testing"
 
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	"github.com/SongZihuan/hbots/hbots/internal/ops/client"
 	"github.com/SongZihuan/hbots/secret"
 )
 
 func TestNewRejectsInvalidBaseURL(t *testing.T) {
 	for _, bad := range []string{"", "127.0.0.1:8080", "ftp://127.0.0.1:8080", "http://"} {
-		if _, err := New(bad, "tok", 0); err == nil || !strings.Contains(err.Error(), "无效的服务端 Ops 地址") {
-			t.Fatalf("New(%q) err = %v, want Chinese invalid URL error", bad, err)
+		if _, err := client.New(bad, "tok", 0); err == nil || !strings.Contains(err.Error(), "无效的服务端 Ops 地址") {
+			t.Fatalf("client.New(%q) err = %v, want Chinese invalid URL error", bad, err)
 		}
 	}
 }
@@ -53,7 +55,7 @@ func TestSetSecretSealsClientSideNeverSendsPlaintext(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/ops/secrets/public-key":
 			sawPubKey = true
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"algorithm":  sealAlgorithm,
+				"algorithm":  commonopsapi.SealAlgorithm,
 				"public_key": base64.StdEncoding.EncodeToString(svc.PublicKey()),
 			})
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/ops/secrets/github_pat":
@@ -82,7 +84,7 @@ func TestSetSecretSealsClientSideNeverSendsPlaintext(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl, err := New(srv.URL, "admin-tok", 0)
+	cl, err := client.New(srv.URL, "admin-tok", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +109,7 @@ func TestSetSecretRejectsBadServerPublicKeyWithoutLeakingPlaintext(t *testing.T)
 	}))
 	defer srv.Close()
 
-	cl, err := New(srv.URL, "admin-tok", 0)
+	cl, err := client.New(srv.URL, "admin-tok", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +138,29 @@ func TestFormatAPIErrorProducesClearChineseMessages(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := formatAPIError(tc.path, tc.status, []byte(tc.body))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			cl, err := client.New(srv.URL, "admin-tok", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.path {
+			case "/v1/ops/pair":
+				_, err = cl.Pair(context.Background(), "code", "admin")
+			case "/v1/ops/pipelines/check":
+				_, err = cl.CheckPipeline(context.Background(), "a", "a.star", "bad")
+			case "/v1/ops/pipelines/a":
+				_, err = cl.PushPipeline(context.Background(), "a", "bad")
+			case "/v1/ops/pipelines/x":
+				_, err = cl.GetPipeline(context.Background(), "x")
+			case "/v1/ops/users/1/freeze":
+				_, err = cl.FreezeUser(context.Background(), "1")
+			default:
+				_, err = cl.Status(context.Background())
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want substring %q", err, tc.want)
 			}
@@ -153,11 +177,11 @@ func TestWebhookClientMethods(t *testing.T) {
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/ops/webhooks":
-			_ = json.NewEncoder(w).Encode(map[string]any{"webhooks": []Webhook{{ID: "wh1", Target: "*", URL: "https://example.com", Enabled: true, HasSecret: true, HeaderNames: []string{"X-A"}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"webhooks": []commonopsapi.Webhook{{ID: "wh1", Target: "*", URL: "https://example.com", Enabled: true, HasSecret: true, HeaderNames: []string{"X-A"}}}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks":
 			raw, _ := io.ReadAll(r.Body)
 			seenUpsertBodies = append(seenUpsertBodies, string(raw))
-			_ = json.NewEncoder(w).Encode(Webhook{ID: "wh1", Target: "*", URL: "https://example.com", Enabled: true})
+			_ = json.NewEncoder(w).Encode(commonopsapi.Webhook{ID: "wh1", Target: "*", URL: "https://example.com", Enabled: true})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks/wh1/test":
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "wh1", "ok": true})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/ops/webhooks/fail/test":
@@ -174,7 +198,7 @@ func TestWebhookClientMethods(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl, err := New(srv.URL, "admin-tok", 0)
+	cl, err := client.New(srv.URL, "admin-tok", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,12 +208,12 @@ func TestWebhookClientMethods(t *testing.T) {
 		t.Fatalf("ListWebhooks = %+v err=%v", list, err)
 	}
 	// nil Headers encodes as null; omitted Enabled is absent.
-	if _, err := cl.UpsertWebhook(ctx, WebhookUpsert{ID: "wh1", URL: "https://example.com"}); err != nil {
+	if _, err := cl.UpsertWebhook(ctx, commonopsapi.WebhookUpsertRequest{ID: "wh1", URL: "https://example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	// empty non-nil Headers encodes as {}; explicit Enabled encodes.
 	disabled := false
-	if _, err := cl.UpsertWebhook(ctx, WebhookUpsert{ID: "wh1", Headers: map[string]string{}, Enabled: &disabled}); err != nil {
+	if _, err := cl.UpsertWebhook(ctx, commonopsapi.WebhookUpsertRequest{ID: "wh1", Headers: map[string]string{}, Enabled: &disabled}); err != nil {
 		t.Fatal(err)
 	}
 	if len(seenUpsertBodies) != 2 || !strings.Contains(seenUpsertBodies[0], `"headers":null`) || strings.Contains(seenUpsertBodies[0], `"enabled"`) {
@@ -244,7 +268,7 @@ func TestOAuthOpsClientMethodsAnd403Formatting(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cl, err := New(srv.URL, "admin-tok", 0)
+	cl, err := client.New(srv.URL, "admin-tok", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

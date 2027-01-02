@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,22 +15,9 @@ import (
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	"github.com/SongZihuan/hbots/hbots/internal/server/config"
-	"github.com/SongZihuan/hbots/hbots/internal/server/control"
 	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 	"github.com/SongZihuan/hbots/templates"
 )
-
-// ConfigView 是已解析的非敏感服务端配置摘要（阶段三随 control 一并移除）。
-type ConfigView = control.ServerConfigSummary
-
-// ConfigSummary 读取并返回非敏感服务端配置摘要（阶段三随 control 一并移除）。
-func ConfigSummary(home, configPath string) (ConfigView, error) {
-	svc, err := control.Open(ConfigPath(home, configPath))
-	if err != nil {
-		return ConfigView{}, err
-	}
-	return svc.ConfigSummary(), nil
-}
 
 // Status 是本机 control.sock 的 GET /status 响应结构。
 type Status struct {
@@ -219,75 +205,4 @@ func Run(ctx context.Context, home, configPath string) error {
 		return nil
 	}
 	return err
-}
-
-// Spawn 在后台拉起服务端进程并等待其就绪（阶段三随旧命令精简移除）。
-func Spawn(ctx context.Context, home, configPath string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return err
-	}
-	if st, err := Probe(ctx, home); err == nil && (st.State == "running" || st.State == "starting") {
-		return fmt.Errorf("%w: %s", localipc.ErrAlreadyRunning, SocketPath(home))
-	}
-	exe, err := executablePath()
-	if err != nil {
-		return err
-	}
-	args := []string{"server", "start", "--foreground", "--home", home}
-	if path := strings.TrimSpace(configPath); path != "" {
-		abs, absErr := filepath.Abs(path)
-		if absErr != nil {
-			return absErr
-		}
-		args = append(args, "--config", abs)
-	}
-	logFile, err := os.OpenFile(filepath.Join(home, "server.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = logFile.Close() }()
-	cmd := exec.Command(exe, args...)
-	cmd.Stdout, cmd.Stderr, cmd.SysProcAttr = logFile, logFile, detachSysProcAttr()
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	waitErr := make(chan error, 1)
-	go func() { waitErr <- cmd.Wait() }()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, err := Probe(ctx, home); err == nil && st.State == "running" && st.PID == cmd.Process.Pid {
-			return nil
-		}
-		select {
-		case err := <-waitErr:
-			if err == nil {
-				return fmt.Errorf("server exited during startup")
-			}
-			return fmt.Errorf("server exited during startup: %w", err)
-		case <-ctx.Done():
-			_ = stopChild(home, cmd, waitErr)
-			return ctx.Err()
-		case <-time.After(30 * time.Millisecond):
-		}
-	}
-	_ = stopChild(home, cmd, waitErr)
-	return fmt.Errorf("server did not become ready")
-}
-
-func stopChild(home string, cmd *exec.Cmd, waitErr <-chan error) error {
-	if st, err := Probe(context.Background(), home); err == nil && cmd.Process != nil && st.PID == cmd.Process.Pid {
-		_ = Halt(context.Background(), home)
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-	select {
-	case err := <-waitErr:
-		_ = err
-	case <-time.After(5 * time.Second):
-	}
-	return nil
 }
