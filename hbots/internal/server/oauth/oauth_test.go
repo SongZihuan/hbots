@@ -1,4 +1,4 @@
-package oauth
+package oauth_test
 
 import (
 	"encoding/json"
@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 func TestRequestOrigin(t *testing.T) {
@@ -155,21 +157,21 @@ func TestRequestOrigin(t *testing.T) {
 			if tc.xfHost != "" {
 				r.Header.Set("X-Forwarded-Host", tc.xfHost)
 			}
-			if got := RequestOrigin(r, tc.publicURL); got != tc.want {
+			if got := oauth.RequestOrigin(r, tc.publicURL); got != tc.want {
 				t.Fatalf("RequestOrigin() = %q, want %q", got, tc.want)
 			}
 		})
 	}
-	if got := RequestOrigin(nil, ""); got != "" {
+	if got := oauth.RequestOrigin(nil, ""); got != "" {
 		t.Fatalf("RequestOrigin(nil, \"\") = %q, want \"\"", got)
 	}
 }
 
 func TestProtectedResourceMetadataEndpoints(t *testing.T) {
 	mux := http.NewServeMux()
-	RegisterMetadataRoutes(mux, "")
+	oauth.RegisterMetadataRoutes(mux, "")
 
-	for _, path := range []string{ProtectedResourcePath, MCPProtectedResourcePath} {
+	for _, path := range []string{oauth.ProtectedResourcePath, oauth.MCPProtectedResourcePath} {
 		t.Run(path, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, path, nil)
 			r.Host = "127.0.0.1:8080"
@@ -185,11 +187,11 @@ func TestProtectedResourceMetadataEndpoints(t *testing.T) {
 			if ct := w.Header().Get("Content-Type"); ct != "application/json" {
 				t.Fatalf("Content-Type = %q, want application/json", ct)
 			}
-			var got ProtectedResourceMetadata
+			var got oauth.ProtectedResourceMetadata
 			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 				t.Fatalf("decode: %v", err)
 			}
-			want := ProtectedResourceMetadata{
+			want := oauth.ProtectedResourceMetadata{
 				Resource:               "https://example.com/mcp",
 				AuthorizationServers:   []string{"https://example.com"},
 				ScopesSupported:        []string{"mcp"},
@@ -204,9 +206,9 @@ func TestProtectedResourceMetadataEndpoints(t *testing.T) {
 
 func TestAuthorizationServerMetadataEndpoint(t *testing.T) {
 	mux := http.NewServeMux()
-	RegisterMetadataRoutes(mux, "https://example.com")
+	oauth.RegisterMetadataRoutes(mux, "https://example.com")
 
-	r := httptest.NewRequest(http.MethodGet, AuthServerMetadataPath, nil)
+	r := httptest.NewRequest(http.MethodGet, oauth.AuthServerMetadataPath, nil)
 	r.Host = "internal.local:8080"
 	r.RemoteAddr = "192.0.2.1:54321"
 	w := httptest.NewRecorder()
@@ -218,11 +220,11 @@ func TestAuthorizationServerMetadataEndpoint(t *testing.T) {
 	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
 		t.Fatalf("Content-Type = %q, want application/json", ct)
 	}
-	var got AuthorizationServerMetadata
+	var got oauth.AuthorizationServerMetadata
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	want := AuthorizationServerMetadata{
+	want := oauth.AuthorizationServerMetadata{
 		Issuer:                            "https://example.com",
 		AuthorizationEndpoint:             "https://example.com/oauth/authorize",
 		TokenEndpoint:                     "https://example.com/oauth/token",
@@ -242,9 +244,9 @@ func TestAuthorizationServerMetadataEndpoint(t *testing.T) {
 
 func TestMetadataEndpointsRejectNonGET(t *testing.T) {
 	mux := http.NewServeMux()
-	RegisterMetadataRoutes(mux, "https://example.com")
+	oauth.RegisterMetadataRoutes(mux, "https://example.com")
 
-	paths := []string{ProtectedResourcePath, MCPProtectedResourcePath, AuthServerMetadataPath}
+	paths := []string{oauth.ProtectedResourcePath, oauth.MCPProtectedResourcePath, oauth.AuthServerMetadataPath}
 	methods := []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodHead, http.MethodOptions}
 	for _, path := range paths {
 		for _, method := range methods {

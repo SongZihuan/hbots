@@ -1,4 +1,4 @@
-package main
+package main_test
 
 import (
 	"bytes"
@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 )
 
 func TestOpsPipelineTemplateListAndExportOffline(t *testing.T) {

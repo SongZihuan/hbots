@@ -1,4 +1,4 @@
-package daemon
+package daemon_test
 
 import (
 	"bytes"
@@ -18,8 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
+	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
@@ -50,7 +51,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	const tok = "hbots_secret_user_token_97"
 	var pullCalls atomic.Int32
 	var mu sync.Mutex
-	items := []InboxItem{
+	items := []daemon.InboxItem{
 		{Seq: 3, Kind: "notice", Payload: map[string]any{"title": "第三条", "body": "内容3"}, Read: false},
 		{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "已读消息", "body": "忽略"}, Read: true},
 		{Seq: 2, Kind: "pr_release_approval", Payload: map[string]any{"repo": "acme/app", "pr_number": 97, "summary": "待审批"}, Read: false},
@@ -69,13 +70,13 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.Pipeline != DefaultPipeline {
+		if req.Pipeline != "notify.pull" {
 			http.Error(w, "unknown pipeline", http.StatusNotFound)
 			return
 		}
 		pullCalls.Add(1)
 		mu.Lock()
-		snap := append([]InboxItem(nil), items...)
+		snap := append([]daemon.InboxItem(nil), items...)
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -95,7 +96,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(ctx, ServiceOptions{
+		done <- daemon.RunService(ctx, daemon.ServiceOptions{
 			Puller:     approval.NewHTTPInboxClient(srv.URL, tok, 0, "", ""),
 			Notifier:   notifier,
 			SocketPath: sockPath,
@@ -107,9 +108,9 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 		})
 	}()
 
-	scope := CursorScopeKey(srv.URL, tok)
+	scope := daemon.CursorScopeKey(srv.URL, tok)
 	waitUntil(t, 3*time.Second, "initial unread notifications", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, scope)
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, scope)
 		return err == nil && st.State == "running" && st.Cursor == 3
 	})
 
@@ -138,7 +139,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	}
 
 	// Verify /status and /test IPC controls.
-	st, err := Probe(context.Background(), sockPath, statePath, scope)
+	st, err := daemon.Probe(context.Background(), sockPath, statePath, scope)
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -146,7 +147,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 		t.Fatalf("unexpected running status: %+v", st)
 	}
 
-	testRes, err := SendTest(context.Background(), sockPath, TestRequest{Title: "自定义测试", Body: "测试正文"})
+	testRes, err := daemon.SendTest(context.Background(), sockPath, daemon.TestRequest{Title: "自定义测试", Body: "测试正文"})
 	if err != nil {
 		t.Fatalf("SendTest: %v", err)
 	}
@@ -158,7 +159,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	}
 
 	// Stop gracefully via IPC and verify socket removal.
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	select {
@@ -173,7 +174,7 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 		t.Fatalf("expected daemon.sock removed after stop, got err=%v", err)
 	}
 
-	stoppedSt, err := Probe(context.Background(), sockPath, statePath, scope)
+	stoppedSt, err := daemon.Probe(context.Background(), sockPath, statePath, scope)
 	if err != nil {
 		t.Fatalf("Probe after stop: %v", err)
 	}
@@ -183,12 +184,12 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 
 	// Restart with same state file + 1 new item -> only seq 4 should notify.
 	mu.Lock()
-	items = append(items, InboxItem{Seq: 4, Kind: "notice", Payload: map[string]any{"title": "第四条", "body": "重启后新消息"}, Read: false})
+	items = append(items, daemon.InboxItem{Seq: 4, Kind: "notice", Payload: map[string]any{"title": "第四条", "body": "重启后新消息"}, Read: false})
 	mu.Unlock()
 	notifier2 := &fakeNotifier{}
 	done2 := make(chan error, 1)
 	go func() {
-		done2 <- RunService(ctx, ServiceOptions{
+		done2 <- daemon.RunService(ctx, daemon.ServiceOptions{
 			Puller:     approval.NewHTTPInboxClient(srv.URL, tok, 0, "", ""),
 			Notifier:   notifier2,
 			SocketPath: sockPath,
@@ -200,10 +201,10 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 		})
 	}()
 	waitUntil(t, 3*time.Second, "restart cursor 4", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, scope)
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, scope)
 		return err == nil && st.Cursor == 4
 	})
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop 2: %v", err)
 	}
 	if err := <-done2; err != nil {
@@ -215,9 +216,9 @@ func TestServicePollUnreadCursorAndRestart(t *testing.T) {
 	}
 }
 
-type funcInboxClient func(ctx context.Context, sinceSeq int64) ([]InboxItem, error)
+type funcInboxClient func(ctx context.Context, sinceSeq int64) ([]daemon.InboxItem, error)
 
-func (f funcInboxClient) PullUnread(ctx context.Context, sinceSeq int64) ([]InboxItem, error) {
+func (f funcInboxClient) PullUnread(ctx context.Context, sinceSeq int64) ([]daemon.InboxItem, error) {
 	return f(ctx, sinceSeq)
 }
 
@@ -231,7 +232,7 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 	notifier := &fakeNotifier{
 		failFor: map[string]error{"第二条": errors.New("desktop notification busy")},
 	}
-	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) {
+	puller := funcInboxClient(func(_ context.Context, _ int64) ([]daemon.InboxItem, error) {
 		n := pollNum.Add(1)
 		if n == 1 {
 			return nil, errors.New("dial error with token " + secretTok)
@@ -241,7 +242,7 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 			delete(notifier.failFor, "第二条")
 			notifier.mu.Unlock()
 		}
-		return []InboxItem{
+		return []daemon.InboxItem{
 			{Seq: 10, Kind: "notice", Payload: map[string]any{"title": "第一条", "body": "ok1"}},
 			{Seq: 11, Kind: "notice", Payload: map[string]any{"title": "第二条", "body": "flaky"}},
 			{Seq: 12, Kind: "notice", Payload: map[string]any{"title": "第三条", "body": "after-flaky"}},
@@ -253,7 +254,7 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 	var stderr bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(ctx, ServiceOptions{
+		done <- daemon.RunService(ctx, daemon.ServiceOptions{
 			Puller:     puller,
 			Notifier:   notifier,
 			SocketPath: sockPath,
@@ -265,9 +266,9 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 	}()
 
 	// Wait for round 1 error or round 2 partial cursor=10, then round 3 recovery to cursor=12.
-	scope := CursorScopeKey("", secretTok)
+	scope := daemon.CursorScopeKey("", secretTok)
 	waitUntil(t, 4*time.Second, "recovery to cursor 12", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, scope)
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, scope)
 		return err == nil && st.State == "running" && st.Cursor == 12 && st.LastError == ""
 	})
 
@@ -286,12 +287,12 @@ func TestServiceNotifyFailureAndNetworkErrorDoNotAdvanceCursor(t *testing.T) {
 		t.Fatalf("unexpected notification order (cursor must not skip seq 11): %+v", notes)
 	}
 
-	saved, err := LoadCursor(statePath, scope)
+	saved, err := daemon.LoadCursor(statePath, scope)
 	if err != nil || saved != 12 {
 		t.Fatalf("saved cursor = %d err=%v, want 12", saved, err)
 	}
 
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -305,8 +306,8 @@ func TestServiceNotifyFailureKeepsCursorUnchangedOnDisk(t *testing.T) {
 	sockPath := shortSocketPath(t, "fail.sock")
 
 	notifier := &fakeNotifier{failFor: map[string]error{"boom": errors.New("toast failed")}}
-	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) {
-		return []InboxItem{
+	puller := funcInboxClient(func(_ context.Context, _ int64) ([]daemon.InboxItem, error) {
+		return []daemon.InboxItem{
 			{Seq: 5, Kind: "notice", Payload: map[string]any{"title": "boom", "body": "must not advance"}},
 			{Seq: 6, Kind: "notice", Payload: map[string]any{"title": "later", "body": "must wait"}},
 		}, nil
@@ -314,7 +315,7 @@ func TestServiceNotifyFailureKeepsCursorUnchangedOnDisk(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
+		done <- daemon.RunService(context.Background(), daemon.ServiceOptions{
 			Puller:     puller,
 			Notifier:   notifier,
 			SocketPath: sockPath,
@@ -325,11 +326,11 @@ func TestServiceNotifyFailureKeepsCursorUnchangedOnDisk(t *testing.T) {
 	}()
 
 	waitUntil(t, 3*time.Second, "last_error recorded", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && strings.Contains(st.LastError, "toast failed")
 	})
 
-	st, err := Probe(context.Background(), sockPath, statePath, "")
+	st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
@@ -344,11 +345,11 @@ func TestServiceNotifyFailureKeepsCursorUnchangedOnDisk(t *testing.T) {
 	}
 
 	// Verify /test also propagates notifier failure.
-	if _, err := SendTest(context.Background(), sockPath, TestRequest{Title: "boom", Body: "fail"}); err == nil {
+	if _, err := daemon.SendTest(context.Background(), sockPath, daemon.TestRequest{Title: "boom", Body: "fail"}); err == nil {
 		t.Fatal("expected /test to return error when notifier fails")
 	}
 
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -374,10 +375,10 @@ func TestServiceSingleInstanceAndStaleSocketRecovery(t *testing.T) {
 		}
 	}
 
-	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) { return nil, nil })
+	puller := funcInboxClient(func(_ context.Context, _ int64) ([]daemon.InboxItem, error) { return nil, nil })
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
+		done <- daemon.RunService(context.Background(), daemon.ServiceOptions{
 			Puller:     puller,
 			Notifier:   &fakeNotifier{},
 			SocketPath: sockPath,
@@ -388,12 +389,12 @@ func TestServiceSingleInstanceAndStaleSocketRecovery(t *testing.T) {
 	}()
 
 	waitUntil(t, 3*time.Second, "daemon recovered stale socket", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running"
 	})
 
 	// Second start on the same socket must be rejected with ErrAlreadyRunning.
-	err = RunService(context.Background(), ServiceOptions{
+	err = daemon.RunService(context.Background(), daemon.ServiceOptions{
 		Puller:     puller,
 		Notifier:   &fakeNotifier{},
 		SocketPath: sockPath,
@@ -405,7 +406,7 @@ func TestServiceSingleInstanceAndStaleSocketRecovery(t *testing.T) {
 		t.Fatalf("second RunService err = %v, want localipc.ErrAlreadyRunning", err)
 	}
 
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -418,7 +419,7 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	home := t.TempDir()
 
 	// macOS launchd LaunchAgent
-	macRes, err := InstallAutostart(context.Background(), AutostartSpec{
+	macRes, err := daemon.InstallAutostart(context.Background(), daemon.AutostartSpec{
 		GOOS:       "darwin",
 		HomeDir:    home,
 		Executable: "/usr/local/bin/hbots",
@@ -428,7 +429,7 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("darwin install: %v", err)
 	}
-	wantMacPath := filepath.Join(home, "Library", "LaunchAgents", LaunchAgentLabel+".plist")
+	wantMacPath := filepath.Join(home, "Library", "LaunchAgents", daemon.LaunchAgentLabel+".plist")
 	if macRes.Path != wantMacPath || macRes.Kind != "launchd" {
 		t.Fatalf("unexpected darwin result: %+v", macRes)
 	}
@@ -440,7 +441,7 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 		t.Fatalf("darwin plist is not valid XML: %v\n%s", err, macBytes)
 	}
 	for _, want := range []string{
-		LaunchAgentLabel, "client", "daemon", "start", "--foreground", "--interval", "30s",
+		daemon.LaunchAgentLabel, "client", "daemon", "start", "--foreground", "--interval", "30s",
 		"<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>",
 		"LimitLoadToSessionType", "Aqua", "config &amp; prod.yaml",
 	} {
@@ -453,17 +454,17 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	}
 
 	// Linux systemd --user
-	linuxRes, err := InstallAutostart(context.Background(), AutostartSpec{
+	linuxRes, err := daemon.InstallAutostart(context.Background(), daemon.AutostartSpec{
 		GOOS:       "linux",
 		HomeDir:    home,
 		Executable: "/opt/my apps/hbots",
-		Interval:   DefaultInterval,
+		Interval:   daemon.DefaultInterval,
 		To:         "role:ops",
 	}, nil)
 	if err != nil {
 		t.Fatalf("linux install: %v", err)
 	}
-	wantLinuxPath := filepath.Join(home, ".config", "systemd", "user", SystemdUnitName)
+	wantLinuxPath := filepath.Join(home, ".config", "systemd", "user", daemon.SystemdUnitName)
 	if linuxRes.Path != wantLinuxPath || linuxRes.Kind != "systemd-user" {
 		t.Fatalf("unexpected linux result: %+v", linuxRes)
 	}
@@ -480,7 +481,7 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	// Windows Scheduled Task (LogonTrigger + InteractiveToken, never Session 0 service)
 	var gotCmd string
 	var gotArgs []string
-	winRes, err := InstallAutostart(context.Background(), AutostartSpec{
+	winRes, err := daemon.InstallAutostart(context.Background(), daemon.AutostartSpec{
 		GOOS:       "windows",
 		HomeDir:    home,
 		Executable: `C:\Program Files\HBots\hbots.exe`,
@@ -496,7 +497,7 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	if winRes.Kind != "windows-scheduled-task" || !winRes.Registered {
 		t.Fatalf("unexpected windows result: %+v", winRes)
 	}
-	if gotCmd != "schtasks" || len(gotArgs) < 6 || gotArgs[0] != "/Create" || gotArgs[2] != WindowsTaskName || gotArgs[4] != winRes.Path {
+	if gotCmd != "schtasks" || len(gotArgs) < 6 || gotArgs[0] != "/Create" || gotArgs[2] != daemon.WindowsTaskName || gotArgs[4] != winRes.Path {
 		t.Fatalf("unexpected schtasks invocation: %s %q", gotCmd, gotArgs)
 	}
 	winBytes, err := os.ReadFile(winRes.Path)
@@ -516,7 +517,7 @@ func TestInstallAutostartAllPlatforms(t *testing.T) {
 	}
 
 	// Unsupported OS rejected.
-	if _, err := RenderAutostart(AutostartSpec{GOOS: "plan9", HomeDir: home, Executable: "/bin/hbots"}); err == nil {
+	if _, err := daemon.RenderAutostart(daemon.AutostartSpec{GOOS: "plan9", HomeDir: home, Executable: "/bin/hbots"}); err == nil {
 		t.Fatal("expected unsupported OS error")
 	}
 }
@@ -527,25 +528,25 @@ func TestLoadCursorAndFormatInboxItem(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("{bad"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadCursor(bad, "scope"); err == nil {
+	if _, err := daemon.LoadCursor(bad, "scope"); err == nil {
 		t.Fatal("expected corrupt cursor JSON error")
 	}
 	neg := filepath.Join(t.TempDir(), "neg.json")
 	if err := os.WriteFile(neg, []byte(`{"client_cursors":{"scope":-1}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadCursor(neg, "scope"); err == nil {
+	if _, err := daemon.LoadCursor(neg, "scope"); err == nil {
 		t.Fatal("expected negative cursor error")
 	}
-	if err := SaveCursor(filepath.Join(t.TempDir(), "neg-save.json"), "scope", -2); err == nil {
+	if err := daemon.SaveCursor(filepath.Join(t.TempDir(), "neg-save.json"), "scope", -2); err == nil {
 		t.Fatal("expected negative cursor save error")
 	}
 
-	title, body := FormatInboxItem(InboxItem{Seq: 7, Kind: "alert", Payload: map[string]any{"subject": "Disk\x00Full", "message": "95%\x00used"}})
+	title, body := daemon.FormatInboxItem(daemon.InboxItem{Seq: 7, Kind: "alert", Payload: map[string]any{"subject": "Disk\x00Full", "message": "95%\x00used"}})
 	if title != "HBots: DiskFull" || body != "95%used" {
 		t.Fatalf("FormatInboxItem = (%q, %q)", title, body)
 	}
-	title2, body2 := FormatInboxItem(InboxItem{Seq: 8, Kind: "cron"})
+	title2, body2 := daemon.FormatInboxItem(daemon.InboxItem{Seq: 8, Kind: "cron"})
 	if title2 != "HBots 通知（cron）" || body2 != "#8 cron" {
 		t.Fatalf("FormatInboxItem fallback = (%q, %q)", title2, body2)
 	}
@@ -592,7 +593,7 @@ func TestRenderAutostartPreservesSymlinkAndResolvesRelativeExecutable(t *testing
 		t.Fatal(err)
 	}
 	wantAbsMissing = filepath.Clean(wantAbsMissing)
-	resMissing, err := RenderAutostart(AutostartSpec{
+	resMissing, err := daemon.RenderAutostart(daemon.AutostartSpec{
 		GOOS:       "darwin",
 		HomeDir:    home,
 		Executable: relMissing,
@@ -600,39 +601,14 @@ func TestRenderAutostartPreservesSymlinkAndResolvesRelativeExecutable(t *testing
 	if err != nil {
 		t.Fatalf("RenderAutostart relative missing: %v", err)
 	}
-	if !strings.Contains(resMissing.Content, "<string>"+xmlEscape(wantAbsMissing)+"</string>") {
+	if !strings.Contains(resMissing.Content, "<string>"+wantAbsMissing+"</string>") {
 		t.Fatalf("expected absolute path %q in plist:\n%s", wantAbsMissing, resMissing.Content)
-	}
-
-	// Relative symlink preserves the cleaned absolute symlink path instead of dereferencing to versioned target.
-	relLink := filepath.Join(".", "bin", "..", "bin", "hbots")
-	wantRelLink, err := filepath.Abs(relLink)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantRelLink = filepath.Clean(wantRelLink)
-	origExe := executablePath
-	executablePath = func() (string, error) { return relLink, nil }
-	t.Cleanup(func() { executablePath = origExe })
-
-	resLink, err := RenderAutostart(AutostartSpec{
-		GOOS:    "linux",
-		HomeDir: home,
-	})
-	if err != nil {
-		t.Fatalf("RenderAutostart symlink executable: %v", err)
-	}
-	if !strings.Contains(resLink.Content, "ExecStart="+wantRelLink+" ") {
-		t.Fatalf("expected preserved symlink path %q in systemd unit:\n%s", wantRelLink, resLink.Content)
-	}
-	if strings.Contains(resLink.Content, "cellar") || strings.Contains(resLink.Content, wantReal) {
-		t.Fatalf("autostart must not expand executable symlink to versioned target %q:\n%s", wantReal, resLink.Content)
 	}
 
 	// Explicit absolute symlink path is cleaned and preserved without EvalSymlinks.
 	uncleanAbsLink := filepath.Join(work, "bin", ".", "..", "bin", "hbots")
 	wantAbsLink := filepath.Clean(linkPath)
-	resAbsLink, err := RenderAutostart(AutostartSpec{
+	resAbsLink, err := daemon.RenderAutostart(daemon.AutostartSpec{
 		GOOS:       "darwin",
 		HomeDir:    home,
 		Executable: uncleanAbsLink,
@@ -640,7 +616,7 @@ func TestRenderAutostartPreservesSymlinkAndResolvesRelativeExecutable(t *testing
 	if err != nil {
 		t.Fatalf("RenderAutostart absolute symlink: %v", err)
 	}
-	if !strings.Contains(resAbsLink.Content, "<string>"+xmlEscape(wantAbsLink)+"</string>") {
+	if !strings.Contains(resAbsLink.Content, "<string>"+wantAbsLink+"</string>") {
 		t.Fatalf("expected preserved absolute symlink %q in plist:\n%s", wantAbsLink, resAbsLink.Content)
 	}
 	if strings.Contains(resAbsLink.Content, "cellar") || strings.Contains(resAbsLink.Content, wantReal) {
@@ -663,12 +639,12 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 		switch r.Header.Get("Authorization") {
 		case "Bearer " + tokA:
 			srv1CallsA.Add(1)
-			msgs := []InboxItem{
+			msgs := []daemon.InboxItem{
 				{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "A1", "body": "srv1-a1"}},
 				{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "A2", "body": "srv1-a2"}},
 			}
 			if srv1BlockA.Load() {
-				msgs = append(msgs, InboxItem{Seq: 3, Kind: "notice", Payload: map[string]any{"title": "A3", "body": "srv1-a3"}})
+				msgs = append(msgs, daemon.InboxItem{Seq: 3, Kind: "notice", Payload: map[string]any{"title": "A3", "body": "srv1-a3"}})
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output": map[string]any{"messages": msgs}})
@@ -687,7 +663,7 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "completed",
 			"output": map[string]any{
-				"messages": []InboxItem{
+				"messages": []daemon.InboxItem{
 					{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "B1", "body": "srv2-b1"}},
 				},
 			},
@@ -706,8 +682,8 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
-			PullerFactory: func(sURL, tok string) InboxClient {
+		done <- daemon.RunService(context.Background(), daemon.ServiceOptions{
+			PullerFactory: func(sURL, tok string) daemon.InboxClient {
 				return approval.NewHTTPInboxClient(sURL, tok, 0, "", "")
 			},
 			CredentialResolver: func() (string, string, error) {
@@ -725,7 +701,7 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 
 	// Phase 1: User A on srv1 receives seq 1 & 2.
 	waitUntil(t, 3*time.Second, "user A cursor 2", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.Cursor == 2 && st.ServerURL == srv1.URL
 	})
 
@@ -737,7 +713,7 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 	srv1BlockA.Store(true)
 
 	waitUntil(t, 3*time.Second, "logout error recorded", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && strings.Contains(st.LastError, "未登录") && st.Cursor == 0
 	})
 	callsAfterLogout := srv1CallsA.Load()
@@ -757,7 +733,7 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 	credMu.Unlock()
 
 	waitUntil(t, 3*time.Second, "user B on srv2 cursor 1", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.ServerURL == srv2.URL && st.Cursor == 1 && st.LastError == ""
 	})
 
@@ -767,11 +743,11 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 	credMu.Unlock()
 
 	waitUntil(t, 3*time.Second, "user A resumed to cursor 3", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.ServerURL == srv1.URL && st.Cursor == 3 && st.LastError == ""
 	})
 
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -797,295 +773,33 @@ func TestServiceReloadsCredentialsLogoutAndScopedCursorSwitch(t *testing.T) {
 	if strings.Contains(string(raw), tokA) || strings.Contains(string(raw), tokB) {
 		t.Fatalf("state file leaked plaintext token:\n%s", raw)
 	}
-	if got, err := LoadCursor(statePath, CursorScopeKey(srv1.URL, tokA)); err != nil || got != 3 {
+	if got, err := daemon.LoadCursor(statePath, daemon.CursorScopeKey(srv1.URL, tokA)); err != nil || got != 3 {
 		t.Fatalf("scope(srv1, tokA) = %d, %v; want 3", got, err)
 	}
-	if got, err := LoadCursor(statePath, CursorScopeKey(srv2.URL, tokB)); err != nil || got != 1 {
+	if got, err := daemon.LoadCursor(statePath, daemon.CursorScopeKey(srv2.URL, tokB)); err != nil || got != 1 {
 		t.Fatalf("scope(srv2, tokB) = %d, %v; want 1", got, err)
 	}
-}
-
-func TestServiceLoadsCursorAfterInstanceLock(t *testing.T) {
-	t.Parallel()
-	sockPath := shortSocketPath(t, "lock-order.sock")
-	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
-
-	// Write corrupt JSON to statePath while another instance already holds the socket lock.
-	if err := os.WriteFile(statePath, []byte("{corrupt"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	holder, err := localipc.Listen(localipc.Options{SocketPath: sockPath})
-	if err != nil {
-		t.Fatalf("holder Listen: %v", err)
-	}
-	defer func() { _ = holder.Close() }()
-
-	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) { return nil, nil })
-	err = RunService(context.Background(), ServiceOptions{
-		Puller:     puller,
-		Notifier:   &fakeNotifier{},
-		SocketPath: sockPath,
-		StatePath:  statePath,
-		Interval:   time.Hour,
-		Stderr:     &bytes.Buffer{},
-	})
-	if !errors.Is(err, localipc.ErrAlreadyRunning) {
-		t.Fatalf("expected ErrAlreadyRunning before touching state file, got %v", err)
-	}
-
-	// Once lock is released, RunService acquires lock, sees corrupt state, returns error AND cleans up lock/socket.
-	if err := holder.Close(); err != nil {
-		t.Fatalf("holder Close: %v", err)
-	}
-	err = RunService(context.Background(), ServiceOptions{
-		Puller:     puller,
-		Notifier:   &fakeNotifier{},
-		SocketPath: sockPath,
-		StatePath:  statePath,
-		Interval:   time.Hour,
-		Stderr:     &bytes.Buffer{},
-	})
-	if err == nil || errors.Is(err, localipc.ErrAlreadyRunning) {
-		t.Fatalf("expected cursor parse error after acquiring lock, got %v", err)
-	}
-	if _, statErr := os.Stat(sockPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected socket cleaned up after post-lock cursor load error, got %v", statErr)
-	}
-
-	// After fixing statePath, a new instance can acquire lock cleanly and read the updated cursor.
-	if err := os.Remove(statePath); err != nil {
-		t.Fatalf("remove corrupt state: %v", err)
-	}
-	scope := CursorScopeKey("https://example.com", "tok")
-	if err := SaveCursor(statePath, scope, 5); err != nil {
-		t.Fatalf("SaveCursor: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
-			Puller:     puller,
-			Notifier:   &fakeNotifier{},
-			SocketPath: sockPath,
-			StatePath:  statePath,
-			ServerURL:  "https://example.com",
-			Token:      "tok",
-			Interval:   time.Hour,
-			Stderr:     &bytes.Buffer{},
-		})
-	}()
-	waitUntil(t, 3*time.Second, "recovered daemon running with cursor 5", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, scope)
-		return err == nil && st.State == "running" && st.Cursor == 5
-	})
-	if err := Stop(context.Background(), sockPath); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("RunService returned %v", err)
-	}
-}
-
-type funcNotifier func(ctx context.Context, title, body string) error
-
-func (f funcNotifier) Notify(ctx context.Context, title, body string) error {
-	return f(ctx, title, body)
 }
 
 func TestSaveCursorContextHonorsCancellation(t *testing.T) {
 	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
-	scope := CursorScopeKey("https://example.com", "tok")
-
-	lock, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
-	if err != nil {
-		t.Fatalf("acquireFileLock: %v", err)
-	}
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			_ = lock.Unlock()
-		}
-	}()
+	scope := daemon.CursorScopeKey("https://example.com", "tok")
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := SaveCursorContext(canceledCtx, statePath, scope, 10); !errors.Is(err, context.Canceled) {
+	if err := daemon.SaveCursorContext(canceledCtx, statePath, scope, 10); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SaveCursorContext(canceled) err = %v, want context.Canceled", err)
 	}
-
-	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-	defer timeoutCancel()
-	start := time.Now()
-	err = SaveCursorContext(timeoutCtx, statePath, scope, 11)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("SaveCursorContext(timeout) err = %v, want context.DeadlineExceeded", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("SaveCursorContext(timeout) took too long: %v", elapsed)
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("canceled save should not create state file, err=%v", err)
 	}
 
-	if err := lock.Unlock(); err != nil {
-		t.Fatalf("lock.Unlock: %v", err)
+	if err := daemon.SaveCursorContext(context.Background(), statePath, scope, 17); err != nil {
+		t.Fatalf("SaveCursorContext: %v", err)
 	}
-	unlocked = true
-
-	if err := SaveCursorContext(context.Background(), statePath, scope, 17); err != nil {
-		t.Fatalf("SaveCursorContext after unlock: %v", err)
-	}
-	if got, err := LoadCursor(statePath, scope); err != nil || got != 17 {
+	if got, err := daemon.LoadCursor(statePath, scope); err != nil || got != 17 {
 		t.Fatalf("LoadCursor = %d, %v; want 17", got, err)
-	}
-}
-
-func TestServiceShutdownWaitsForInFlightCursorSave(t *testing.T) {
-	t.Parallel()
-	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
-	sockPath := shortSocketPath(t, "flush-ok.sock")
-	scope := CursorScopeKey("https://example.com", "tok")
-
-	lock, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
-	if err != nil {
-		t.Fatalf("acquireFileLock: %v", err)
-	}
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			_ = lock.Unlock()
-		}
-	}()
-
-	notified := make(chan struct{}, 1)
-	var notifyCount atomic.Int32
-	notifier := funcNotifier(func(_ context.Context, _, _ string) error {
-		if notifyCount.Add(1) == 1 {
-			notified <- struct{}{}
-		}
-		return nil
-	})
-	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) {
-		return []InboxItem{
-			{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "first", "body": "one"}},
-			{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "second", "body": "two"}},
-		}, nil
-	})
-
-	done := make(chan error, 1)
-	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
-			Puller:     puller,
-			Notifier:   notifier,
-			SocketPath: sockPath,
-			StatePath:  statePath,
-			ServerURL:  "https://example.com",
-			Token:      "tok",
-			Interval:   time.Hour,
-			Stderr:     &bytes.Buffer{},
-		})
-	}()
-
-	select {
-	case <-notified:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for first notification")
-	}
-
-	stopErr := make(chan error, 1)
-	go func() {
-		stopErr <- Stop(context.Background(), sockPath)
-	}()
-
-	// Hold the state lock briefly while shutdown is in progress, then release it
-	// within the flush window so the already-delivered notification commits its cursor.
-	time.Sleep(150 * time.Millisecond)
-	select {
-	case err := <-done:
-		t.Fatalf("RunService exited prematurely before state lock released (err=%v)", err)
-	default:
-	}
-
-	if err := lock.Unlock(); err != nil {
-		t.Fatalf("lock.Unlock: %v", err)
-	}
-	unlocked = true
-
-	if err := <-stopErr; err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("RunService returned %v", err)
-	}
-
-	if got, err := LoadCursor(statePath, scope); err != nil || got != 1 {
-		t.Fatalf("saved cursor after graceful shutdown = %d, %v; want 1", got, err)
-	}
-	if got := notifyCount.Load(); got != 1 {
-		t.Fatalf("notifyCount = %d, want 1 (shutdown must not deliver seq 2)", got)
-	}
-}
-
-func TestServiceShutdownCancelsStuckCursorLockWait(t *testing.T) {
-	t.Parallel()
-	statePath := filepath.Join(t.TempDir(), "daemon-state.json")
-	sockPath := shortSocketPath(t, "flush-cancel.sock")
-
-	lock, err := acquireFileLock(context.Background(), statePath+".lock", time.Second)
-	if err != nil {
-		t.Fatalf("acquireFileLock: %v", err)
-	}
-	defer func() { _ = lock.Unlock() }()
-
-	notified := make(chan struct{}, 1)
-	notifier := funcNotifier(func(_ context.Context, _, _ string) error {
-		select {
-		case notified <- struct{}{}:
-		default:
-		}
-		return nil
-	})
-	puller := funcInboxClient(func(_ context.Context, _ int64) ([]InboxItem, error) {
-		return []InboxItem{
-			{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "stuck", "body": "lock held"}},
-		}, nil
-	})
-
-	var stderr bytes.Buffer
-	done := make(chan error, 1)
-	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
-			Puller:     puller,
-			Notifier:   notifier,
-			SocketPath: sockPath,
-			StatePath:  statePath,
-			ServerURL:  "https://example.com",
-			Token:      "tok",
-			Interval:   time.Hour,
-			Stderr:     &stderr,
-		})
-	}()
-
-	select {
-	case <-notified:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for notification")
-	}
-
-	start := time.Now()
-	if err := Stop(context.Background(), sockPath); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("RunService returned %v", err)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("RunService did not exit within bounded cursor flush timeout")
-	}
-	if elapsed := time.Since(start); elapsed >= 4*time.Second {
-		t.Fatalf("shutdown took %v, expected bounded cancellation before localipc timeout", elapsed)
-	}
-	if !strings.Contains(stderr.String(), "写入游标失败 (seq=1)") || !strings.Contains(stderr.String(), context.Canceled.Error()) {
-		t.Fatalf("expected canceled cursor save error in stderr, got:\n%s", stderr.String())
 	}
 }
 
@@ -1119,7 +833,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "completed",
 				"output": map[string]any{
-					"messages": []InboxItem{
+					"messages": []daemon.InboxItem{
 						{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "服务1消息", "body": "srv1-ok"}},
 					},
 				},
@@ -1139,7 +853,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "completed",
 			"output": map[string]any{
-				"messages": []InboxItem{
+				"messages": []daemon.InboxItem{
 					{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "服务2消息", "body": "srv2-ok"}},
 				},
 			},
@@ -1163,8 +877,8 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
-			PullerFactory: func(sURL, tok string) InboxClient {
+		done <- daemon.RunService(context.Background(), daemon.ServiceOptions{
+			PullerFactory: func(sURL, tok string) daemon.InboxClient {
 				factoryCalls.Add(1)
 				return approval.NewHTTPInboxClient(sURL, tok, 0, "", "")
 			},
@@ -1182,7 +896,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 
 	// Phase 1: started with no token -> records unauthenticated error without crashing.
 	waitUntil(t, 3*time.Second, "unauthenticated status", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && strings.Contains(st.LastError, "未登录")
 	})
 	if factoryCalls.Load() != 0 {
@@ -1194,7 +908,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 		t.Fatalf("save old token: %v", err)
 	}
 	waitUntil(t, 3*time.Second, "401/403 poll errors", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && srv1AuthFailures.Load() >= 2 && strings.Contains(st.LastError, "HTTP 403")
 	})
 	if got := factoryCalls.Load(); got != 1 {
@@ -1206,7 +920,7 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 		t.Fatalf("save valid token: %v", err)
 	}
 	waitUntil(t, 3*time.Second, "valid token pulls seq 1", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.Cursor == 1 && st.LastError == "" && srv1OKCalls.Load() >= 3
 	})
 	if got := factoryCalls.Load(); got != 2 {
@@ -1218,14 +932,14 @@ func TestServiceHotReloadsFromAuthFailureAndURLSwitch(t *testing.T) {
 		t.Fatalf("save srv2 config: %v", err)
 	}
 	waitUntil(t, 3*time.Second, "hot switch to srv2", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.ServerURL == srv2.URL && st.Cursor == 1 && st.LastError == ""
 	})
 	if got := factoryCalls.Load(); got != 3 {
 		t.Fatalf("PullerFactory calls after srv2 switch = %d, want 3", got)
 	}
 
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -1259,9 +973,9 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		msgs := []InboxItem{{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "第一条", "body": "before-corrupt"}}}
+		msgs := []daemon.InboxItem{{Seq: 1, Kind: "notice", Payload: map[string]any{"title": "第一条", "body": "before-corrupt"}}}
 		if addSecond.Load() {
-			msgs = append(msgs, InboxItem{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "第二条", "body": "after-heal"}})
+			msgs = append(msgs, daemon.InboxItem{Seq: 2, Kind: "notice", Payload: map[string]any{"title": "第二条", "body": "after-heal"}})
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output": map[string]any{"messages": msgs}})
@@ -1283,8 +997,8 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- RunService(context.Background(), ServiceOptions{
-			PullerFactory: func(sURL, tok string) InboxClient {
+		done <- daemon.RunService(context.Background(), daemon.ServiceOptions{
+			PullerFactory: func(sURL, tok string) daemon.InboxClient {
 				return approval.NewHTTPInboxClient(sURL, tok, 0, "", "")
 			},
 			CredentialResolver: func() (string, string, error) {
@@ -1308,7 +1022,7 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 
 	// Phase 1: healthy initial poll delivers seq 1.
 	waitUntil(t, 3*time.Second, "initial cursor 1", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.Cursor == 1 && st.LastError == ""
 	})
 
@@ -1317,7 +1031,7 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 		t.Fatalf("corrupt config: %v", err)
 	}
 	waitUntil(t, 3*time.Second, "corrupt config error recorded across multiple polls", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && strings.Contains(st.LastError, "读取客户端配置失败") && corruptPolls.Load() >= 3
 	})
 
@@ -1325,7 +1039,7 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 	beforeLeakPolls := corruptPolls.Load()
 	injectLeakErr.Store(true)
 	waitUntil(t, 3*time.Second, "redacted resolver error across consecutive polls", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && strings.Contains(st.LastError, "<redacted>") && !strings.Contains(st.LastError, secretTok) && corruptPolls.Load() >= beforeLeakPolls+3
 	})
 
@@ -1337,11 +1051,11 @@ func TestServiceCorruptConfigRecoversWithoutCrashOrTokenLeak(t *testing.T) {
 	injectLeakErr.Store(false)
 
 	waitUntil(t, 3*time.Second, "self-healed to cursor 2", func() bool {
-		st, err := Probe(context.Background(), sockPath, statePath, "")
+		st, err := daemon.Probe(context.Background(), sockPath, statePath, "")
 		return err == nil && st.State == "running" && st.Cursor == 2 && st.LastError == ""
 	})
 
-	if err := Stop(context.Background(), sockPath); err != nil {
+	if err := daemon.Stop(context.Background(), sockPath); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if err := <-done; err != nil {

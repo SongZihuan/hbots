@@ -1,17 +1,15 @@
-package main
+package main_test
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -19,9 +17,9 @@ import (
 	"time"
 
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
+	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/app"
-	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
 	servercfg "github.com/SongZihuan/hbots/hbots/internal/server/config"
 	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 )
@@ -88,7 +86,15 @@ def run(ctx, inputs, env):
 	pm := opsapi.NewPairManager()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- func() error { h, err := app.New(cfg); if err != nil { return err }; return h.ServeWithOptions(ctx, app.ServeOptions{Pair: pm}) }() }()
+	go func() {
+		done <- func() error {
+			h, err := app.New(cfg)
+			if err != nil {
+				return err
+			}
+			return h.ServeWithOptions(ctx, app.ServeOptions{Pair: pm})
+		}()
+	}()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -419,20 +425,19 @@ def run(ctx, inputs, env):
 }
 
 func TestOpsCLIErrorExitCodeAndChineseMessage(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "hbots")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build hbots: %v\n%s", err, out)
-	}
 	cfgPath := filepath.Join(t.TempDir(), "nonexistent.yaml")
-	cmd := exec.Command(bin, "ops", "status", "--config", cfgPath)
-	cmd.Env = append(os.Environ(), "HBOTS_CONFIG=", "HBOTS_OPS_URL=", "HBOTS_OPS_TOKEN=")
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected non-zero exit code when token is missing, output:\n%s", out)
+	t.Setenv("HBOTS_CONFIG", "")
+	t.Setenv("HBOTS_OPS_URL", "")
+	t.Setenv("HBOTS_OPS_TOKEN", "")
+	result := runCLI(t, "", "ops", "status", "--config", cfgPath)
+	if result.Code == ExitOK {
+		t.Fatalf("expected non-zero exit code when token is missing, output:\n%s", result.Stderr)
 	}
-	if !strings.Contains(string(out), "缺少管理员 Token") {
-		t.Fatalf("expected clear Chinese error on stderr, got:\n%s", out)
+	if result.Stdout != "" {
+		t.Fatalf("expected empty stdout, got %q", result.Stdout)
+	}
+	if !strings.Contains(result.Stderr, "缺少管理员 Token") {
+		t.Fatalf("expected clear Chinese error on stderr, got:\n%s", result.Stderr)
 	}
 }
 
@@ -460,24 +465,18 @@ func TestOpsPairFailsFastOnUnwritableDirWithoutConsumingCode(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
 
 	// 1. Real CLI binary returns non-zero exit code on read-only config dir and never calls /v1/ops/pair.
-	bin := filepath.Join(t.TempDir(), "hbots")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build hbots: %v\n%s", err, out)
+	t.Setenv("HBOTS_CONFIG", "")
+	t.Setenv("HBOTS_OPS_URL", "")
+	t.Setenv("HBOTS_OPS_TOKEN", "")
+	result := runCLI(t, "", "ops", "pair", "--config", filepath.Join(roDir, "config.yaml"), "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
+	if result.Code == ExitOK {
+		t.Fatalf("expected non-zero exit code for read-only dir, stdout=%q stderr=%q", result.Stdout, result.Stderr)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(bin, "ops", "pair", "--config", filepath.Join(roDir, "config.yaml"), "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
-	cmd.Env = append(os.Environ(), "HBOTS_CONFIG=", "HBOTS_OPS_URL=", "HBOTS_OPS_TOKEN=")
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err == nil {
-		t.Fatalf("expected non-zero exit code for read-only dir, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	if result.Stdout != "" {
+		t.Fatalf("expected empty stdout on preflight failure, got %q", result.Stdout)
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("expected empty stdout on preflight failure, got %q", stdout.String())
-	}
-	if !strings.Contains(stderr.String(), "未消费配对码") {
-		t.Fatalf("expected clear Chinese preflight error on stderr, got:\n%s", stderr.String())
+	if !strings.Contains(result.Stderr, "未消费配对码") {
+		t.Fatalf("expected clear Chinese preflight error on stderr, got:\n%s", result.Stderr)
 	}
 	if hits := pairHits.Load(); hits != 0 {
 		t.Fatalf("expected 0 /v1/ops/pair requests, got %d", hits)
@@ -573,12 +572,12 @@ func TestOpsPairSaveFailurePrintsTokenAndRecoveryGuide(t *testing.T) {
 	t.Setenv("HBOTS_OPS_URL", "")
 	t.Setenv("HBOTS_OPS_TOKEN", "")
 
-	out, err := execute(t, "ops", "pair", "--config", cfgPath, "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
-	if err == nil {
-		t.Fatalf("expected SaveOps failure error, got nil (out=%q)", out)
+	result := runCLI(t, "", "ops", "pair", "--config", cfgPath, "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
+	if result.Code == ExitOK {
+		t.Fatalf("expected non-zero exit code when SaveOps fails, stderr=%q", result.Stderr)
 	}
-	if strings.Contains(out, issuedToken) || out != "" {
-		t.Fatalf("expected empty stdout without token, got %q", out)
+	if result.Stdout != "" {
+		t.Fatalf("expected empty stdout when SaveOps fails, got %q", result.Stdout)
 	}
 	for _, want := range []string{
 		"服务端配对已成功，但写入本地配置文件失败",
@@ -588,34 +587,8 @@ func TestOpsPairSaveFailurePrintsTokenAndRecoveryGuide(t *testing.T) {
 		"user_id=u-admin-1",
 		"token_id=tok-admin-1",
 	} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error missing %q:\n%v", want, err)
-		}
-	}
-
-	// Verify real CLI binary prints recovery prompt & token to stderr (not stdout) and exits non-zero.
-	if err := os.Chmod(cfgDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(t.TempDir(), "hbots")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	if buildOut, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build hbots: %v\n%s", err, buildOut)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(bin, "ops", "pair", "--config", cfgPath, "--ops-url", mockSrv.URL, "ONE-TIME-CODE")
-	cmd.Env = append(os.Environ(), "HBOTS_CONFIG=", "HBOTS_OPS_URL=", "HBOTS_OPS_TOKEN=")
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err == nil {
-		t.Fatalf("expected non-zero exit code when SaveOps fails, stderr=%q", stderr.String())
-	}
-	if stdout.Len() != 0 {
-		t.Fatalf("expected empty stdout when SaveOps fails, got %q", stdout.String())
-	}
-	for _, want := range []string{"服务端配对已成功，但写入本地配置文件失败", issuedToken, "ops_token", "HBOTS_OPS_TOKEN"} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
+		if !strings.Contains(result.Stderr, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, result.Stderr)
 		}
 	}
 }

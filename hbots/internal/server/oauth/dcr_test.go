@@ -1,4 +1,4 @@
-package oauth
+package oauth_test
 
 import (
 	"encoding/json"
@@ -7,27 +7,29 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 func TestDCRRegisterHTTPAndErrorMapping(t *testing.T) {
 	authSvc, _ := newTestAuthService(t)
 	mux := http.NewServeMux()
-	RegisterRegistrationRoute(mux, authSvc)
+	oauth.RegisterRegistrationRoute(mux, authSvc)
 
 	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest(method, RegistrationPath, nil))
+		mux.ServeHTTP(w, httptest.NewRequest(method, oauth.RegistrationPath, nil))
 		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != http.MethodPost {
 			t.Fatalf("%s = %d Allow=%q, want 405 POST", method, w.Code, w.Header().Get("Allow"))
 		}
 	}
 
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RegistrationPath, strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`)))
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, oauth.RegistrationPath, strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`)))
 	if w.Code != http.StatusCreated || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("default register = %d ct=%q cc=%q body=%s", w.Code, w.Header().Get("Content-Type"), w.Header().Get("Cache-Control"), w.Body.String())
 	}
-	var c1 Client
+	var c1 oauth.Client
 	if err := json.Unmarshal(w.Body.Bytes(), &c1); err != nil {
 		t.Fatalf("decode c1: %v", err)
 	}
@@ -52,7 +54,7 @@ func TestDCRRegisterHTTPAndErrorMapping(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, RegistrationPath, strings.NewReader(tc.body)))
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, oauth.RegistrationPath, strings.NewReader(tc.body)))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d body=%s, want 400", rec.Code, rec.Body.String())
 			}
@@ -67,9 +69,9 @@ func TestDCRRegisterHTTPAndErrorMapping(t *testing.T) {
 	}
 
 	nilMux := http.NewServeMux()
-	RegisterRegistrationRoute(nilMux, nil)
+	oauth.RegisterRegistrationRoute(nilMux, nil)
 	rec := httptest.NewRecorder()
-	nilMux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, RegistrationPath, strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`)))
+	nilMux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, oauth.RegistrationPath, strings.NewReader(`{"redirect_uris":["https://example.com/cb"]}`)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil authSvc status = %d, want 503", rec.Code)
 	}

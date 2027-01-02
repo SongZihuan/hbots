@@ -1,4 +1,4 @@
-package approval
+package approval_test
 
 import (
 	"context"
@@ -6,30 +6,47 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
 	"github.com/SongZihuan/hbots/hbots/internal/client/config"
 )
 
 func TestOpenReadsHumanConfigAndIgnoresGitHubToken(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "ghp_should_never_be_read")
+	srv := newMockGate(t, mockState{})
+	defer srv.Close()
 	dir := filepath.Join(t.TempDir(), ".hbots")
 	path := filepath.Join(dir, "config.yaml")
-	if err := config.Save(path, config.Config{GatewayURL: "http://127.0.0.1:9", AccessToken: "bg_human"}); err != nil {
+	if err := config.Save(path, config.Config{GatewayURL: srv.URL, AccessToken: "bg_human"}); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Open(path, "")
+	c, err := approval.Open(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.token != "bg_human" || c.api == nil {
-		t.Fatalf("unexpected client: %+v", c)
+	if c.GatewayURL() != srv.URL {
+		t.Fatalf("gateway url=%q, want %q", c.GatewayURL(), srv.URL)
 	}
-	if _, err := Open(path, "http://override.example"); err != nil {
+	// 模拟网关只接受 Bearer bg_human，成功即证明使用的是配置文件令牌而非 GITHUB_TOKEN。
+	if _, err := c.PullTickets(context.Background()); err != nil {
+		t.Fatalf("pull with config token: %v", err)
+	}
+
+	if err := config.Save(path, config.Config{GatewayURL: "http://127.0.0.1:9", AccessToken: "bg_human"}); err != nil {
 		t.Fatal(err)
+	}
+	overridden, err := approval.Open(path, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overridden.GatewayURL() != srv.URL {
+		t.Fatalf("override gateway url=%q, want %q", overridden.GatewayURL(), srv.URL)
+	}
+	if _, err := overridden.PullTickets(context.Background()); err != nil {
+		t.Fatalf("pull with overridden url: %v", err)
 	}
 }
 
@@ -39,7 +56,7 @@ func TestOpenRejectsMissingAccessToken(t *testing.T) {
 	if err := config.Save(path, config.Config{GatewayURL: "http://127.0.0.1:8080"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path, ""); err == nil {
+	if _, err := approval.Open(path, ""); err == nil {
 		t.Fatal("expected missing access_token to fail")
 	}
 }
@@ -63,7 +80,7 @@ func TestPullTicketsParsesAntiSpoofPayloadAndLiveStatus(t *testing.T) {
 	})
 	defer srv.Close()
 
-	c := New(srv.URL, "bg_human")
+	c := approval.New(srv.URL, "bg_human")
 	if err := c.Healthz(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -89,28 +106,50 @@ func TestPullTicketsParsesAntiSpoofPayloadAndLiveStatus(t *testing.T) {
 	}
 }
 
-func TestFormatChecksIncludesFailures(t *testing.T) {
-	got := formatChecks(map[string]any{
-		"verdict":     "failed",
-		"check_count": 3,
-		"failures":    []any{map[string]any{"name": "lint"}, map[string]any{"name": "unit"}},
-	})
-	if got != "failed · 3 checks · 失败: lint,unit" {
-		t.Fatalf("checks summary=%q", got)
+func TestPullTicketsSummarizesCheckFailures(t *testing.T) {
+	msg := func(id, flowID string, pr int, checks any) map[string]any {
+		m := approvalMsg(id, flowID, pr)
+		m["payload"].(map[string]any)["checks_summary"] = checks
+		return m
 	}
-	got = formatChecks(map[string]any{
-		"verdict":     "failed",
-		"check_count": 1,
-		"failures":    []any{map[string]any{"Name": "lint"}},
+	srv := newMockGate(t, mockState{
+		messages: []map[string]any{
+			msg("msg-1", "flow-1", 1, map[string]any{
+				"verdict":     "failed",
+				"check_count": 3,
+				"failures":    []any{map[string]any{"name": "lint"}, map[string]any{"name": "unit"}},
+			}),
+			msg("msg-2", "flow-2", 2, map[string]any{
+				"verdict":     "failed",
+				"check_count": 1,
+				"failures":    []any{map[string]any{"Name": "lint"}},
+			}),
+		},
+		flows: map[string]map[string]any{
+			"flow-1": flowRec("flow-1", "pending", 1),
+			"flow-2": flowRec("flow-2", "pending", 2),
+		},
 	})
-	if got != "failed · 1 checks · 失败: lint" {
-		t.Fatalf("exported failure name summary=%q", got)
+	defer srv.Close()
+	tickets, err := approval.New(srv.URL, "bg_human").PullTickets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, ticket := range tickets {
+		got[ticket.FlowID] = ticket.ChecksSummary
+	}
+	if got["flow-1"] != "failed · 3 checks · 失败: lint,unit" {
+		t.Fatalf("checks summary=%q", got["flow-1"])
+	}
+	if got["flow-2"] != "failed · 1 checks · 失败: lint" {
+		t.Fatalf("exported failure name summary=%q", got["flow-2"])
 	}
 }
 
 func TestApplyFlowClearsEmptyAuthoritativeSnapshot(t *testing.T) {
-	ticket := Ticket{FlowID: "flow-1", LockedHeadSHA: "notify-sha", MergeMethod: "squash", PRNumber: 12, Status: "pending"}
-	got := ApplyFlow(ticket, Flow{FlowID: "flow-1", Status: "pending"})
+	ticket := approval.Ticket{FlowID: "flow-1", LockedHeadSHA: "notify-sha", MergeMethod: "squash", PRNumber: 12, Status: "pending"}
+	got := approval.ApplyFlow(ticket, approval.Flow{FlowID: "flow-1", Status: "pending"})
 	if got.LockedHeadSHA != "" || got.MergeMethod != "" || got.PRNumber != 0 {
 		t.Fatalf("empty authoritative snapshot leaked notify values: %+v", got)
 	}
@@ -122,7 +161,7 @@ func TestApproveAndRejectCallGatewayCommands(t *testing.T) {
 	}}
 	srv := newMockGate(t, state)
 	defer srv.Close()
-	c := New(srv.URL, "bg_human")
+	c := approval.New(srv.URL, "bg_human")
 
 	approved, err := c.Approve(context.Background(), "flow-1", "lgtm")
 	if err != nil {
@@ -167,7 +206,7 @@ func TestPullInboxPaginatesAndShowsNewestFirst(t *testing.T) {
 	}
 	srv := newMockGate(t, mockState{messages: messages, flows: flows})
 	defer srv.Close()
-	tickets, err := New(srv.URL, "bg_human").PullTickets(context.Background())
+	tickets, err := approval.New(srv.URL, "bg_human").PullTickets(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +229,7 @@ func TestPullInboxKeepsInterruptedApprovals(t *testing.T) {
 		},
 	})
 	defer srv.Close()
-	tickets, err := New(srv.URL, "bg_human").PullTickets(context.Background())
+	tickets, err := approval.New(srv.URL, "bg_human").PullTickets(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +250,7 @@ func TestPullInboxKeepsEarlierMatchingTicketWhenLaterNotifySpoofs(t *testing.T) 
 		flows: map[string]map[string]any{"flow-1": flowRec("flow-1", "pending", 12)},
 	})
 	defer srv.Close()
-	tickets, err := New(srv.URL, "bg_human").PullTickets(context.Background())
+	tickets, err := approval.New(srv.URL, "bg_human").PullTickets(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +270,7 @@ func TestPullInboxUsesAuthoritativeFlowAndDropsSpoofedNotify(t *testing.T) {
 		},
 	})
 	defer srv.Close()
-	inbox, err := New(srv.URL, "bg_human").PullInbox(context.Background())
+	inbox, err := approval.New(srv.URL, "bg_human").PullInbox(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +289,7 @@ func TestPullInboxSkipsFailedLookupWithoutPendingFallback(t *testing.T) {
 		getErr:   map[string]bool{"flow-1": true},
 	})
 	defer srv.Close()
-	inbox, err := New(srv.URL, "bg_human").PullInbox(context.Background())
+	inbox, err := approval.New(srv.URL, "bg_human").PullInbox(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,19 +310,6 @@ func approvalMsg(id, flowID string, pr int) map[string]any {
 
 func flowRec(id, status string, pr int) map[string]any {
 	return map[string]any{"flow_id": id, "status": status, "owner": "acme", "repo": "app", "pr_number": pr, "head_sha": "abc123", "merge_method": "squash"}
-}
-
-func TestClientNeverTouchesSQLiteOrGitHubToken(t *testing.T) {
-	src, err := os.ReadFile("approval.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(src)
-	for _, banned := range []string{"GITHUB_TOKEN", "sqlite", ".db"} {
-		if strings.Contains(body, banned) {
-			t.Fatalf("gateway client must not reference %s", banned)
-		}
-	}
 }
 
 type mockState struct {

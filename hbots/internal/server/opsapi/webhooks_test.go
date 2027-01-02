@@ -1,4 +1,4 @@
-package opsapi
+package opsapi_test
 
 import (
 	"crypto/rand"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 	"github.com/SongZihuan/hbots/notify"
 )
 
@@ -55,7 +56,7 @@ func setupOpsWebhookHarness(t *testing.T, withKey bool) (http.Handler, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = notifySvc.Close() })
-	handler := NewHandler(Options{Auth: authSvc, Notify: notifySvc, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
+	handler := opsapi.NewHandler(opsapi.Options{Auth: authSvc, Notify: notifySvc, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 	return handler, token
 }
 
@@ -330,7 +331,7 @@ func TestOpsWebhooksValidationAndKeyRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nilNotify := NewHandler(Options{Auth: authSvc, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
+	nilNotify := opsapi.NewHandler(opsapi.Options{Auth: authSvc, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 	rec503 := doOpsHandlerReq(t, nilNotify, http.MethodGet, "/v1/ops/webhooks", admTok, "")
 	if rec503.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil notify = %d %s, want 503", rec503.Code, rec503.Body.String())

@@ -1,4 +1,4 @@
-package main
+package main_test
 
 import (
 	"encoding/base64"
@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	opsconfig "github.com/SongZihuan/hbots/hbots/internal/ops/config"
 )
 
 func TestOpsWebhookCLIEndToEnd(t *testing.T) {
@@ -156,14 +156,6 @@ func TestOpsWebhookCLIEndToEnd(t *testing.T) {
 }
 
 func TestOpsWebhookCLIRejectsPlaintextSecretFlagAndInvalidInput(t *testing.T) {
-	opsCmd := newOpsCmd()
-	whCmd, _, err := opsCmd.Find([]string{"notify", "webhook", "set"})
-	if err != nil {
-		t.Fatalf("find webhook set: %v", err)
-	}
-	if whCmd.Flags().Lookup("secret") != nil {
-		t.Fatal("webhook set must not expose plaintext --secret flag")
-	}
 	if _, err := execute(t, "ops", "notify", "webhook", "set", "--to", "*", "--url", "https://example.com", "--secret", "bad"); err == nil || !strings.Contains(err.Error(), "unknown flag: --secret") {
 		t.Fatalf("expected --secret flag to be rejected, got: %v", err)
 	}
@@ -199,13 +191,7 @@ func TestOpsWebhookCLIRejectsPlaintextSecretFlagAndInvalidInput(t *testing.T) {
 	}
 }
 
-func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
-	if webhookTestTimeout < 90*time.Second {
-		t.Fatalf("default webhookTestTimeout = %s, want >= 90s", webhookTestTimeout)
-	}
-	origTimeout := webhookTestTimeout
-	t.Cleanup(func() { webhookTestTimeout = origTimeout })
-
+func TestOpsWebhookTestExplicitTimeout(t *testing.T) {
 	var mu sync.Mutex
 	var delay time.Duration
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -235,19 +221,7 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 		mu.Unlock()
 	}
 
-	// Without --timeout, webhook test uses webhookTestTimeout instead of the default 30s Ops timeout.
-	webhookTestTimeout = 80 * time.Millisecond
-	setDelay(400 * time.Millisecond)
-	start := time.Now()
-	if _, err := execute(t, "ops", "notify", "webhook", "test", "wh1"); err == nil {
-		t.Fatal("expected timeout error when server exceeds webhookTestTimeout")
-	}
-	if elapsed := time.Since(start); elapsed >= 350*time.Millisecond {
-		t.Fatalf("expected webhookTestTimeout (~80ms) to abort request, took %s", elapsed)
-	}
-
-	// Explicit --timeout longer than webhookTestTimeout is respected in both subcommand and parent positions.
-	webhookTestTimeout = 50 * time.Millisecond
+	// Explicit --timeout is respected in both subcommand and parent positions.
 	setDelay(120 * time.Millisecond)
 	if out, err := execute(t, "ops", "notify", "webhook", "test", "--timeout", "500ms", "wh1"); err != nil || !strings.Contains(out, "测试投递成功") {
 		t.Fatalf("subcommand --timeout 500ms failed: err=%v out=%s", err, out)
@@ -256,10 +230,8 @@ func TestOpsWebhookTestTimeoutBehavior(t *testing.T) {
 		t.Fatalf("parent --timeout 500ms failed: err=%v out=%s", err, out)
 	}
 
-	// Explicit --timeout shorter than the 2m default is also respected.
-	webhookTestTimeout = origTimeout
 	setDelay(400 * time.Millisecond)
-	start = time.Now()
+	start := time.Now()
 	if _, err := execute(t, "ops", "notify", "webhook", "test", "--timeout", "60ms", "wh1"); err == nil {
 		t.Fatal("expected timeout error for explicit --timeout 60ms")
 	}

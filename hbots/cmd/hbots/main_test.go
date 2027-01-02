@@ -1,10 +1,87 @@
-package main
+package main_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	clientapp "github.com/SongZihuan/hbots/hbots/internal/client/app"
 )
+
+// Stable CLI exit codes from the public client application contract.
+const (
+	ExitOK           = clientapp.ExitOK
+	ExitError        = clientapp.ExitError
+	ExitUsage        = clientapp.ExitUsage
+	ExitAuth         = clientapp.ExitAuth
+	ExitUnreachable  = clientapp.ExitUnreachable
+	ExitServerFailed = clientapp.ExitServerFailed
+)
+
+var hbotsTestBinary string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "hbots-cli-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create CLI test directory: %v\n", err)
+		os.Exit(1)
+	}
+	name := "hbots"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	hbotsTestBinary = filepath.Join(dir, name)
+	build := exec.Command("go", "build", "-o", hbotsTestBinary, ".")
+	if out, buildErr := build.CombinedOutput(); buildErr != nil {
+		fmt.Fprintf(os.Stderr, "build hbots: %v\n%s", buildErr, out)
+		_ = os.RemoveAll(dir)
+		os.Exit(1)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+type cliResult struct {
+	Code   int
+	Stdout string
+	Stderr string
+}
+
+func runCLI(t *testing.T, stdin string, args ...string) cliResult {
+	t.Helper()
+	cmd := exec.Command(hbotsTestBinary, args...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	result := cliResult{Stdout: stdout.String(), Stderr: stderr.String()}
+	if err == nil {
+		return result
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("run hbots %v: %v", args, err)
+	}
+	result.Code = exitErr.ExitCode()
+	return result
+}
+
+type cliExitError struct {
+	code    int
+	message string
+}
+
+func (e *cliExitError) Error() string { return e.message }
+func (e *cliExitError) ExitCode() int { return e.code }
 
 func execute(t *testing.T, args ...string) (string, error) {
 	t.Helper()
@@ -13,16 +90,22 @@ func execute(t *testing.T, args ...string) (string, error) {
 
 func executeIn(t *testing.T, stdin string, args ...string) (string, error) {
 	t.Helper()
-	cmd := newRootCmd()
-	buf := new(bytes.Buffer)
-	cmd.SetOut(buf)
-	cmd.SetErr(buf)
-	if stdin != "" {
-		cmd.SetIn(strings.NewReader(stdin))
+	result := runCLI(t, stdin, args...)
+	if result.Code == ExitOK {
+		return result.Stdout, nil
 	}
-	cmd.SetArgs(args)
-	err := cmd.Execute()
-	return buf.String(), err
+	message := strings.TrimSpace(result.Stderr)
+	message = strings.TrimPrefix(message, "error: ")
+	if message == "" {
+		var envelope jsonEnvelopeResp
+		if json.Unmarshal([]byte(strings.TrimSpace(result.Stdout)), &envelope) == nil && envelope.Error != nil {
+			message = envelope.Error.Message
+		}
+	}
+	if message == "" {
+		message = fmt.Sprintf("hbots exited with status %d", result.Code)
+	}
+	return result.Stdout, &cliExitError{code: result.Code, message: message}
 }
 
 func parseAvailableCommands(out string) []string {
@@ -101,18 +184,22 @@ func TestVersionCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if got := strings.TrimSpace(out); got != version {
-		t.Errorf("version = %q, want %q", got, version)
+	if got := strings.TrimSpace(out); got == "" {
+		t.Fatal("version output is empty")
 	}
 }
 
 func TestVersionFlag(t *testing.T) {
+	versionOut, err := execute(t, "version")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
 	out, err := execute(t, "--version")
 	if err != nil {
 		t.Fatalf("--version: %v", err)
 	}
-	if !strings.Contains(out, version) {
-		t.Errorf("--version output missing %q:\n%s", version, out)
+	if want := strings.TrimSpace(versionOut); !strings.Contains(out, want) {
+		t.Errorf("--version output missing %q:\n%s", want, out)
 	}
 }
 

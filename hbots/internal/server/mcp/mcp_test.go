@@ -1,4 +1,4 @@
-package mcp
+package mcp_test
 
 import (
 	"context"
@@ -13,15 +13,18 @@ import (
 
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
+	"github.com/SongZihuan/hbots/hbots/internal/server/mcp"
 )
 
 type stubExchanger struct {
-	signed string
-	err    error
-	calls  []string
+	signed    string
+	err       error
+	calls     []string
+	lastPlain string
 }
 
 func (s *stubExchanger) AuthenticateExternalToken(plain, _ string) (*auth.User, error) {
+	s.lastPlain = plain
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -74,7 +77,7 @@ func (f *fakeGate) Command(_ context.Context, req botgate.ExecuteRequest) (*botg
 	return &botgate.ExecuteResult{Output: map[string]any{}}, nil
 }
 
-func rpc(t *testing.T, h *Handler, session, body string) map[string]any {
+func rpc(t *testing.T, h *mcp.Handler, session, body string) map[string]any {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer tok")
@@ -96,7 +99,7 @@ func rpc(t *testing.T, h *Handler, session, body string) map[string]any {
 
 func TestToolsListReportsPipelinesByKind(t *testing.T) {
 	ex := &stubExchanger{}
-	h := New(&fakeGate{}, WithTokenExchanger(ex))
+	h := mcp.New(&fakeGate{}, mcp.WithTokenExchanger(ex))
 	sid := rpc(t, h, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)["session"].(string)
 	out := rpc(t, h, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	tools := out["result"].(map[string]any)["tools"].([]any)
@@ -119,7 +122,7 @@ func TestToolsListReportsPipelinesByKind(t *testing.T) {
 
 func TestToolsCallDeferredToGuard(t *testing.T) {
 	ex := &stubExchanger{}
-	h := New(&fakeGate{}, WithTokenExchanger(ex))
+	h := mcp.New(&fakeGate{}, mcp.WithTokenExchanger(ex))
 	sid := rpc(t, h, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)["session"].(string)
 	out := rpc(t, h, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cmd","arguments":{"pipeline":"admin.only","inputs":{"x":1}}}}`)
 	res := out["result"].(map[string]any)
@@ -135,10 +138,10 @@ func TestToolsCallDeferredToGuard(t *testing.T) {
 	}
 }
 
-func TestParseBearerTokenCaseInsensitive(t *testing.T) {
+func TestBearerTokenSchemeCaseInsensitive(t *testing.T) {
 	tests := []struct {
 		hdr  string
-		want string
+		want string // 空串表示应视为缺少令牌（401 且不调用 exchanger）
 	}{
 		{"Bearer tok-1", "tok-1"},
 		{"bearer tok-2", "tok-2"},
@@ -149,15 +152,27 @@ func TestParseBearerTokenCaseInsensitive(t *testing.T) {
 		{"Bearertok", "Bearertok"},
 	}
 	for _, tc := range tests {
-		if got := parseBearerToken(tc.hdr); got != tc.want {
-			t.Fatalf("parseBearerToken(%q) = %q, want %q", tc.hdr, got, tc.want)
+		ex := &stubExchanger{}
+		h := mcp.New(&fakeGate{}, mcp.WithTokenExchanger(ex))
+		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+		r.Header.Set("Authorization", tc.hdr)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if tc.want == "" {
+			if w.Code != http.StatusUnauthorized || ex.lastPlain != "" {
+				t.Fatalf("header %q: status=%d exchanged=%q, want 401 without exchange", tc.hdr, w.Code, ex.lastPlain)
+			}
+			continue
+		}
+		if ex.lastPlain != tc.want {
+			t.Fatalf("header %q: exchanged token = %q, want %q", tc.hdr, ex.lastPlain, tc.want)
 		}
 	}
 }
 
 func TestMissingTokenReturnsWWWAuthenticate(t *testing.T) {
 	const wantPublic = `Bearer realm="mcp", resource_metadata="https://example.com/.well-known/oauth-protected-resource/mcp", scope="mcp"`
-	h := New(&fakeGate{}, WithPublicURL("https://example.com"))
+	h := mcp.New(&fakeGate{}, mcp.WithPublicURL("https://example.com"))
 	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
 		r := httptest.NewRequest(method, "/mcp", nil)
 		r.Host = "internal.local:8080"
@@ -171,7 +186,7 @@ func TestMissingTokenReturnsWWWAuthenticate(t *testing.T) {
 		}
 	}
 
-	hDerived := New(&fakeGate{})
+	hDerived := mcp.New(&fakeGate{})
 	rLoop := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	rLoop.Host = "127.0.0.1:8080"
 	rLoop.RemoteAddr = "127.0.0.1:54321"
@@ -275,7 +290,7 @@ func TestInvalidTokenAndForbiddenWWWAuthenticate(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := New(&fakeGate{authErr: tc.err}, WithPublicURL("https://example.com"), WithTokenExchanger(&stubExchanger{}))
+			h := mcp.New(&fakeGate{authErr: tc.err}, mcp.WithPublicURL("https://example.com"), mcp.WithTokenExchanger(&stubExchanger{}))
 			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
 			req.Header.Set("Authorization", "Bearer tok")
 			rec := httptest.NewRecorder()
@@ -296,7 +311,7 @@ func TestInvalidTokenAndForbiddenWWWAuthenticate(t *testing.T) {
 
 func TestStaticBearerAndQueryTokenCompatibility(t *testing.T) {
 	g := &fakeGate{}
-	h := New(g, WithPublicURL("https://example.com"), WithTokenExchanger(&stubExchanger{signed: "hbsc1:ok"}))
+	h := mcp.New(g, mcp.WithPublicURL("https://example.com"), mcp.WithTokenExchanger(&stubExchanger{signed: "hbsc1:ok"}))
 
 	// Valid Authorization: Bearer token
 	rBearer := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
@@ -334,7 +349,7 @@ func TestMCPRejectsExternalSignedContextAndInvalidToken(t *testing.T) {
 		name    string
 		hdr     string
 		query   string
-		ex      TokenExchanger
+		ex      mcp.TokenExchanger
 		wantWWW string
 	}{
 		{"bearer hbsc1", "Bearer hbsc1:forged", "", &stubExchanger{}, wantInvalid},
@@ -344,7 +359,7 @@ func TestMCPRejectsExternalSignedContextAndInvalidToken(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &fakeGate{}
-			h := New(g, WithPublicURL("https://example.com"), WithTokenExchanger(tc.ex))
+			h := mcp.New(g, mcp.WithPublicURL("https://example.com"), mcp.WithTokenExchanger(tc.ex))
 			req := httptest.NewRequest(http.MethodPost, "/mcp"+tc.query, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
 			if tc.hdr != "" {
 				req.Header.Set("Authorization", tc.hdr)
@@ -364,7 +379,7 @@ func TestMCPRejectsExternalSignedContextAndInvalidToken(t *testing.T) {
 type captureExchanger struct {
 	lastPipe string
 	lastIn   map[string]any
-	inner    TokenExchanger
+	inner    mcp.TokenExchanger
 }
 
 func (c *captureExchanger) AuthenticateExternalToken(plain, oauthPublicURL string) (*auth.User, error) {
@@ -420,7 +435,7 @@ func TestMCPToolsCallPreservesLargeIntegerPrecision(t *testing.T) {
 
 	g := &captureMCPGate{}
 	ex := &captureExchanger{inner: svc}
-	h := New(g, WithPublicURL("https://example.com"), WithTokenExchanger(ex))
+	h := mcp.New(g, mcp.WithPublicURL("https://example.com"), mcp.WithTokenExchanger(ex))
 
 	post := func(session, body string) *httptest.ResponseRecorder {
 		t.Helper()

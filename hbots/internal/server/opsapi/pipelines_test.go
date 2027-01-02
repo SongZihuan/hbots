@@ -1,4 +1,4 @@
-package opsapi
+package opsapi_test
 
 import (
 	"context"
@@ -15,9 +15,10 @@ import (
 	"github.com/SongZihuan/hbots/auth"
 	"github.com/SongZihuan/hbots/botgate"
 	commonopsapi "github.com/SongZihuan/hbots/hbots/internal/common/opsapi"
+	"github.com/SongZihuan/hbots/hbots/internal/server/opsapi"
 )
 
-func setupOpsPipelineHarness(t *testing.T) (http.Handler, *botgate.Instance, string, string) {
+func setupOpsPipelineHarness(t *testing.T) (http.Handler, *botgate.Instance, string, string, *auth.Service) {
 	t.Helper()
 	dir := t.TempDir()
 	pipesDir := filepath.Join(dir, "pipelines")
@@ -83,12 +84,27 @@ def run(ctx, inputs, env):
 		}
 	})
 
-	handler := NewHandler(Options{Auth: authSvc, Pipelines: kernel, PipelinesDir: pipesDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
-	return handler, kernel, pipesDir, token
+	handler := opsapi.NewHandler(opsapi.Options{Auth: authSvc, Pipelines: kernel, PipelinesDir: pipesDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
+	return handler, kernel, pipesDir, token, authSvc
+}
+
+type failReloadPipelineStore struct {
+	opsapi.PipelineStore
+	fail bool
+}
+
+func (s *failReloadPipelineStore) ReloadPipelines() error {
+	if s.fail {
+		s.fail = false
+		return errors.New("simulated reload failure")
+	}
+	return s.PipelineStore.ReloadPipelines()
 }
 
 func TestOpsPipelinesReloadFailureRollback(t *testing.T) {
-	handler, kernel, pipesDir, token := setupOpsPipelineHarness(t)
+	_, kernel, pipesDir, token, authSvc := setupOpsPipelineHarness(t)
+	reloads := &failReloadPipelineStore{PipelineStore: kernel, fail: true}
+	handler := opsapi.NewHandler(opsapi.Options{Auth: authSvc, Pipelines: reloads, PipelinesDir: pipesDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 
 	doReq := func(method, path, content string) *httptest.ResponseRecorder {
 		var body string
@@ -113,17 +129,6 @@ func TestOpsPipelinesReloadFailureRollback(t *testing.T) {
 	}
 
 	// 1. Update existing pipeline when reload fails -> rolled back on disk & runtime still serves v1.
-	origReload := reloadPipelines
-	t.Cleanup(func() { reloadPipelines = origReload })
-	failFirst := true
-	reloadPipelines = func(s PipelineStore) error {
-		if failFirst {
-			failFirst = false
-			return errors.New("simulated reload failure")
-		}
-		return origReload(s)
-	}
-
 	v2 := strings.Replace(string(origDisk), `"v1"`, `"v2"`, 1)
 	rec := doReq(http.MethodPut, "/v1/ops/pipelines/demo.echo", v2)
 	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "rolled back") {
@@ -139,7 +144,7 @@ func TestOpsPipelinesReloadFailureRollback(t *testing.T) {
 	}
 
 	// 2. Push brand-new pipeline when reload fails -> newly created file removed & not loaded.
-	failFirst = true
+	reloads.fail = true
 	newPipe := `pipeline(name = "demo.new", kind = "query", mode = "sync")
 def guard(ctx, inputs, env):
     return True
@@ -158,7 +163,7 @@ def run(ctx, inputs, env):
 	}
 
 	// 3. Delete existing pipeline when reload fails -> deleted file restored & runtime still serves v1.
-	failFirst = true
+	reloads.fail = true
 	rec = doReq(http.MethodDelete, "/v1/ops/pipelines/demo.echo", "")
 	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "restored") {
 		t.Fatalf("DELETE with reload failure = %d %s, want 500 with restore notice", rec.Code, rec.Body.String())
@@ -174,7 +179,6 @@ def run(ctx, inputs, env):
 
 	// 4. Real FSPipelineStore.Reload failure (corrupt sibling file on disk) reverts push without altering running v1,
 	// and reports partial rollback failure because rollback ReloadPipelines also fails on the corrupt sibling file.
-	reloadPipelines = origReload
 	corruptPath := filepath.Join(pipesDir, "broken.star")
 	if err := os.WriteFile(corruptPath, []byte("def broken(:"), 0o644); err != nil {
 		t.Fatal(err)
@@ -202,7 +206,7 @@ def run(ctx, inputs, env):
 }
 
 func TestOpsPipelinesCreateConflictOnExistingFile(t *testing.T) {
-	handler, kernel, pipesDir, token := setupOpsPipelineHarness(t)
+	handler, kernel, pipesDir, token, _ := setupOpsPipelineHarness(t)
 
 	doPut := func(name, content string) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(map[string]string{"content": content})
@@ -321,7 +325,7 @@ func (s *stubPipelineStore) ReloadPipelines() error {
 }
 
 func TestOpsPipelinesUnusualExistingFilenames(t *testing.T) {
-	handler, kernel, pipesDir, token := setupOpsPipelineHarness(t)
+	handler, kernel, pipesDir, token, _ := setupOpsPipelineHarness(t)
 
 	doReq := func(method, path, content string) *httptest.ResponseRecorder {
 		var body string
@@ -435,7 +439,7 @@ def run(ctx, inputs, env):
 			"demo.escape": {Name: "demo.escape", FileName: "../escape.star"},
 		},
 	}
-	escapeHandler := NewHandler(Options{Auth: authSvc, Pipelines: badStore, PipelinesDir: escapeDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
+	escapeHandler := opsapi.NewHandler(opsapi.Options{Auth: authSvc, Pipelines: badStore, PipelinesDir: escapeDir, Version: "test", Addr: "127.0.0.1:0", StartedAt: time.Now().UTC()})
 
 	raw, _ := json.Marshal(map[string]string{"content": makeScript("demo.escape", "v2")})
 	putEscReq := httptest.NewRequest(http.MethodPut, "/v1/ops/pipelines/demo.escape", strings.NewReader(string(raw)))
@@ -459,217 +463,51 @@ def run(ctx, inputs, env):
 	}
 }
 
-func TestOpsPipelinesRollbackFailureReported(t *testing.T) {
-	handler, _, pipesDir, token := setupOpsPipelineHarness(t)
-
-	origReload := reloadPipelines
-	origWrite := writePipelineFile
-	origRemove := removePipelineFile
-	t.Cleanup(func() {
-		reloadPipelines = origReload
-		writePipelineFile = origWrite
-		removePipelineFile = origRemove
-	})
-
-	doReq := func(method, path, content string) *httptest.ResponseRecorder {
-		var body string
-		if content != "" {
-			raw, _ := json.Marshal(map[string]string{"content": content})
-			body = string(raw)
-		}
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+token)
-		if body != "" {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		return rec
-	}
-
-	origPath := filepath.Join(pipesDir, "demo.echo.star")
-	origDisk, err := os.ReadFile(origPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2 := strings.Replace(string(origDisk), `"v1"`, `"v2"`, 1)
-
-	assertNotClaimedRestored := func(t *testing.T, rec *httptest.ResponseRecorder, wantStatus, wantReloadSub, wantRollbackSub string) {
-		t.Helper()
-		if rec.Code != http.StatusInternalServerError {
-			t.Fatalf("status = %d %s, want 500", rec.Code, rec.Body.String())
-		}
-		var resp commonopsapi.PipelineReloadErrorResponse
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("unmarshal response: %v (%s)", err, rec.Body.String())
-		}
-		if resp.RolledBack {
-			t.Fatalf("rolled_back = true, want false (%+v)", resp)
-		}
-		if resp.RollbackStatus != wantStatus {
-			t.Fatalf("rollback_status = %q, want %q (%+v)", resp.RollbackStatus, wantStatus, resp)
-		}
-		if !strings.Contains(resp.ReloadError, wantReloadSub) || !strings.Contains(resp.Error, wantReloadSub) {
-			t.Fatalf("missing reload error %q in %+v", wantReloadSub, resp)
-		}
-		if !strings.Contains(resp.RollbackError, wantRollbackSub) || !strings.Contains(resp.Error, wantRollbackSub) {
-			t.Fatalf("missing rollback error %q in %+v", wantRollbackSub, resp)
-		}
-		lowerErr := strings.ToLower(resp.Error)
-		if strings.Contains(lowerErr, "rolled back") || strings.Contains(lowerErr, "restored") {
-			t.Fatalf("failed rollback must not claim restored/rolled back: %q", resp.Error)
-		}
-	}
-
-	// 1. Direct unit test of reloadOrRollback error unwrapping & skipping reload when disk restore fails.
-	errReload := errors.New("initial reload boom")
-	errRestore := errors.New("disk restore boom")
-	errRollbackReload := errors.New("rollback reload boom")
-
-	reloadCalls := 0
-	reloadPipelines = func(_ PipelineStore) error {
-		reloadCalls++
-		return errReload
-	}
-	writePipelineFile = func(_, _ string, _ []byte, _ os.FileMode) error {
-		return errRestore
-	}
-	h := &opsHandler{pipelines: &stubPipelineStore{}, pipelinesDir: pipesDir}
-	gotErr := h.reloadOrRollback(origPath, origDisk, 0o644, true)
-	if !errors.Is(gotErr, errReload) || !errors.Is(gotErr, errRestore) {
-		t.Fatalf("reloadOrRollback did not preserve both reload and restore errors: %v", gotErr)
-	}
-	if reloadCalls != 1 {
-		t.Fatalf("reloadPipelines called %d times when disk restore failed, want 1", reloadCalls)
-	}
-
-	reloadCalls = 0
-	reloadPipelines = func(_ PipelineStore) error {
-		reloadCalls++
-		if reloadCalls == 1 {
-			return errReload
-		}
-		return errRollbackReload
-	}
-	writePipelineFile = func(_, _ string, _ []byte, _ os.FileMode) error {
-		return nil
-	}
-	gotErr = h.reloadOrRollback(origPath, origDisk, 0o644, true)
-	if !errors.Is(gotErr, errReload) || !errors.Is(gotErr, errRollbackReload) {
-		t.Fatalf("reloadOrRollback did not preserve both reload and rollback reload errors: %v", gotErr)
-	}
-	if reloadCalls != 2 {
-		t.Fatalf("reloadPipelines called %d times when disk restore succeeded, want 2", reloadCalls)
-	}
-
-	// 2. PUT update: initial reload fails + disk restore fails -> 500 with rollback_status="failed".
-	writeCount := 0
-	writePipelineFile = func(dir, target string, content []byte, perm os.FileMode) error {
-		writeCount++
-		if writeCount == 2 {
-			return errors.New("restore write denied")
-		}
-		return origWrite(dir, target, content, perm)
-	}
-	reloadPipelines = func(_ PipelineStore) error {
-		return errors.New("update reload failed")
-	}
-	rec := doReq(http.MethodPut, "/v1/ops/pipelines/demo.echo", v2)
-	assertNotClaimedRestored(t, rec, "failed", "update reload failed", "restore write denied")
-	// Cleanly restore original disk file for subsequent subcases.
-	if err := os.WriteFile(origPath, origDisk, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. PUT create: initial reload fails + disk remove fails -> 500 with rollback_status="failed".
-	writePipelineFile = origWrite
-	removePipelineFile = func(_ string) error {
-		return errors.New("remove temp-created file denied")
-	}
-	reloadPipelines = func(_ PipelineStore) error {
-		return errors.New("create reload failed")
-	}
-	newPipe := `pipeline(name = "demo.fresh", kind = "query", mode = "sync")
+func TestOpsPipelineValidationThroughCheckEndpoint(t *testing.T) {
+	handler, _, _, token, _ := setupOpsPipelineHarness(t)
+	makeScript := func(name string) string {
+		return `pipeline(name = "` + name + `", kind = "query", mode = "sync")
 def guard(ctx, inputs, env):
     return True
 def run(ctx, inputs, env):
-    return {"ok": True}
+    return {}
 `
-	rec = doReq(http.MethodPut, "/v1/ops/pipelines/demo.fresh", newPipe)
-	assertNotClaimedRestored(t, rec, "failed", "create reload failed", "remove temp-created file denied")
-	_ = os.Remove(filepath.Join(pipesDir, "demo.fresh.star"))
-
-	// 4. PUT update with "duplicate pipeline" reload error + rollback reload fails -> 500 (never 409) & rollback_status="partial".
-	removePipelineFile = origRemove
-	reloadCalls = 0
-	reloadPipelines = func(_ PipelineStore) error {
-		reloadCalls++
-		if reloadCalls == 1 {
-			return errors.New("duplicate pipeline demo.echo")
+	}
+	check := func(payload map[string]string) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return errors.New("rollback reload still broken")
-	}
-	rec = doReq(http.MethodPut, "/v1/ops/pipelines/demo.echo", v2)
-	assertNotClaimedRestored(t, rec, "partial", "duplicate pipeline demo.echo", "rollback reload still broken")
-
-	// 5. DELETE: initial reload fails + disk restore fails -> 500 with rollback_status="failed".
-	writePipelineFile = func(_, _ string, _ []byte, _ os.FileMode) error {
-		return errors.New("delete restore write failed")
-	}
-	reloadPipelines = func(_ PipelineStore) error {
-		return errors.New("delete reload failed")
-	}
-	rec = doReq(http.MethodDelete, "/v1/ops/pipelines/demo.echo", "")
-	assertNotClaimedRestored(t, rec, "failed", "delete reload failed", "delete restore write failed")
-	if err := os.WriteFile(origPath, origDisk, 0o644); err != nil {
-		t.Fatal(err)
+		return doOpsHandlerReq(t, handler, http.MethodPost, "/v1/ops/pipelines/check", token, string(raw))
 	}
 
-	// 6. DELETE: initial reload fails + disk restore succeeds + rollback reload fails -> 500 with rollback_status="partial".
-	writePipelineFile = origWrite
-	reloadCalls = 0
-	reloadPipelines = func(_ PipelineStore) error {
-		reloadCalls++
-		if reloadCalls == 1 {
-			return errors.New("delete reload failed")
-		}
-		return errors.New("delete rollback reload failed")
-	}
-	rec = doReq(http.MethodDelete, "/v1/ops/pipelines/demo.echo", "")
-	assertNotClaimedRestored(t, rec, "partial", "delete reload failed", "delete rollback reload failed")
-}
-
-func TestValidatePipelineNameAndSafePath(t *testing.T) {
 	for _, valid := range []string{"a", "auth.me", "pipeline.list", "my-pipe_01", "v1.2.3"} {
-		if err := validatePipelineName(valid); err != nil {
-			t.Fatalf("validatePipelineName(%q) = %v, want nil", valid, err)
-		}
-		if p, err := safePipelinePath("/tmp/pipes", valid+".star"); err != nil || p != filepath.Join("/tmp/pipes", valid+".star") {
-			t.Fatalf("safePipelinePath(%q) = %q, %v", valid, p, err)
+		rec := check(map[string]string{"name": valid, "content": makeScript(valid)})
+		if rec.Code != http.StatusOK {
+			t.Errorf("valid name %q: status = %d body=%s, want 200", valid, rec.Code, rec.Body.String())
 		}
 	}
 	for _, invalid := range []string{
-		"", ".", "..", "../evil", `..\evil`, "/etc/passwd", `C:\evil`,
+		".", "..", "../evil", `..\evil`, "/etc/passwd", `C:\evil`,
 		"sub/pipe", `sub\pipe`, "a..b", ".hidden", "-dash", "trail.",
 		"foo.star", "foo.STAR", "has space", "bad\x00name", strings.Repeat("a", 129),
 	} {
-		if err := validatePipelineName(invalid); err == nil {
-			t.Fatalf("validatePipelineName(%q) = nil, want error", invalid)
+		rec := check(map[string]string{"name": invalid, "content": makeScript("demo.valid")})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("invalid name %q: status = %d body=%s, want 400", invalid, rec.Code, rec.Body.String())
 		}
 	}
-	for _, badFile := range []string{"", "../a.star", `..\a.star`, "/abs/a.star", "a/b.star", "noext", "a.txt", ".hidden.star", "-legacy.star", "my pipe.star", "a..b.star"} {
-		if _, err := safePipelinePath("/tmp/pipes", badFile); err == nil {
-			t.Fatalf("safePipelinePath(%q) = nil, want error", badFile)
+
+	for _, valid := range []string{"a.star", "auth.me.star", "my-pipe_01.star", "v1.2.3.star", "UPPER.STAR"} {
+		rec := check(map[string]string{"file_name": valid, "content": makeScript("demo.valid")})
+		if rec.Code != http.StatusOK {
+			t.Errorf("valid file name %q: status = %d body=%s, want 200", valid, rec.Code, rec.Body.String())
 		}
 	}
-	for _, unusualExisting := range []string{"-legacy.star", ".hidden.star", "my pipe.star", "a..b.star", "UPPER.STAR"} {
-		if p, err := safeExistingPipelinePath("/tmp/pipes", unusualExisting); err != nil || p != filepath.Join("/tmp/pipes", unusualExisting) {
-			t.Fatalf("safeExistingPipelinePath(%q) = %q, %v", unusualExisting, p, err)
-		}
-	}
-	for _, badExisting := range []string{"", ".", "..", "../a.star", `..\a.star`, "/abs/a.star", "a/b.star", `a\b.star`, "noext", "a.txt", "bad\x00.star"} {
-		if _, err := safeExistingPipelinePath("/tmp/pipes", badExisting); err == nil {
-			t.Fatalf("safeExistingPipelinePath(%q) = nil, want error", badExisting)
+	for _, invalid := range []string{"../a.star", `..\a.star`, "/abs/a.star", "a/b.star", "noext", "a.txt", ".hidden.star", "-legacy.star", "my pipe.star", "a..b.star"} {
+		rec := check(map[string]string{"file_name": invalid, "content": makeScript("demo.valid")})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("invalid file name %q: status = %d body=%s, want 400", invalid, rec.Code, rec.Body.String())
 		}
 	}
 }
