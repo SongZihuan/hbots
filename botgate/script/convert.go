@@ -14,6 +14,7 @@ import (
 
 // --- Starlark 与 Go 值相互转换 ---
 
+// kwargsToMap 将 Starlark 关键字参数列表转换为 Go 字符串键映射。
 func kwargsToMap(kwargs []starlark.Tuple, allowSecretMarkers bool) map[string]any {
 	out := make(map[string]any, len(kwargs))
 	for _, kv := range kwargs {
@@ -23,6 +24,7 @@ func kwargsToMap(kwargs []starlark.Tuple, allowSecretMarkers bool) map[string]an
 	return out
 }
 
+// starlarkToGo 将 Starlark 值转换为 Go 值；allowSecretMarkers 为 false 时密钥引用会被脱敏。
 func starlarkToGo(v starlark.Value, allowSecretMarkers bool) any {
 	switch val := v.(type) {
 	case nil, starlark.NoneType:
@@ -78,6 +80,7 @@ func starlarkToGo(v starlark.Value, allowSecretMarkers bool) any {
 	}
 }
 
+// goToStarlark 将 Go 值转换为 Starlark 值，保留大整数与 JSON 数字精度。
 func goToStarlark(v any) (starlark.Value, error) {
 	switch val := v.(type) {
 	case nil:
@@ -184,10 +187,13 @@ func goToStarlark(v any) (starlark.Value, error) {
 }
 
 const (
+	// maxJSONNumberLen 限制精确大整数解析时允许的 JSON 数字字符串最大长度。
 	maxJSONNumberLen = 1024
-	maxExactIntExp   = 1000
+	// maxExactIntExp 限制精确大整数解析时允许的科学计数法指数绝对值上限。
+	maxExactIntExp = 1000
 )
 
+// jsonNumberToStarlark 将 json.Number 尽量无损地转换为 Starlark 整数、浮点数或字符串。
 func jsonNumberToStarlark(n json.Number) starlark.Value {
 	if i, err := n.Int64(); err == nil {
 		return starlark.MakeInt64(i)
@@ -205,6 +211,7 @@ func jsonNumberToStarlark(n json.Number) starlark.Value {
 	return starlark.String(s)
 }
 
+// parseExactJSONBigInt 在数字长度与指数安全范围内将精确表示整数的 JSON 数字解析为 *big.Int。
 func parseExactJSONBigInt(s string) (*big.Int, bool) {
 	if len(s) == 0 || len(s) > maxJSONNumberLen {
 		return nil, false
@@ -252,6 +259,7 @@ func parseExactJSONBigInt(s string) (*big.Int, bool) {
 	return new(big.Int).Set(rat.Num()), true
 }
 
+// allASCIIDigits 报告 s 中的每个字节是否都是 ASCII 数字字符。
 func allASCIIDigits(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {

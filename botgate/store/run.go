@@ -61,6 +61,7 @@ func (s *SQLiteStore) UpdateRunStatus(ctx context.Context, id string, status com
 	return err
 }
 
+// nonNilAnyMap 将 nil 映射归一化为空映射，避免序列化为 JSON null。
 func nonNilAnyMap(m map[string]any) map[string]any {
 	if m == nil {
 		return map[string]any{}

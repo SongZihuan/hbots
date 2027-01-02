@@ -25,11 +25,13 @@ func LookupSys(sys map[string]string, key string) (string, error) {
 	return "", fmt.Errorf("sys %q not set", key)
 }
 
+// sysOverlay 在底层 ValueResolver 上叠加只读的 sys 命名空间。
 type sysOverlay struct {
 	inner contract.ValueResolver
 	sys   map[string]string
 }
 
+// Get 优先从只读 sys 映射中取值，其余命名空间委托给底层解析器。
 func (s sysOverlay) Get(ctx context.Context, namespace, key string) (string, error) {
 	if namespace == SysNamespace {
 		return LookupSys(s.sys, key)
@@ -73,6 +75,7 @@ func SysFromState(ctx context.Context, state *contract.StepState, pipelineName, 
 	return SysValues(runID, pipelineName, stage, ActorIDFromState(ctx, state))
 }
 
+// copySys 返回 sys 映射的浅拷贝，防止外部修改影响已叠加视图。
 func copySys(sys map[string]string) map[string]string {
 	out := make(map[string]string, len(sys))
 	for k, v := range sys {

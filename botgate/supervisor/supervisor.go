@@ -10,6 +10,7 @@ import (
 // TaskFunc 表示一个受托管的后台循环任务，持续运行直至 ctx 被取消或返回致命错误。
 type TaskFunc func(ctx context.Context) error
 
+// task 绑定后台任务名称及其执行函数。
 type task struct {
 	name string
 	fn   TaskFunc
@@ -38,6 +39,7 @@ func (s *Supervisor) Add(name string, fn TaskFunc) {
 	s.mu.Unlock()
 }
 
+// snapshot 返回当前已注册任务列表的拷贝，避免在持锁期间启动任务。
 func (s *Supervisor) snapshot() []task {
 	s.mu.Lock()
 	defer s.mu.Unlock()

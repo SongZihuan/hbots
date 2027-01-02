@@ -13,22 +13,26 @@ import (
 
 // --- 确定性工作流 Activity ---
 
+// logIn 是日志输出 Activity 的输入载荷。
 type logIn struct {
 	PipelineName string `json:"pipeline_name"`
 	RunID        string `json:"run_id"`
 	Message      string `json:"message"`
 }
 
+// actLog 在确定性 Activity 中输出流水线日志。
 func (r *Runner) actLog(_ context.Context, in logIn) (bool, error) {
 	log.Printf("[pipeline:%s run:%s] %s", in.PipelineName, in.RunID, in.Message)
 	return true, nil
 }
 
+// getVarIn 是变量读取 Activity 的输入载荷。
 type getVarIn struct {
 	Namespace string `json:"namespace"`
 	Key       string `json:"key"`
 }
 
+// actGetVar 在确定性 Activity 中从变量解析器读取键值。
 func (r *Runner) actGetVar(ctx context.Context, in getVarIn) (string, error) {
 	if r.vars == nil {
 		return "", fmt.Errorf("var provider not configured")
@@ -36,12 +40,14 @@ func (r *Runner) actGetVar(ctx context.Context, in getVarIn) (string, error) {
 	return r.vars.Get(ctx, in.Namespace, in.Key)
 }
 
+// registerEventWatchIn 是注册事件监听 Activity 的输入载荷。
 type registerEventWatchIn struct {
 	RunID     string `json:"run_id"`
 	EventName string `json:"event_name"`
 	MatchKey  string `json:"match_key"`
 }
 
+// actRegisterEventWatch 写入 event_watches 监听记录并将运行状态置为 waiting。
 func (r *Runner) actRegisterEventWatch(ctx context.Context, in registerEventWatchIn) (bool, error) {
 	if err := r.registerEventWatch(ctx, in.RunID, in.EventName, in.MatchKey); err != nil {
 		return false, err
@@ -50,20 +56,24 @@ func (r *Runner) actRegisterEventWatch(ctx context.Context, in registerEventWatc
 	return true, nil
 }
 
+// actClearEventWatch 删除指定运行的 event_watches 监听记录。
 func (r *Runner) actClearEventWatch(ctx context.Context, runID string) (bool, error) {
 	return true, r.deleteEventWatch(ctx, runID)
 }
 
+// updateRunStatusIn 是更新运行状态 Activity 的输入载荷。
 type updateRunStatusIn struct {
 	RunID  string                   `json:"run_id"`
 	Status commonpipeline.RunStatus `json:"status"`
 	ErrMsg string                   `json:"err_msg"`
 }
 
+// actUpdateRunStatus 将运行记录状态与错误信息持久化到存储层。
 func (r *Runner) actUpdateRunStatus(ctx context.Context, in updateRunStatusIn) (bool, error) {
 	return true, r.store.UpdateRunStatus(ctx, in.RunID, in.Status, in.ErrMsg)
 }
 
+// execStepIn 是执行插件步骤 Activity 的输入载荷。
 type execStepIn struct {
 	RunID        string                       `json:"run_id"`
 	PipelineName string                       `json:"pipeline_name"`
@@ -78,12 +88,14 @@ type execStepIn struct {
 	Step         contract.StepSpec            `json:"step"`
 }
 
+// execStepOut 是执行插件步骤 Activity 的输出结果及作用域变量增量。
 type execStepOut struct {
 	Output          map[string]any    `json:"output,omitempty"`
 	RunVarsDelta    map[string]string `json:"run_vars_delta,omitempty"`
 	RunSecretsDelta map[string]string `json:"run_secrets_delta,omitempty"`
 }
 
+// actExecuteStep 在确定性 Activity 中按最小权限作用域执行单个插件步骤。
 func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut, error) {
 	if in.Budget != nil {
 		ctx = callctx.WithBudget(ctx, callctx.FromSnapshot(in.Budget))
@@ -140,6 +152,7 @@ func (r *Runner) actExecuteStep(ctx context.Context, in execStepIn) (execStepOut
 	}, nil
 }
 
+// copyStringMap 返回字符串映射的浅拷贝；输入为空时返回 nil。
 func copyStringMap(m map[string]string) map[string]string {
 	if len(m) == 0 {
 		return nil
@@ -151,6 +164,7 @@ func copyStringMap(m map[string]string) map[string]string {
 	return out
 }
 
+// subPipelineIn 是子流水线调用 Activity 的输入载荷。
 type subPipelineIn struct {
 	PipelineName string               `json:"pipeline_name"`
 	Inputs       exactJSONMap         `json:"inputs"`
@@ -159,6 +173,7 @@ type subPipelineIn struct {
 	CallChain    []contract.CallFrame `json:"call_chain,omitempty"`
 }
 
+// actQueryPipeline 在确定性 Activity 中恢复预算与调用链后调用只读子查询流水线。
 func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[string]any, error) {
 	if r.gate == nil {
 		return nil, fmt.Errorf("ctx.query: gate not configured")
@@ -181,6 +196,7 @@ func (r *Runner) actQueryPipeline(ctx context.Context, in subPipelineIn) (map[st
 	return res.Output, nil
 }
 
+// actCommandPipeline 在确定性 Activity 中恢复预算与调用链后调用子命令流水线。
 func (r *Runner) actCommandPipeline(ctx context.Context, in subPipelineIn) (map[string]any, error) {
 	if r.gate == nil {
 		return nil, fmt.Errorf("ctx.command: gate not configured")

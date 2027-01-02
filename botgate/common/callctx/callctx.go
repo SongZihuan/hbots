@@ -129,6 +129,7 @@ func (b *Budget) Derive() (*Budget, error) {
 	}, nil
 }
 
+// budgetKey 是用于在 context.Context 中挂载 Budget 的私有键类型。
 type budgetKey struct{}
 
 // WithBudget 将调用预算挂载到 ctx 上。若 b 为 nil，则原样返回 ctx。

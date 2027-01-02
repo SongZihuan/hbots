@@ -33,7 +33,6 @@ type StartRunRequest struct {
 	StartStage int
 }
 
-// Runner 是基于 go-workflows 与独立 SQLite 数据库（workflows.db）的持久化工作流执行器。
 // RunnerDeps 汇总构造 Runner 所需的外部依赖与契约接口。
 type RunnerDeps struct {
 	WorkflowsDBPath string
@@ -45,6 +44,7 @@ type RunnerDeps struct {
 	Registry        script.StepRegistry
 }
 
+// Runner 是基于 go-workflows 与独立 SQLite 数据库（workflows.db）的持久化工作流执行器。
 type Runner struct {
 	db       *sql.DB
 	backend  backend.Backend
@@ -161,6 +161,7 @@ func (r *Runner) Close() error {
 	return r.backend.Close()
 }
 
+// registerAll 向 go-workflows Worker 注册主工作流函数及全部 Activity。
 func (r *Runner) registerAll() error {
 	if err := r.worker.RegisterWorkflow(r.runPipelineWorkflow); err != nil {
 		return err
@@ -217,12 +218,14 @@ func (r *Runner) CancelRun(ctx context.Context, runID string, reason string) err
 	return r.client.CancelWorkflowInstance(ctx, &workflow.Instance{InstanceID: runID})
 }
 
+// singleAttemptOpts 是所有确定性 Activity 共用的单次执行选项（禁止隐式重试）。
 var singleAttemptOpts = workflow.ActivityOptions{
 	RetryOptions: workflow.RetryOptions{
 		MaxAttempts: 1,
 	},
 }
 
+// runPipelineWorkflow 是持久化异步流水线的主工作流函数，按阶段区间驱动脚本执行并维护运行状态。
 func (r *Runner) runPipelineWorkflow(ctx workflow.Context, in workflowInput) error {
 	_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptOpts, r.actUpdateRunStatus, updateRunStatusIn{
 		RunID: in.RunID, Status: commonpipeline.RunRunning,

@@ -14,42 +14,73 @@ import (
 
 // --- 不透明密钥 Starlark 值 ---
 
+// starSecretRef 将 contract.SecretRef 包装为对脚本不可见明文的不透明 Starlark 值。
 type starSecretRef struct {
 	ref contract.SecretRef
 }
 
-func (s *starSecretRef) String() string        { return s.ref.Redacted() }
-func (s *starSecretRef) Type() string          { return "secret_ref" }
-func (s *starSecretRef) Freeze()               {}
-func (s *starSecretRef) Truth() starlark.Bool  { return starlark.True }
+// String 返回脱敏后的密钥引用表示。
+func (s *starSecretRef) String() string { return s.ref.Redacted() }
+
+// Type 返回 Starlark 类型名 "secret_ref"。
+func (s *starSecretRef) Type() string { return "secret_ref" }
+
+// Freeze 实现 starlark.Value 接口（该值本身不可变）。
+func (s *starSecretRef) Freeze() {}
+
+// Truth 始终返回 starlark.True。
+func (s *starSecretRef) Truth() starlark.Bool { return starlark.True }
+
+// Hash 拒绝将密钥引用用作哈希键。
 func (s *starSecretRef) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable type: secret_ref") }
 
+// starSecretTemplate 将 contract.SecretTemplate 包装为对脚本不可见明文的不透明 Starlark 值。
 type starSecretTemplate struct {
 	tpl contract.SecretTemplate
 }
 
-func (s *starSecretTemplate) String() string       { return s.tpl.Redacted() }
-func (s *starSecretTemplate) Type() string         { return "secret_template" }
-func (s *starSecretTemplate) Freeze()              {}
+// String 返回脱敏后的密钥模板表示。
+func (s *starSecretTemplate) String() string { return s.tpl.Redacted() }
+
+// Type 返回 Starlark 类型名 "secret_template"。
+func (s *starSecretTemplate) Type() string { return "secret_template" }
+
+// Freeze 实现 starlark.Value 接口（该值本身不可变）。
+func (s *starSecretTemplate) Freeze() {}
+
+// Truth 始终返回 starlark.True。
 func (s *starSecretTemplate) Truth() starlark.Bool { return starlark.True }
+
+// Hash 拒绝将密钥模板用作哈希键。
 func (s *starSecretTemplate) Hash() (uint32, error) {
 	return 0, fmt.Errorf("unhashable type: secret_template")
 }
 
 // --- Starlark ctx 对象 ---
 
+// starCtx 向 Starlark 阶段函数暴露 ctx 属性与宿主调用方法。
 type starCtx struct {
 	bridge commonscript.HostBridge
 }
 
 var _ starlark.HasAttrs = (*starCtx)(nil)
 
-func (c *starCtx) String() string        { return "<botgate.ctx>" }
-func (c *starCtx) Type() string          { return "botgate.ctx" }
-func (c *starCtx) Freeze()               {}
-func (c *starCtx) Truth() starlark.Bool  { return starlark.True }
+// String 返回 ctx 对象的可读标识。
+func (c *starCtx) String() string { return "<botgate.ctx>" }
+
+// Type 返回 Starlark 类型名 "botgate.ctx"。
+func (c *starCtx) Type() string { return "botgate.ctx" }
+
+// Freeze 实现 starlark.Value 接口。
+func (c *starCtx) Freeze() {}
+
+// Truth 始终返回 starlark.True。
+func (c *starCtx) Truth() starlark.Bool { return starlark.True }
+
+// Hash 拒绝将 ctx 对象用作哈希键。
 func (c *starCtx) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable type: botgate.ctx") }
 
+// AttrNames 返回当前流水线类型与执行模式下 ctx 对脚本暴露的属性名列表。
 func (c *starCtx) AttrNames() []string {
 	names := []string{
 		"assert",
@@ -72,6 +103,7 @@ func (c *starCtx) AttrNames() []string {
 	return names
 }
 
+// Attr 按名称返回 ctx 上的只读元数据或内置方法。
 func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	switch name {
 	case "run_id":
@@ -116,6 +148,7 @@ func (c *starCtx) Attr(name string) (starlark.Value, error) {
 	return nil, nil
 }
 
+// fnAssert 实现 ctx.assert(cond, msg?)，条件为假时返回包装了 ErrGuardDenied 的错误。
 func (c *starCtx) fnAssert(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		cond starlark.Value
@@ -136,6 +169,7 @@ func (c *starCtx) fnAssert(_ *starlark.Thread, _ *starlark.Builtin, args starlar
 	return starlark.True, nil
 }
 
+// fnSetVar 实现 ctx.set_var(key, value)，将脱敏后的字符串写入 runner 作用域变量。
 func (c *starCtx) fnSetVar(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		key string
@@ -163,6 +197,7 @@ func (c *starCtx) fnSetVar(_ *starlark.Thread, _ *starlark.Builtin, args starlar
 	return starlark.None, nil
 }
 
+// fnLog 实现 ctx.log(msg)，通过宿主桥接输出日志。
 func (c *starCtx) fnLog(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var msg starlark.Value
 	if err := starlark.UnpackArgs("ctx.log", args, kwargs, "msg", &msg); err != nil {
@@ -180,6 +215,7 @@ func (c *starCtx) fnLog(_ *starlark.Thread, _ *starlark.Builtin, args starlark.T
 	return starlark.None, nil
 }
 
+// fnVar 实现 ctx.var(key) 或 ctx.var(namespace, key)，读取变量值。
 func (c *starCtx) fnVar(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
 	var ns, key string
 	switch len(args) {
@@ -206,6 +242,7 @@ func (c *starCtx) fnVar(_ *starlark.Thread, _ *starlark.Builtin, args starlark.T
 	return starlark.String(val), nil
 }
 
+// fnSecret 实现 ctx.secret(key) 或 ctx.secret(namespace, key)，返回不透明密钥引用句柄。
 func (c *starCtx) fnSecret(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
 	var ns, key string
 	switch len(args) {
@@ -228,6 +265,7 @@ func (c *starCtx) fnSecret(_ *starlark.Thread, _ *starlark.Builtin, args starlar
 	return &starSecretRef{ref: contract.SecretRef{Namespace: ns, Key: key}}, nil
 }
 
+// fnSecretFormat 实现 ctx.secret_format(template, ref...)，返回不透明密钥模板句柄。
 func (c *starCtx) fnSecretFormat(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
 	if len(args) < 2 {
 		return nil, fmt.Errorf("ctx.secret_format: expected (template, secret_ref, ...)")
@@ -247,6 +285,7 @@ func (c *starCtx) fnSecretFormat(_ *starlark.Thread, _ *starlark.Builtin, args s
 	return &starSecretTemplate{tpl: contract.SecretTemplate{Template: tpl, Refs: refs}}, nil
 }
 
+// fnQuery 实现 ctx.query(pipeline, inputs?, secrets?)，调用只读子查询流水线。
 func (c *starCtx) fnQuery(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	pipelineName, inputs, secretKeys, filterSecrets, err := unpackSubPipelineArgs("ctx.query", args, kwargs)
 	if err != nil {
@@ -266,6 +305,7 @@ func (c *starCtx) fnQuery(_ *starlark.Thread, _ *starlark.Builtin, args starlark
 	return goToStarlark(out)
 }
 
+// fnCommand 实现 ctx.command(pipeline, inputs?, secrets?)，调用子命令流水线。
 func (c *starCtx) fnCommand(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	pipelineName, inputs, secretKeys, filterSecrets, err := unpackSubPipelineArgs("ctx.command", args, kwargs)
 	if err != nil {
@@ -285,6 +325,7 @@ func (c *starCtx) fnCommand(_ *starlark.Thread, _ *starlark.Builtin, args starla
 	return goToStarlark(out)
 }
 
+// unpackSubPipelineArgs 解析 ctx.query 与 ctx.command 的子流水线名称、输入参数与密钥白名单。
 func unpackSubPipelineArgs(fnName string, args starlark.Tuple, kwargs []starlark.Tuple) (string, map[string]any, []string, bool, error) {
 	var (
 		pipelineName string
@@ -345,6 +386,7 @@ func unpackSubPipelineArgs(fnName string, args starlark.Tuple, kwargs []starlark
 	}
 }
 
+// fnSleep 实现 ctx.sleep(duration)，在异步流水线中挂起等待指定时长。
 func (c *starCtx) fnSleep(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var durStr string
 	if err := starlark.UnpackArgs("ctx.sleep", args, kwargs, "duration", &durStr); err != nil {
@@ -360,6 +402,7 @@ func (c *starCtx) fnSleep(_ *starlark.Thread, _ *starlark.Builtin, args starlark
 	return starlark.None, nil
 }
 
+// fnWaitEvent 实现 ctx.wait_event(event, match_key?, timeout?)，等待外部事件或超时返回 None。
 func (c *starCtx) fnWaitEvent(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		eventName  string

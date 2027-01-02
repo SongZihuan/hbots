@@ -31,6 +31,7 @@ func (r *Runner) MatchEvent(event Event) int {
 	return matched
 }
 
+// registerEventWatch 在 workflows.db 的 event_watches 表中登记或更新等待记录。
 func (r *Runner) registerEventWatch(ctx context.Context, runID, eventName, matchKey string) error {
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO event_watches (run_id, event_name, match_key, created_at)
@@ -40,11 +41,13 @@ func (r *Runner) registerEventWatch(ctx context.Context, runID, eventName, match
 	return err
 }
 
+// deleteEventWatch 从 event_watches 表中移除指定运行的等待记录。
 func (r *Runner) deleteEventWatch(ctx context.Context, runID string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM event_watches WHERE run_id = ?`, runID)
 	return err
 }
 
+// findRunsByEventWatch 查询正在等待指定 (eventName, matchKey) 的全部运行 ID。
 func (r *Runner) findRunsByEventWatch(ctx context.Context, eventName, matchKey string) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT run_id FROM event_watches WHERE event_name = ? AND match_key = ?`, eventName, matchKey)

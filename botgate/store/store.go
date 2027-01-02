@@ -58,6 +58,7 @@ func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
 
+// migrate 创建内核所需的 runs 表（若尚不存在）。
 func (s *SQLiteStore) migrate() error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS runs (
