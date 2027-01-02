@@ -10,14 +10,15 @@ import (
 	"github.com/SongZihuan/hbots/contract"
 )
 
-// Registry holds StepExecutors keyed by step type (core steps + mounted Binding steps).
 var _ commonscript.StepRegistry = (*Registry)(nil)
 
+// Registry 按步骤类型维护已注册的 StepExecutor（包含内置步骤与已挂载插件步骤）。
 type Registry struct {
 	mu        sync.RWMutex
 	executors map[string]contract.StepExecutor
 }
 
+// NewRegistry 创建步骤注册表并注册初始执行器列表。
 func NewRegistry(executors ...contract.StepExecutor) *Registry {
 	r := &Registry{executors: make(map[string]contract.StepExecutor, len(executors))}
 	for _, exec := range executors {
@@ -26,12 +27,14 @@ func NewRegistry(executors ...contract.StepExecutor) *Registry {
 	return r
 }
 
+// Register 注册或覆盖一个步骤执行器。
 func (r *Registry) Register(exec contract.StepExecutor) {
 	r.mu.Lock()
 	r.executors[exec.Type()] = exec
 	r.mu.Unlock()
 }
 
+// Get 按步骤类型查找已注册的执行器；未注册时返回错误。
 func (r *Registry) Get(stepType string) (contract.StepExecutor, error) {
 	r.mu.RLock()
 	exec, ok := r.executors[stepType]
@@ -42,8 +45,7 @@ func (r *Registry) Get(stepType string) (contract.StepExecutor, error) {
 	return exec, nil
 }
 
-// GetAllowed returns the StepExecutor for stepType only if its capabilities permit
-// running inside a pipeline of the given (kind, mode).
+// GetAllowed 仅在步骤能力允许运行于指定 (kind, mode) 流水线时返回对应执行器。
 func (r *Registry) GetAllowed(stepType string, kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) (contract.StepExecutor, error) {
 	exec, err := r.Get(stepType)
 	if err != nil {
@@ -55,7 +57,7 @@ func (r *Registry) GetAllowed(stepType string, kind commonpipeline.PipelineKind,
 	return exec, nil
 }
 
-// Types returns all registered step types in deterministic sorted order.
+// Types 按字典序返回全部已注册的步骤类型。
 func (r *Registry) Types() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -67,8 +69,7 @@ func (r *Registry) Types() []string {
 	return out
 }
 
-// AllowedTypes returns all registered step types permitted for a pipeline of (kind, mode)
-// in deterministic sorted order.
+// AllowedTypes 按字典序返回允许运行于指定 (kind, mode) 流水线的全部步骤类型。
 func (r *Registry) AllowedTypes(kind commonpipeline.PipelineKind, mode commonpipeline.ExecutionMode) []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

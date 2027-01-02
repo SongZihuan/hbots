@@ -213,10 +213,6 @@ func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	i.supervisor.Add(name, fn)
 }
 
-var startWorkflow = func(w *workflow.Runner, ctx context.Context) error {
-	return w.Start(ctx)
-}
-
 // Ready 返回一个在持久化工作流 Worker 启动完成后关闭的通道。
 func (i *Instance) Ready() <-chan struct{} {
 	if i == nil {
@@ -247,7 +243,7 @@ func (i *Instance) Run(ctx context.Context) error {
 	if err := runCtx.Err(); err != nil {
 		return err
 	}
-	if err := startWorkflow(i.workflow, runCtx); err != nil {
+	if err := i.workflow.Start(runCtx); err != nil {
 		return fmt.Errorf("start workflow worker: %w", err)
 	}
 	i.mu.Lock()
