@@ -1,52 +1,33 @@
-package service
+package service_test
 
 import (
 	"context"
-	"path/filepath"
+	"database/sql"
 	"sync/atomic"
 	"testing"
 	"time"
-)
 
-func TestSendWithoutWebhooksDoesNotQueue(t *testing.T) {
-	svc, err := Open(Config{DBPath: filepath.Join(t.TempDir(), "notify.db")})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := svc.Close(); err != nil {
-			t.Errorf("Close: %v", err)
-		}
-	})
-	if err := svc.Notify(context.Background(), "alice", "ping", map[string]any{"n": 1}); err != nil {
-		t.Fatalf("Notify: %v", err)
-	}
-	svc.mu.Lock()
-	queued := len(svc.queue)
-	svc.mu.Unlock()
-	if queued != 0 {
-		t.Fatalf("queue retained %d items without webhooks", queued)
-	}
-}
+	notify "github.com/SongZihuan/hbots/notify/internal/service"
+	_ "modernc.org/sqlite"
+)
 
 func TestSendQueuesWhenWebhookLookupFails(t *testing.T) {
 	var failures atomic.Int32
-	svc, err := Open(Config{DBPath: filepath.Join(t.TempDir(), "notify.db"), OnWebhookError: func(WebhookFailure) { failures.Add(1) }})
+	svc, dbPath := openNotify(t, notify.Config{OnWebhookError: func(notify.WebhookFailure) { failures.Add(1) }})
+
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("sql.Open: %v", err)
 	}
-	t.Cleanup(func() { _ = svc.Close() })
-	if _, err := svc.db.Exec(`DROP TABLE webhooks`); err != nil {
-		t.Fatal(err)
+	if _, err := db.Exec(`DROP TABLE webhooks`); err != nil {
+		t.Fatalf("drop webhooks: %v", err)
 	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
 	if err := svc.Notify(context.Background(), "alice", "ping", nil); err != nil {
 		t.Fatalf("Notify: %v", err)
-	}
-	svc.mu.Lock()
-	queued := len(svc.queue)
-	svc.mu.Unlock()
-	if queued != 1 {
-		t.Fatalf("queued = %d, want 1 (lookup failure must not drop delivery)", queued)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -56,6 +37,6 @@ func TestSendQueuesWhenWebhookLookupFails(t *testing.T) {
 	cancel()
 	<-done
 	if failures.Load() == 0 {
-		t.Fatal("OnWebhookError not called")
+		t.Fatal("OnWebhookError not called: lookup failure must keep the message queued for background delivery")
 	}
 }

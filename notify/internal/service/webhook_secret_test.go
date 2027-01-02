@@ -98,10 +98,15 @@ func TestWebhookSecretPlaceholderRequiresSecretAndSkipsStandardFormat(t *testing
 }
 
 func TestWebhookSecretPlaceholderRedactsNetworkErrors(t *testing.T) {
+	var mu sync.Mutex
 	var failures []notify.WebhookFailure
 	svc, _ := openNotify(t, notify.Config{
 		WebhookKey: testKey, WebhookMaxRetries: 0, HTTPClient: &http.Client{Transport: leakTransport{}},
-		OnWebhookError: func(f notify.WebhookFailure) { failures = append(failures, f) },
+		OnWebhookError: func(f notify.WebhookFailure) {
+			mu.Lock()
+			failures = append(failures, f)
+			mu.Unlock()
+		},
 	})
 	ctx := context.Background()
 	rawURL := "https://example.com/bot{secret}/send"
@@ -120,8 +125,14 @@ func TestWebhookSecretPlaceholderRedactsNetworkErrors(t *testing.T) {
 	if err := svc.Notify(ctx, "user:x", "k", nil); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return len(failures) == 1 })
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(failures) == 1
+	})
+	mu.Lock()
 	got := failures[0]
+	mu.Unlock()
 	if got.URL != rawURL || strings.Contains(got.URL, placeholderToken) || strings.Contains(got.Error, placeholderToken) || !strings.Contains(got.Error, "{secret}") {
 		t.Fatalf("failure leaked secret: %+v", got)
 	}
