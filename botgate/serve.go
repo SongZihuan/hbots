@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thejerf/suture/v4"
 
@@ -32,34 +31,6 @@ const (
 type backgroundTask struct {
 	name string
 	fn   func(context.Context) error
-}
-
-// trackedBackgroundTask 记录插件在 Serve 挂载阶段注册的后台任务及其是否已被 suture 启动。
-type trackedBackgroundTask struct {
-	task    backgroundTask
-	started *atomic.Bool
-}
-
-// drainUnstartedBackgrounds 使用已取消的上下文并发排空尚未被 suture 启动的插件后台任务，
-// 确保插件在 Register 中申请的资源在 Serve 提前失败或 ctx 就绪前取消时也能得到释放。
-func drainUnstartedBackgrounds(tasks []trackedBackgroundTask) {
-	if len(tasks) == 0 {
-		return
-	}
-	drainCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	var wg sync.WaitGroup
-	for _, t := range tasks {
-		if t.started.Load() {
-			continue
-		}
-		wg.Add(1)
-		go func(fn func(context.Context) error) {
-			defer wg.Done()
-			_ = fn(drainCtx)
-		}(t.task.fn)
-	}
-	wg.Wait()
 }
 
 // flowService 将 common/flow.Engine 适配为 suture.Service。
@@ -181,7 +152,7 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 	var (
 		st                *store.SQLiteStore
 		fl                commonflow.Engine
-		pluginBackgrounds []trackedBackgroundTask
+		pluginBackgrounds []backgroundTask
 		mountedPlugins    []contract.Plugin
 	)
 	defer func() {
@@ -192,7 +163,6 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		i.opsWG.Wait()
 
 		var closeErrs []error
-		drainUnstartedBackgrounds(pluginBackgrounds)
 		for idx := len(mountedPlugins) - 1; idx >= 0; idx-- {
 			if closer, ok := mountedPlugins[idx].(io.Closer); ok {
 				if err := closer.Close(); err != nil {
@@ -239,14 +209,11 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 		onVar:    i.vars.Register,
 		onSecret: i.secrets.Register,
 		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
-			pluginBackgrounds = append(pluginBackgrounds, trackedBackgroundTask{
-				task: backgroundTask{
-					name: name,
-					fn: func(taskCtx context.Context) error {
-						return fn(taskCtx, i)
-					},
+			pluginBackgrounds = append(pluginBackgrounds, backgroundTask{
+				name: name,
+				fn: func(taskCtx context.Context) error {
+					return fn(taskCtx, i)
 				},
-				started: &atomic.Bool{},
 			})
 		},
 		onMounted: func(p contract.Plugin) {
@@ -318,15 +285,11 @@ func (i *Instance) Serve(ctx context.Context) (retErr error) {
 			fn:    bg.fn,
 		})
 	}
-	for _, t := range pluginBackgrounds {
-		task := t
+	for _, bg := range pluginBackgrounds {
 		sup.Add(bgService{
-			name:  task.task.name,
+			name:  bg.name,
 			ready: i.ready,
-			fn: func(taskCtx context.Context) error {
-				task.started.Store(true)
-				return task.task.fn(taskCtx)
-			},
+			fn:    bg.fn,
 		})
 	}
 
