@@ -1,4 +1,4 @@
-package oauth
+package oauth_test
 
 import (
 	"crypto/sha256"
@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/SongZihuan/hbots/auth"
+
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 const testCodeVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -31,8 +33,8 @@ func setupTokenEnv(t *testing.T, publicURL string) (*http.ServeMux, *auth.Servic
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	RegisterTokenRoute(mux, authSvc, publicURL)
-	RegisterRevokeRoute(mux, authSvc)
+	oauth.RegisterTokenRoute(mux, authSvc, publicURL)
+	oauth.RegisterRevokeRoute(mux, authSvc)
 	return mux, authSvc, user.ID
 }
 
@@ -73,25 +75,25 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 	mux, authSvc, aliceID := setupTokenEnv(t, testPublicOrigin)
 
 	wGet := httptest.NewRecorder()
-	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, TokenPath, nil))
+	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, oauth.TokenPath, nil))
 	assertNoStore(t, wGet)
 	if wGet.Code != http.StatusMethodNotAllowed || wGet.Header().Get("Allow") != http.MethodPost {
 		t.Fatalf("GET /oauth/token = %d Allow=%q", wGet.Code, wGet.Header().Get("Allow"))
 	}
 
-	badCT := httptest.NewRequest(http.MethodPost, TokenPath, strings.NewReader(`{}`))
+	badCT := httptest.NewRequest(http.MethodPost, oauth.TokenPath, strings.NewReader(`{}`))
 	badCT.Header.Set("Content-Type", "application/json")
 	wCT := httptest.NewRecorder()
 	mux.ServeHTTP(wCT, badCT)
 	assertOAuthError(t, wCT, http.StatusBadRequest, "invalid_request")
 
-	big := url.Values{"grant_type": {"authorization_code"}, "code": {strings.Repeat("a", maxTokenBodyBytes+1)}}
-	assertOAuthError(t, postForm(mux, TokenPath, big), http.StatusBadRequest, "invalid_request")
+	big := url.Values{"grant_type": {"authorization_code"}, "code": {strings.Repeat("a", (16<<10)+1)}}
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, big), http.StatusBadRequest, "invalid_request")
 
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{}), http.StatusBadRequest, "unsupported_grant_type")
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{"grant_type": {"client_credentials"}}), http.StatusBadRequest, "unsupported_grant_type")
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{"grant_type": {"authorization_code"}, "code": {"x"}}), http.StatusBadRequest, "invalid_request")
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{"grant_type": {"refresh_token"}}), http.StatusBadRequest, "invalid_request")
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{}), http.StatusBadRequest, "unsupported_grant_type")
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{"grant_type": {"client_credentials"}}), http.StatusBadRequest, "unsupported_grant_type")
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{"grant_type": {"authorization_code"}, "code": {"x"}}), http.StatusBadRequest, "invalid_request")
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}}), http.StatusBadRequest, "invalid_request")
 
 	code, err := authSvc.IssueOAuthAuthCode(auth.OAuthAuthCode{
 		ClientID:            "client_1",
@@ -107,7 +109,7 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 	}
 
 	// Wrong resource maps to 400 invalid_target without consuming the code.
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"client_id":     {"client_1"},
@@ -117,7 +119,7 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 	}), http.StatusBadRequest, "invalid_target")
 
 	// Valid exchange returns 200 with RFC 6749 payload and no-store headers.
-	wOK := postForm(mux, TokenPath, url.Values{
+	wOK := postForm(mux, oauth.TokenPath, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"client_id":     {"client_1"},
@@ -128,7 +130,7 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 	if wOK.Code != http.StatusOK {
 		t.Fatalf("token exchange = %d %s", wOK.Code, wOK.Body.String())
 	}
-	var tok TokenResponse
+	var tok oauth.TokenResponse
 	if err := json.Unmarshal(wOK.Body.Bytes(), &tok); err != nil {
 		t.Fatal(err)
 	}
@@ -137,27 +139,27 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 	}
 
 	// Replay returns 400 invalid_grant and revokes family.
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"client_id":     {"client_1"},
 		"redirect_uri":  {"https://client.example.com/cb"},
 		"code_verifier": {testCodeVerifier},
 	}), http.StatusBadRequest, "invalid_grant")
-	assertOAuthError(t, postForm(mux, TokenPath, url.Values{
+	assertOAuthError(t, postForm(mux, oauth.TokenPath, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {tok.RefreshToken},
 	}), http.StatusBadRequest, "invalid_grant")
 
 	// Revoke endpoint contract.
 	wRevGet := httptest.NewRecorder()
-	mux.ServeHTTP(wRevGet, httptest.NewRequest(http.MethodGet, RevokePath, nil))
+	mux.ServeHTTP(wRevGet, httptest.NewRequest(http.MethodGet, oauth.RevokePath, nil))
 	assertNoStore(t, wRevGet)
 	if wRevGet.Code != http.StatusMethodNotAllowed || wRevGet.Header().Get("Allow") != http.MethodPost {
 		t.Fatalf("GET /oauth/revoke = %d Allow=%q", wRevGet.Code, wRevGet.Header().Get("Allow"))
 	}
-	assertOAuthError(t, postForm(mux, RevokePath, url.Values{}), http.StatusBadRequest, "invalid_request")
-	wUnknown := postForm(mux, RevokePath, url.Values{"token": {"does-not-exist"}})
+	assertOAuthError(t, postForm(mux, oauth.RevokePath, url.Values{}), http.StatusBadRequest, "invalid_request")
+	wUnknown := postForm(mux, oauth.RevokePath, url.Values{"token": {"does-not-exist"}})
 	assertNoStore(t, wUnknown)
 	if wUnknown.Code != http.StatusOK {
 		t.Fatalf("revoke unknown = %d %s", wUnknown.Code, wUnknown.Body.String())
@@ -165,10 +167,10 @@ func TestTokenAndRevokeHTTPContract(t *testing.T) {
 
 	// Nil authSvc returns 503.
 	nilMux := http.NewServeMux()
-	RegisterTokenRoute(nilMux, nil, testPublicOrigin)
-	RegisterRevokeRoute(nilMux, nil)
-	assertOAuthError(t, postForm(nilMux, TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}}), http.StatusServiceUnavailable, "temporarily_unavailable")
-	assertOAuthError(t, postForm(nilMux, RevokePath, url.Values{"token": {"x"}}), http.StatusServiceUnavailable, "temporarily_unavailable")
+	oauth.RegisterTokenRoute(nilMux, nil, testPublicOrigin)
+	oauth.RegisterRevokeRoute(nilMux, nil)
+	assertOAuthError(t, postForm(nilMux, oauth.TokenPath, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}}), http.StatusServiceUnavailable, "temporarily_unavailable")
+	assertOAuthError(t, postForm(nilMux, oauth.RevokePath, url.Values{"token": {"x"}}), http.StatusServiceUnavailable, "temporarily_unavailable")
 }
 
 func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
@@ -178,7 +180,7 @@ func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	RegisterTokenRoute(mux, authSvc, testPublicOrigin)
+	oauth.RegisterTokenRoute(mux, authSvc, testPublicOrigin)
 
 	code, err := authSvc.IssueOAuthAuthCode(auth.OAuthAuthCode{
 		ClientID:            "client_1",
@@ -193,7 +195,7 @@ func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
 		t.Fatalf("IssueOAuthAuthCode(admin): %v", err)
 	}
 
-	wEx := postForm(mux, TokenPath, url.Values{
+	wEx := postForm(mux, oauth.TokenPath, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"client_id":     {"client_1"},
@@ -203,7 +205,7 @@ func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
 	if wEx.Code != http.StatusOK {
 		t.Fatalf("admin token exchange = %d %s", wEx.Code, wEx.Body.String())
 	}
-	var tok1 TokenResponse
+	var tok1 oauth.TokenResponse
 	if err := json.Unmarshal(wEx.Body.Bytes(), &tok1); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +216,7 @@ func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
 		t.Fatal("VerifyToken must reject admin OAuth access token")
 	}
 
-	wRef := postForm(mux, TokenPath, url.Values{
+	wRef := postForm(mux, oauth.TokenPath, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {tok1.RefreshToken},
 		"client_id":     {"client_1"},
@@ -222,7 +224,7 @@ func TestTokenExchangeAndRefreshForAdminUser(t *testing.T) {
 	if wRef.Code != http.StatusOK {
 		t.Fatalf("admin token refresh = %d %s", wRef.Code, wRef.Body.String())
 	}
-	var tok2 TokenResponse
+	var tok2 oauth.TokenResponse
 	if err := json.Unmarshal(wRef.Body.Bytes(), &tok2); err != nil {
 		t.Fatal(err)
 	}

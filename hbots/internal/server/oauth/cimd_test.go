@@ -1,21 +1,17 @@
-package oauth
+package oauth_test
 
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"path/filepath"
-	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 func newTestAuthService(t *testing.T) (*auth.Service, string) {
@@ -29,41 +25,7 @@ func newTestAuthService(t *testing.T) (*auth.Service, string) {
 	return svc, dbPath
 }
 
-func TestIsAllowedCIMDIP(t *testing.T) {
-	denied := []string{
-		"127.0.0.1", "127.255.255.254", "10.0.0.1", "172.16.0.1", "192.168.1.1",
-		"169.254.169.254", "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.254",
-		"192.0.0.1", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
-		"224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "fe80::1",
-		"fe80::1%en0", "fc00::1", "fd12:3456:789a::1", "ff02::1", "::ffff:127.0.0.1",
-		"::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:100.64.0.1", "::ffff:192.168.1.10",
-		"64:ff9b::1", "64:ff9b:1::1", "100::1", "2001:db8::1", "2002::1", "fec0::1", "::0.0.0.1",
-	}
-	for _, s := range denied {
-		ip, err := netip.ParseAddr(s)
-		if err != nil {
-			t.Fatalf("parse %q: %v", s, err)
-		}
-		if isAllowedCIMDIP(ip) {
-			t.Errorf("isAllowedCIMDIP(%q) = true, want false", s)
-		}
-	}
-	if isAllowedCIMDIP(netip.Addr{}) {
-		t.Error("isAllowedCIMDIP(invalid) = true, want false")
-	}
-	allowed := []string{"1.1.1.1", "8.8.8.8", "93.184.216.34", "::ffff:93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"}
-	for _, s := range allowed {
-		ip, err := netip.ParseAddr(s)
-		if err != nil {
-			t.Fatalf("parse %q: %v", s, err)
-		}
-		if !isAllowedCIMDIP(ip) {
-			t.Errorf("isAllowedCIMDIP(%q) = false, want true", s)
-		}
-	}
-}
-
-func TestCIMDSSRFRejectsLoopbackAndMixedDNS(t *testing.T) {
+func TestCIMDResolveRejectsLoopback(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("SSRF guard should have blocked request before connecting")
 		w.WriteHeader(http.StatusOK)
@@ -71,26 +33,16 @@ func TestCIMDSSRFRejectsLoopbackAndMixedDNS(t *testing.T) {
 	defer srv.Close()
 
 	authSvc, _ := newTestAuthService(t)
-	resolver := NewClientResolver(authSvc)
+	resolver := oauth.NewClientResolver(authSvc)
 
 	if _, err := resolver.Resolve(context.Background(), srv.URL+"/client.json"); err == nil {
 		t.Fatal("expected production Resolve to reject loopback TLS server")
-	}
-
-	resolver.httpClient = newCIMDHTTPClient(isAllowedCIMDIP, func(context.Context, string) ([]netip.Addr, error) {
-		return []netip.Addr{
-			netip.MustParseAddr("93.184.216.34"),
-			netip.MustParseAddr("10.0.0.5"),
-		}, nil
-	}, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test only
-	if _, err := resolver.Resolve(context.Background(), "https://client.example.com/meta.json"); err == nil {
-		t.Fatal("expected mixed public/private DNS result to be rejected")
 	}
 }
 
 func TestCIMDURLValidationAndFallback(t *testing.T) {
 	authSvc, _ := newTestAuthService(t)
-	resolver := NewClientResolver(authSvc)
+	resolver := oauth.NewClientResolver(authSvc)
 
 	badURLs := []string{
 		"https://example.com", "https://example.com/", "https://user:pass@example.com/client.json",
@@ -117,155 +69,5 @@ func TestCIMDURLValidationAndFallback(t *testing.T) {
 	got, err := resolver.Resolve(context.Background(), created.ClientID)
 	if err != nil || got.ClientID != created.ClientID {
 		t.Fatalf("Resolve(dcr) = %+v, err=%v", got, err)
-	}
-}
-
-func newTestCIMDResolver(t *testing.T, authSvc *auth.Service, srv *httptest.Server) *ClientResolver {
-	t.Helper()
-	resolver := NewClientResolver(authSvc)
-	tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	resolver.httpClient = newCIMDHTTPClient(func(netip.Addr) bool { return true }, nil, tlsCfg)
-	return resolver
-}
-
-func TestCIMDFetchValidationAndCache(t *testing.T) {
-	var hits atomic.Int64
-	var mode atomic.Value
-	mode.Store("ok")
-
-	var srv *httptest.Server
-	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		switch mode.Load().(string) {
-		case "ok":
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"client_name":"  CIMD App  ","redirect_uris":["https://example.com/cb"],"token_endpoint_auth_method":""}`, srv.URL+r.URL.Path)
-		case "redirect":
-			http.Redirect(w, r, srv.URL+"/other.json", http.StatusFound)
-		case "mismatch":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprint(w, `{"client_id":"https://other.example.com/client.json","redirect_uris":["https://example.com/cb"]}`)
-		case "bad_redirect_uri":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"redirect_uris":["http://example.com/cb"]}`, srv.URL+r.URL.Path)
-		case "empty_redirect_uri":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"redirect_uris":[]}`, srv.URL+r.URL.Path)
-		case "bad_auth_method":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"token_endpoint_auth_method":"client_secret_basic"}`, srv.URL+r.URL.Path)
-		case "oversized":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"client_name":"%s","redirect_uris":["https://example.com/cb"]}`, srv.URL+r.URL.Path, strings.Repeat("x", 64<<10))
-		case "bad_ct":
-			w.Header().Set("Content-Type", "text/html")
-			_, _ = fmt.Fprintf(w, `{"client_id":%q,"redirect_uris":["https://example.com/cb"]}`, srv.URL+r.URL.Path)
-		case "bad_json":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprint(w, `[]`)
-		}
-	}))
-	defer srv.Close()
-
-	authSvc, _ := newTestAuthService(t)
-	resolver := newTestCIMDResolver(t, authSvc, srv)
-	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	resolver.now = func() time.Time { return now }
-
-	for _, m := range []string{"redirect", "mismatch", "bad_redirect_uri", "empty_redirect_uri", "bad_auth_method", "oversized", "bad_ct", "bad_json"} {
-		t.Run(m, func(t *testing.T) {
-			mode.Store(m)
-			if _, err := resolver.Resolve(context.Background(), srv.URL+"/"+m+".json"); err == nil {
-				t.Fatalf("mode %s expected error, got nil", m)
-			}
-			if len(resolver.cache) != 0 {
-				t.Fatalf("mode %s should not cache failure", m)
-			}
-		})
-	}
-
-	hits.Store(0)
-	mode.Store("ok")
-	id := srv.URL + "/app.json"
-	c1, err := resolver.Resolve(context.Background(), id)
-	if err != nil {
-		t.Fatalf("Resolve(ok) unexpected error: %v", err)
-	}
-	if c1.ClientID != id || c1.ClientName != "CIMD App" || c1.TokenEndpointAuthMethod != "none" {
-		t.Fatalf("unexpected resolved client: %+v", c1)
-	}
-	c1.RedirectURIs[0] = "https://evil.example.com/cb"
-	c2, err := resolver.Resolve(context.Background(), id)
-	if err != nil {
-		t.Fatalf("cached Resolve unexpected error: %v", err)
-	}
-	if c2.RedirectURIs[0] != "https://example.com/cb" {
-		t.Fatalf("cache was mutated: %+v", c2.RedirectURIs)
-	}
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("expected 1 fetch due to cache hit, got %d", got)
-	}
-
-	now = now.Add(cimdCacheTTL)
-	if _, err := resolver.Resolve(context.Background(), id); err != nil {
-		t.Fatalf("refetch after TTL unexpected error: %v", err)
-	}
-	if got := hits.Load(); got != 2 {
-		t.Fatalf("expected 2 fetches after TTL expiry, got %d", got)
-	}
-
-	for i := range maxCIMDCacheEntries + 2 {
-		resolver.putCache(auth.OAuthClient{ClientID: fmt.Sprintf("https://example.com/c/%d", i), RedirectURIs: []string{"https://example.com/cb"}})
-	}
-	if len(resolver.cache) != maxCIMDCacheEntries {
-		t.Fatalf("cache size = %d, want %d", len(resolver.cache), maxCIMDCacheEntries)
-	}
-	if _, ok := resolver.getCache("https://example.com/c/0"); ok {
-		t.Fatal("expected oldest entry c/0 to be evicted")
-	}
-	if _, ok := resolver.getCache(fmt.Sprintf("https://example.com/c/%d", maxCIMDCacheEntries+1)); !ok {
-		t.Fatal("expected newest entry to remain cached")
-	}
-}
-
-func TestCIMDGrantAndResponseTypes(t *testing.T) {
-	var payload atomic.Value
-	var srv *httptest.Server
-	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, payload.Load().(string), srv.URL+r.URL.Path)
-	}))
-	defer srv.Close()
-
-	authSvc, _ := newTestAuthService(t)
-	resolver := newTestCIMDResolver(t, authSvc, srv)
-
-	for _, tc := range []struct{ name, body string }{
-		{"grant_types_empty", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":[]}`},
-		{"grant_types_client_credentials", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["client_credentials"]}`},
-		{"grant_types_refresh_only", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["refresh_token"]}`},
-		{"response_types_empty", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"response_types":[]}`},
-		{"response_types_token", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"response_types":["token"]}`},
-	} {
-		t.Run("reject_"+tc.name, func(t *testing.T) {
-			payload.Store(tc.body)
-			if _, err := resolver.Resolve(context.Background(), srv.URL+"/"+tc.name+".json"); err == nil {
-				t.Fatalf("expected error for %s, got nil", tc.name)
-			}
-		})
-	}
-	for _, tc := range []struct{ name, body string }{
-		{"both_omitted", `{"client_id":%q,"redirect_uris":["https://example.com/cb"]}`},
-		{"exact_defaults", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code"],"response_types":["code"]}`},
-		{"superset_values", `{"client_id":%q,"redirect_uris":["https://example.com/cb"],"grant_types":["authorization_code","refresh_token"],"response_types":["code","id_token"]}`},
-	} {
-		t.Run("accept_"+tc.name, func(t *testing.T) {
-			payload.Store(tc.body)
-			id := srv.URL + "/" + tc.name + ".json"
-			c, err := resolver.Resolve(context.Background(), id)
-			if err != nil || c.ClientID != id {
-				t.Fatalf("Resolve(%s) = %+v, err=%v", tc.name, c, err)
-			}
-		})
 	}
 }

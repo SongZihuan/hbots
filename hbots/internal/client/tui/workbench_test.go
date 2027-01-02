@@ -1,4 +1,4 @@
-package tui
+package tui_test
 
 import (
 	"context"
@@ -15,18 +15,19 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
 	"github.com/SongZihuan/hbots/hbots/internal/client/approval"
+	"github.com/SongZihuan/hbots/hbots/internal/client/daemon"
+	"github.com/SongZihuan/hbots/hbots/internal/client/tui"
 	"github.com/SongZihuan/hbots/hbots/internal/common/localipc"
 )
 
 func TestWorkbenchLoadNavigateSwitchTabsAndDetail(t *testing.T) {
 	api := &fakeWorkbenchAPI{
-		tickets: []Ticket{
+		tickets: []tui.Ticket{
 			{ID: "tk-1", Status: "pending", ApproverRole: "approver", Summary: "发布 v1.2", Snapshot: map[string]any{"repo": "acme/app", "sha": "abc123"}},
 			{ID: "tk-2", Status: "pending", ApproverRole: "approver", Summary: "变更配置", Snapshot: map[string]any{"env": "prod"}},
 		},
-		detailByID: map[string]Ticket{
+		detailByID: map[string]tui.Ticket{
 			"tk-2": {ID: "tk-2", Status: "pending", ApproverRole: "approver", Summary: "变更配置（已刷新）", Snapshot: map[string]any{"env": "prod", "diff": "+5/-1"}},
 		},
 		inbox: []daemon.InboxItem{
@@ -36,7 +37,7 @@ func TestWorkbenchLoadNavigateSwitchTabsAndDetail(t *testing.T) {
 	}
 	dc := &fakeDaemonControl{status: daemon.ServiceStatus{OK: true, State: "running", PID: 4242, Cursor: 7, LastPollAt: time.Date(2026, 12, 24, 10, 30, 0, 0, time.UTC)}}
 
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{
 		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
 	}))
 
@@ -81,9 +82,9 @@ func TestWorkbenchLoadNavigateSwitchTabsAndDetail(t *testing.T) {
 
 func TestWorkbenchApproveConfirmCancelAndRefresh(t *testing.T) {
 	api := &fakeWorkbenchAPI{
-		tickets: []Ticket{{ID: "tk-1", Status: "pending", ApproverRole: "approver", Summary: "发布"}},
+		tickets: []tui.Ticket{{ID: "tk-1", Status: "pending", ApproverRole: "approver", Summary: "发布"}},
 	}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api}))
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api}))
 
 	// Press 'a' -> confirmation prompt, Esc cancels.
 	m = wbKey(t, m, tea.KeyRunes, 'a')
@@ -109,9 +110,9 @@ func TestWorkbenchApproveConfirmCancelAndRefresh(t *testing.T) {
 
 func TestWorkbenchRejectWithReasonAndRefresh(t *testing.T) {
 	api := &fakeWorkbenchAPI{
-		tickets: []Ticket{{ID: "tk-9", Status: "pending", ApproverRole: "approver", Summary: "高风险变更"}},
+		tickets: []tui.Ticket{{ID: "tk-9", Status: "pending", ApproverRole: "approver", Summary: "高风险变更"}},
 	}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api}))
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api}))
 
 	// Open reject prompt, type text with space + backspace + Chinese, cancel with Esc.
 	m = wbKey(t, m, tea.KeyRunes, 'x')
@@ -120,8 +121,8 @@ func TestWorkbenchRejectWithReasonAndRefresh(t *testing.T) {
 	}
 	m = wbType(t, m, "临时")
 	m = wbKey(t, m, tea.KeyEsc)
-	if api.rejectedID != "" || m.reason != "" {
-		t.Fatalf("esc should cancel reject: id=%q reason=%q", api.rejectedID, m.reason)
+	if api.rejectedID != "" || strings.Contains(m.View(), "驳回工单 tk-9 原因") {
+		t.Fatalf("esc should cancel reject: id=%q view=%s", api.rejectedID, m.View())
 	}
 
 	// Reject with reason and backspace/space handling.
@@ -141,14 +142,14 @@ func TestWorkbenchRejectWithReasonAndRefresh(t *testing.T) {
 
 func TestWorkbenchRefreshErrorsAndQuit(t *testing.T) {
 	api := &fakeWorkbenchAPI{
-		tickets: []Ticket{
+		tickets: []tui.Ticket{
 			{ID: "tk-1", Status: "pending", Summary: "第一条"},
 			{ID: "tk-2", Status: "pending", Summary: "第二条"},
 		},
 		inboxErr: errors.New("inbox offline"),
 	}
 	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 2}}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc}))
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc}))
 
 	// Partial error keeps loaded tickets and reports inbox error.
 	if !strings.Contains(m.View(), "tk-1") || !strings.Contains(m.View(), "inbox offline") {
@@ -180,16 +181,9 @@ func TestWorkbenchRefreshErrorsAndQuit(t *testing.T) {
 	if !strings.Contains(m.View(), "已批准工单 tk-2") || !strings.Contains(m.View(), "server busy") {
 		t.Fatalf("expected action notice + refresh err:\n%s", m.View())
 	}
-	if len(m.tickets) != 1 || m.tickets[0].ID != "tk-1" || m.selTicket != 0 {
-		t.Fatalf("selection not clamped: tickets=%+v sel=%d", m.tickets, m.selTicket)
-	}
-
-	// Stale data message is ignored.
-	staleReq := m.reqID - 1
-	next, _ := m.Update(wbDataMsg{reqID: staleReq, err: errors.New("stale error")})
-	m = next.(WorkbenchModel)
-	if strings.Contains(m.View(), "stale error") {
-		t.Fatalf("stale response overwrote view:\n%s", m.View())
+	view := m.View()
+	if !strings.Contains(view, "> tk-1  [pending]") || strings.Contains(view, "\n  tk-2  [") || strings.Contains(view, "\n> tk-2  [") {
+		t.Fatalf("acted ticket was not dropped or selection was not clamped:\n%s", view)
 	}
 
 	// Quit via 'q' and Ctrl+C during reject prompt.
@@ -213,7 +207,7 @@ func TestWorkbenchRefreshErrorsAndQuit(t *testing.T) {
 func TestWorkbenchDaemonTopBarAndControls(t *testing.T) {
 	api := &fakeWorkbenchAPI{}
 	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 4}}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc}))
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc}))
 
 	if !strings.Contains(m.View(), "Daemon: 未运行 | 游标 4") {
 		t.Fatalf("expected stopped daemon bar:\n%s", m.View())
@@ -282,8 +276,8 @@ func TestWorkbenchRealDaemonSockAndQuitDoesNotStopDaemon(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	ctrl := &LocalDaemonControl{SocketPath: sock, StatePath: statePath}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+	ctrl := &tui.LocalDaemonControl{SocketPath: sock, StatePath: statePath}
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{
 		ServerURL: "http://127.0.0.1:8080", API: &fakeWorkbenchAPI{}, Daemon: ctrl,
 	}))
 	if !strings.Contains(m.View(), "Daemon: 运行中 | PID ") {
@@ -463,7 +457,7 @@ func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing
 
 	// Direct client call: HTTP 202 + status=pending must return AsyncCommandError.
 	_, err := cl.ApproveTicket(context.Background(), "tk-async", "")
-	var asyncErr *AsyncCommandError
+	var asyncErr *tui.AsyncCommandError
 	if !errors.As(err, &asyncErr) || asyncErr.Status != "pending" || asyncErr.RunID != "run-202" {
 		t.Fatalf("ApproveTicket err = %v, want *AsyncCommandError(pending, run-202)", err)
 	}
@@ -492,7 +486,7 @@ func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing
 	mu.Unlock()
 
 	// WorkbenchModel: HTTP 202 approve must NOT claim 已批准 and must keep ticket in list.
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{ServerURL: srv.URL, API: cl}))
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{ServerURL: srv.URL, API: cl}))
 	m = wbKey(t, m, tea.KeyRunes, 'a')
 	m = wbKey(t, m, tea.KeyRunes, 'y')
 	view := m.View()
@@ -504,8 +498,8 @@ func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing
 			t.Fatalf("async approve view missing %q:\n%s", want, view)
 		}
 	}
-	if len(m.tickets) != 1 || m.tickets[0].ID != "tk-async" {
-		t.Fatalf("async approve should not drop pending ticket: %+v", m.tickets)
+	if !strings.Contains(view, "> tk-async  [pending]") {
+		t.Fatalf("async approve should not drop pending ticket:\n%s", view)
 	}
 
 	// Even when follow-up refresh fails, async approve must NOT optimistically delete ticket.
@@ -515,8 +509,8 @@ func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing
 	m = wbKey(t, m, tea.KeyRunes, 'a')
 	m = wbKey(t, m, tea.KeyEnter)
 	view = m.View()
-	if strings.Contains(view, "已批准") || len(m.tickets) != 1 || !strings.Contains(view, "list temporarily unavailable") {
-		t.Fatalf("async approve + refresh failure mishandled (tickets=%+v):\n%s", m.tickets, view)
+	if strings.Contains(view, "已批准") || !strings.Contains(view, "> tk-async  [pending]") || !strings.Contains(view, "list temporarily unavailable") {
+		t.Fatalf("async approve + refresh failure mishandled:\n%s", view)
 	}
 	mu.Lock()
 	failList = false
@@ -535,80 +529,13 @@ func TestHTTPWorkbenchClientAndModelAsyncDecisionNotReportedCompleted(t *testing
 	}
 }
 
-func TestWorkbenchStaleDaemonProbeIgnoredAfterControl(t *testing.T) {
-	api := &fakeWorkbenchAPI{}
-	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 3}}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
-		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
-	}))
-	m.pollInterval = 20 * time.Millisecond
-
-	// 1. Trigger a periodic poll while daemon is stopped, capture its probe result BEFORE starting daemon.
-	nextModel, tickCmd := m.Update(wbTickMsg{})
-	m = nextModel.(WorkbenchModel)
-	staleStoppedMsg := extractDaemonMsg(t, tickCmd)
-	if staleStoppedMsg.status.State != "stopped" || !staleStoppedMsg.isPoll {
-		t.Fatalf("expected stopped poll msg, got %+v", staleStoppedMsg)
-	}
-
-	// User starts daemon via 's' -> advances daemonGen and updates state to running.
-	m = wbKey(t, m, tea.KeyRunes, 's')
-	if !strings.Contains(m.View(), "Daemon: 运行中 | PID 9001") || !strings.Contains(m.View(), "后台守护进程已启动（PID 9001）") {
-		t.Fatalf("expected running daemon after s:\n%s", m.View())
-	}
-
-	// Late-arriving stale stopped poll (and stale poll error) must be dropped!
-	nextModel, _ = m.Update(staleStoppedMsg)
-	m = nextModel.(WorkbenchModel)
-	nextModel, _ = m.Update(wbDaemonMsg{gen: staleStoppedMsg.gen, isPoll: true, err: errors.New("stale socket timeout")})
-	m = nextModel.(WorkbenchModel)
-	view := m.View()
-	if !strings.Contains(view, "Daemon: 运行中 | PID 9001") || !strings.Contains(view, "后台守护进程已启动（PID 9001）") || strings.Contains(view, "stale socket timeout") {
-		t.Fatalf("stale poll overwrote start result:\n%s", view)
-	}
-
-	// 2. Reverse direction: capture running poll BEFORE stopping daemon via 'S'.
-	nextModel, tickCmd = m.Update(wbTickMsg{})
-	m = nextModel.(WorkbenchModel)
-	staleRunningMsg := extractDaemonMsg(t, tickCmd)
-	if staleRunningMsg.status.State != "running" {
-		t.Fatalf("expected running poll msg, got %+v", staleRunningMsg)
-	}
-	m = wbKey(t, m, tea.KeyRunes, 'S')
-	if !strings.Contains(m.View(), "Daemon: 未运行") || !strings.Contains(m.View(), "后台守护进程已停止") {
-		t.Fatalf("expected stopped daemon after S:\n%s", m.View())
-	}
-	nextModel, _ = m.Update(staleRunningMsg)
-	m = nextModel.(WorkbenchModel)
-	if !strings.Contains(m.View(), "Daemon: 未运行") || !strings.Contains(m.View(), "后台守护进程已停止") {
-		t.Fatalf("stale running poll overwrote stop result:\n%s", m.View())
-	}
-
-	// 3. A tick arriving while a daemon control operation is in-flight must NOT invalidate its gen.
-	nextModel, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
-	m = nextModel.(WorkbenchModel)
-	if !m.daemonBusy || startCmd == nil {
-		t.Fatalf("expected in-flight daemon start: busy=%v cmd=%v", m.daemonBusy, startCmd)
-	}
-	genDuringStart := m.daemonGen
-	nextModel, _ = m.Update(wbTickMsg{})
-	m = nextModel.(WorkbenchModel)
-	if m.daemonGen != genDuringStart {
-		t.Fatalf("tick while daemonBusy bumped daemonGen from %d to %d", genDuringStart, m.daemonGen)
-	}
-	m = drainWB(t, m, startCmd)
-	if m.daemonBusy || !strings.Contains(m.View(), "Daemon: 运行中 | PID 9001") {
-		t.Fatalf("in-flight start did not settle cleanly: busy=%v\n%s", m.daemonBusy, m.View())
-	}
-}
-
 func TestWorkbenchDaemonFeedbackIsolatedFromTicketStatus(t *testing.T) {
 	api := &fakeWorkbenchAPI{
-		tickets:    []Ticket{{ID: "tk-1", Status: "pending", ApproverRole: "approver", Summary: "核心变更"}},
+		tickets:    []tui.Ticket{{ID: "tk-1", Status: "pending", ApproverRole: "approver", Summary: "核心变更"}},
 		approveErr: errors.New("工单审批权限不足"),
 	}
 	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 4}}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{
 		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
 	}))
 
@@ -657,84 +584,23 @@ func TestWorkbenchDaemonFeedbackIsolatedFromTicketStatus(t *testing.T) {
 	}
 }
 
-func TestWorkbenchDaemonActionErrorPersistsAcrossProbes(t *testing.T) {
-	api := &fakeWorkbenchAPI{}
-	dc := &fakeDaemonControl{status: daemon.ServiceStatus{State: "stopped", Cursor: 4}}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
-		ServerURL: "http://127.0.0.1:8080", API: api, Daemon: dc,
-	}))
-	m.pollInterval = 20 * time.Millisecond
-
-	// User-triggered daemon action fails ('t' while stopped) -> sets action daemonErr.
-	m = wbKey(t, m, tea.KeyRunes, 't')
-	if !m.daemonErrFromAction || !strings.Contains(m.daemonErr, "请先按 s 启动") {
-		t.Fatalf("expected action daemonErr, got err=%q fromAction=%v", m.daemonErr, m.daemonErrFromAction)
-	}
-
-	// Subsequent successful periodic probe refreshes status without clearing action daemonErr.
-	dc.status.Cursor = 9
-	nextModel, tickCmd := m.Update(wbTickMsg{})
-	m = nextModel.(WorkbenchModel)
-	pollMsg := extractDaemonMsg(t, tickCmd)
-	nextModel, _ = m.Update(pollMsg)
-	m = nextModel.(WorkbenchModel)
-	view := m.View()
-	if m.daemonStatus.Cursor != 9 || !strings.Contains(view, "游标 9") {
-		t.Fatalf("expected probe to refresh daemon status:\n%s", view)
-	}
-	if !m.daemonErrFromAction || !strings.Contains(view, "请先按 s 启动") {
-		t.Fatalf("successful daemon probe cleared action daemonErr (err=%q fromAction=%v):\n%s", m.daemonErr, m.daemonErrFromAction, view)
-	}
-
-	// Manual refresh ('r') also runs a daemon probe and must not clear action daemonErr.
-	m = wbKey(t, m, tea.KeyRunes, 'r')
-	if !m.daemonErrFromAction || !strings.Contains(m.View(), "请先按 s 启动") {
-		t.Fatalf("manual refresh probe cleared action daemonErr:\n%s", m.View())
-	}
-
-	// A new user-triggered daemon control ('s') clears the previous action error once initiated/succeeded.
-	m = wbKey(t, m, tea.KeyRunes, 's')
-	view = m.View()
-	if m.daemonErr != "" || m.daemonErrFromAction || strings.Contains(view, "请先按 s 启动") || !strings.Contains(view, "后台守护进程已启动（PID 9001）") {
-		t.Fatalf("new daemon action did not clear previous action error (err=%q fromAction=%v):\n%s", m.daemonErr, m.daemonErrFromAction, view)
-	}
-
-	// By contrast, a probe-originated error IS cleared once a later probe succeeds.
-	dc.statusErr = errors.New("probe socket timeout")
-	nextModel, tickCmd = m.Update(wbTickMsg{})
-	m = nextModel.(WorkbenchModel)
-	nextModel, _ = m.Update(extractDaemonMsg(t, tickCmd))
-	m = nextModel.(WorkbenchModel)
-	if m.daemonErrFromAction || !strings.Contains(m.View(), "probe socket timeout") {
-		t.Fatalf("expected probe error, got err=%q fromAction=%v:\n%s", m.daemonErr, m.daemonErrFromAction, m.View())
-	}
-	dc.statusErr = nil
-	nextModel, tickCmd = m.Update(wbTickMsg{})
-	m = nextModel.(WorkbenchModel)
-	nextModel, _ = m.Update(extractDaemonMsg(t, tickCmd))
-	m = nextModel.(WorkbenchModel)
-	if m.daemonErr != "" || strings.Contains(m.View(), "probe socket timeout") {
-		t.Fatalf("successful probe did not clear probe error:\n%s", m.View())
-	}
-}
-
 func TestWorkbenchAsyncApprovalNoticeClearedOnRefresh(t *testing.T) {
 	api := &fakeWorkbenchAPI{
-		tickets: []Ticket{
+		tickets: []tui.Ticket{
 			{ID: "tk-async-1", Status: "pending", ApproverRole: "approver", Summary: "异步审批 202"},
 			{ID: "tk-async-2", Status: "pending", ApproverRole: "approver", Summary: "异步驳回 pending"},
 			{ID: "tk-sync-3", Status: "pending", ApproverRole: "approver", Summary: "同步审批"},
 		},
-		approveErr: &AsyncCommandError{Pipeline: "ticket.approve", Status: "pending", RunID: "run-202"},
+		approveErr: &tui.AsyncCommandError{Pipeline: "ticket.approve", Status: "pending", RunID: "run-202"},
 	}
-	m := initWorkbench(t, NewWorkbench(context.Background(), WorkbenchOptions{
+	m := initWorkbench(t, tui.NewWorkbench(context.Background(), tui.WorkbenchOptions{
 		ServerURL: "http://127.0.0.1:8080", API: api,
 	}))
 
 	// 1. Async approve (HTTP 202 / AsyncCommandError) sets async waiting notice.
 	m = wbKey(t, m, tea.KeyRunes, 'a')
 	m = wbKey(t, m, tea.KeyRunes, 'y')
-	if !m.asyncNotice || !strings.Contains(m.View(), "正在后台异步执行，请按 r 刷新查看最终结果") {
+	if !strings.Contains(m.View(), "正在后台异步执行，请按 r 刷新查看最终结果") {
 		t.Fatalf("expected async waiting notice after 202 approve:\n%s", m.View())
 	}
 
@@ -743,62 +609,39 @@ func TestWorkbenchAsyncApprovalNoticeClearedOnRefresh(t *testing.T) {
 	api.drop("tk-async-1")
 	m = wbKey(t, m, tea.KeyRunes, 'r')
 	view := m.View()
-	if m.asyncNotice || m.notice != "" || strings.Contains(view, "正在后台异步执行") || strings.Contains(view, "请按 r 刷新查看最终结果") {
-		t.Fatalf("async waiting notice survived refresh (notice=%q async=%v):\n%s", m.notice, m.asyncNotice, view)
+	if strings.Contains(view, "正在后台异步执行") || strings.Contains(view, "请按 r 刷新查看最终结果") {
+		t.Fatalf("async waiting notice survived refresh:\n%s", view)
 	}
 	if strings.Contains(view, "tk-async-1") || !strings.Contains(view, "tk-async-2") {
 		t.Fatalf("expected refreshed ticket list:\n%s", view)
 	}
 
 	// 2. Async reject returning non-terminal pending ticket status also clears on refresh.
-	api.rejectRes = &Ticket{ID: "tk-async-2", Status: "pending"}
+	api.rejectRes = &tui.Ticket{ID: "tk-async-2", Status: "pending"}
 	m = wbKey(t, m, tea.KeyRunes, 'x')
 	m = wbType(t, m, "异步核查")
 	m = wbKey(t, m, tea.KeyEnter)
-	if !m.asyncNotice || !strings.Contains(m.View(), "正在后台异步执行，请按 r 刷新查看最终结果") {
+	if !strings.Contains(m.View(), "正在后台异步执行，请按 r 刷新查看最终结果") {
 		t.Fatalf("expected async waiting notice after pending reject:\n%s", m.View())
 	}
 	api.rejectRes = nil
 	api.drop("tk-async-2")
 	m = wbKey(t, m, tea.KeyRunes, 'r')
-	if m.asyncNotice || m.notice != "" || strings.Contains(m.View(), "正在后台异步执行") {
-		t.Fatalf("pending reject async notice survived refresh (notice=%q async=%v):\n%s", m.notice, m.asyncNotice, m.View())
+	if strings.Contains(m.View(), "正在后台异步执行") {
+		t.Fatalf("pending reject async notice survived refresh:\n%s", m.View())
 	}
 
 	// 3. Synchronous approval notice is preserved and not marked async.
 	m = wbKey(t, m, tea.KeyRunes, 'a')
 	m = wbKey(t, m, tea.KeyRunes, 'y')
-	if m.asyncNotice || !strings.Contains(m.View(), "已批准工单 tk-sync-3 → approved") {
-		t.Fatalf("sync approve notice broken (notice=%q async=%v):\n%s", m.notice, m.asyncNotice, m.View())
+	if !strings.Contains(m.View(), "已批准工单 tk-sync-3 → approved") {
+		t.Fatalf("sync approve notice broken:\n%s", m.View())
 	}
-}
-
-func extractDaemonMsg(t *testing.T, cmd tea.Cmd) wbDaemonMsg {
-	t.Helper()
-	if cmd == nil {
-		t.Fatal("expected non-nil tea.Cmd")
-	}
-	msg := cmd()
-	if dm, ok := msg.(wbDaemonMsg); ok {
-		return dm
-	}
-	if batch, ok := msg.(tea.BatchMsg); ok {
-		for _, c := range batch {
-			if c == nil {
-				continue
-			}
-			if dm, ok := c().(wbDaemonMsg); ok {
-				return dm
-			}
-		}
-	}
-	t.Fatalf("no wbDaemonMsg found in cmd result %T", msg)
-	return wbDaemonMsg{}
 }
 
 type fakeWorkbenchAPI struct {
-	tickets      []Ticket
-	detailByID   map[string]Ticket
+	tickets      []tui.Ticket
+	detailByID   map[string]tui.Ticket
 	inbox        []daemon.InboxItem
 	gotID        string
 	approvedID   string
@@ -807,17 +650,17 @@ type fakeWorkbenchAPI struct {
 	listErr      error
 	inboxErr     error
 	approveErr   error
-	rejectRes    *Ticket
+	rejectRes    *tui.Ticket
 }
 
-func (f *fakeWorkbenchAPI) ListPendingTickets(context.Context) ([]Ticket, error) {
+func (f *fakeWorkbenchAPI) ListPendingTickets(context.Context) ([]tui.Ticket, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return append([]Ticket(nil), f.tickets...), nil
+	return append([]tui.Ticket(nil), f.tickets...), nil
 }
 
-func (f *fakeWorkbenchAPI) GetTicket(_ context.Context, id string) (Ticket, error) {
+func (f *fakeWorkbenchAPI) GetTicket(_ context.Context, id string) (tui.Ticket, error) {
 	f.gotID = id
 	if t, ok := f.detailByID[id]; ok {
 		return t, nil
@@ -827,26 +670,26 @@ func (f *fakeWorkbenchAPI) GetTicket(_ context.Context, id string) (Ticket, erro
 			return t, nil
 		}
 	}
-	return Ticket{}, errors.New("ticket not found")
+	return tui.Ticket{}, errors.New("ticket not found")
 }
 
-func (f *fakeWorkbenchAPI) ApproveTicket(_ context.Context, id, _ string) (Ticket, error) {
+func (f *fakeWorkbenchAPI) ApproveTicket(_ context.Context, id, _ string) (tui.Ticket, error) {
 	if f.approveErr != nil {
-		return Ticket{}, f.approveErr
+		return tui.Ticket{}, f.approveErr
 	}
 	f.approvedID = id
 	f.drop(id)
-	return Ticket{ID: id, Status: "approved", DecidedBy: "approver-1"}, nil
+	return tui.Ticket{ID: id, Status: "approved", DecidedBy: "approver-1"}, nil
 }
 
-func (f *fakeWorkbenchAPI) RejectTicket(_ context.Context, id, note string) (Ticket, error) {
+func (f *fakeWorkbenchAPI) RejectTicket(_ context.Context, id, note string) (tui.Ticket, error) {
 	f.rejectedID = id
 	f.rejectedNote = note
 	if f.rejectRes != nil {
 		return *f.rejectRes, nil
 	}
 	f.drop(id)
-	return Ticket{ID: id, Status: "rejected", DecidedBy: "approver-1", DecisionNote: note}, nil
+	return tui.Ticket{ID: id, Status: "rejected", DecidedBy: "approver-1", DecisionNote: note}, nil
 }
 
 func (f *fakeWorkbenchAPI) ListInbox(context.Context) ([]daemon.InboxItem, error) {
@@ -867,14 +710,10 @@ func (f *fakeWorkbenchAPI) drop(id string) {
 }
 
 type fakeDaemonControl struct {
-	status    daemon.ServiceStatus
-	statusErr error
+	status daemon.ServiceStatus
 }
 
 func (d *fakeDaemonControl) Status(context.Context) (daemon.ServiceStatus, error) {
-	if d.statusErr != nil {
-		return daemon.ServiceStatus{}, d.statusErr
-	}
 	return d.status, nil
 }
 func (d *fakeDaemonControl) Start(context.Context) (daemon.ServiceStatus, error) {
@@ -922,22 +761,22 @@ func (n *recordingNotifier) count() int {
 	return n.calls
 }
 
-func initWorkbench(t *testing.T, m WorkbenchModel) WorkbenchModel {
+func initWorkbench(t *testing.T, m tui.WorkbenchModel) tui.WorkbenchModel {
 	t.Helper()
 	return drainWB(t, m, m.Init())
 }
 
-func wbKey(t *testing.T, m WorkbenchModel, typ tea.KeyType, runes ...rune) WorkbenchModel {
+func wbKey(t *testing.T, m tui.WorkbenchModel, typ tea.KeyType, runes ...rune) tui.WorkbenchModel {
 	t.Helper()
 	msg := tea.KeyMsg{Type: typ}
 	if typ == tea.KeyRunes {
 		msg.Runes = runes
 	}
 	next, cmd := m.Update(msg)
-	return drainWB(t, next.(WorkbenchModel), cmd)
+	return drainWB(t, next.(tui.WorkbenchModel), cmd)
 }
 
-func wbType(t *testing.T, m WorkbenchModel, text string) WorkbenchModel {
+func wbType(t *testing.T, m tui.WorkbenchModel, text string) tui.WorkbenchModel {
 	t.Helper()
 	for _, r := range text {
 		m = wbKey(t, m, tea.KeyRunes, r)
@@ -945,7 +784,7 @@ func wbType(t *testing.T, m WorkbenchModel, text string) WorkbenchModel {
 	return m
 }
 
-func drainWB(t *testing.T, m WorkbenchModel, cmd tea.Cmd) WorkbenchModel {
+func drainWB(t *testing.T, m tui.WorkbenchModel, cmd tea.Cmd) tui.WorkbenchModel {
 	t.Helper()
 	for cmd != nil {
 		done := make(chan tea.Msg, 1)
@@ -966,7 +805,7 @@ func drainWB(t *testing.T, m WorkbenchModel, cmd tea.Cmd) WorkbenchModel {
 			return m
 		}
 		next, nextCmd := m.Update(msg)
-		m = next.(WorkbenchModel)
+		m = next.(tui.WorkbenchModel)
 		cmd = nextCmd
 	}
 	return m

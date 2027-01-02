@@ -1,4 +1,4 @@
-package config
+package config_test
 
 import (
 	"os"
@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+
+	"github.com/SongZihuan/hbots/hbots/internal/server/config"
 )
 
 type sampleHTTPConfig struct {
@@ -65,10 +67,10 @@ plugins:
 		},
 	}
 
-	got, err := Load(defaults,
-		WithFile(cfgFile),
-		WithFlagSet(fs),
-		WithSetOverrides([]string{
+	got, err := config.Load(defaults,
+		config.WithFile(cfgFile),
+		config.WithFlagSet(fs),
+		config.WithSetOverrides([]string{
 			"plugins.cron.config.sync_interval=30s",
 			"plugins.cron.enabled=false",
 		}),
@@ -89,7 +91,7 @@ plugins:
 		t.Fatalf("expected plugins.cron.enabled=false from --set, got %+v", spec)
 	}
 
-	cronCfg, err := Decode(spec.Config, sampleCronConfig{
+	cronCfg, err := config.Decode(spec.Config, sampleCronConfig{
 		DBPath:       "./data/cron.db",
 		SyncInterval: 5 * time.Second,
 	})
@@ -106,7 +108,7 @@ plugins:
 
 func TestDecodeNilPreservesDefaults(t *testing.T) {
 	def := sampleCronConfig{DBPath: "./data/cron.db", SyncInterval: 5 * time.Second}
-	got, err := Decode(nil, def)
+	got, err := config.Decode(nil, def)
 	if err != nil {
 		t.Fatalf("Decode nil failed: %v", err)
 	}

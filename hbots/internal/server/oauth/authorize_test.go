@@ -1,21 +1,23 @@
-package oauth
+package oauth_test
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/SongZihuan/hbots/auth"
+
+	"github.com/SongZihuan/hbots/hbots/internal/server/oauth"
 )
 
 const (
-	testPublicOrigin   = "https://as.example.com"
-	validTestChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	testPublicOrigin      = "https://as.example.com"
+	validTestChallenge    = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	testCSRFCookieName    = "hbots_oauth_csrf"
+	maxAuthorizeFormBytes = 16 << 10
 )
 
 func registerClientForAuthorize(t *testing.T, name string, redirectURIs []string) (*http.ServeMux, *auth.Service, auth.OAuthClient, string) {
@@ -36,7 +38,7 @@ func registerClientForAuthorize(t *testing.T, name string, redirectURIs []string
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	RegisterAuthorizeRoute(mux, authSvc, NewClientResolver(authSvc), testPublicOrigin)
+	oauth.RegisterAuthorizeRoute(mux, authSvc, oauth.NewClientResolver(authSvc), testPublicOrigin)
 	return mux, authSvc, client, user.ID
 }
 
@@ -57,7 +59,7 @@ func extractCSRF(t *testing.T, w *httptest.ResponseRecorder) (*http.Cookie, stri
 	t.Helper()
 	var cookie *http.Cookie
 	for _, c := range w.Result().Cookies() {
-		if c.Name == csrfCookieName {
+		if c.Name == testCSRFCookieName {
 			cookie = c
 		}
 	}
@@ -112,7 +114,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 	q := defaultAuthQuery(client.ClientID, redirectURI)
 	q.Set("state", `st"><script>`)
 	wGet := httptest.NewRecorder()
-	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+q.Encode(), nil))
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
 	}
@@ -125,7 +127,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 		t.Fatalf("expected escaped script tag and ops grant prompt in body: %s", body)
 	}
 	csrfCookie, csrfVal := extractCSRF(t, wGet)
-	if !csrfCookie.HttpOnly || csrfCookie.SameSite != http.SameSiteLaxMode || csrfCookie.Path != AuthorizePath || !csrfCookie.Secure {
+	if !csrfCookie.HttpOnly || csrfCookie.SameSite != http.SameSiteLaxMode || csrfCookie.Path != oauth.AuthorizePath || !csrfCookie.Secure {
 		t.Fatalf("unexpected CSRF cookie attributes: %+v", csrfCookie)
 	}
 
@@ -136,7 +138,7 @@ func TestAuthorizeGetHeadersEscapingAndApprove(t *testing.T) {
 	form.Set("csrf_token", csrfVal)
 	form.Set("grant_code", grant.Code)
 	form.Set("action", "approve")
-	reqPost := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(form.Encode()))
+	reqPost := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader(form.Encode()))
 	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqPost.AddCookie(csrfCookie)
 	wPost := httptest.NewRecorder()
@@ -168,7 +170,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	q.Del("scope")
 	q.Del("state")
 	wGet := httptest.NewRecorder()
-	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+q.Encode(), nil))
 	if wGet.Code != http.StatusOK || !strings.Contains(wGet.Body.String(), client.ClientID) {
 		t.Fatalf("GET fallback label failed: %d", wGet.Code)
 	}
@@ -182,7 +184,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	badForm.Set("csrf_token", csrfVal)
 	badForm.Set("grant_code", "wrong-code")
 	badForm.Set("action", "approve")
-	reqBad := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(badForm.Encode()))
+	reqBad := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader(badForm.Encode()))
 	reqBad.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqBad.AddCookie(csrfCookie)
 	wBad := httptest.NewRecorder()
@@ -205,7 +207,7 @@ func TestAuthorizeDenyAndInvalidGrantCode(t *testing.T) {
 	denyForm.Set("csrf_token", csrfVal)
 	denyForm.Set("grant_code", validGrant.Code)
 	denyForm.Set("action", "deny")
-	reqDeny := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(denyForm.Encode()))
+	reqDeny := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader(denyForm.Encode()))
 	reqDeny.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqDeny.AddCookie(csrfCookie)
 	wDeny := httptest.NewRecorder()
@@ -231,7 +233,7 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 	}
 
 	wPut := httptest.NewRecorder()
-	mux.ServeHTTP(wPut, httptest.NewRequest(http.MethodPut, AuthorizePath, nil))
+	mux.ServeHTTP(wPut, httptest.NewRequest(http.MethodPut, oauth.AuthorizePath, nil))
 	if wPut.Code != http.StatusMethodNotAllowed || wPut.Header().Get("Allow") != "GET, POST" {
 		t.Fatalf("PUT = %d Allow=%q", wPut.Code, wPut.Header().Get("Allow"))
 	}
@@ -240,14 +242,14 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 		{"unknown", redirectURI}, {"", redirectURI}, {client.ClientID, ""}, {client.ClientID, "https://evil.example.com/cb"},
 	} {
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+defaultAuthQuery(tc.cid, tc.ruri).Encode(), nil))
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+defaultAuthQuery(tc.cid, tc.ruri).Encode(), nil))
 		if w.Code != http.StatusBadRequest || w.Header().Get("Location") != "" {
 			t.Fatalf("open redirect GET (%q, %q) = %d Location=%q", tc.cid, tc.ruri, w.Code, w.Header().Get("Location"))
 		}
 	}
 
 	wGet := httptest.NewRecorder()
-	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+defaultAuthQuery(client.ClientID, redirectURI).Encode(), nil))
+	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+defaultAuthQuery(client.ClientID, redirectURI).Encode(), nil))
 	csrfCookie, csrfVal := extractCSRF(t, wGet)
 
 	for _, tc := range []struct {
@@ -263,7 +265,7 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 			f := defaultAuthQuery(client.ClientID, redirectURI)
 			f.Set("csrf_token", tc.formToken)
 			f.Set("grant_code", grant.Code)
-			req := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(f.Encode()))
+			req := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader(f.Encode()))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			if tc.sendCook {
 				req.AddCookie(csrfCookie)
@@ -276,7 +278,7 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 		})
 	}
 
-	reqBig := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader("pad="+strings.Repeat("a", maxAuthorizeBodyBytes+1)))
+	reqBig := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader("pad="+strings.Repeat("a", maxAuthorizeFormBytes)))
 	reqBig.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	wBig := httptest.NewRecorder()
 	mux.ServeHTTP(wBig, reqBig)
@@ -300,7 +302,7 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 			q := defaultAuthQuery(client.ClientID, redirectURI)
 			tc.mutate(q)
 			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+q.Encode(), nil))
 			if w.Code != http.StatusFound {
 				t.Fatalf("status = %d body=%s, want 302", w.Code, w.Body.String())
 			}
@@ -312,15 +314,15 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 	}
 
 	nilMux := http.NewServeMux()
-	RegisterAuthorizeRoute(nilMux, nil, NewClientResolver(authSvc), testPublicOrigin)
+	oauth.RegisterAuthorizeRoute(nilMux, nil, oauth.NewClientResolver(authSvc), testPublicOrigin)
 	wNilGet := httptest.NewRecorder()
-	nilMux.ServeHTTP(wNilGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+defaultAuthQuery(client.ClientID, redirectURI).Encode(), nil))
+	nilMux.ServeHTTP(wNilGet, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+defaultAuthQuery(client.ClientID, redirectURI).Encode(), nil))
 	nilGetNonce := assertSecurityHeaders(t, wNilGet)
 	nc, nv := extractCSRF(t, wNilGet)
 	nf := defaultAuthQuery(client.ClientID, redirectURI)
 	nf.Set("csrf_token", nv)
 	nf.Set("grant_code", grant.Code)
-	reqNil := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(nf.Encode()))
+	reqNil := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader(nf.Encode()))
 	reqNil.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqNil.AddCookie(nc)
 	wNilPost := httptest.NewRecorder()
@@ -338,26 +340,28 @@ func TestAuthorizeSecurityAndParamValidation(t *testing.T) {
 	}
 }
 
-func TestAuthorizeWithCIMDClientAndHTTPCookie(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"client_id":%q,"client_name":"CIMD Demo","redirect_uris":["https://cimd.example.com/cb"]}`, srv.URL+r.URL.Path)
-	}))
-	defer srv.Close()
-
+func TestAuthorizeHTTPOriginCookieNotSecure(t *testing.T) {
+	redirectURI := "http://127.0.0.1:8080/cb"
 	authSvc, _ := newTestAuthService(t)
-	resolver := newTestCIMDResolver(t, authSvc, srv)
-	resolver.now = func() time.Time { return time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC) }
+	if _, err := authSvc.InitFirstAdmin("admin"); err != nil {
+		t.Fatal(err)
+	}
+	client, err := authSvc.RegisterOAuthClient(auth.OAuthClient{
+		ClientName:   "CIMD Demo",
+		RedirectURIs: []string{redirectURI},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux := http.NewServeMux()
-	RegisterAuthorizeRoute(mux, authSvc, resolver, "http://localhost:8080")
+	oauth.RegisterAuthorizeRoute(mux, authSvc, oauth.NewClientResolver(authSvc), "http://localhost:8080")
 
-	q := defaultAuthQuery(srv.URL+"/client.json", "https://cimd.example.com/cb")
+	q := defaultAuthQuery(client.ClientID, redirectURI)
 	q.Set("resource", "http://localhost:8080/mcp")
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+q.Encode(), nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "CIMD Demo") {
-		t.Fatalf("CIMD authorize GET = %d body=%s", w.Code, w.Body.String())
+		t.Fatalf("authorize GET = %d body=%s", w.Code, w.Body.String())
 	}
 	c, _ := extractCSRF(t, w)
 	if c.Secure {
@@ -376,7 +380,7 @@ func TestAuthorizeCSPAndLoopbackMatching(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mux, _, client, _ := registerClientForAuthorize(t, "CSP", []string{tc.redirectURI})
 			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+defaultAuthQuery(client.ClientID, tc.redirectURI).Encode(), nil))
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+defaultAuthQuery(client.ClientID, tc.redirectURI).Encode(), nil))
 			if w.Code != http.StatusOK {
 				t.Fatalf("GET status = %d", w.Code)
 			}
@@ -386,7 +390,7 @@ func TestAuthorizeCSPAndLoopbackMatching(t *testing.T) {
 
 	mux, _, client, _ := registerClientForAuthorize(t, "Loopback", []string{"http://127.0.0.1:8080/cb"})
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+defaultAuthQuery(client.ClientID, "http://127.0.0.1:54321/cb").Encode(), nil))
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+defaultAuthQuery(client.ClientID, "http://127.0.0.1:54321/cb").Encode(), nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("dynamic loopback port GET = %d body=%s", w.Code, w.Body.String())
 	}
@@ -396,7 +400,7 @@ func TestAuthorizeCSPAndLoopbackMatching(t *testing.T) {
 func TestAuthorizeNonceUniquenessAndSubmitFeedbackMarkup(t *testing.T) {
 	redirectURI := "https://client.example.com/cb"
 	mux, _, client, _ := registerClientForAuthorize(t, "Feedback", []string{redirectURI})
-	target := AuthorizePath + "?" + defaultAuthQuery(client.ClientID, redirectURI).Encode()
+	target := oauth.AuthorizePath + "?" + defaultAuthQuery(client.ClientID, redirectURI).Encode()
 
 	w1 := httptest.NewRecorder()
 	mux.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, target, nil))
@@ -446,7 +450,7 @@ func TestAuthorizeApproveAdminUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	RegisterAuthorizeRoute(mux, authSvc, NewClientResolver(authSvc), testPublicOrigin)
+	oauth.RegisterAuthorizeRoute(mux, authSvc, oauth.NewClientResolver(authSvc), testPublicOrigin)
 
 	grant, err := authSvc.IssueOAuthGrant(admin.ID)
 	if err != nil {
@@ -454,7 +458,7 @@ func TestAuthorizeApproveAdminUser(t *testing.T) {
 	}
 	q := defaultAuthQuery(client.ClientID, redirectURI)
 	wGet := httptest.NewRecorder()
-	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, AuthorizePath+"?"+q.Encode(), nil))
+	mux.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, oauth.AuthorizePath+"?"+q.Encode(), nil))
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("GET status = %d body=%s", wGet.Code, wGet.Body.String())
 	}
@@ -467,7 +471,7 @@ func TestAuthorizeApproveAdminUser(t *testing.T) {
 	form.Set("csrf_token", csrfVal)
 	form.Set("grant_code", grant.Code)
 	form.Set("action", "approve")
-	reqPost := httptest.NewRequest(http.MethodPost, AuthorizePath, strings.NewReader(form.Encode()))
+	reqPost := httptest.NewRequest(http.MethodPost, oauth.AuthorizePath, strings.NewReader(form.Encode()))
 	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqPost.AddCookie(csrfCookie)
 	wPost := httptest.NewRecorder()

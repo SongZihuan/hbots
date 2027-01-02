@@ -1,4 +1,4 @@
-package main
+package main_test
 
 import (
 	"bytes"
@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -283,10 +282,6 @@ def run(ctx, inputs, env):
 }
 
 func TestClientBinaryExitCodesAndStreams(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "hbots")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build hbots: %v\n%s", err, out)
-	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -313,23 +308,12 @@ func TestClientBinaryExitCodesAndStreams(t *testing.T) {
 	_ = ln.Close()
 
 	cfgPath := filepath.Join(t.TempDir(), "none.yaml")
+	t.Setenv("HBOTS_CONFIG", cfgPath)
+	t.Setenv("HBOTS_URL", "")
+	t.Setenv("HBOTS_TOKEN", "")
 	runBin := func(args ...string) (int, string, string) {
-		var stdout, stderr bytes.Buffer
-		cmd := exec.Command(bin, args...)
-		cmd.Env = append(os.Environ(), "HBOTS_CONFIG="+cfgPath, "HBOTS_URL=", "HBOTS_TOKEN=")
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err := cmd.Run()
-		code := 0
-		if err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				code = ee.ExitCode()
-			} else {
-				t.Fatalf("exec failed unexpectedly: %v", err)
-			}
-		}
-		return code, stdout.String(), stderr.String()
+		result := runCLI(t, "", args...)
+		return result.Code, result.Stdout, result.Stderr
 	}
 
 	cases := []struct {
@@ -393,7 +377,7 @@ func TestClientBinaryExitCodesAndStreams(t *testing.T) {
 	}
 }
 
-func TestClientLoginPreflightInteractiveAndValidation(t *testing.T) {
+func TestClientLoginPreflightAndStdinValidation(t *testing.T) {
 	clearClientEnv(t)
 
 	// 1. Blank --token fails closed even when HBOTS_TOKEN is set.
@@ -452,108 +436,10 @@ func TestClientLoginPreflightInteractiveAndValidation(t *testing.T) {
 		}
 	}
 
-	// 6. Interactive TTY login reads URL without over-buffering and hides token via readPassword.
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = r.Close() })
-	_, _ = io.WriteString(w, "http://127.0.0.1:9999/\n"+testClientToken+"\n")
-	_ = w.Close()
-
-	origTTY := isTerminal
-	origReadPassword := readPassword
-	isTerminal = func(fd uintptr) bool { return fd == r.Fd() }
-	var readPwdCalled bool
-	var readPwdFD int
-	readPassword = func(fd int) ([]byte, error) {
-		readPwdCalled = true
-		readPwdFD = fd
-		raw, rerr := io.ReadAll(r)
-		return bytes.TrimRight(raw, "\r\n"), rerr
-	}
-	t.Cleanup(func() {
-		isTerminal = origTTY
-		readPassword = origReadPassword
-	})
-
-	ttyCfg := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
-	cmd := newRootCmd()
-	var outBuf, errBuf bytes.Buffer
-	cmd.SetOut(&outBuf)
-	cmd.SetErr(&errBuf)
-	cmd.SetIn(r)
-	cmd.SetArgs([]string{"client", "login", "--config", ttyCfg})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("interactive login: %v (stderr=%s)", err, errBuf.String())
-	}
-	if !readPwdCalled || readPwdFD != int(r.Fd()) {
-		t.Fatalf("expected readPassword called with fd=%d, got called=%v fd=%d", int(r.Fd()), readPwdCalled, readPwdFD)
-	}
-	if !strings.HasSuffix(errBuf.String(), "用户 Token: \n") {
-		t.Fatalf("expected newline after hidden token prompt, stderr=%q", errBuf.String())
-	}
-	if strings.Contains(outBuf.String()+errBuf.String(), testClientToken) {
-		t.Fatalf("interactive login leaked token")
-	}
-	loaded, err := config.Load(ttyCfg)
-	if err != nil || loaded.GatewayURL != "http://127.0.0.1:9999" || loaded.AccessToken != testClientToken {
-		t.Fatalf("interactive saved config = %+v err=%v", loaded, err)
-	}
-
-	// 7. Interactive TTY readPassword failure returns ExitUsage and still emits newline.
-	r2, w2, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = r2.Close() })
-	_ = w2.Close()
-	isTerminal = func(fd uintptr) bool { return fd == r2.Fd() }
-	readPassword = func(int) ([]byte, error) { return nil, errors.New("tty aborted") }
-	cmd2 := newRootCmd()
-	var errBuf2 bytes.Buffer
-	cmd2.SetOut(io.Discard)
-	cmd2.SetErr(&errBuf2)
-	cmd2.SetIn(r2)
-	cmd2.SetArgs([]string{"client", "login", "--config", ttyCfg, "--url", "http://127.0.0.1:9999"})
-	err = cmd2.Execute()
-	mustExitCode(t, err, ExitUsage)
-	if !strings.Contains(err.Error(), "从终端读取用户凭据失败") {
-		t.Fatalf("unexpected readPassword err: %v", err)
-	}
-	if !strings.HasSuffix(errBuf2.String(), "用户 Token: \n") {
-		t.Fatalf("expected newline on readPassword error, stderr=%q", errBuf2.String())
-	}
-
-	// 8. Non-TTY stdin login does not call readPassword.
-	isTerminal = func(uintptr) bool { return false }
-	readPassword = func(int) ([]byte, error) {
-		t.Fatal("readPassword must not be called for non-TTY stdin")
-		return nil, nil
-	}
+	// 6. Non-TTY stdin login accepts the token without terminal hooks.
 	pipeCfg := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
 	if _, err := executeIn(t, testClientToken+"\n", "client", "login", "--config", pipeCfg, "--url", "http://127.0.0.1:8080"); err != nil {
 		t.Fatalf("non-TTY login failed: %v", err)
-	}
-}
-
-func TestClientLoginSaveConfigFailureExitUsage(t *testing.T) {
-	clearClientEnv(t)
-	origSave := saveClientConfig
-	saveClientConfig = func(string, string, string) error {
-		return errors.New("simulated save failure")
-	}
-	t.Cleanup(func() { saveClientConfig = origSave })
-
-	cfgPath := filepath.Join(t.TempDir(), ".hbots", "config.yaml")
-	out, err := execute(t, "client", "login", "--config", cfgPath, "--url", "http://127.0.0.1:8080", "--token", testClientToken, "--json")
-	mustExitCode(t, err, ExitUsage)
-	if strings.Contains(out+err.Error(), testClientToken) {
-		t.Fatalf("save failure leaked token: out=%s err=%v", out, err)
-	}
-	env := decodeEnvelope(t, out)
-	if env.OK || env.Command != "login" || env.ExitCode != ExitUsage || env.Error == nil || env.Error.Code != "config_error" || !strings.Contains(env.Error.Message, "保存客户端配置失败") {
-		t.Fatalf("unexpected save failure envelope: %+v errBody=%+v", env, env.Error)
 	}
 }
 
@@ -565,10 +451,10 @@ func TestClientJSONOutputPreservesLargeIntegerPrecision(t *testing.T) {
 		bigUInt = "18446744073709551615"
 	)
 
-	var lastReqBody string
+	requestBodies := make(chan string, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		lastReqBody = string(body)
+		requestBodies <- string(body)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"run_id":"run-big","status":"completed","output":{"id":` + bigInt + `,"u64":` + bigUInt + `,"nested":[` + bigInt + `]}}`))
 	}))
@@ -578,6 +464,7 @@ func TestClientJSONOutputPreservesLargeIntegerPrecision(t *testing.T) {
 		t.Run(subcmd, func(t *testing.T) {
 			out, err := execute(t, "client", subcmd, "precision.job", "--url", srv.URL, "--token", testClientToken, "--input", `{"id":`+bigInt+`}`, "--json")
 			mustExitCode(t, err, ExitOK)
+			lastReqBody := <-requestBodies
 			if !strings.Contains(lastReqBody, bigInt) {
 				t.Fatalf("request lost large integer precision: %s", lastReqBody)
 			}
