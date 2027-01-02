@@ -68,7 +68,30 @@ func TestNewResolvesWhenKernelPathIsAbsolute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() { _ = hosted.Stop(context.Background()) })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- hosted.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Start: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return after cancel")
+		}
+		if err := hosted.Stop(context.Background()); err != nil {
+			t.Errorf("Stop: %v", err)
+		}
+	})
+	select {
+	case <-hosted.Ready():
+	case err := <-done:
+		t.Fatalf("Start exited before Ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for app Ready")
+	}
 	if err := hosted.Secrets().Set("api_token", "plain-secret"); err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package botgate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -67,13 +68,21 @@ var (
 )
 
 const (
-	// stateInit 表示实例已完成初始化，尚未调用 Run。
+	// stateInit 表示实例已完成构造，尚未调用 Serve。
 	stateInit = iota
-	// stateRunning 表示实例正在运行 Run。
+	// stateStarting 表示实例正在 Serve 中打开资源并等待工作流 Worker 就绪。
+	stateStarting
+	// stateRunning 表示实例已在 Serve 中就绪并对外提供服务。
 	stateRunning
-	// stateClosed 表示实例已关闭，不可再运行。
-	stateClosed
+	// stateStopped 表示实例的 Serve 已退出并完成资源清理，不可再运行。
+	stateStopped
 )
+
+// backgroundTask 保存一个在 Serve 前注册的具名后台任务。
+type backgroundTask struct {
+	name string
+	fn   func(context.Context) error
+}
 
 // Option 用于在不暴露内部实现类型的情况下自定义内核装配。
 type Option func(*options)
@@ -92,26 +101,32 @@ func WithPlugin(p contract.Plugin) Option {
 	}
 }
 
-// Instance 表示一个已完成装配的 BotGate 内核实例。
+// Instance 表示一个已完成构造的 BotGate 内核实例。
+// 调用方通过阻塞式的 Serve(ctx) 打开底层资源并启动后台托管；
+// Serve 就绪前或返回后调用执行与流水线查询方法将返回 ErrInvalidState。
 type Instance struct {
-	store      *store.SQLiteStore
-	pipelines  *pipeline.Repo
-	flow       commonflow.Engine
-	supervisor *supervisor.Supervisor
-	callLimits CallLimits
+	cfg          Config
+	callLimits   CallLimits
+	vars         *value.Registry
+	secrets      *value.Registry
+	scriptEngine *script.Engine
+	rtFactory    *runtime.Factory
+	sysListExec  *sysListPipelinesExecutor
+	sysEmitExec  *sysEmitEventExecutor
 
-	mu                 sync.Mutex
-	state              int
-	backgroundsStarted bool
-	ready              chan struct{}
-	runCancel          context.CancelFunc
-	runDone            chan struct{}
+	store     *store.SQLiteStore
+	pipelines *pipeline.Repo
+	flow      commonflow.Engine
 
-	closeOnce sync.Once
-	closeErr  error
+	mu          sync.Mutex
+	state       int
+	backgrounds []backgroundTask
+	ready       chan struct{}
+	opsWG       sync.WaitGroup
 }
 
-// New 使用调用方填充的 Config 及可选插件装配一个内核实例。
+// New 使用调用方填充的 Config 及可选插件构造并校验一个内核实例。
+// New 只做纯内存构造与插件注册，不打开数据库、不读取流水线目录、不启动 goroutine，无外部副作用。
 func New(cfg Config, opts ...Option) (*Instance, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -121,11 +136,6 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		if opt != nil {
 			opt(&o)
 		}
-	}
-
-	st, err := store.OpenSQLite(cfg.DBPath)
-	if err != nil {
-		return nil, err
 	}
 
 	vars := value.NewRegistry("env")
@@ -138,41 +148,22 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	})
 	scriptEngine := script.NewEngine()
 
-	srcStore := store.NewPipelineDir(cfg.PipelinesDir)
-	repo, err := pipeline.NewRepo(srcStore, scriptEngine)
-	if err != nil {
-		_ = st.Close()
-		return nil, err
-	}
-
-	coreExecutors, sysEmitExec := newBuiltinSteps(repo)
+	coreExecutors, sysListExec, sysEmitExec := newBuiltinSteps()
 	for _, exec := range coreExecutors {
 		registry.Register(exec)
 	}
 
-	fl, err := flow.New(flow.Deps{
-		WorkflowsDBPath: cfg.WorkflowsDBPath,
-		WorkerName:      cfg.WorkerName,
-		Store:           st,
-		Vars:            vars,
-		Secrets:         secrets,
-		Scripts:         scriptEngine,
-		Runtime:         rtFactory,
-	})
-	if err != nil {
-		_ = st.Close()
-		return nil, fmt.Errorf("init flow engine: %w", err)
-	}
-	sysEmitExec.workflow = fl
-
-	sup := supervisor.New()
 	inst := &Instance{
-		store:      st,
-		pipelines:  repo,
-		flow:       fl,
-		supervisor: sup,
-		callLimits: cfg.CallLimits.Normalize(),
-		ready:      make(chan struct{}),
+		cfg:          cfg,
+		callLimits:   cfg.CallLimits.Normalize(),
+		vars:         vars,
+		secrets:      secrets,
+		scriptEngine: scriptEngine,
+		rtFactory:    rtFactory,
+		sysListExec:  sysListExec,
+		sysEmitExec:  sysEmitExec,
+		state:        stateInit,
+		ready:        make(chan struct{}),
 	}
 	rtFactory.SetGate(inst)
 
@@ -183,15 +174,16 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		onVar:    vars.Register,
 		onSecret: secrets.Register,
 		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
-			sup.Add(name, func(ctx context.Context) error {
-				return fn(ctx, inst)
+			inst.backgrounds = append(inst.backgrounds, backgroundTask{
+				name: name,
+				fn: func(ctx context.Context) error {
+					return fn(ctx, inst)
+				},
 			})
 		},
 	}
 
 	if err := reg.mount(o.plugins...); err != nil {
-		_ = fl.Close()
-		_ = st.Close()
 		return nil, err
 	}
 
@@ -203,12 +195,31 @@ func ValidatePipeline(fileName, source string) (*Pipeline, error) {
 	return script.ParseStarlark(fileName, source)
 }
 
+// beginOp 校验实例处于运行态并登记一个在途外部调用，返回当次调用可用的仓储与编排引擎。
+func (i *Instance) beginOp() (*pipeline.Repo, commonflow.Engine, func(), error) {
+	if i == nil {
+		return nil, nil, nil, fmt.Errorf("%w: botgate instance is nil", ErrInvalidState)
+	}
+	i.mu.Lock()
+	if i.state != stateRunning || i.pipelines == nil || i.flow == nil {
+		i.mu.Unlock()
+		return nil, nil, nil, fmt.Errorf("%w: botgate instance is not running", ErrInvalidState)
+	}
+	pipelines := i.pipelines
+	fl := i.flow
+	i.opsWG.Add(1)
+	i.mu.Unlock()
+	return pipelines, fl, i.opsWG.Done, nil
+}
+
 // ListPipelines 按名称排序返回当前已加载的全部流水线。
 func (i *Instance) ListPipelines(ctx context.Context) ([]*Pipeline, error) {
-	if i == nil || i.pipelines == nil {
-		return nil, fmt.Errorf("botgate instance is nil")
+	pipelines, _, done, err := i.beginOp()
+	if err != nil {
+		return nil, err
 	}
-	pipes, err := i.pipelines.List(ctx)
+	defer done()
+	pipes, err := pipelines.List(ctx)
 	if err == nil {
 		sort.Slice(pipes, func(a, b int) bool { return pipes[a].Name < pipes[b].Name })
 	}
@@ -217,31 +228,37 @@ func (i *Instance) ListPipelines(ctx context.Context) ([]*Pipeline, error) {
 
 // GetPipeline 按名称返回当前已加载的流水线。
 func (i *Instance) GetPipeline(ctx context.Context, name string) (*Pipeline, error) {
-	if i == nil || i.pipelines == nil {
-		return nil, fmt.Errorf("botgate instance is nil")
+	pipelines, _, done, err := i.beginOp()
+	if err != nil {
+		return nil, err
 	}
-	return i.pipelines.Get(ctx, name)
+	defer done()
+	return pipelines.Get(ctx, name)
 }
 
 // ReloadPipelines 从配置目录原子地重新加载全部 *.star 流水线。
 func (i *Instance) ReloadPipelines() error {
-	if i == nil || i.pipelines == nil {
-		return fmt.Errorf("botgate instance is nil")
+	pipelines, _, done, err := i.beginOp()
+	if err != nil {
+		return err
 	}
-	return i.pipelines.Reload(context.Background())
+	defer done()
+	return pipelines.Reload(context.Background())
 }
 
 // Command 执行会变更状态的命令型流水线（同步快路径或持久化异步执行）。
 func (i *Instance) Command(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	if i == nil || i.pipelines == nil || i.flow == nil {
-		return nil, fmt.Errorf("botgate instance is nil")
+	pipelines, fl, done, err := i.beginOp()
+	if err != nil {
+		return nil, err
 	}
-	pipe, err := i.resolvePipeline(ctx, req.PipelineName, commonpipeline.KindCommand)
+	defer done()
+	pipe, err := i.resolvePipeline(ctx, pipelines, req.PipelineName, commonpipeline.KindCommand)
 	if err != nil {
 		return nil, err
 	}
 	ctx = i.prepareCallContext(ctx, pipe)
-	return i.flow.Run(ctx, commonflow.RunRequest{
+	return fl.Run(ctx, commonflow.RunRequest{
 		Pipeline: pipe,
 		Inputs:   req.Inputs,
 		Secrets:  req.Secrets,
@@ -250,15 +267,17 @@ func (i *Instance) Command(ctx context.Context, req ExecuteRequest) (*ExecuteRes
 
 // Query 同步执行只读的查询型流水线。
 func (i *Instance) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	if i == nil || i.pipelines == nil || i.flow == nil {
-		return nil, fmt.Errorf("botgate instance is nil")
+	pipelines, fl, done, err := i.beginOp()
+	if err != nil {
+		return nil, err
 	}
-	pipe, err := i.resolvePipeline(ctx, req.PipelineName, commonpipeline.KindQuery)
+	defer done()
+	pipe, err := i.resolvePipeline(ctx, pipelines, req.PipelineName, commonpipeline.KindQuery)
 	if err != nil {
 		return nil, err
 	}
 	ctx = i.prepareCallContext(ctx, pipe)
-	return i.flow.Run(ctx, commonflow.RunRequest{
+	return fl.Run(ctx, commonflow.RunRequest{
 		Pipeline: pipe,
 		Inputs:   req.Inputs,
 		Secrets:  req.Secrets,
@@ -266,8 +285,8 @@ func (i *Instance) Query(ctx context.Context, req ExecuteRequest) (*ExecuteResul
 }
 
 // resolvePipeline 按名称从缓存加载流水线并校验其声明及与期望类型是否匹配。
-func (i *Instance) resolvePipeline(ctx context.Context, name string, expectedKind commonpipeline.PipelineKind) (*Pipeline, error) {
-	pipe, err := i.pipelines.Get(ctx, name)
+func (i *Instance) resolvePipeline(ctx context.Context, pipelines *pipeline.Repo, name string, expectedKind commonpipeline.PipelineKind) (*Pipeline, error) {
+	pipe, err := pipelines.Get(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -291,9 +310,9 @@ func (i *Instance) prepareCallContext(ctx context.Context, pipe *Pipeline) conte
 	return callctx.WithBudget(ctx, budget)
 }
 
-// AddBackground 注册一个受托管的后台循环任务；仅在 Run 调用之前生效。
+// AddBackground 注册一个受托管的后台循环任务；仅在 Serve 调用之前生效。
 func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
-	if i == nil || i.supervisor == nil || fn == nil {
+	if i == nil || fn == nil {
 		return
 	}
 	i.mu.Lock()
@@ -301,7 +320,7 @@ func (i *Instance) AddBackground(name string, fn func(context.Context) error) {
 	if i.state != stateInit {
 		return
 	}
-	i.supervisor.Add(name, fn)
+	i.backgrounds = append(i.backgrounds, backgroundTask{name: name, fn: fn})
 }
 
 // Ready 返回一个在持久化工作流 Worker 启动完成后关闭的通道。
@@ -312,83 +331,151 @@ func (i *Instance) Ready() <-chan struct{} {
 	return i.ready
 }
 
-// Run 启动内核并阻塞，直至 ctx 被取消或某个后台任务失败。
-func (i *Instance) Run(ctx context.Context) error {
-	if i == nil || i.flow == nil || i.supervisor == nil {
-		return fmt.Errorf("botgate instance is nil")
+// Serve 打开数据库、加载流水线、启动异步编排引擎与后台任务并关闭 Ready 通道，
+// 阻塞直至 ctx 被取消或发生致命错误；返回前会等待所有在途操作结束并释放全部资源。
+// 同一实例只能调用一次 Serve。
+func (i *Instance) Serve(ctx context.Context) (retErr error) {
+	if i == nil {
+		return fmt.Errorf("%w: botgate instance is nil", ErrInvalidState)
 	}
 	i.mu.Lock()
 	if i.state != stateInit {
 		i.mu.Unlock()
-		return fmt.Errorf("botgate instance is not runnable")
+		return fmt.Errorf("%w: botgate instance can only be served once", ErrInvalidState)
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	i.runCancel, i.runDone, i.state = cancel, make(chan struct{}), stateRunning
-	done := i.runDone
+	i.state = stateStarting
+	backgrounds := append([]backgroundTask(nil), i.backgrounds...)
 	i.mu.Unlock()
+
+	var (
+		st *store.SQLiteStore
+		fl commonflow.Engine
+	)
 	defer func() {
-		cancel()
-		close(done)
+		i.mu.Lock()
+		i.state = stateStopped
+		i.mu.Unlock()
+
+		i.opsWG.Wait()
+
+		if i.sysListExec != nil {
+			i.sysListExec.setPipelines(nil)
+		}
+		if i.sysEmitExec != nil {
+			i.sysEmitExec.setWorkflow(nil)
+		}
+		i.mu.Lock()
+		i.store = nil
+		i.pipelines = nil
+		i.flow = nil
+		i.mu.Unlock()
+
+		var closeErrs []error
+		if fl != nil {
+			if err := fl.Close(); err != nil {
+				closeErrs = append(closeErrs, err)
+			}
+		}
+		if st != nil {
+			if err := st.Close(); err != nil {
+				closeErrs = append(closeErrs, err)
+			}
+		}
+		if len(closeErrs) > 0 {
+			retErr = errors.Join(retErr, errors.Join(closeErrs...))
+		}
 	}()
 
-	if err := runCtx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := i.flow.Start(runCtx); err != nil {
-		return fmt.Errorf("start flow worker: %w", err)
+
+	var err error
+	st, err = store.OpenSQLite(i.cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	repo, err := pipeline.NewRepo(store.NewPipelineDir(i.cfg.PipelinesDir), i.scriptEngine)
+	if err != nil {
+		return err
+	}
+	fl, err = flow.New(flow.Deps{
+		WorkflowsDBPath: i.cfg.WorkflowsDBPath,
+		WorkerName:      i.cfg.WorkerName,
+		Store:           st,
+		Vars:            i.vars,
+		Secrets:         i.secrets,
+		Scripts:         i.scriptEngine,
+		Runtime:         i.rtFactory,
+	})
+	if err != nil {
+		return fmt.Errorf("init flow engine: %w", err)
+	}
+
+	if i.sysListExec != nil {
+		i.sysListExec.setPipelines(repo)
+	}
+	if i.sysEmitExec != nil {
+		i.sysEmitExec.setWorkflow(fl)
 	}
 	i.mu.Lock()
-	i.backgroundsStarted = true
-	ready := i.ready
+	i.store = st
+	i.pipelines = repo
+	i.flow = fl
 	i.mu.Unlock()
-	if ready != nil {
-		close(ready)
-	}
-	return i.supervisor.Run(runCtx)
-}
 
-// Close 停止运行中的 Run、释放插件后台资源并关闭底层存储与工作流引擎，可重复安全调用。
-// 请勿在受托管后台任务或请求处理器内调用 Close，而应取消传入 Run 的 context。
-func (i *Instance) Close() error {
-	if i == nil {
-		return nil
+	var readyOnce sync.Once
+	markReady := func() {
+		readyOnce.Do(func() {
+			i.mu.Lock()
+			if i.state == stateStarting {
+				i.state = stateRunning
+				close(i.ready)
+			}
+			i.mu.Unlock()
+		})
 	}
-	i.closeOnce.Do(func() {
-		i.mu.Lock()
-		i.state = stateClosed
-		cancel, done := i.runCancel, i.runDone
-		i.mu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-		if done != nil {
-			<-done
-		}
-		i.mu.Lock()
-		started := i.backgroundsStarted
-		i.mu.Unlock()
-		if !started && i.supervisor != nil {
-			drainCtx, stop := context.WithCancel(context.Background())
-			stop()
-			i.supervisor.StartAsync(drainCtx)
-		}
-		if i.supervisor != nil {
-			i.supervisor.Wait()
-		}
-		var err1, err2 error
-		if i.flow != nil {
-			err1 = i.flow.Close()
-		}
-		if i.store != nil {
-			err2 = i.store.Close()
-		}
-		if err1 != nil {
-			i.closeErr = err1
-		} else {
-			i.closeErr = err2
-		}
+
+	sup := supervisor.New()
+	sup.Add("flow", func(taskCtx context.Context) error {
+		done := make(chan struct{})
+		var readyWG sync.WaitGroup
+		readyWG.Add(1)
+		go func() {
+			defer readyWG.Done()
+			select {
+			case <-fl.Ready():
+				if taskCtx.Err() == nil {
+					markReady()
+				}
+			case <-done:
+			}
+		}()
+		serveErr := fl.Serve(taskCtx)
+		close(done)
+		readyWG.Wait()
+		return serveErr
 	})
-	return i.closeErr
+	for _, bg := range backgrounds {
+		task := bg
+		sup.Add(task.name, func(taskCtx context.Context) error {
+			select {
+			case <-taskCtx.Done():
+				return taskCtx.Err()
+			case <-i.ready:
+			}
+			if err := taskCtx.Err(); err != nil {
+				return err
+			}
+			return task.fn(taskCtx)
+		})
+	}
+
+	serveErr := sup.Run(ctx)
+	if serveErr == nil && ctx.Err() != nil {
+		serveErr = ctx.Err()
+	}
+	return serveErr
 }
 
 var (

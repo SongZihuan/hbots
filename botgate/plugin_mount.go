@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync"
 
 	commonflow "github.com/SongZihuan/hbots/botgate/common/flow"
 	commonpipeline "github.com/SongZihuan/hbots/botgate/common/pipeline"
@@ -77,14 +78,15 @@ type eventSignaler interface {
 	MatchEvent(event commonflow.Event) int
 }
 
-// newBuiltinSteps 构造内核内置步骤执行器列表，并单独返回需后续绑定工作流的事件发送执行器。
-func newBuiltinSteps(pipelines commonpipeline.Repository) ([]contract.StepExecutor, *sysEmitEventExecutor) {
+// newBuiltinSteps 构造内核内置步骤执行器列表，并单独返回需在 Serve 中绑定与清理的流水线列表和事件发送执行器。
+func newBuiltinSteps() ([]contract.StepExecutor, *sysListPipelinesExecutor, *sysEmitEventExecutor) {
+	list := &sysListPipelinesExecutor{}
 	emit := &sysEmitEventExecutor{}
 	return []contract.StepExecutor{
 		&logExecutor{},
-		&sysListPipelinesExecutor{pipelines: pipelines},
+		list,
 		emit,
-	}, emit
+	}, list, emit
 }
 
 // logExecutor 将消息输出到网关日志并返回该消息。
@@ -112,7 +114,23 @@ func (e *logExecutor) Execute(_ context.Context, step contract.StepSpec, state *
 
 // sysListPipelinesExecutor 列出流水线仓储中当前已加载的全部流水线（env.sys.list_pipelines）。
 type sysListPipelinesExecutor struct {
+	mu        sync.RWMutex
 	pipelines commonpipeline.Repository
+}
+
+// setPipelines 在 Serve 启动或退出时绑定或清空流水线仓储引用。
+func (e *sysListPipelinesExecutor) setPipelines(p commonpipeline.Repository) {
+	e.mu.Lock()
+	e.pipelines = p
+	e.mu.Unlock()
+}
+
+// getPipelines 并发安全地读取当前绑定的流水线仓储。
+func (e *sysListPipelinesExecutor) getPipelines() commonpipeline.Repository {
+	e.mu.RLock()
+	p := e.pipelines
+	e.mu.RUnlock()
+	return p
 }
 
 // Type 返回步骤类型名 "sys.list_pipelines"。
@@ -125,10 +143,11 @@ func (e *sysListPipelinesExecutor) Capabilities() contract.StepCapabilities {
 
 // Execute 从流水线仓储读取并返回全部已加载流水线列表。
 func (e *sysListPipelinesExecutor) Execute(ctx context.Context, _ contract.StepSpec, _ *contract.StepState) (map[string]any, error) {
-	if e.pipelines == nil {
+	repo := e.getPipelines()
+	if repo == nil {
 		return map[string]any{"pipelines": []*Pipeline{}}, nil
 	}
-	pipes, err := e.pipelines.List(ctx)
+	pipes, err := repo.List(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +159,23 @@ func (e *sysListPipelinesExecutor) Execute(ctx context.Context, _ contract.StepS
 
 // sysEmitEventExecutor 将事件信号路由到正在等待的工作流（env.sys.emit_event）。
 type sysEmitEventExecutor struct {
+	mu       sync.RWMutex
 	workflow eventSignaler
+}
+
+// setWorkflow 在 Serve 启动或退出时绑定或清空工作流信号发送器引用。
+func (e *sysEmitEventExecutor) setWorkflow(w eventSignaler) {
+	e.mu.Lock()
+	e.workflow = w
+	e.mu.Unlock()
+}
+
+// getWorkflow 并发安全地读取当前绑定的工作流信号发送器。
+func (e *sysEmitEventExecutor) getWorkflow() eventSignaler {
+	e.mu.RLock()
+	w := e.workflow
+	e.mu.RUnlock()
+	return w
 }
 
 // Type 返回步骤类型名 "sys.emit_event"。
@@ -160,13 +195,14 @@ func (e *sysEmitEventExecutor) Execute(ctx context.Context, step contract.StepSp
 	if eventName == "" {
 		return nil, fmt.Errorf("sys.emit_event requires 'event'")
 	}
+	wf := e.getWorkflow()
 	matched := 0
-	if runID != "" && e.workflow != nil {
-		if err := e.workflow.SignalRun(ctx, runID, commonflow.SignalEvent, payload); err == nil {
+	if runID != "" && wf != nil {
+		if err := wf.SignalRun(ctx, runID, commonflow.SignalEvent, payload); err == nil {
 			matched = 1
 		}
-	} else if e.workflow != nil {
-		matched = e.workflow.MatchEvent(commonflow.Event{
+	} else if wf != nil {
+		matched = wf.MatchEvent(commonflow.Event{
 			Name:     eventName,
 			MatchKey: matchKey,
 			Payload:  payload,

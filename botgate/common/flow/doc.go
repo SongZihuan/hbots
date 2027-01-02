@@ -8,5 +8,5 @@
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
-//   - flow.go：[SignalEvent]、[Event]、[RunRequest] 与 [Engine] 接口
+//   - flow.go：[SignalEvent]、[Event]、[RunRequest] 与 [Engine] 接口（含 Serve/Ready 生命周期）
 package flow

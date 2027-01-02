@@ -12,14 +12,16 @@
 // 另见 .golangci.yml 的 depguard 规则：botgate 全包禁止导入平级子系统、hbots 装配模块
 // 以及配置加载或 CLI 解析库。
 //
-// 宿主通过 [New] 传入 [Config] 与可选的 [Option]（如 [WithPlugin]）装配 [Instance]，
-// 再调用 [Instance.Run] 启动持久化工作流 Worker 与后台任务；[Instance.Close] 负责优雅停止与资源释放。
-// 对外暴露 [Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、[Instance.GetPipeline]、
-// [Instance.ReloadPipelines]、[Instance.AddBackground]、[Instance.Ready] 与 [ValidatePipeline] 等入口。
+// 宿主通过 [New] 传入 [Config] 与可选的 [Option]（如 [WithPlugin]）构造 [Instance]（纯内存无副作用），
+// 再调用阻塞式的 [Instance.Serve] 打开数据库、加载流水线、启动持久化工作流 Worker 与后台任务，
+// 并关闭 [Instance.Ready] 通道；同一实例仅允许调用一次 [Instance.Serve]，退出前会自动释放全部资源。
+// 在 [Instance.Serve] 就绪前或返回后调用 [Instance.Command]、[Instance.Query]、[Instance.ListPipelines]、
+// [Instance.GetPipeline]、[Instance.ReloadPipelines] 将返回 [ErrInvalidState]；[ValidatePipeline] 为纯函数，可随时调用。
+// 对外还暴露 [Instance.AddBackground]（仅在 Serve 前生效）。
 //
 // 推荐阅读顺序：
 //   - doc.go：包职责、三层依赖规则与阅读顺序
-//   - botgate.go：[Instance] 定义、[New] 装配、[Option]/[WithPlugin]、对外类型与哨兵错误导出、[ValidatePipeline]、Command/Query 与 Run/Close 生命周期
+//   - botgate.go：[Instance] 定义、[New] 纯构造、[Option]/[WithPlugin]、对外类型与哨兵错误导出、[ValidatePipeline]、Command/Query 与 Serve/Ready 生命周期
 //   - config.go：[Config]、[CallLimits]、[Unlimited]、[DefaultMaxDepth]、[DefaultMaxCalls] 与 [Config.Validate]
 //   - plugin_mount.go：[registrar] 插件挂载器、[newBuiltinSteps] 与 [logExecutor]、[sysListPipelinesExecutor]、[sysEmitEventExecutor] 内置步骤
 package botgate

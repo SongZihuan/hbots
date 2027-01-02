@@ -21,9 +21,12 @@ inst, err := botgate.New(botgate.Config{
 if err != nil {
     return err
 }
-defer inst.Close()
 
-go inst.Run(ctx)
+serveErr := make(chan error, 1)
+go func() {
+    serveErr <- inst.Serve(ctx)
+}()
+<-inst.Ready()
 
 res, err := inst.Query(ctx, botgate.ExecuteRequest{
     PipelineName: "my.query",
@@ -31,5 +34,7 @@ res, err := inst.Query(ctx, botgate.ExecuteRequest{
     Secrets:      map[string]string{"token": "..."},
 })
 ```
+
+`New` 只做纯构造与校验，不打开数据库也不启动 goroutine；阻塞式的 `Serve(ctx)` 负责打开资源、启动后台任务并在退出前完成清理。在 `Serve` 就绪前或返回后调用执行与流水线查询方法会返回 `botgate.ErrInvalidState`。
 
 更多架构说明与核心术语见 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [GLOSSARY.md](../GLOSSARY.md)。

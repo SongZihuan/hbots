@@ -140,7 +140,7 @@ func (a *App) Start(ctx context.Context) error {
 		cancel()
 		close(done)
 	}()
-	return kernel.Run(runCtx)
+	return kernel.Serve(runCtx)
 }
 
 func (a *App) Stop(context.Context) error {
@@ -165,16 +165,7 @@ func (a *App) Stop(context.Context) error {
 	a.mu.Unlock()
 	defer close(stopDone)
 
-	// Stop supervised background loops (including cron) and wait for in-flight
-	// jobs to drain while Gate()/Kernel() remain open and accessible.
-	if runCancel != nil {
-		runCancel()
-	}
-	if runDone != nil {
-		<-runDone
-	}
-
-	// Drain hook workers while Gate() is still available.
+	// Drain hook workers while Gate() is still running and accessible.
 	a.mu.Lock()
 	hookSvc := a.hook
 	a.mu.Unlock()
@@ -183,16 +174,21 @@ func (a *App) Stop(context.Context) error {
 		err = hookSvc.Close()
 	}
 
+	// Stop supervised background loops (including cron) and wait for in-flight
+	// jobs and kernel.Serve to drain and release kernel resources.
+	if runCancel != nil {
+		runCancel()
+	}
+	if runDone != nil {
+		<-runDone
+	}
+
 	a.mu.Lock()
 	a.stopped = true
-	kernel := a.kernel
 	cronSvc, tickets, inbox, store, users := a.cron, a.ticket, a.notify, a.secrets, a.auth
 	a.kernel, a.cron, a.hook, a.ticket, a.notify, a.secrets, a.auth = nil, nil, nil, nil, nil, nil, nil
 	a.mu.Unlock()
 
-	if kernel != nil {
-		err = errors.Join(err, kernel.Close())
-	}
 	return errors.Join(err, closeOpened(cronSvc, tickets, inbox, store, users))
 }
 

@@ -28,9 +28,11 @@ type Engine interface {
 	// Run 根据流水线声明的执行模式执行 query、同步 command 或异步 command。
 	// 同步路径返回 RunCompleted 与 Output；异步路径返回 RunPending 与 RunID。
 	Run(ctx context.Context, req RunRequest) (*pipeline.ExecuteResult, error)
-	// Start 启动持久化异步工作流 Worker。
-	Start(ctx context.Context) error
-	// Close 优雅停止异步 Worker 并释放底层资源。
+	// Serve 启动持久化异步工作流 Worker、关闭 Ready 通道并阻塞至 ctx 取消，返回前等待在途工作流排空。
+	Serve(ctx context.Context) error
+	// Ready 返回在持久化异步工作流 Worker 启动完成后关闭的通道。
+	Ready() <-chan struct{}
+	// Close 释放底层存储与连接资源。
 	Close() error
 	// SignalRun 向指定运行实例投递外部信号。
 	SignalRun(ctx context.Context, runID string, signalName string, payload any) error

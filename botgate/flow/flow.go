@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/cschleiden/go-workflows/backend"
@@ -48,8 +49,8 @@ type Engine struct {
 	runtime  commonruntime.Factory
 	newID    idGenerator
 
-	workerCancel  context.CancelFunc
-	workerStarted bool
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 var _ commonflow.Engine = (*Engine)(nil)
@@ -69,12 +70,13 @@ func New(deps Deps) (*Engine, error) {
 		}
 	}
 	e := &Engine{
-		store:    deps.Store,
-		vars:     deps.Vars,
-		secrets:  deps.Secrets,
-		scripts:  deps.Scripts,
-		runtime:  deps.Runtime,
-		newID:    idGen,
+		store:   deps.Store,
+		vars:    deps.Vars,
+		secrets: deps.Secrets,
+		scripts: deps.Scripts,
+		runtime: deps.Runtime,
+		newID:   idGen,
+		ready:   make(chan struct{}),
 	}
 	if deps.WorkflowsDBPath != "" {
 		if err := e.initAsync(deps.WorkflowsDBPath, deps.WorkerName); err != nil {
