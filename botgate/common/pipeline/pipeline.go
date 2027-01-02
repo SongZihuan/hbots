@@ -45,9 +45,6 @@ type PipelineStage struct {
 	Kind StageKind `json:"kind"`
 }
 
-// StepSpec 定义调用插件 StepExecutor 的原子步骤规格（例如 http.get、kv.get、auth.verify）。
-type StepSpec = contract.StepSpec
-
 // Pipeline 表示从流水线源（如 Starlark *.star 文件）加载并解析后的确定性工作流定义。
 // 内核本身保持被动，不包含用户、鉴权或触发器的概念。
 type Pipeline struct {
@@ -61,7 +58,6 @@ type Pipeline struct {
 	FileName    string            `json:"file_name,omitempty"`
 	Script      string            `json:"-"`
 	Stages      []PipelineStage   `json:"stages,omitempty"`
-	Steps       []StepSpec        `json:"steps,omitempty"`
 }
 
 // Validate 校验 Pipeline 声明的 (Kind, Mode) 组合及调用限制是否合法：

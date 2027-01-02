@@ -12,7 +12,7 @@
 // 推荐阅读顺序：
 //   - doc.go：包职责、依赖边界与阅读顺序
 //   - flow.go：[idGenerator]、[Deps]、[Engine]、[New]、[Engine.Run] 统一入口及共享的 [Engine.createRun] 与 [Engine.runStages]
-//   - sync.go：同步内联编排（[syncWaitHooks]、[Engine.runSyncQuery]、[Engine.executeSyncCommand]、[Engine.runInline]、[inlineSecretResolver] 与 [runMeta]）
+//   - sync.go：同步内联编排（[syncWaitHooks]、[Engine.runSyncQuery]、[Engine.executeSyncCommand]、[Engine.runInline] 与 [runMeta]）
 //   - preflight.go：异步开跑前的同步前置门禁预检（[preFlightResult]、[Engine.runPreFlightGuards] 与 [copySecrets]）
 //   - async.go：持久化异步工作流初始化、启停、信号/取消控制、主工作流与等待钩子（[Engine.initAsync]、[Engine.Start]、[Engine.Close]、[Engine.startAsyncRequest]、[Engine.startAsyncRun]、[Engine.SignalRun]、[Engine.CancelRun]、[singleAttemptOpts]、[Engine.runPipelineWorkflow]、[Engine.asyncSleep] 与 [Engine.asyncWaitEvent]）
 //   - async_activity.go：委托给 runtime.Factory 的确定性 Activity 实现
