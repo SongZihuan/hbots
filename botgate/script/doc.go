@@ -3,7 +3,7 @@
 //
 // 本包属于中层领域包，仅依赖 common/pipeline、common/runtime、common/script 契约包、
 // github.com/SongZihuan/hbots/contract、go.starlark.net 及 Go 标准库，
-// 不依赖其他领域包（如 pipeline、runtime、store、workflow、supervisor）或根包，也不包含阶段循环或门禁规则。
+// 不依赖其他领域包（如 pipeline、runtime、store、flow、supervisor）或根包，也不包含阶段循环或门禁规则。
 //
 // 对外入口为 [Engine]、[NewEngine]、[ParseStarlark] 与 [RunStarlarkStage]。
 //

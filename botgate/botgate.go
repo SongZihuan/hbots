@@ -7,12 +7,12 @@ import (
 	"sync"
 
 	"github.com/SongZihuan/hbots/botgate/common/value"
+	"github.com/SongZihuan/hbots/botgate/flow"
 	"github.com/SongZihuan/hbots/botgate/pipeline"
 	"github.com/SongZihuan/hbots/botgate/runtime"
 	"github.com/SongZihuan/hbots/botgate/script"
 	"github.com/SongZihuan/hbots/botgate/store"
 	"github.com/SongZihuan/hbots/botgate/supervisor"
-	"github.com/SongZihuan/hbots/botgate/workflow"
 	"github.com/SongZihuan/hbots/contract"
 )
 
@@ -46,7 +46,7 @@ func WithPlugin(p contract.Plugin) Option {
 type Instance struct {
 	store      *store.SQLiteStore
 	pipelines  *pipeline.Repo
-	workflow   *workflow.Runner
+	flow       *flow.Engine
 	dispatcher *dispatcher
 	supervisor *supervisor.Supervisor
 
@@ -100,7 +100,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 		registry.Register(exec)
 	}
 
-	wf, err := workflow.NewRunner(workflow.RunnerDeps{
+	fl, err := flow.New(flow.Deps{
 		WorkflowsDBPath: cfg.WorkflowsDBPath,
 		WorkerName:      cfg.WorkerName,
 		Store:           st,
@@ -112,33 +112,23 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	})
 	if err != nil {
 		_ = st.Close()
-		return nil, fmt.Errorf("init durable workflow runner: %w", err)
+		return nil, fmt.Errorf("init flow engine: %w", err)
 	}
-	sysEmitExec.workflow = wf
+	sysEmitExec.workflow = fl
 
 	disp := newDispatcher(dispatcherDeps{
-		Store:      st,
 		Pipelines:  repo,
-		Workflow:   wf,
-		Runtime:    rtFactory,
-		Scripts:    scriptEngine,
-		Vars:       vars,
-		Secrets:    secrets,
-		Executors:  coreExecutors,
+		Flow:       fl,
 		CallLimits: cfg.CallLimits,
 	})
 	rtFactory.SetGate(disp)
-	wf.SetGate(disp)
 
 	sup := supervisor.New()
 	reg := &registrar{
 		host:    disp,
 		mounted: make(map[string]struct{}),
-		onStep: func(exec contract.StepExecutor) {
-			registry.Register(exec)
-			disp.registerStep(exec)
-		},
-		onVar:    vars.Register,
+		onStep:  registry.Register,
+		onVar:   vars.Register,
 		onSecret: secrets.Register,
 		onBackground: func(name string, fn func(ctx context.Context, host contract.Host) error) {
 			sup.Add(name, func(ctx context.Context) error {
@@ -148,7 +138,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	}
 
 	if err := reg.mount(o.plugins...); err != nil {
-		_ = wf.Close()
+		_ = fl.Close()
 		_ = st.Close()
 		return nil, err
 	}
@@ -156,7 +146,7 @@ func New(cfg Config, opts ...Option) (*Instance, error) {
 	return &Instance{
 		store:      st,
 		pipelines:  repo,
-		workflow:   wf,
+		flow:       fl,
 		dispatcher: disp,
 		supervisor: sup,
 		ready:      make(chan struct{}),
@@ -235,7 +225,7 @@ func (i *Instance) Ready() <-chan struct{} {
 
 // Run 启动内核并阻塞，直至 ctx 被取消或某个后台任务失败。
 func (i *Instance) Run(ctx context.Context) error {
-	if i == nil || i.workflow == nil || i.supervisor == nil {
+	if i == nil || i.flow == nil || i.supervisor == nil {
 		return fmt.Errorf("botgate instance is nil")
 	}
 	i.mu.Lock()
@@ -255,8 +245,8 @@ func (i *Instance) Run(ctx context.Context) error {
 	if err := runCtx.Err(); err != nil {
 		return err
 	}
-	if err := i.workflow.Start(runCtx); err != nil {
-		return fmt.Errorf("start workflow worker: %w", err)
+	if err := i.flow.Start(runCtx); err != nil {
+		return fmt.Errorf("start flow worker: %w", err)
 	}
 	i.mu.Lock()
 	i.backgroundsStarted = true
@@ -297,8 +287,8 @@ func (i *Instance) Close() error {
 			i.supervisor.Wait()
 		}
 		var err1, err2 error
-		if i.workflow != nil {
-			err1 = i.workflow.Close()
+		if i.flow != nil {
+			err1 = i.flow.Close()
 		}
 		if i.store != nil {
 			err2 = i.store.Close()
