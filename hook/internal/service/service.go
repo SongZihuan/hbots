@@ -20,7 +20,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Service verifies hook callbacks, persists them, and dispatches pipelines.
+// Service 负责校验入站回调、持久化去重并异步分发目标流水线。
 type Service struct {
 	cfg      Config
 	db       *sql.DB
@@ -35,7 +35,7 @@ type Service struct {
 	closed   bool
 }
 
-// New opens the hook event store and prepares the HTTP handler.
+// New 打开回调事件数据库并准备 HTTP 处理器。
 func New(cfg Config) (*Service, error) {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 1 << 20
@@ -76,10 +76,10 @@ func New(cfg Config) (*Service, error) {
 	return s, nil
 }
 
-// Handler returns the hook HTTP handler.
+// Handler 返回处理入站回调的 HTTP 处理器。
 func (s *Service) Handler() http.Handler { return s }
 
-// Status returns configured endpoint names.
+// Status 返回已配置的回调端点名称列表。
 func (s *Service) Status() any {
 	names := make([]string, 0, len(s.byName))
 	for name := range s.byName {
@@ -88,6 +88,7 @@ func (s *Service) Status() any {
 	return names
 }
 
+// ServeHTTP 在关闭保护与在途请求计数下转发 HTTP 请求至内部路由。
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closed {
@@ -101,6 +102,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// handle 执行端点查找、常量时间密钥校验、载荷解析、去重落库与异步派发。
 func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 	ep, ok := s.byName[r.PathValue("name")]
 	if !ok {
@@ -143,7 +145,7 @@ func (s *Service) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Replay reprocesses events that were persisted but not finished.
+// Replay 重新派发已持久化但尚未完成的回调事件。
 func (s *Service) Replay() {
 	events, err := s.listUnfinished()
 	if err != nil {
@@ -157,6 +159,7 @@ func (s *Service) Replay() {
 	}
 }
 
+// dispatch 防重入地为单条回调事件启动异步流水线执行。
 func (s *Service) dispatch(ep Endpoint, key, payload string) {
 	id := ep.Name + "\x00" + key
 	s.mu.Lock()
@@ -185,7 +188,7 @@ func (s *Service) dispatch(ep Endpoint, key, payload string) {
 	}()
 }
 
-// Close stops background processing and closes the store.
+// Close 停止接收新请求、等待在途任务结束并关闭数据库。
 func (s *Service) Close() error {
 	if s == nil {
 		return nil
@@ -210,6 +213,7 @@ func (s *Service) Close() error {
 	return nil
 }
 
+// insert 幂等写入待处理事件，返回本次是否为首次插入。
 func (s *Service) insert(endpoint, key, payload string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -225,6 +229,7 @@ func (s *Service) insert(endpoint, key, payload string) (bool, error) {
 	return n == 1, err
 }
 
+// setStatus 更新指定回调事件的处理状态与更新时间。
 func (s *Service) setStatus(endpoint, key, status string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -235,6 +240,7 @@ func (s *Service) setStatus(endpoint, key, status string) error {
 	return err
 }
 
+// listUnfinished 查询所有处于 pending、processing 或 failed 状态的事件。
 func (s *Service) listUnfinished() ([][3]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,7 +263,7 @@ func (s *Service) listUnfinished() ([][3]string, error) {
 	return out, rows.Err()
 }
 
-// Count returns the number of persisted events.
+// Count 返回已持久化的回调事件总数。
 func (s *Service) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -269,7 +275,7 @@ func (s *Service) Count() int {
 	return n
 }
 
-// EventStatus returns the processing status of one event.
+// EventStatus 返回单个回调事件的当前处理状态。
 func (s *Service) EventStatus(endpoint, key string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -281,11 +287,12 @@ func (s *Service) EventStatus(endpoint, key string) (string, error) {
 	return status, err
 }
 
-// Insert records a pending event. Used by restart-recovery tests and assembly.
+// Insert 记录一条待处理回调事件，供重启恢复测试与宿主装配使用。
 func (s *Service) Insert(endpoint, key, payload string) (bool, error) {
 	return s.insert(endpoint, key, payload)
 }
 
+// decodeJSON 使用 UseNumber 解析 JSON 载荷以保留大整数精度。
 func decodeJSON(raw string) (any, error) {
 	var body any
 	dec := json.NewDecoder(strings.NewReader(raw))
@@ -296,6 +303,7 @@ func decodeJSON(raw string) (any, error) {
 	return body, nil
 }
 
+// lookupPath 按点分隔路径从 JSON 对象中提取非空字符串去重键。
 func lookupPath(v any, path string) (string, bool) {
 	cur := v
 	for _, part := range strings.Split(path, ".") {

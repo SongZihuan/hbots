@@ -1,5 +1,3 @@
-// Package hook provides the entry facade for webhook callbacks
-// and its decoupled BotGate plugin adapter.
 package hook
 
 import (
@@ -10,30 +8,30 @@ import (
 	"github.com/SongZihuan/hbots/hook/internal/service"
 )
 
-// Service is the hook callback service.
+// Service 表示入站 Webhook 回调服务。
 type Service = service.Service
 
-// Config configures hook callback endpoints and storage.
+// Config 配置入站 Webhook 回调端点与持久化存储。
 type Config = service.Config
 
-// Endpoint binds one callback name to a secret, dedup path, and pipeline.
+// Endpoint 将单个回调名称绑定到验证密钥、去重字段路径与目标流水线。
 type Endpoint = service.Endpoint
 
-// Runner executes the configured pipeline without attaching a user identity.
+// Runner 在不附加用户身份的前提下执行配置的流水线。
 type Runner = service.Runner
 
-// SecretLookup reads a stored validation secret by name.
+// SecretLookup 按名称读取已存储的回调校验密钥。
 type SecretLookup = service.SecretLookup
 
-// DefaultConfig returns hook storage defaults. Paths stay relative until the caller resolves them.
+// DefaultConfig 返回回调存储默认配置；路径在调用方解析前保持相对形式。
 func DefaultConfig() Config { return service.DefaultConfig() }
 
-// NewService opens the hook callback service.
+// NewService 打开入站 Webhook 回调服务。
 func NewService(cfg Config) (*Service, error) {
 	return service.New(cfg)
 }
 
-// NewPlugin adapts svc as a contract.Plugin via the plugin.Provider interface.
+// NewPlugin 通过 plugin.Provider 接口将 svc 适配为 [contract.Plugin]。
 func NewPlugin(svc *Service) contract.Plugin {
 	if svc == nil {
 		return plugin.New(nil)
@@ -41,11 +39,13 @@ func NewPlugin(svc *Service) contract.Plugin {
 	return plugin.New(providerAdapter{svc: svc})
 }
 
+// providerAdapter 将 *service.Service 适配为 plugin.Provider。
 type providerAdapter struct{ svc *service.Service }
 
+// Status 返回已配置的回调端点名称列表。
 func (a providerAdapter) Status() any { return a.svc.Status() }
 
-// Handler returns the HTTP handler for POST /v1/hooks/{name}.
+// Handler 返回处理 POST /v1/hooks/{name} 的 HTTP 处理器。
 func Handler(svc *Service) http.Handler {
 	if svc == nil {
 		return nil
